@@ -12,7 +12,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Lan-zk/ardea/internal/api"
+	"github.com/Lan-zk/ardea/internal/export"
 	"github.com/Lan-zk/ardea/internal/library"
+	"github.com/Lan-zk/ardea/internal/mcp"
 	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/service"
 	"github.com/Lan-zk/ardea/internal/storage"
@@ -46,6 +48,8 @@ func newRootCmd() *cobra.Command {
 		newQueryCmd(opts),
 		newLintCmd(opts),
 		newServeCmd(opts),
+		newMCPCmd(opts),
+		newExportCmd(opts),
 	)
 	return root
 }
@@ -537,10 +541,13 @@ func newQueryCmd(opts *cliOptions) *cobra.Command {
 }
 
 func newLintCmd(opts *cliOptions) *cobra.Command {
-	var deep bool
+	var (
+		deep           bool
+		counterfactual bool
+	)
 	cmd := &cobra.Command{
 		Use:   "lint",
-		Short: "Check Wiki integrity (0-token anchor/quote/link check, or --deep stance audit)",
+		Short: "Check Wiki integrity (0-token anchor/quote/link check, or --deep/--counterfactual stance audit)",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, err := service.Open(opts.libraryDir)
 			if err != nil {
@@ -549,7 +556,8 @@ func newLintCmd(opts *cliOptions) *cobra.Command {
 			defer svc.Close()
 
 			rep, err := newEngine(svc).Lint(context.Background(), pipeline.LintOptions{
-				Deep: deep,
+				Deep:           deep,
+				Counterfactual: counterfactual,
 			})
 			if err != nil {
 				return err
@@ -575,6 +583,7 @@ func newLintCmd(opts *cliOptions) *cobra.Command {
 		},
 	}
 	cmd.Flags().BoolVar(&deep, "deep", false, "Run LLM deep stance-inversion audit on high-risk contrastive citations")
+	cmd.Flags().BoolVar(&counterfactual, "counterfactual", false, "Run second-pass adversarial counterfactual stance audit")
 	return cmd
 }
 
@@ -602,6 +611,67 @@ func newServeCmd(opts *cliOptions) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:7331", "TCP listen address")
 	cmd.Flags().StringVar(&unixSock, "unix", "", "Optional Unix domain socket path")
+	return cmd
+}
+
+func newMCPCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "mcp",
+		Short: "Run stateless stdio JSON-RPC 2.0 MCP server for external agents",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			srv := mcp.NewServer(svc)
+			return srv.Serve(ctx, os.Stdin, os.Stdout)
+		},
+	}
+}
+
+func newExportCmd(opts *cliOptions) *cobra.Command {
+	var (
+		format string
+		outDir string
+	)
+	cmd := &cobra.Command{
+		Use:   "export",
+		Short: "Export Wiki and citations to Obsidian vault or self-contained static HTML site",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			var res *export.ExportResult
+			switch strings.ToLower(strings.TrimSpace(format)) {
+			case "obsidian", "md":
+				res, err = export.ExportObsidian(context.Background(), svc.Lib, svc.Meta, outDir)
+			case "html":
+				res, err = export.ExportHTML(context.Background(), svc.Lib, svc.Meta, outDir)
+			default:
+				return fmt.Errorf("unsupported export format %q (use obsidian or html)", format)
+			}
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(res)
+			}
+			fmt.Printf("Exported %d pages (%d files) in %s format to %s\n",
+				res.PagesExported, res.FilesWritten, res.Format, res.OutDir)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&format, "format", "obsidian", "Export format: obsidian|html")
+	cmd.Flags().StringVar(&outDir, "out", "./export", "Output directory")
 	return cmd
 }
 

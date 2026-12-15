@@ -50,10 +50,17 @@ CGO_ENABLED=0 go build -o bin/ardea ./cmd/ardea
 # 5. 溯源问答写回、健康体检与本地 API 守护服务
 ./bin/ardea -L ./my-library query --save "grace-and-freedom" "恩典与自由的关系是什么？"
 ./bin/ardea -L ./my-library lint
+./bin/ardea -L ./my-library lint --deep --counterfactual
 ./bin/ardea -L ./my-library serve --addr 127.0.0.1:7331
+
+# 6. 原生 GPU 桌面端（Viva）、无状态 MCP 网关、多形态导出与 Docling 插件
+go run ./cmd/ardea-desktop -L ./my-library
+./bin/ardea -L ./my-library mcp
+./bin/ardea -L ./my-library export --format obsidian --out ./vault-out
+./bin/ardea -L ./my-library export --format html --out ./site-out
 ```
 
-更多 Schema 与人工主权配置请见 [docs/guides/schema-customization.md](docs/guides/schema-customization.md)。
+更多 Schema 与人工主权配置请见 [docs/guides/schema-customization.md](docs/guides/schema-customization.md)；外部 Agent Skill 见 [skills/ardea/SKILL.md](skills/ardea/SKILL.md)；复杂 PDF 插件见 [plugins/parser-docling/README.md](plugins/parser-docling/README.md)。
 
 ## 快速导航
 

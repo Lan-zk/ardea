@@ -19,7 +19,8 @@ import (
 )
 
 type LintOptions struct {
-	Deep bool `json:"deep"`
+	Deep           bool `json:"deep"`
+	Counterfactual bool `json:"counterfactual"`
 }
 
 type LintIssue struct {
@@ -365,6 +366,11 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 					report.CoverageGaps = append(report.CoverageGaps, gap)
 				}
 			}
+		}
+	}
+	if opts.Counterfactual {
+		if err := e.runCounterfactualAudit(ctx, pages, report); err != nil {
+			return nil, err
 		}
 	}
 	return report, nil
