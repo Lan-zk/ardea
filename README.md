@@ -15,9 +15,8 @@ ardea/
 │       └── ardea.svg                              # 品牌视觉标识
 └── docs/
     ├── README.md                                  # 文档目录索引
-    ├── architecture/
-    │   └── overview.md                            # 架构设计汇总与核心定位
     └── research/
+        ├── 00-architecture-overview.md          # 架构设计汇总与调研 Prompt
         ├── 01-local-first-architecture-survey.md  # 架构调研报告（方案一）
         └── 02-microkernel-oss-and-tradeoffs.md    # 深度调研：微内核、选型与权衡（方案二）
 ```
@@ -25,6 +24,6 @@ ardea/
 ## 快速导航
 
 - 文档总览：[docs/README.md](docs/README.md)
-- 架构设计汇总：[docs/architecture/overview.md](docs/architecture/overview.md)
+- 架构设计汇总：[docs/research/00-architecture-overview.md](docs/research/00-architecture-overview.md)
 - 前期技术调研：[docs/research/](docs/research/)
 - 品牌标识：[assets/brand/ardea.svg](assets/brand/ardea.svg)
