@@ -120,14 +120,36 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 			out = append(out, pageSpec{model.WikiFrontmatter{Slug: book.BookID, PageType: "source", Title: book.Title}, group})
 		}
 	}
-	for _, c := range tree.Concepts {
+	concepts := slices.Clone(tree.Concepts)
+	topicsList := slices.Clone(tree.Topics)
+	if b.opts.Mode == "preview" {
+		slices.SortFunc(concepts, func(a, c model.Concept) int {
+			if diff := len(byConcept[c.ConceptID]) - len(byConcept[a.ConceptID]); diff != 0 {
+				return diff
+			}
+			return strings.Compare(a.ConceptID, c.ConceptID)
+		})
+		if len(concepts) > 5 {
+			concepts = concepts[:5]
+		}
+		slices.SortFunc(topicsList, func(a, c TopicCluster) int {
+			if diff := len(byTopic[c.TopicID]) - len(byTopic[a.TopicID]); diff != 0 {
+				return diff
+			}
+			return strings.Compare(a.TopicID, c.TopicID)
+		})
+		if len(topicsList) > 3 {
+			topicsList = topicsList[:3]
+		}
+	}
+	for _, c := range concepts {
 		kind := c.Kind
 		if _, ok := b.Lib.PageTypes[kind]; !ok {
 			kind = "concept"
 		}
 		out = append(out, pageSpec{model.WikiFrontmatter{Slug: c.ConceptID, PageType: kind, Title: c.Canonical, Topic: c.TopicID, Concepts: []string{c.ConceptID}}, byConcept[c.ConceptID]})
 	}
-	for _, t := range tree.Topics {
+	for _, t := range topicsList {
 		out = append(out, pageSpec{model.WikiFrontmatter{Slug: t.TopicID, PageType: "topic", Title: t.Title, Topic: t.TopicID, Concepts: t.ConceptIDs}, byTopic[t.TopicID]})
 	}
 	return out, nil

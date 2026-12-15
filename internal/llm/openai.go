@@ -64,7 +64,7 @@ func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIProvider {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 120 * time.Second}
+		client = &http.Client{Timeout: 300 * time.Second}
 	}
 	return &OpenAIProvider{
 		baseURL:        normalizeBaseURL(cfg.BaseURL),
