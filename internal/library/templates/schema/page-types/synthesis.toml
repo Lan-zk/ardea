@@ -1,0 +1,6 @@
+type = "synthesis"
+directory = "syntheses"
+title_prefix = ""
+description = "由深度跨书问答沉淀的专题比较与综合论述"
+sections = ["核心问题", "综合结论（跨书归纳）", "原典证据链（原文明示）", "未解之问与空白（库中空白）"]
+prompt_file = "s4_compile.md"

@@ -1,0 +1,45 @@
+version = 1
+
+[library]
+name = "My Ardea Library"
+output_language = "zh-CN"
+
+[llm]
+provider = "openai-compatible"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+fast_model = "gpt-4o-mini"
+strong_model = "gpt-4o"
+audit_model = ""
+temperature = 0.2
+max_concurrency = 4
+cache_enabled = true
+
+[embedding]
+provider = "openai-compatible"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+model = "text-embedding-3-small"
+dimension = 1536
+batch_size = 32
+
+[search]
+default_mode = "hybrid"
+rrf_k = 60
+max_per_book = 5
+default_window = 1
+enable_bigram = true
+semantic_weight = 1.0
+
+[build]
+default_mode = "full"
+default_budget_usd = 5.0
+section_min_runes = 3000
+section_max_runes = 6000
+
+[plugins]
+# [plugins.docling]
+# command = "uv"
+# args = ["run", "--project", "plugins/parser-docling", "ardea-parser-docling"]
+# extensions = [".pdf"]
+# timeout_sec = 300

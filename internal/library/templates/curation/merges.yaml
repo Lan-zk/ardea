@@ -1,0 +1,3 @@
+force_merge: []
+# 示例：强制禁止合并容易混淆的概念
+do_not_merge: []

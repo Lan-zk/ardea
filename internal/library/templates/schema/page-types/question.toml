@@ -1,0 +1,6 @@
+type = "question"
+directory = "questions"
+title_prefix = ""
+description = "尚未完全解决的跨书争议焦点与藏书盲区追踪"
+sections = ["问题陈述", "正反立场与证据（原文明示）", "张力分析（跨书归纳）", "待补充书目方向（库中空白）"]
+prompt_file = "s4_compile.md"

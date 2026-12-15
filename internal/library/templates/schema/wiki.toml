@@ -1,0 +1,5 @@
+version = 1
+require_anchor_in_claim = true
+epistemic_labels = ["原文明示", "跨书归纳", "库中空白"]
+stance_values = ["endorse", "report", "refute", "ironic", "uncertain"]
+max_cards_per_page = 24

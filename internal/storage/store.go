@@ -1,0 +1,192 @@
+package storage
+
+import (
+	"context"
+	"sort"
+
+	"github.com/Lan-zk/ardea/internal/model"
+)
+
+// SearchMode selects lexical, semantic, or hybrid RRF retrieval.
+type SearchMode string
+
+const (
+	SearchLexical  SearchMode = "lexical"
+	SearchSemantic SearchMode = "semantic"
+	SearchHybrid   SearchMode = "hybrid"
+)
+
+// SearchQuery captures unified retrieval parameters.
+type SearchQuery struct {
+	Query       string
+	Mode        SearchMode
+	BookIDs     []string
+	Genres      []string
+	ConceptIDs  []string
+	Limit       int
+	MaxPerBook  int
+	RRFK        int
+}
+
+// SearchHit is a ranked hit from lexical, semantic, or hybrid search.
+type SearchHit struct {
+	DocID       string   `json:"doc_id"`
+	Kind        string   `json:"kind"` // block | section | concept
+	BookID      string   `json:"book_id"`
+	BookTitle   string   `json:"book_title,omitempty"`
+	SectionID   string   `json:"section_id"`
+	BlockID     string   `json:"block_id,omitempty"`
+	AnchorID    string   `json:"anchor_id,omitempty"`
+	PageLabel   string   `json:"page_label,omitempty"`
+	SectionPath []string `json:"section_path,omitempty"`
+	Snippet     string   `json:"snippet"`
+	Score       float64  `json:"score"`
+	Source      string   `json:"source"` // lexical | semantic | hybrid
+}
+
+// AttributionWindow returns a target passage with surrounding context, footnotes, and backlinks.
+type AttributionWindow struct {
+	Book      model.Book       `json:"book"`
+	Section   model.Section    `json:"section"`
+	Target    model.Block      `json:"target"`
+	Anchor    *model.Anchor    `json:"anchor,omitempty"`
+	Before    []model.Block    `json:"before,omitempty"`
+	After     []model.Block    `json:"after,omitempty"`
+	Footnotes []model.Block    `json:"footnotes,omitempty"`
+	Backlinks []model.Backlink `json:"backlinks,omitempty"`
+}
+
+// MetaStore persists relational metadata, anchors, concepts, links, and resumable job state.
+type MetaStore interface {
+	Close() error
+
+	// Books & Revisions
+	UpsertDocument(ctx context.Context, doc *model.CanonicalDocument) error
+	GetBook(ctx context.Context, bookID string) (*model.Book, error)
+	FindBookBySHA256(ctx context.Context, sha256Hex string) (*model.Book, error)
+	ListBooks(ctx context.Context) ([]model.Book, error)
+	ListSections(ctx context.Context, bookID, revID string) ([]model.Section, error)
+	GetSection(ctx context.Context, sectionID string) (*model.Section, error)
+	GetBlock(ctx context.Context, blockID string) (*model.Block, error)
+	GetBlockByBookSeq(ctx context.Context, bookID string, seq int) (*model.Block, error)
+	ListSectionBlocks(ctx context.Context, sectionID string) ([]model.Block, error)
+	GetAttributionWindow(ctx context.Context, blockID string, window int) (*AttributionWindow, error)
+
+	// Anchors
+	SaveAnchor(ctx context.Context, anchor *model.Anchor) error
+	SaveAnchors(ctx context.Context, anchors []model.Anchor) error
+	GetAnchor(ctx context.Context, anchorID string) (*model.Anchor, error)
+	ListAnchorsByBook(ctx context.Context, bookID string) ([]model.Anchor, error)
+	UpdateAnchorStatus(ctx context.Context, anchorID string, status model.AnchorStatus) error
+
+	// Concepts, Links & Backlinks
+	ReplaceConcepts(ctx context.Context, concepts []model.Concept) error
+	ListConcepts(ctx context.Context) ([]model.Concept, error)
+	ReplaceWikiLinks(ctx context.Context, sourceSlug string, links []model.Link, backlinks []model.Backlink) error
+	ListLinks(ctx context.Context) ([]model.Link, error)
+	ListBacklinksForAnchor(ctx context.Context, anchorID string) ([]model.Backlink, error)
+	ListBacklinksForBlock(ctx context.Context, blockID string) ([]model.Backlink, error)
+
+	// Resumable Jobs
+	UpsertJob(ctx context.Context, job *model.Job) error
+	GetJob(ctx context.Context, jobID string) (*model.Job, error)
+	ListJobs(ctx context.Context, limit int) ([]model.Job, error)
+	MarkJobItem(ctx context.Context, item model.JobItem) error
+	ListDoneJobItems(ctx context.Context, jobID string) (map[string]bool, error)
+}
+
+// LexicalIndex provides full-text multi-channel retrieval (gse + CJK Bigram + concept_ids).
+type LexicalIndex interface {
+	Close() error
+	AddTerms(terms []string)
+	IndexDocument(ctx context.Context, doc *model.CanonicalDocument, conceptMap map[string][]string) error
+	DeleteBook(ctx context.Context, bookID string) error
+	Search(ctx context.Context, q SearchQuery) ([]SearchHit, error)
+}
+
+// VectorIndex provides section-level approximate nearest neighbor search.
+type VectorIndex interface {
+	Close() error
+	Upsert(id string, vec []float32, meta map[string]string) error
+	DeleteByBook(bookID string) error
+	Search(query []float32, topK int, filterBookIDs []string) ([]SearchHit, error)
+	Save() error
+	Len() int
+}
+
+// RRFMerge combines multiple ranked hit lists using Reciprocal Rank Fusion (k=60 default)
+// and enforces an optional per-book diversity cap.
+func RRFMerge(lists [][]SearchHit, k, limit, maxPerBook int) []SearchHit {
+	if k <= 0 {
+		k = 60
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+
+	type agg struct {
+		hit   SearchHit
+		score float64
+	}
+	merged := make(map[string]*agg)
+	for _, list := range lists {
+		for rank, h := range list {
+			key := h.SectionID
+			if h.BlockID != "" {
+				key = h.BlockID
+			}
+			if key == "" {
+				key = h.DocID
+			}
+			contrib := 1.0 / float64(k+rank+1)
+			if existing, ok := merged[key]; ok {
+				existing.score += contrib
+				if existing.hit.Snippet == "" && h.Snippet != "" {
+					existing.hit.Snippet = h.Snippet
+				}
+				if existing.hit.BlockID == "" && h.BlockID != "" {
+					existing.hit.BlockID = h.BlockID
+				}
+			} else {
+				copyHit := h
+				copyHit.Source = "hybrid"
+				merged[key] = &agg{hit: copyHit, score: contrib}
+			}
+		}
+	}
+
+	ranked := make([]SearchHit, 0, len(merged))
+	for _, item := range merged {
+		item.hit.Score = item.score
+		ranked = append(ranked, item.hit)
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].Score == ranked[j].Score {
+			return ranked[i].DocID < ranked[j].DocID
+		}
+		return ranked[i].Score > ranked[j].Score
+	})
+
+	if maxPerBook <= 0 {
+		if len(ranked) > limit {
+			return ranked[:limit]
+		}
+		return ranked
+	}
+
+	out := make([]SearchHit, 0, limit)
+	perBook := make(map[string]int)
+	for _, h := range ranked {
+		if h.BookID != "" && perBook[h.BookID] >= maxPerBook {
+			continue
+		}
+		if h.BookID != "" {
+			perBook[h.BookID]++
+		}
+		out = append(out, h)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}

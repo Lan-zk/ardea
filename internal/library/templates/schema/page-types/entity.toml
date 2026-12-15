@@ -1,0 +1,6 @@
+type = "entity"
+directory = "entities"
+title_prefix = ""
+description = "人物、学派或历史事件在藏书中的多维记录与评价"
+sections = ["基本档案（原文明示）", "思想贡献与主要观点", "各方评价与争议（跨书归纳）", "相关资料空白（库中空白）"]
+prompt_file = "s4_compile.md"

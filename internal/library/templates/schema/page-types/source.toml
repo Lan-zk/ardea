@@ -1,0 +1,6 @@
+type = "source"
+directory = "sources"
+title_prefix = ""
+description = "单书导读、作者核心立场、全书结构脉络与关键锚点索引"
+sections = ["书目概览", "核心论点（原文明示）", "章节脉络", "与其他书目的对话（跨书归纳）", "阅读边界与空白（库中空白）"]
+prompt_file = "s4_compile.md"

@@ -1,0 +1,6 @@
+type = "concept"
+directory = "concepts"
+title_prefix = ""
+description = "跨书核心概念考辨：界定、不同作者立场对比与原文锚点"
+sections = ["概念界定（原文明示）", "跨书立场与演变（跨书归纳）", "关键争论与反驳靶子", "藏书覆盖空白（库中空白）"]
+prompt_file = "s4_compile.md"

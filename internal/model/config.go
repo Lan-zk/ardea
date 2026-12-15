@@ -1,0 +1,113 @@
+package model
+
+// LibraryConfig maps to ardea.toml at the root of a library directory.
+type LibraryConfig struct {
+	Version   int                    `toml:"version" json:"version"`
+	Library   LibraryMetaConfig      `toml:"library" json:"library"`
+	LLM       LLMConfig              `toml:"llm" json:"llm"`
+	Embedding EmbeddingConfig        `toml:"embedding" json:"embedding"`
+	Search    SearchConfig           `toml:"search" json:"search"`
+	Build     BuildConfig            `toml:"build" json:"build"`
+	Plugins   map[string]PluginEntry `toml:"plugins" json:"plugins"`
+}
+
+// LibraryMetaConfig holds general library settings.
+type LibraryMetaConfig struct {
+	Name           string `toml:"name" json:"name"`
+	OutputLanguage string `toml:"output_language" json:"output_language"`
+}
+
+// LLMConfig configures OpenAI-compatible chat/reasoning endpoints.
+type LLMConfig struct {
+	Provider       string  `toml:"provider" json:"provider"`
+	BaseURL        string  `toml:"base_url" json:"base_url"`
+	APIKeyEnv      string  `toml:"api_key_env" json:"api_key_env"`
+	APIKey         string  `toml:"api_key" json:"api_key"`
+	FastModel      string  `toml:"fast_model" json:"fast_model"`
+	StrongModel    string  `toml:"strong_model" json:"strong_model"`
+	AuditModel     string  `toml:"audit_model" json:"audit_model"`
+	Temperature    float64 `toml:"temperature" json:"temperature"`
+	MaxConcurrency int     `toml:"max_concurrency" json:"max_concurrency"`
+	CacheEnabled   bool    `toml:"cache_enabled" json:"cache_enabled"`
+}
+
+// EmbeddingConfig configures vector embedding generation.
+type EmbeddingConfig struct {
+	Provider  string `toml:"provider" json:"provider"`
+	BaseURL   string `toml:"base_url" json:"base_url"`
+	APIKeyEnv string `toml:"api_key_env" json:"api_key_env"`
+	APIKey    string `toml:"api_key" json:"api_key"`
+	Model     string `toml:"model" json:"model"`
+	Dimension int    `toml:"dimension" json:"dimension"`
+	BatchSize int    `toml:"batch_size" json:"batch_size"`
+}
+
+// SearchConfig controls hybrid retrieval defaults.
+type SearchConfig struct {
+	DefaultMode    string  `toml:"default_mode" json:"default_mode"`
+	RRFK           int     `toml:"rrf_k" json:"rrf_k"`
+	MaxPerBook     int     `toml:"max_per_book" json:"max_per_book"`
+	DefaultWindow  int     `toml:"default_window" json:"default_window"`
+	EnableBigram   bool    `toml:"enable_bigram" json:"enable_bigram"`
+	SemanticWeight float64 `toml:"semantic_weight" json:"semantic_weight"`
+}
+
+// BuildConfig controls ingest and wiki compilation defaults.
+type BuildConfig struct {
+	DefaultMode    string  `toml:"default_mode" json:"default_mode"`
+	DefaultBudget  float64 `toml:"default_budget_usd" json:"default_budget_usd"`
+	SectionMinRune int     `toml:"section_min_runes" json:"section_min_runes"`
+	SectionMaxRune int     `toml:"section_max_runes" json:"section_max_runes"`
+}
+
+// PluginEntry configures an external stdio JSON-RPC parser plugin.
+type PluginEntry struct {
+	Command    string   `toml:"command" json:"command"`
+	Args       []string `toml:"args" json:"args"`
+	Extensions []string `toml:"extensions" json:"extensions"`
+	TimeoutSec int      `toml:"timeout_sec" json:"timeout_sec"`
+}
+
+// SchemaWikiConfig maps to schema/wiki.toml.
+type SchemaWikiConfig struct {
+	Version              int      `toml:"version" json:"version"`
+	RequireAnchorInClaim bool     `toml:"require_anchor_in_claim" json:"require_anchor_in_claim"`
+	EpistemicLabels      []string `toml:"epistemic_labels" json:"epistemic_labels"`
+	StanceValues         []string `toml:"stance_values" json:"stance_values"`
+	MaxCardsPerPage      int      `toml:"max_cards_per_page" json:"max_cards_per_page"`
+}
+
+// PageTypeSchema maps to schema/page-types/<type>.toml.
+type PageTypeSchema struct {
+	Type        string   `toml:"type" json:"type"`
+	Directory   string   `toml:"directory" json:"directory"`
+	TitlePrefix string   `toml:"title_prefix" json:"title_prefix"`
+	Description string   `toml:"description" json:"description"`
+	Sections    []string `toml:"sections" json:"sections"`
+	PromptFile  string   `toml:"prompt_file" json:"prompt_file"`
+}
+
+// CurationAliases maps to curation/aliases.yaml.
+type CurationAliases struct {
+	Aliases map[string][]string `yaml:"aliases" json:"aliases"`
+}
+
+// CurationMerges maps to curation/merges.yaml.
+type CurationMerges struct {
+	ForceMerge [][]string `yaml:"force_merge" json:"force_merge"`
+	DoNotMerge [][]string `yaml:"do_not_merge" json:"do_not_merge"`
+}
+
+// CurationPins maps to curation/pins.yaml.
+type CurationPins struct {
+	PinnedPages []string          `yaml:"pinned_pages" json:"pinned_pages"`
+	HiddenNodes []string          `yaml:"hidden_nodes" json:"hidden_nodes"`
+	BookMeta    map[string]BookOverride `yaml:"book_overrides" json:"book_overrides"`
+}
+
+// BookOverride allows user metadata overrides in curation/pins.yaml.
+type BookOverride struct {
+	Title  string `yaml:"title,omitempty" json:"title,omitempty"`
+	Author string `yaml:"author,omitempty" json:"author,omitempty"`
+	Genre  string `yaml:"genre,omitempty" json:"genre,omitempty"`
+}
