@@ -18,14 +18,14 @@ const (
 
 // SearchQuery captures unified retrieval parameters.
 type SearchQuery struct {
-	Query       string
-	Mode        SearchMode
-	BookIDs     []string
-	Genres      []string
-	ConceptIDs  []string
-	Limit       int
-	MaxPerBook  int
-	RRFK        int
+	Query      string
+	Mode       SearchMode
+	BookIDs    []string
+	Genres     []string
+	ConceptIDs []string
+	Limit      int
+	MaxPerBook int
+	RRFK       int
 }
 
 // SearchHit is a ranked hit from lexical, semantic, or hybrid search.

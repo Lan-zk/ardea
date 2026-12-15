@@ -67,17 +67,17 @@ const (
 
 // Job records a resumable build/ingest/lint task and its budget ledger.
 type Job struct {
-	JobID       string    `json:"job_id"`
-	Kind        string    `json:"kind"` // build | add | lint | query
-	Mode        string    `json:"mode,omitempty"`
-	Status      JobStatus `json:"status"`
-	BudgetUSD   float64   `json:"budget_usd"`
-	SpentUSD    float64   `json:"spent_usd"`
-	TotalItems  int       `json:"total_items"`
-	DoneItems   int       `json:"done_items"`
-	ErrorMsg    string    `json:"error_msg,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	JobID      string    `json:"job_id"`
+	Kind       string    `json:"kind"` // build | add | lint | query
+	Mode       string    `json:"mode,omitempty"`
+	Status     JobStatus `json:"status"`
+	BudgetUSD  float64   `json:"budget_usd"`
+	SpentUSD   float64   `json:"spent_usd"`
+	TotalItems int       `json:"total_items"`
+	DoneItems  int       `json:"done_items"`
+	ErrorMsg   string    `json:"error_msg,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // JobItem records per-section checkpoint completion.

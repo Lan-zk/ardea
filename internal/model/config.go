@@ -100,8 +100,8 @@ type CurationMerges struct {
 
 // CurationPins maps to curation/pins.yaml.
 type CurationPins struct {
-	PinnedPages []string          `yaml:"pinned_pages" json:"pinned_pages"`
-	HiddenNodes []string          `yaml:"hidden_nodes" json:"hidden_nodes"`
+	PinnedPages []string                `yaml:"pinned_pages" json:"pinned_pages"`
+	HiddenNodes []string                `yaml:"hidden_nodes" json:"hidden_nodes"`
 	BookMeta    map[string]BookOverride `yaml:"book_overrides" json:"book_overrides"`
 }
 
