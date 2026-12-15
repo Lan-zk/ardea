@@ -1,11 +1,13 @@
 # Ardea 文档索引
 
-本目录收录 Ardea 项目初始化阶段的技术调研文档，包括前期的架构汇总与两份独立深度调研报告。
+本目录收录 Ardea 的正式架构设计规范、研发任务规划及前期技术调研归档文档。
 
 ## 文档清单
 
 | 分类 | 文档 | 标题 | 核心内容摘要 |
 | :--- | :--- | :--- | :--- |
-| 技术调研 | [00-architecture-overview.md](research/00-architecture-overview.md) | Ardea：个人智能图书馆架构设计汇总 | 明确项目定位、视觉方向、6 大工程痛点、Canonical IR / 双层寻址 / 混合索引微内核骨架，以及上层扩展构想与调研 Prompt。 |
-| 技术调研 | [01-local-first-architecture-survey.md](research/01-local-first-architecture-survey.md) | 个人单机、本地优先“Agent + 按需 LLM-Wiki”图书馆架构调研 | 提出双库隔离（`core.sqlite` + `derived.sqlite`），默认栈围绕 Docling、SQLite FTS5、USearch、BGE-M3 与版本化 Schema 展开。 |
-| 技术调研 | [02-microkernel-oss-and-tradeoffs.md](research/02-microkernel-oss-and-tradeoffs.md) | 个人单机“Agent+按需LLM-Wiki”图书馆架构深度调研：微内核设计、开源选型与工程权衡 | 提出三库只读挂载（`canonical.db` + `human.db` + `agent.db`），默认栈围绕 MinerU/PyMuPDF 路由、双列 FTS5、sqlite-vec、Qwen3-Embedding、Salsa 惰性物化与 8 原语 MCP 展开。 |
+| **架构规范** | [architecture/design.md](architecture/design.md) | **Ardea 架构设计规范（v1.0）** | **当前定稿架构**：“文件为真相、数据库为缓存”，Go 核心 + 按需解析子进程插件 + `vivaui/viva` 原生 GPU 桌面端；`.ardea/` 采用 `SQLite + Bleve(gse+Bigram) + HNSW` 混合检索；融合 LLM-Wiki（Schema 驱动页面、节卡片中间层、增量修补+重建混合演进、确定性引文回填）。 |
+| **任务规划** | [plan/implementation-plan.md](plan/implementation-plan.md) | **Ardea 任务规划与实施路线图** | 按纵向可验收切片拆解 Phase 1 MVP（M0–M6 共 20 个子任务与验收标准），并规划 Phase 2（Viva 桌面端与复杂 PDF 插件）与 Phase 3（MCP / 导出生态）里程碑。 |
+| 技术调研 | [research/00-architecture-overview.md](research/00-architecture-overview.md) | Ardea：个人智能图书馆架构设计汇总 | 早期项目构想汇总、6 大工程痛点分析与深度调研 Prompt（背景参考）。 |
+| 技术调研 | [research/01-local-first-architecture-survey.md](research/01-local-first-architecture-survey.md) | 个人单机、本地优先“Agent + 按需 LLM-Wiki”图书馆架构调研 | 前期调研参考一：双库隔离（`core/derived`）、Docling、FTS5、USearch 与版本化 Schema 分析。 |
+| 技术调研 | [research/02-microkernel-oss-and-tradeoffs.md](research/02-microkernel-oss-and-tradeoffs.md) | 个人单机“Agent+按需LLM-Wiki”图书馆架构深度调研：微内核设计、开源选型与工程权衡 | 前期调研参考二：三库挂载、MinerU 路由、双列 FTS5、抗漂移锚点与归因防幻觉文献综述。 |
