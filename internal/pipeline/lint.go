@@ -312,7 +312,7 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 			if _, err := e.Provider.ChatJSON(ctx, llm.ChatRequest{
 				Model:       auditModel,
 				Temperature: cfg.Temperature,
-				MaxTokens:   1024,
+				MaxTokens:   4096,
 				Messages: []llm.Message{
 					{Role: "system", Content: prompt + "\n" + deepLintFormat},
 					{Role: "user", Content: input.String()},

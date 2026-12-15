@@ -45,7 +45,7 @@ func ProbeConnection(ctx context.Context, provider ModelProvider, modelName stri
 	resp, err := provider.ChatText(ctx, ChatRequest{
 		Model:       strings.TrimSpace(modelName),
 		Messages:    []Message{{Role: "user", Content: "Reply with OK only."}},
-		MaxTokens:   16,
+		MaxTokens:   128,
 		Temperature: 0,
 		BypassCache: true,
 	})

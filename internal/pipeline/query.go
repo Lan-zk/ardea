@@ -103,7 +103,7 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	resp, err := e.Provider.ChatText(ctx, llm.ChatRequest{
 		Model:       modelName,
 		Temperature: cfg.Temperature,
-		MaxTokens:   2048,
+		MaxTokens:   4096,
 		Messages: []llm.Message{
 			{Role: "system", Content: prompt},
 			{Role: "user", Content: contextText},

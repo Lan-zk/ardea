@@ -247,6 +247,13 @@ func extractProviderKey(direct string, keys []any) string {
 func pickDefaultModels(models []string) (fast, strong string) {
 	for _, m := range models {
 		low := strings.ToLower(m)
+		if strings.Contains(low, "deepseek") && strings.Contains(low, "flash") {
+			fast = m
+			break
+		}
+	}
+	for _, m := range models {
+		low := strings.ToLower(m)
 		if fast == "" && (strings.Contains(low, "flash") || strings.Contains(low, "mini") || strings.Contains(low, "haiku") || strings.Contains(low, "fast")) {
 			fast = m
 		}

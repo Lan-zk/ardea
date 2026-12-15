@@ -93,7 +93,7 @@ func (e *Engine) auditStance(ctx context.Context, id, line, auditModel string, w
 	input := fmt.Sprintf("Wiki：%s\n锚点 [^%s]：%q\n原典归因窗口：\n%s", line, id, a.Exact, source)
 	var audit deepAuditResponse
 	_, err = e.Provider.ChatJSON(ctx, llm.ChatRequest{
-		Model: auditModel, Temperature: e.Lib.Config.LLM.Temperature, MaxTokens: 1024,
+		Model: auditModel, Temperature: e.Lib.Config.LLM.Temperature, MaxTokens: 4096,
 		Messages: []llm.Message{
 			{Role: "system", Content: counterfactualPrompt},
 			{Role: "user", Content: input},
