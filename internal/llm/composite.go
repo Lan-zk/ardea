@@ -1,0 +1,59 @@
+package llm
+
+import (
+	"context"
+	"strings"
+	"time"
+)
+
+// CompositeProvider routes Chat requests to ChatProvider and Embed requests
+// either to EmbedProvider or to a local deterministic LocalEmbedder.
+type CompositeProvider struct {
+	Chat      ModelProvider
+	Embedder  ModelProvider
+	Local     *LocalEmbedder
+	UseLocal  bool
+	ChatModel string
+}
+
+// Embed delegates to LocalEmbedder when UseLocal is true, otherwise to Embedder/Chat.
+func (p *CompositeProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	if p.UseLocal && p.Local != nil {
+		return p.Local.EmbedTexts(texts), nil
+	}
+	if p.Embedder != nil {
+		return p.Embedder.Embed(ctx, texts)
+	}
+	return p.Chat.Embed(ctx, texts)
+}
+
+func (p *CompositeProvider) ChatText(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	return p.Chat.ChatText(ctx, req)
+}
+
+func (p *CompositeProvider) ChatJSON(ctx context.Context, req ChatRequest, target any) (*ChatResponse, error) {
+	return p.Chat.ChatJSON(ctx, req, target)
+}
+
+func (p *CompositeProvider) EstimateCost(model string, promptTokens, completionTokens int) float64 {
+	return p.Chat.EstimateCost(model, promptTokens, completionTokens)
+}
+
+// ProbeConnection sends a minimal uncached chat check to verify live connectivity and credentials.
+func ProbeConnection(ctx context.Context, provider ModelProvider, modelName string) (time.Duration, string, error) {
+	start := time.Now()
+	resp, err := provider.ChatText(ctx, ChatRequest{
+		Model:       strings.TrimSpace(modelName),
+		Messages:    []Message{{Role: "user", Content: "Reply with OK only."}},
+		MaxTokens:   16,
+		Temperature: 0,
+		BypassCache: true,
+	})
+	dur := time.Since(start)
+	if err != nil {
+		return dur, "", err
+	}
+	return dur, strings.TrimSpace(resp.Content), nil
+}
+
+var _ ModelProvider = (*CompositeProvider)(nil)

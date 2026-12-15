@@ -125,7 +125,7 @@ func TestDesktop(t *testing.T) {
 	}
 	click(t, d, "Settings")
 	check("settings")
-	click(t, d, "Save Settings")
+	click(t, d, "Save & Apply")
 	if !strings.HasPrefix(m.status, "Saved") {
 		t.Fatal(m.status)
 	}

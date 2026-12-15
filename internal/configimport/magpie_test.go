@@ -1,0 +1,105 @@
+package configimport_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Lan-zk/ardea/internal/configimport"
+	"github.com/Lan-zk/ardea/internal/library"
+)
+
+func TestDiscoverAndApplyMagpie(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			if r.Header.Get("Authorization") != "Bearer sk-gw-secret-1234" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": []map[string]string{
+					{"id": "auto/deepseek-v4-pro"},
+					{"id": "auto/deepseek-flash"},
+					{"id": "auto/glm-5.3"},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	magpieDir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(magpieDir, "gateway.json"), []byte(`{"addr":"`+addr+`","version":"0.1.9"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(magpieDir, "caller-keys.json"), []byte(`[{"name":"Magpie","secret":"sk-gw-secret-1234"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(magpieDir, "providers.json"), []byte(`{
+		"providers": [
+			{
+				"id": "zhipu",
+				"name": "Zhipu GLM",
+				"chat": "https://open.bigmodel.cn/api/coding/paas/v4",
+				"key": "sk-zhipu-9999",
+				"models": ["glm-5.3-flash", "glm-5.3"]
+			},
+			{
+				"id": "empty",
+				"name": "NoKey",
+				"chat": "https://example.com/v1",
+				"key": ""
+			}
+		]
+	}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := configimport.DiscoverMagpie(magpieDir)
+	if err != nil {
+		t.Fatalf("DiscoverMagpie: %v", err)
+	}
+	if len(snap.Sources) != 2 {
+		t.Fatalf("expected 2 sources (gateway + zhipu), got %d", len(snap.Sources))
+	}
+
+	gw, err := snap.FindSource("gateway")
+	if err != nil {
+		t.Fatalf("FindSource gateway: %v", err)
+	}
+	if !gw.Available || gw.DefaultFast != "auto/deepseek-flash" || gw.DefaultStrong != "auto/deepseek-v4-pro" {
+		t.Fatalf("unexpected gateway defaults: %+v", gw)
+	}
+
+	libDir := filepath.Join(t.TempDir(), "lib")
+	if _, err := library.Init(libDir); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := library.Open(libDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	configimport.ApplyMagpieSource(&lib.Config, gw, "", "")
+	if err := configimport.SaveConfigAtomic(lib.Root, lib.Config); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := library.Open(libDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.Config.LLM.BaseURL != srv.URL+"/v1" || reopened.Config.LLM.APIKey != "sk-gw-secret-1234" {
+		t.Fatalf("unexpected saved LLM config: %+v", reopened.Config.LLM)
+	}
+	if reopened.Config.Embedding.Provider != "local" || reopened.Config.Embedding.Dimension != 256 {
+		t.Fatalf("expected local fallback embedding config, got %+v", reopened.Config.Embedding)
+	}
+}

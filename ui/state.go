@@ -6,6 +6,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/service"
@@ -43,6 +44,7 @@ func NewApp(s *service.Service, e *pipeline.Engine) *App {
 	scope := a.tree.Feature("palette")
 	a.palette.Dialog = v.DialogSpec{Title: "Search library", Width: 620, Scope: a.tree.ID(scope, "dialog"), DismissID: a.tree.ID(scope, "dismiss"), CloseID: a.tree.ID(scope, "close")}
 	a.settings.Load(s.Lib.Config)
+	a.settings.DetectMagpie()
 	a.reload()
 	return a
 }
@@ -144,6 +146,13 @@ func (a *App) start(kind string) {
 
 func (a *App) run(kind, slug string) (string, error) {
 	switch kind {
+	case "Test Connection":
+		m := a.svc.Lib.Config.LLM.FastModel
+		dur, reply, err := llm.ProbeConnection(a.ctx, a.svc.Provider, m)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Connected · %s · %dms (%s)", m, dur.Milliseconds(), reply), nil
 	case "Run Lint":
 		r, err := a.engine.Lint(a.ctx, pipeline.LintOptions{})
 		if err != nil {

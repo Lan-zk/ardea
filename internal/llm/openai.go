@@ -257,7 +257,14 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode boo
 
 	var out chatCompletionResponse
 	if err := p.postJSON(ctx, "/chat/completions", payload, &out); err != nil {
-		return nil, err
+		if jsonMode && payload.ResponseFormat != nil && (strings.Contains(err.Error(), "HTTP 400") || strings.Contains(err.Error(), "HTTP 422")) {
+			payload.ResponseFormat = nil
+			if retryErr := p.postJSON(ctx, "/chat/completions", payload, &out); retryErr != nil {
+				return nil, retryErr
+			}
+		} else {
+			return nil, err
+		}
 	}
 	if len(out.Choices) == 0 {
 		return nil, errors.New("llm: chat response contained no choices")

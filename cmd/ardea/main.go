@@ -12,8 +12,10 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Lan-zk/ardea/internal/api"
+	"github.com/Lan-zk/ardea/internal/configimport"
 	"github.com/Lan-zk/ardea/internal/export"
 	"github.com/Lan-zk/ardea/internal/library"
+	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/mcp"
 	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/service"
@@ -50,6 +52,7 @@ func newRootCmd() *cobra.Command {
 		newServeCmd(opts),
 		newMCPCmd(opts),
 		newExportCmd(opts),
+		newConfigCmd(opts),
 	)
 	return root
 }
@@ -673,6 +676,139 @@ func newExportCmd(opts *cliOptions) *cobra.Command {
 	cmd.Flags().StringVar(&format, "format", "obsidian", "Export format: obsidian|html")
 	cmd.Flags().StringVar(&outDir, "out", "./export", "Output directory")
 	return cmd
+}
+
+func newConfigCmd(opts *cliOptions) *cobra.Command {
+	cfgCmd := &cobra.Command{
+		Use:   "config",
+		Short: "Inspect, import (from Magpie), and test model configuration",
+	}
+
+	showCmd := &cobra.Command{
+		Use:   "show",
+		Short: "Show current library model configuration (API keys redacted)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			lib, err := library.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			redacted := lib.Config
+			redacted.LLM.APIKey = configimport.RedactKey(redacted.LLM.APIKey)
+			redacted.Embedding.APIKey = configimport.RedactKey(redacted.Embedding.APIKey)
+			if opts.jsonOutput {
+				return printJSON(redacted)
+			}
+			fmt.Printf("Library: %s (%s)\n", lib.Config.Library.Name, lib.Root)
+			fmt.Printf("LLM:     base_url=%s fast=%s strong=%s key=%s\n",
+				redacted.LLM.BaseURL, redacted.LLM.FastModel, redacted.LLM.StrongModel, redacted.LLM.APIKey)
+			fmt.Printf("Embed:   provider=%s base_url=%s model=%s dim=%d\n",
+				redacted.Embedding.Provider, redacted.Embedding.BaseURL, redacted.Embedding.Model, redacted.Embedding.Dimension)
+			fmt.Printf("Build:   mode=%s budget=$%.2f\n", redacted.Build.DefaultMode, redacted.Build.DefaultBudget)
+			return nil
+		},
+	}
+
+	var (
+		sourceID    string
+		fastModel   string
+		strongModel string
+		magpieDir   string
+		listOnly    bool
+	)
+	importCmd := &cobra.Command{
+		Use:   "import-magpie",
+		Short: "Auto-discover and import LLM config from Magpie (~/.config/magpie)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			snap, err := configimport.DiscoverMagpie(magpieDir)
+			if err != nil {
+				return err
+			}
+			if listOnly {
+				if opts.jsonOutput {
+					return printJSON(snap)
+				}
+				for _, s := range snap.Sources {
+					status := "offline"
+					if s.Available {
+						status = "ready"
+					}
+					fmt.Printf("%-14s [%s] %s (%s, %d models)\n", s.ID, status, s.Name, s.BaseURL, len(s.Models))
+				}
+				return nil
+			}
+			lib, err := library.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			src, err := snap.FindSource(sourceID)
+			if err != nil {
+				return err
+			}
+			configimport.ApplyMagpieSource(&lib.Config, src, fastModel, strongModel)
+			if err := configimport.SaveConfigAtomic(lib.Root, lib.Config); err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(map[string]any{
+					"source":    src.ID,
+					"base_url":  lib.Config.LLM.BaseURL,
+					"fast":      lib.Config.LLM.FastModel,
+					"strong":    lib.Config.LLM.StrongModel,
+					"embedding": lib.Config.Embedding.Provider + ":" + lib.Config.Embedding.Model,
+				})
+			}
+			fmt.Printf("Imported Magpie source %q (%s)\n", src.Name, lib.Config.LLM.BaseURL)
+			fmt.Printf("  fast_model:   %s\n", lib.Config.LLM.FastModel)
+			fmt.Printf("  strong_model: %s\n", lib.Config.LLM.StrongModel)
+			fmt.Printf("  embedding:    %s (%s)\n", lib.Config.Embedding.Provider, lib.Config.Embedding.Model)
+			return nil
+		},
+	}
+	importCmd.Flags().StringVar(&sourceID, "source", "", "Magpie source ID (gateway|<provider_id>)")
+	importCmd.Flags().StringVar(&fastModel, "fast", "", "Override fast_model")
+	importCmd.Flags().StringVar(&strongModel, "strong", "", "Override strong_model")
+	importCmd.Flags().StringVar(&magpieDir, "dir", "", "Custom Magpie config directory")
+	importCmd.Flags().BoolVar(&listOnly, "list", false, "List detected Magpie sources without saving")
+
+	var testModel string
+	testCmd := &cobra.Command{
+		Use:   "test",
+		Short: "Verify live LLM connectivity with a minimal probe request",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			m := strings.TrimSpace(testModel)
+			if m == "" {
+				m = svc.Lib.Config.LLM.FastModel
+			}
+			dur, reply, err := llm.ProbeConnection(context.Background(), svc.Provider, m)
+			if opts.jsonOutput {
+				res := map[string]any{
+					"ok":         err == nil,
+					"model":      m,
+					"latency_ms": dur.Milliseconds(),
+					"reply":      reply,
+				}
+				if err != nil {
+					res["error"] = err.Error()
+				}
+				return printJSON(res)
+			}
+			if err != nil {
+				return fmt.Errorf("probe %s failed (%s): %w", m, dur.Round(1e6), err)
+			}
+			fmt.Printf("Connection OK: model=%s latency=%s reply=%q\n", m, dur.Round(1e6), reply)
+			return nil
+		},
+	}
+	testCmd.Flags().StringVar(&testModel, "model", "", "Model to probe (defaults to llm.fast_model)")
+
+	cfgCmd.AddCommand(showCmd, importCmd, testCmd)
+	return cfgCmd
 }
 
 func main() {

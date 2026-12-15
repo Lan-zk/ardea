@@ -31,7 +31,7 @@ func (a *App) draw(c v.C) {
 				a.palette.Open = true
 			}
 		})
-		v.Row(c.Key(a.active)).FillWidth().Grow(1).Gap(16).Children(func() {
+		v.Row(c.Key(a.active)).FillWidth().Grow(1).MinHeight(0).Gap(16).Children(func() {
 			switch a.active {
 			case "map":
 				a.graph.Draw(c, a.open)
@@ -48,7 +48,11 @@ func (a *App) draw(c v.C) {
 					a.status = err.Error()
 				}
 			case "settings":
-				if msg := a.settings.Draw(c, a.svc, a.busy || a.wiki.Editing, a.start); msg != "" {
+				if reloaded, msg := a.settings.Draw(c, a.svc, a.busy || a.wiki.Editing, a.start); msg != "" {
+					if reloaded {
+						a.engine.Provider = a.svc.Provider
+						a.engine.Budget = a.svc.Budget
+					}
 					a.status = msg
 					a.updateCounts()
 				}

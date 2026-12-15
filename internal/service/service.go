@@ -116,16 +116,7 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 
 	provider := cfgOpts.provider
 	if provider == nil {
-		provider = llm.NewOpenAIProvider(llm.OpenAIConfig{
-			BaseURL:        lib.Config.LLM.BaseURL,
-			APIKey:         lib.Config.LLM.APIKey,
-			ChatModel:      lib.Config.LLM.FastModel,
-			EmbeddingModel: lib.Config.Embedding.Model,
-			Temperature:    lib.Config.LLM.Temperature,
-			EmbedBatchSize: lib.Config.Embedding.BatchSize,
-			Cache:          cache,
-			Budget:         budget,
-		})
+		provider = buildProvider(lib, cache, budget)
 	}
 
 	return &Service{
@@ -138,6 +129,70 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 		Cache:    cache,
 		Budget:   budget,
 	}, nil
+}
+
+func buildProvider(lib *library.Library, cache *llm.FileCache, budget *llm.BudgetTracker) llm.ModelProvider {
+	chat := llm.NewOpenAIProvider(llm.OpenAIConfig{
+		BaseURL:     lib.Config.LLM.BaseURL,
+		APIKey:      lib.Config.LLM.APIKey,
+		ChatModel:   lib.Config.LLM.FastModel,
+		Temperature: lib.Config.LLM.Temperature,
+		Cache:       cache,
+		Budget:      budget,
+	})
+
+	embProv := strings.ToLower(strings.TrimSpace(lib.Config.Embedding.Provider))
+	if embProv == "local" || embProv == "none" {
+		return &llm.CompositeProvider{
+			Chat:      chat,
+			Local:     llm.NewLocalEmbedder(lib.Config.Embedding.Dimension),
+			UseLocal:  true,
+			ChatModel: lib.Config.LLM.FastModel,
+		}
+	}
+
+	embBase := lib.Config.Embedding.BaseURL
+	if embBase == "" {
+		embBase = lib.Config.LLM.BaseURL
+	}
+	embKey := lib.Config.Embedding.APIKey
+	if embKey == "" {
+		embKey = lib.Config.LLM.APIKey
+	}
+	embedder := llm.NewOpenAIProvider(llm.OpenAIConfig{
+		BaseURL:        embBase,
+		APIKey:         embKey,
+		EmbeddingModel: lib.Config.Embedding.Model,
+		EmbedBatchSize: lib.Config.Embedding.BatchSize,
+		Cache:          cache,
+		Budget:         budget,
+	})
+	return &llm.CompositeProvider{
+		Chat:      chat,
+		Embedder:  embedder,
+		Local:     llm.NewLocalEmbedder(lib.Config.Embedding.Dimension),
+		UseLocal:  false,
+		ChatModel: lib.Config.LLM.FastModel,
+	}
+}
+
+// ReloadConfig reloads ardea.toml from disk and hot-swaps the active ModelProvider and BudgetTracker.
+func (s *Service) ReloadConfig() error {
+	if err := s.Lib.Reload(); err != nil {
+		return err
+	}
+	var cache *llm.FileCache
+	if s.Lib.Config.LLM.CacheEnabled {
+		c, err := llm.NewFileCache(s.Lib.LLMCacheDir())
+		if err != nil {
+			return err
+		}
+		cache = c
+	}
+	s.Cache = cache
+	s.Budget = llm.NewBudgetTracker(s.Lib.Config.Build.DefaultBudget)
+	s.Provider = buildProvider(s.Lib, s.Cache, s.Budget)
+	return nil
 }
 
 // Close releases all underlying storage handles.

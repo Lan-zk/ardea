@@ -22,7 +22,8 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 
-	"github.com/Lan-zk/ardea/internal/library"
+	"github.com/Lan-zk/ardea/internal/configimport"
+	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/service"
@@ -158,7 +159,7 @@ func (s *Server) Handler() http.Handler {
 					defer s.writer.Unlock()
 				}
 			}
-			if pattern == "POST /api/v1/reindex" || pattern == "PUT /api/v1/config" {
+			if pattern == "POST /api/v1/reindex" || pattern == "PUT /api/v1/config" || pattern == "POST /api/v1/config/import-magpie" {
 				s.stores.Lock()
 				defer s.stores.Unlock()
 			} else {
@@ -287,6 +288,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.events)
 	route("GET /api/v1/config", func(r *http.Request) (any, error) { return publicConfig(svc.Lib.Config), nil })
 	route("PUT /api/v1/config", s.updateConfig)
+	route("GET /api/v1/config/magpie", s.discoverMagpie)
+	route("POST /api/v1/config/import-magpie", s.importMagpie)
+	route("POST /api/v1/config/test", s.testConfig)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Add("Vary", "Origin")
@@ -422,12 +426,75 @@ func (s *Server) updateConfig(r *http.Request) (any, error) {
 	if err = replace(lib.Root, "ardea.toml", data); err != nil {
 		return nil, err
 	}
-	loaded, err := library.LoadConfig(path)
+	if err = s.svc.ReloadConfig(); err != nil {
+		return nil, err
+	}
+	return publicConfig(s.svc.Lib.Config), nil
+}
+
+func (s *Server) discoverMagpie(r *http.Request) (any, error) {
+	dir := r.URL.Query().Get("dir")
+	snap, err := configimport.DiscoverMagpie(dir)
 	if err != nil {
 		return nil, err
 	}
-	lib.Config = loaded
-	return publicConfig(loaded), nil
+	// APIKey fields have json:"-", so only redacted boolean has_key is serialized.
+	return snap, nil
+}
+
+func (s *Server) importMagpie(r *http.Request) (any, error) {
+	var req struct {
+		SourceID    string `json:"source_id"`
+		FastModel   string `json:"fast_model"`
+		StrongModel string `json:"strong_model"`
+		Dir         string `json:"dir"`
+	}
+	if err := decode(r, &req); err != nil {
+		return nil, err
+	}
+	snap, err := configimport.DiscoverMagpie(req.Dir)
+	if err != nil {
+		return nil, err
+	}
+	src, err := snap.FindSource(req.SourceID)
+	if err != nil {
+		return nil, err
+	}
+	cfg := s.svc.Lib.Config
+	configimport.ApplyMagpieSource(&cfg, src, req.FastModel, req.StrongModel)
+	if err := configimport.SaveConfigAtomic(s.svc.Lib.Root, cfg); err != nil {
+		return nil, err
+	}
+	if err := s.svc.ReloadConfig(); err != nil {
+		return nil, err
+	}
+	return publicConfig(s.svc.Lib.Config), nil
+}
+
+func (s *Server) testConfig(r *http.Request) (any, error) {
+	var req struct {
+		Model string `json:"model"`
+	}
+	_ = decode(r, &req)
+	modelName := strings.TrimSpace(req.Model)
+	if modelName == "" {
+		modelName = s.svc.Lib.Config.LLM.FastModel
+	}
+	dur, reply, err := llm.ProbeConnection(r.Context(), s.svc.Provider, modelName)
+	if err != nil {
+		return map[string]any{
+			"ok":         false,
+			"model":      modelName,
+			"latency_ms": dur.Milliseconds(),
+			"error":      err.Error(),
+		}, nil
+	}
+	return map[string]any{
+		"ok":         true,
+		"model":      modelName,
+		"latency_ms": dur.Milliseconds(),
+		"reply":      reply,
+	}, nil
 }
 
 // Reindex removes .ardea, which may also contain the live listener.
