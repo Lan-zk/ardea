@@ -1,0 +1,184 @@
+package parser
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Lan-zk/ardea/internal/model"
+)
+
+func parseFixture(t *testing.T, ext string, data []byte) *model.CanonicalDocument {
+	t.Helper()
+	file := filepath.Join(t.TempDir(), "book."+ext)
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	d, err := NewDefaultRegistry().Parse(t.Context(), ParseOptions{BookID: "b", RevisionID: "r", SourcePath: file})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validatePlugin(d, ParseOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+func TestTXT(t *testing.T) {
+	d := parseFixture(t, "txt", []byte("第一章 开头\r\n一二\n\n三四\n\nChapter II\nHello world"))
+	if len(d.Sections) != 2 || d.Blocks[3].Kind != model.BlockHeading || d.Blocks[4].NormText != "Helloworld" {
+		t.Fatal(d)
+	}
+	d.Blocks = nil
+	d.Sections = nil
+	for range 10 {
+		addBlock(d, model.BlockParagraph, strings.Repeat("文", 1000), 0, "")
+	}
+	Sectionize(d, 0, 0)
+	if len(d.Sections) != 2 || d.Sections[1].RuneCount != 5000 || d.Blocks[5].SectionID != d.Sections[1].SectionID {
+		t.Fatal(d.Sections)
+	}
+}
+func checkNote(t *testing.T, d *model.CanonicalDocument) {
+	t.Helper()
+	if len(d.Footnotes) != 1 || d.Footnotes[0].RawText != "A note." || len(d.Blocks) < 2 || len(d.Blocks[1].FootnoteRefs) != 1 || d.Blocks[1].FootnoteRefs[0].FootnoteID != d.Footnotes[0].BlockID || d.Footnotes[0].RefByBlockID != d.Blocks[1].BlockID {
+		t.Fatalf("%+v", d)
+	}
+}
+func TestMarkdown(t *testing.T) {
+	d := parseFixture(t, "markdown", []byte("# Title\n\nSome **text**[^3].\n\n> Quote\n\n[^3]: A note.\n"))
+	checkNote(t, d)
+	if len(d.Blocks) != 3 || d.Blocks[2].Kind != model.BlockQuote || d.Blocks[1].RawText != "Some text." {
+		t.Fatal(d.Blocks)
+	}
+}
+func TestEPUB(t *testing.T) {
+	for _, nav := range []bool{true, false} {
+		var buf bytes.Buffer
+		z := zip.NewWriter(&buf)
+		write := func(name, content string) {
+			w, err := z.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := w.Write([]byte(content)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		write("META-INF/container.xml", `<container><rootfiles><rootfile full-path="OPS/book.opf"/></rootfiles></container>`)
+		item := `<item id="nav" href="toc.xhtml" properties="nav"/>`
+		if nav {
+			write("OPS/toc.xhtml", `<nav epub:type="toc"><ol><li><a href="c.xhtml">Intro</a></li></ol></nav>`)
+		} else {
+			item = `<item id="nav" href="toc.ncx"/>`
+			write("OPS/toc.ncx", `<ncx><navMap><navPoint><navLabel><text>Intro</text></navLabel><content src="c.xhtml"/></navPoint></navMap></ncx>`)
+		}
+		write("OPS/book.opf", `<package><metadata><dc:title>Sample</dc:title></metadata><manifest>`+item+`<item id="c" href="c.xhtml"/></manifest><spine><itemref idref="c"/></spine></package>`)
+		write("OPS/c.xhtml", `<body><p>Text<a epub:type="noteref" href="#fn1">1</a></p><aside epub:type="footnote" id="fn1"><p>A note.</p></aside></body>`)
+		if err := z.Close(); err != nil {
+			t.Fatal(err)
+		}
+		d := parseFixture(t, "epub", buf.Bytes())
+		checkNote(t, d)
+		if d.Book.Title != "Sample" || d.Sections[0].Title != "Intro" || len(d.Blocks) != 2 {
+			t.Fatal(d)
+		}
+	}
+}
+func TestPDFium(t *testing.T) {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	stream := "BT /F1 12 Tf 30 100 Td (Hello PDF) Tj ET\n"
+	objs := []string{
+		"<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+		fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(stream), stream),
+		"<< /Type /Outlines /First 7 0 R /Last 7 0 R /Count 1 >>",
+		"<< /Title (Start) /Parent 6 0 R /Dest [3 0 R /Fit] >>",
+	}
+	var offsets []int
+	for i, obj := range objs {
+		offsets = append(offsets, buf.Len())
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", i+1, obj)
+	}
+	xref := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(objs)+1)
+	for _, off := range offsets {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", off)
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, xref)
+	d := parseFixture(t, "pdf", buf.Bytes())
+	if len(d.Blocks) != 2 || d.Sections[0].Title != "Start" || d.Blocks[1].RawText != "Hello PDF" || d.Blocks[1].PageLabel != "p. 1" || len(d.Warnings) == 0 {
+		t.Fatal(d)
+	}
+	d.Blocks = nil
+	pdfBlocks(d, [][]string{{"Header", "Hello", "Footer"}, {"Header", "world.", "Footer"}}, nil)
+	if len(d.Blocks) != 1 || d.Blocks[0].RawText != "Hello world." {
+		t.Fatal(d.Blocks)
+	}
+}
+func TestPlugin(t *testing.T) {
+	d := parseFixture(t, "txt", []byte("Hello"))
+	data, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := `read -r a
+case "$a" in *plugin.describe*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":1,"result":{"name":"mock"}}'
+read -r b
+case "$b" in *plugin.parse*) ;; *) exit 1;; esac
+echo working >&2
+echo '{"jsonrpc":"2.0","id":2,"result":` + string(data) + `}'`
+	p := NewStdioPlugin("mock", model.PluginEntry{Command: "/bin/sh", Args: []string{"-c", script}})
+	var progress string
+	got, err := p.Parse(t.Context(), ParseOptions{BookID: "b", RevisionID: "r", ProgressFn: func(_ int, s string) { progress = s }})
+	if err != nil || got.Blocks[0].RawText != "Hello" || progress != "working" {
+		t.Fatal(got, progress, err)
+	}
+	file := filepath.Join(t.TempDir(), "document.json")
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	pathJSON, err := json.Marshal(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Args = []string{"-c", strings.Replace(script, string(data), string(pathJSON), 1)}
+	if _, err := p.Parse(t.Context(), ParseOptions{BookID: "b"}); err != nil {
+		t.Fatal(err)
+	}
+	d.Sections[0].BlockIDs = []string{"missing"}
+	bad, err := json.Marshal(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, bad, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Parse(t.Context(), ParseOptions{}); err == nil {
+		t.Fatal("accepted missing block")
+	}
+	p.Args = []string{"-c", "exec sleep 10"}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	if _, err := p.Parse(ctx, ParseOptions{}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+}
+
+func TestUnreferencedFootnote(t *testing.T) {
+	d := parseFixture(t, "md", []byte("Body\n\n[^7]: Unused.\n"))
+	if len(d.Footnotes) != 1 || d.Footnotes[0].RawText != "Unused." || d.Footnotes[0].RefByBlockID != "" {
+		t.Fatal(d.Footnotes)
+	}
+}

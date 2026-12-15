@@ -1,0 +1,82 @@
+package anchor
+
+import (
+	"fmt"
+	"math/rand"
+	"strings"
+	"testing"
+
+	"github.com/Lan-zk/ardea/internal/model"
+)
+
+func TestNormalization(t *testing.T) {
+	raw := "中 Ａ\ne\u0301[^2]¹²³[１]ﬃ 42"
+	s, spans := Normalize(raw)
+	if s != "中Aéffi42" {
+		t.Fatal(s)
+	}
+	for i, want := range []string{"中", "Ａ", "e\u0301", "ﬃ", "ﬃ", "ﬃ", "4", "2"} {
+		p := spans[i]
+		if raw[p.RawStart:p.RawEnd] != want || s[p.NormStart:p.NormEnd] != string([]rune(s)[i]) {
+			t.Fatal(p, want)
+		}
+	}
+}
+func TestVerbatimRoundTrip(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	d := model.CanonicalDocument{Book: model.Book{BookID: "b", Title: "Book"}, Revision: model.Revision{RevisionID: "r"}, Sections: []model.Section{{SectionID: "s", HeadingPath: []string{"Chapter"}}}}
+	var sentences []string
+	for i := range 50 {
+		format := "第 %d 句[1]，有 %d 只鸟。"
+		if i%2 == 0 {
+			format = "Sentence %d has  %d¹ blue birds."
+		}
+		raw := fmt.Sprintf(format, i, rng.Int())
+		sentences = append(sentences, raw)
+	}
+	for i := 0; i < 50; i += 5 {
+		b := model.Block{SectionID: "s", BlockID: fmt.Sprint(i), RawText: strings.Join(sentences[i:i+5], "\n"), PageLabel: "p. 1"}
+		b.NormText, b.NormToRaw = Normalize(b.RawText)
+		d.Blocks = append(d.Blocks, b)
+	}
+	anchors := map[string]*model.Anchor{}
+	var md, want strings.Builder
+	for _, i := range rng.Perm(50) {
+		q, _ := Normalize(sentences[i])
+		a, err := MintAnchor(&d, "s", q)
+		if err != nil || a.Exact != sentences[i] || !VerifyAnchor(&d, *a) {
+			t.Fatal(i, a, err)
+		}
+		anchors[a.AnchorID] = a
+		fmt.Fprintf(&md, "{{quote:%s}} [^%s]\n", a.AnchorID, a.AnchorID)
+		fmt.Fprintf(&want, "“%s”[^%s] [^%s]\n", sentences[i], a.AnchorID, a.AnchorID)
+	}
+	lookup := func(id string) (*model.Anchor, *model.Book, error) { return anchors[id], &d.Book, nil }
+	got, ids, err := BackfillMarkdown(md.String(), lookup)
+	if err != nil || len(ids) != 50 || !strings.HasPrefix(got, want.String()) || strings.Count(got, "]: 《Book》") != 50 {
+		t.Fatal(err, len(ids), got)
+	}
+	again, _, err := BackfillMarkdown(got, lookup)
+	if err != nil || got != again {
+		t.Fatal("backfill changed", err)
+	}
+	a := anchors[ids[0]]
+	a.Exact += "!"
+	if VerifyAnchor(&d, *a) {
+		t.Fatal("accepted altered quote")
+	}
+}
+
+func TestMultilineBackfill(t *testing.T) {
+	lookup := func(id string) (*model.Anchor, *model.Book, error) {
+		return &model.Anchor{Exact: "one\ntwo", PageLabel: "p. 3"}, &model.Book{Title: "Title"}, nil
+	}
+	got, _, err := BackfillMarkdown("{{quote:a_12}}\n\n[^a_12]: stale", lookup)
+	if err != nil || got != "“one\ntwo”[^a_12]\n\n[^a_12]: 《Title》(p. 3): \"one\n    two\"\n" {
+		t.Fatal(got, err)
+	}
+	again, _, err := BackfillMarkdown(got, lookup)
+	if err != nil || got != again {
+		t.Fatal(again, err)
+	}
+}

@@ -1,0 +1,271 @@
+package parser
+
+import (
+	"archive/zip"
+	"context"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/url"
+	"path"
+	"strings"
+
+	"github.com/Lan-zk/ardea/internal/model"
+	"golang.org/x/net/html"
+)
+
+type EPUBParser struct{}
+
+func (EPUBParser) Name() string             { return "epub" }
+func (EPUBParser) Supports(ext string) bool { return strings.EqualFold(ext, ".epub") }
+
+type manifestItem struct {
+	ID         string `xml:"id,attr"`
+	Href       string `xml:"href,attr"`
+	Properties string `xml:"properties,attr"`
+	Media      string `xml:"media-type,attr"`
+}
+type epubPackage struct {
+	Title    string         `xml:"metadata>title"`
+	Creator  string         `xml:"metadata>creator"`
+	Language string         `xml:"metadata>language"`
+	Items    []manifestItem `xml:"manifest>item"`
+	Spine    []struct {
+		ID string `xml:"idref,attr"`
+	} `xml:"spine>itemref"`
+}
+
+func epubTarget(file, href string) string {
+	u, err := url.Parse(href)
+	if err != nil || u.IsAbs() {
+		return ""
+	}
+	if u.Path != "" {
+		file = path.Join(path.Dir(file), u.Path)
+	}
+	if u.Fragment != "" {
+		return file + "#" + u.Fragment
+	}
+	return file
+}
+func attr(n *html.Node, key string) string {
+	for _, a := range n.Attr {
+		if a.Key == key {
+			return a.Val
+		}
+	}
+	return ""
+}
+func noteLink(n *html.Node) bool {
+	if n.Data != "a" {
+		return false
+	}
+	_, frag, _ := strings.Cut(attr(n, "href"), "#")
+	return strings.Contains(attr(n, "epub:type"), "noteref") || strings.HasPrefix(frag, "fn") || strings.HasPrefix(frag, "note")
+}
+func epubText(n *html.Node) string {
+	var s strings.Builder
+	var walk func(*html.Node)
+	walk = func(node *html.Node) {
+		if node.Type == html.TextNode {
+			s.WriteString(node.Data)
+			return
+		}
+		if node != n && (noteLink(node) || attr(node, "epub:type") == "footnote") {
+			return
+		}
+		if node.Data == "br" || node.Data == "p" && s.Len() > 0 {
+			s.WriteByte('\n')
+		}
+		for c := range node.ChildNodes() {
+			walk(c)
+		}
+	}
+	walk(n)
+	return strings.TrimSpace(s.String())
+}
+func epubTOC(root *html.Node, file string, heads map[string]outline) {
+	for n := range root.Descendants() {
+		if n.Data != "a" && n.Data != "content" {
+			continue
+		}
+		level := 0
+		href, title := attr(n, "href"), epubText(n)
+		if n.Data == "content" {
+			href = attr(n, "src")
+			for c := range n.Parent.ChildNodes() {
+				if c.Data == "navlabel" {
+					title = epubText(c)
+					break
+				}
+			}
+		}
+		for p := n.Parent; p != nil; p = p.Parent {
+			if p.Data == "li" || p.Data == "navpoint" {
+				level++
+			}
+			if p.Data == "nav" && attr(p, "epub:type") != "" && attr(p, "epub:type") != "toc" {
+				href = ""
+				break
+			}
+		}
+		if href != "" && title != "" {
+			heads[epubTarget(file, href)] = outline{title, max(1, level)}
+		}
+	}
+}
+
+func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.CanonicalDocument, error) {
+	z, err := zip.OpenReader(o.SourcePath)
+	if err != nil {
+		return nil, err
+	}
+	defer z.Close()
+	read := func(file string, v any) error {
+		r, err := z.Open(file)
+		if err != nil {
+			return err
+		}
+		defer r.Close()
+		return xml.NewDecoder(r).Decode(v)
+	}
+	var container struct {
+		Root struct {
+			Path string `xml:"full-path,attr"`
+		} `xml:"rootfiles>rootfile"`
+	}
+	if err := read("META-INF/container.xml", &container); err != nil {
+		return nil, err
+	}
+	opf := container.Root.Path
+	var pkg epubPackage
+	if err := read(opf, &pkg); err != nil {
+		return nil, err
+	}
+	if len(pkg.Spine) == 0 {
+		return nil, fmt.Errorf("empty EPUB spine")
+	}
+	d := document(o, p.Name())
+	if o.TitleOverride == "" && pkg.Title != "" {
+		d.Book.Title = pkg.Title
+	}
+	if o.AuthorOverride == "" {
+		d.Book.Author = pkg.Creator
+	}
+	d.Book.Language = pkg.Language
+	files := map[string]string{}
+	roots := map[string]*html.Node{}
+	heads := map[string]outline{}
+	targets := map[string]bool{}
+	var order []string
+	for _, item := range pkg.Items {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		file := epubTarget(opf, item.Href)
+		files[item.ID] = file
+		nav := strings.Contains(" "+item.Properties+" ", " nav ") || item.Media == "application/x-dtbncx+xml" || path.Ext(file) == ".ncx"
+		if !nav && !strings.Contains(item.Media, "html") && !strings.HasSuffix(file, "html") && path.Ext(file) != ".htm" {
+			continue
+		}
+		r, err := z.Open(file)
+		if err != nil {
+			return nil, err
+		}
+		limited := &io.LimitedReader{R: r, N: 64 << 20}
+		root, err := html.Parse(limited)
+		r.Close()
+		if err != nil {
+			return nil, err
+		}
+		if limited.N == 0 {
+			return nil, fmt.Errorf("EPUB resource too large: %s", file)
+		}
+		if nav {
+			epubTOC(root, file, heads)
+			continue
+		}
+		roots[file] = root
+		order = append(order, file)
+		for n := range root.Descendants() {
+			if noteLink(n) {
+				targets[epubTarget(file, attr(n, "href"))] = true
+			}
+		}
+	}
+	// Resolve even forward references and notes in non-spine resources.
+	notes := map[string]string{}
+	skip := map[*html.Node]bool{}
+	for _, file := range order {
+		for n := range roots[file].Descendants() {
+			key := file + "#" + attr(n, "id")
+			if attr(n, "epub:type") == "footnote" || targets[key] {
+				note := addBlock(d, model.BlockFootnote, epubText(n), 0, "")
+				notes[key] = note.BlockID
+				skip[n] = true
+			}
+		}
+	}
+	for _, ref := range pkg.Spine {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		file := files[ref.ID]
+		root := roots[file]
+		if root == nil {
+			if file == "" {
+				return nil, fmt.Errorf("missing spine item %q", ref.ID)
+			}
+			continue
+		}
+		if h, ok := heads[file]; ok {
+			addBlock(d, model.BlockHeading, h.title, h.level, "")
+		}
+		var visit func(*html.Node)
+		visit = func(n *html.Node) {
+			if n.Type == html.TextNode || skip[n] || n.Data == "head" || n.Data == "script" || n.Data == "style" {
+				return
+			}
+			id := attr(n, "id")
+			if h, ok := heads[file+"#"+id]; ok {
+				addBlock(d, model.BlockHeading, h.title, h.level, "")
+			}
+			kind, level := model.BlockParagraph, 0
+			switch n.Data {
+			case "h1", "h2", "h3", "h4", "h5", "h6":
+				kind = model.BlockHeading
+				level = int(n.Data[1] - '0')
+			case "blockquote":
+				kind = model.BlockQuote
+			case "p", "li", "pre":
+			default:
+				for c := range n.ChildNodes() {
+					visit(c)
+				}
+				return
+			}
+			raw := epubText(n)
+			if raw == "" {
+				return
+			}
+			if kind == model.BlockHeading && len(d.Blocks) > 0 {
+				prev := d.Blocks[len(d.Blocks)-1]
+				if prev.Kind == kind && prev.RawText == raw {
+					return
+				}
+			}
+			b := addBlock(d, kind, raw, level, "")
+			for link := range n.Descendants() {
+				if link.Data != "a" {
+					continue
+				}
+				key := epubTarget(file, attr(link, "href"))
+				if note := notes[key]; note != "" {
+					b.FootnoteRefs = append(b.FootnoteRefs, model.FootnoteRef{Label: epubText(link), FootnoteID: note})
+				}
+			}
+		}
+		visit(root)
+	}
+	return finish(d, o), nil
+}

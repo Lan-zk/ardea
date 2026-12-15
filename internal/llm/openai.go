@@ -1,0 +1,524 @@
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+)
+
+// OpenAIConfig configures an OpenAI-compatible chat and embedding provider.
+type OpenAIConfig struct {
+	BaseURL        string
+	APIKey         string
+	ChatModel      string
+	EmbeddingModel string
+	Temperature    float64
+	EmbedBatchSize int
+	Cache          *FileCache
+	Budget         *BudgetTracker
+	HTTPClient     *http.Client
+	MaxRetries     int           // retries after the first attempt (default 2)
+	RetryBaseDelay time.Duration // initial backoff (default 100ms)
+}
+
+// OpenAIProvider implements ModelProvider against any OpenAI-compatible API
+// (OpenAI, DeepSeek, Ollama, vLLM, LM Studio, or an httptest.Server).
+type OpenAIProvider struct {
+	baseURL        string
+	apiKey         string
+	chatModel      string
+	embeddingModel string
+	temperature    float64
+	embedBatchSize int
+	cache          *FileCache
+	budget         *BudgetTracker
+	client         *http.Client
+	maxRetries     int
+	retryBaseDelay time.Duration
+}
+
+// NewOpenAIProvider builds a provider, applying defaults for omitted config values.
+func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIProvider {
+	maxRetries := cfg.MaxRetries
+	if maxRetries == 0 {
+		maxRetries = 2
+	}
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	backoff := cfg.RetryBaseDelay
+	if backoff <= 0 {
+		backoff = 100 * time.Millisecond
+	}
+	batchSize := cfg.EmbedBatchSize
+	if batchSize <= 0 {
+		batchSize = 64
+	}
+	client := cfg.HTTPClient
+	if client == nil {
+		client = &http.Client{Timeout: 120 * time.Second}
+	}
+	return &OpenAIProvider{
+		baseURL:        normalizeBaseURL(cfg.BaseURL),
+		apiKey:         cfg.APIKey,
+		chatModel:      cfg.ChatModel,
+		embeddingModel: cfg.EmbeddingModel,
+		temperature:    cfg.Temperature,
+		embedBatchSize: batchSize,
+		cache:          cfg.Cache,
+		budget:         cfg.Budget,
+		client:         client,
+		maxRetries:     maxRetries,
+		retryBaseDelay: backoff,
+	}
+}
+
+func normalizeBaseURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "https://api.openai.com/v1"
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return strings.TrimRight(raw, "/")
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	if u.Path == "" {
+		u.Path = "/v1"
+	}
+	u.RawPath = ""
+	return strings.TrimRight(u.String(), "/")
+}
+
+type chatCompletionRequest struct {
+	Model          string    `json:"model"`
+	Messages       []Message `json:"messages"`
+	Temperature    float64   `json:"temperature"`
+	MaxTokens      int       `json:"max_tokens,omitempty"`
+	ResponseFormat any       `json:"response_format,omitempty"`
+}
+
+type chatCompletionResponse struct {
+	ID      string `json:"id"`
+	Model   string `json:"model"`
+	Choices []struct {
+		Message struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+	Usage struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+		TotalTokens      int `json:"total_tokens"`
+	} `json:"usage"`
+}
+
+type embeddingRequest struct {
+	Model string   `json:"model"`
+	Input []string `json:"input"`
+}
+
+type embeddingResponse struct {
+	Model string `json:"model"`
+	Data  []struct {
+		Index     int       `json:"index"`
+		Embedding []float32 `json:"embedding"`
+	} `json:"data"`
+	Usage struct {
+		PromptTokens int `json:"prompt_tokens"`
+		TotalTokens  int `json:"total_tokens"`
+	} `json:"usage"`
+}
+
+// EstimateCost implements ModelProvider using the built-in pricing table.
+func (p *OpenAIProvider) EstimateCost(model string, promptTokens, completionTokens int) float64 {
+	return EstimateCost(model, promptTokens, completionTokens)
+}
+
+func (p *OpenAIProvider) ChatText(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
+	return p.chat(ctx, req, false)
+}
+
+func (p *OpenAIProvider) ChatJSON(ctx context.Context, req ChatRequest, target any) (*ChatResponse, error) {
+	resp, err := p.chat(ctx, req, true)
+	if err != nil {
+		return nil, err
+	}
+	cleaned := stripCodeFences(resp.Content)
+	if err := json.Unmarshal([]byte(cleaned), target); err != nil {
+		// A cached value that no longer parses (e.g. corrupted/legacy entry) falls back to a live call.
+		if resp.CacheHit {
+			liveReq := req
+			liveReq.BypassCache = true
+			resp, err = p.chat(ctx, liveReq, true)
+			if err != nil {
+				return nil, err
+			}
+			cleaned = stripCodeFences(resp.Content)
+			if err := json.Unmarshal([]byte(cleaned), target); err != nil {
+				return nil, fmt.Errorf("llm: decode JSON response: %w", err)
+			}
+		} else {
+			return nil, fmt.Errorf("llm: decode JSON response: %w", err)
+		}
+	}
+	resp.Content = cleaned
+	return resp, nil
+}
+
+func stripCodeFences(s string) string {
+	s = strings.TrimSpace(strings.TrimPrefix(s, "\ufeff"))
+	if !strings.HasPrefix(s, "```") {
+		return s
+	}
+	s = strings.TrimPrefix(s, "```")
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		firstLine := strings.TrimSpace(s[:idx])
+		if !strings.ContainsAny(firstLine, "{}[]\"") {
+			s = s[idx+1:]
+		}
+	} else if trimmed := strings.TrimSpace(s); strings.HasPrefix(strings.ToLower(trimmed), "json") {
+		s = strings.TrimSpace(trimmed[4:])
+	}
+	s = strings.TrimSpace(s)
+	if idx := strings.Index(s, "```"); idx >= 0 {
+		s = s[:idx]
+	}
+	return strings.TrimSpace(s)
+}
+
+func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode bool) (*ChatResponse, error) {
+	if req.Model == "" {
+		req.Model = p.chatModel
+	}
+	if req.Model == "" {
+		return nil, errors.New("llm: chat model is required")
+	}
+	if req.Temperature == 0 && p.temperature != 0 {
+		req.Temperature = p.temperature
+	}
+	fingerprint := chatFingerprint(req, jsonMode, req.Temperature)
+
+	if !req.BypassCache && p.cache != nil {
+		if entry, ok := p.cache.Get(fingerprint); ok && entry.Kind == "chat" {
+			return &ChatResponse{
+				Content:          entry.Content,
+				Model:            firstNonEmpty(entry.Model, req.Model),
+				PromptTokens:     entry.PromptTokens,
+				CompletionTokens: entry.CompletionTokens,
+				CostUSD:          0,
+				CacheHit:         true,
+			}, nil
+		}
+	}
+
+	promptEst := estimateMessagesTokens(req.Messages)
+	if len(req.JSONSchema) > 0 {
+		if b, err := json.Marshal(req.JSONSchema); err == nil {
+			promptEst += EstimateTokens(string(b))
+		}
+	}
+	completionEst := req.MaxTokens
+	if completionEst <= 0 {
+		completionEst = 512
+	}
+	estCost := p.EstimateCost(req.Model, promptEst, completionEst)
+
+	recorded := false
+	if p.budget != nil {
+		if err := p.budget.ReserveOrFail(estCost); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !recorded {
+				p.budget.release(estCost)
+			}
+		}()
+	}
+
+	payload := chatCompletionRequest{
+		Model:       req.Model,
+		Messages:    req.Messages,
+		Temperature: req.Temperature,
+		MaxTokens:   req.MaxTokens,
+	}
+	if jsonMode {
+		payload.ResponseFormat = responseFormatFor(req)
+	}
+
+	var out chatCompletionResponse
+	if err := p.postJSON(ctx, "/chat/completions", payload, &out); err != nil {
+		return nil, err
+	}
+	if len(out.Choices) == 0 {
+		return nil, errors.New("llm: chat response contained no choices")
+	}
+	content := out.Choices[0].Message.Content
+	modelUsed := firstNonEmpty(out.Model, req.Model)
+
+	promptTokens := out.Usage.PromptTokens
+	completionTokens := out.Usage.CompletionTokens
+	if promptTokens == 0 && completionTokens == 0 {
+		promptTokens = promptEst
+		completionTokens = EstimateTokens(content)
+	}
+	cost := p.EstimateCost(modelUsed, promptTokens, completionTokens)
+
+	if p.budget != nil {
+		recorded = true
+		if err := p.budget.Record(cost); err != nil {
+			return nil, err
+		}
+	}
+
+	resp := &ChatResponse{
+		Content:          content,
+		Model:            modelUsed,
+		PromptTokens:     promptTokens,
+		CompletionTokens: completionTokens,
+		CostUSD:          cost,
+	}
+
+	if !req.BypassCache && p.cache != nil {
+		if err := p.cache.Put(fingerprint, &CacheEntry{
+			Fingerprint:      fingerprint,
+			Kind:             "chat",
+			Model:            modelUsed,
+			Content:          content,
+			PromptTokens:     promptTokens,
+			CompletionTokens: completionTokens,
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return resp, nil
+}
+
+func responseFormatFor(req ChatRequest) any {
+	if req.JSONSchema != nil {
+		name := req.SchemaName
+		if name == "" {
+			name = "response"
+		}
+		return map[string]any{
+			"type": "json_schema",
+			"json_schema": map[string]any{
+				"name":   name,
+				"schema": req.JSONSchema,
+			},
+		}
+	}
+	return map[string]any{"type": "json_object"}
+}
+
+func estimateMessagesTokens(messages []Message) int {
+	total := 0
+	for _, m := range messages {
+		total += EstimateTokens(m.Content) + 4
+	}
+	return total
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func (p *OpenAIProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return [][]float32{}, nil
+	}
+	model := p.embeddingModel
+	if model == "" {
+		return nil, errors.New("llm: embedding model is required")
+	}
+
+	out := make([][]float32, len(texts))
+	var missIdx []int
+	var missTexts []string
+	for i, text := range texts {
+		if p.cache != nil {
+			key := EmbeddingFingerprint(model, text)
+			if entry, ok := p.cache.Get(key); ok && entry.Kind == "embedding" && len(entry.Vector) > 0 {
+				out[i] = append([]float32(nil), entry.Vector...)
+				continue
+			}
+		}
+		missIdx = append(missIdx, i)
+		missTexts = append(missTexts, text)
+	}
+	if len(missTexts) == 0 {
+		return out, nil
+	}
+
+	for start := 0; start < len(missTexts); start += p.embedBatchSize {
+		end := start + p.embedBatchSize
+		if end > len(missTexts) {
+			end = len(missTexts)
+		}
+		batch := missTexts[start:end]
+		vectors, err := p.embedBatch(ctx, model, batch)
+		if err != nil {
+			return nil, err
+		}
+		for j, vec := range vectors {
+			idx := missIdx[start+j]
+			out[idx] = vec
+			if p.cache != nil {
+				key := EmbeddingFingerprint(model, batch[j])
+				if err := p.cache.Put(key, &CacheEntry{
+					Fingerprint: key,
+					Kind:        "embedding",
+					Model:       model,
+					Vector:      vec,
+				}); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return out, nil
+}
+
+func (p *OpenAIProvider) embedBatch(ctx context.Context, model string, batch []string) ([][]float32, error) {
+	promptEst := 0
+	for _, t := range batch {
+		promptEst += EstimateTokens(t)
+	}
+	estCost := EstimateCost(model, promptEst, 0)
+
+	recorded := false
+	if p.budget != nil {
+		if err := p.budget.ReserveOrFail(estCost); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if !recorded {
+				p.budget.release(estCost)
+			}
+		}()
+	}
+
+	var resp embeddingResponse
+	if err := p.postJSON(ctx, "/embeddings", embeddingRequest{Model: model, Input: batch}, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Data) != len(batch) {
+		return nil, fmt.Errorf("llm: embedding response returned %d vectors for %d inputs", len(resp.Data), len(batch))
+	}
+
+	sort.SliceStable(resp.Data, func(i, j int) bool { return resp.Data[i].Index < resp.Data[j].Index })
+
+	if p.budget != nil {
+		tokens := resp.Usage.PromptTokens
+		if tokens <= 0 {
+			tokens = promptEst
+		}
+		recorded = true
+		if err := p.budget.Record(EstimateCost(model, tokens, 0)); err != nil {
+			return nil, err
+		}
+	}
+
+	vectors := make([][]float32, len(resp.Data))
+	for i, item := range resp.Data {
+		vectors[i] = item.Embedding
+	}
+	return vectors, nil
+}
+
+func (p *OpenAIProvider) postJSON(ctx context.Context, path string, payload any, out any) error {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("llm: marshal request: %w", err)
+	}
+	endpoint := p.baseURL + path
+	attempts := p.maxRetries + 1
+	backoff := p.retryBaseDelay
+	var lastErr error
+
+	for attempt := 0; attempt < attempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			return fmt.Errorf("llm: build request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if p.apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+p.apiKey)
+		}
+
+		resp, err := p.client.Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("llm: request failed: %w", err)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if attempt+1 < attempts {
+				if err := sleepCtx(ctx, backoff); err != nil {
+					return err
+				}
+				backoff *= 2
+				continue
+			}
+			return lastErr
+		}
+
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = fmt.Errorf("llm: read response: %w", readErr)
+			if attempt+1 < attempts {
+				if err := sleepCtx(ctx, backoff); err != nil {
+					return err
+				}
+				backoff *= 2
+				continue
+			}
+			return lastErr
+		}
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if err := json.Unmarshal(respBody, out); err != nil {
+				return fmt.Errorf("llm: decode response: %w", err)
+			}
+			return nil
+		}
+
+		lastErr = fmt.Errorf("llm: %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(respBody)))
+		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		if !retryable || attempt+1 >= attempts {
+			return lastErr
+		}
+		if err := sleepCtx(ctx, backoff); err != nil {
+			return err
+		}
+		backoff *= 2
+	}
+	return lastErr
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+var _ ModelProvider = (*OpenAIProvider)(nil)
