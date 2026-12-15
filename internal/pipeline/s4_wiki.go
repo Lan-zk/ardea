@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -329,11 +330,28 @@ func (e *Engine) syncPage(ctx context.Context, page *model.WikiPage) error {
 	return e.Meta.ReplaceWikiLinks(ctx, page.Slug, links, backlinks)
 }
 
+var reAnyAnchorTag = regexp.MustCompile(`\{\{quote:(a_[0-9a-f]{8})\}\}|\[\^(a_[0-9a-f]{8})\]`)
+
+func (e *Engine) sanitizeAnchors(ctx context.Context, md string) string {
+	return reAnyAnchorTag.ReplaceAllStringFunc(md, func(tok string) string {
+		m := reAnyAnchorTag.FindStringSubmatch(tok)
+		id := m[1]
+		if id == "" {
+			id = m[2]
+		}
+		if _, err := e.activeAnchor(ctx, id); err != nil {
+			return ""
+		}
+		return tok
+	})
+}
+
 func (b *build) savePage(ctx context.Context, rel string, old *model.WikiPage, fm model.WikiFrontmatter, body string, inputs []string) error {
 	if old != nil && old.Frontmatter.Locked {
 		b.result.HumanPreserved++
 		return b.syncPage(ctx, old)
 	}
+	body = b.sanitizeAnchors(ctx, body)
 	lookup := func(id string) (*model.Anchor, *model.Book, error) {
 		a, err := b.activeAnchor(ctx, id)
 		if err != nil {
