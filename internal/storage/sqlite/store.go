@@ -1,0 +1,502 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/storage"
+)
+
+type Store struct{ db *sql.DB }
+
+var _ storage.MetaStore = (*Store)(nil)
+
+const schema = `
+CREATE TABLE IF NOT EXISTS books (
+ book_id TEXT PRIMARY KEY, title TEXT, author TEXT, language TEXT, genre TEXT, format TEXT,
+ sha256 TEXT UNIQUE, source_path TEXT, active_rev_id TEXT, created_at DATETIME, updated_at DATETIME
+);
+CREATE TABLE IF NOT EXISTS revisions (
+ revision_id TEXT PRIMARY KEY, book_id TEXT REFERENCES books, parser_name TEXT, parser_ver TEXT,
+ doc_ir_path TEXT, char_count INTEGER, created_at DATETIME
+);
+CREATE TABLE IF NOT EXISTS sections (
+ section_id TEXT PRIMARY KEY, book_id TEXT REFERENCES books, revision_id TEXT REFERENCES revisions,
+ seq INTEGER, heading_path_json TEXT, title TEXT, page_start TEXT, page_end TEXT, rune_count INTEGER, block_ids_json TEXT
+);
+CREATE TABLE IF NOT EXISTS blocks (
+ block_id TEXT PRIMARY KEY, book_id TEXT REFERENCES books, revision_id TEXT REFERENCES revisions,
+ section_id TEXT, seq INTEGER, kind TEXT, heading_level INTEGER, page_label TEXT, raw_text TEXT,
+ norm_text TEXT, norm_to_raw_json TEXT, footnote_refs_json TEXT, ref_by_block_id TEXT
+);
+CREATE TABLE IF NOT EXISTS anchors (
+ anchor_id TEXT PRIMARY KEY, book_id TEXT, revision_id TEXT, section_id TEXT, block_id TEXT,
+ section_path_json TEXT, page_label TEXT, exact TEXT, prefix TEXT, suffix TEXT,
+ norm_offset_hint INTEGER, status TEXT, created_at DATETIME
+);
+CREATE TABLE IF NOT EXISTS concepts (
+ concept_id TEXT PRIMARY KEY, canonical TEXT, kind TEXT, aliases_json TEXT, description TEXT, topic_id TEXT, updated_at DATETIME
+);
+CREATE TABLE IF NOT EXISTS links (
+ source_slug TEXT, target_slug TEXT, kind TEXT, weight REAL, PRIMARY KEY(source_slug,target_slug,kind)
+);
+CREATE TABLE IF NOT EXISTS backlinks (
+ anchor_id TEXT, block_id TEXT, book_id TEXT, wiki_slug TEXT, wiki_title TEXT, PRIMARY KEY(anchor_id,wiki_slug)
+);
+CREATE TABLE IF NOT EXISTS jobs (
+ job_id TEXT PRIMARY KEY, kind TEXT, mode TEXT, status TEXT, budget_usd REAL, spent_usd REAL,
+ total_items INTEGER, done_items INTEGER, error_msg TEXT, created_at DATETIME, updated_at DATETIME
+);
+CREATE TABLE IF NOT EXISTS job_items (
+ job_id TEXT REFERENCES jobs, item_key TEXT, status TEXT, error_msg TEXT, updated_at DATETIME, PRIMARY KEY(job_id,item_key)
+);
+CREATE INDEX IF NOT EXISTS idx_blocks_book_seq ON blocks(book_id,revision_id,seq);
+CREATE INDEX IF NOT EXISTS idx_blocks_section ON blocks(section_id,seq);
+CREATE INDEX IF NOT EXISTS idx_anchors_book ON anchors(book_id,revision_id,block_id);
+CREATE INDEX IF NOT EXISTS idx_backlinks_block ON backlinks(block_id);
+`
+
+func Open(dbPath string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
+		return nil, err
+	}
+	db, err := openSQLiteDB(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	// Keep connection-local pragmas consistent across all operations.
+	db.SetMaxOpenConns(1)
+	if _, err = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;` + schema); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("initialize sqlite: %w", err)
+	}
+	return &Store{db}, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) transaction(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// jsonField binds slice fields as JSON text and restores nil and empty slices distinctly.
+type jsonField struct{ field any }
+
+func (j jsonField) Value() (driver.Value, error) {
+	b, err := json.Marshal(j.field)
+	return string(b), err
+}
+
+func (j jsonField) Scan(src any) error {
+	v, ok := src.(string)
+	if !ok {
+		return fmt.Errorf("expected JSON text, got %T", src)
+	}
+	return json.Unmarshal([]byte(v), j.field)
+}
+
+type scanner interface{ Scan(...any) error }
+type queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+func list[T any](ctx context.Context, q queryer, scan func(scanner) (*T, error), query string, args ...any) ([]T, error) {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []T
+	for rows.Next() {
+		v, err := scan(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, *v)
+	}
+	return result, rows.Err()
+}
+
+const bookCols = "book_id,title,author,language,genre,format,sha256,source_path,active_rev_id,created_at,updated_at"
+const sectionCols = "section_id,book_id,revision_id,seq,heading_path_json,title,page_start,page_end,rune_count,block_ids_json"
+const blockCols = "block_id,book_id,revision_id,section_id,seq,kind,heading_level,page_label,raw_text,norm_text,norm_to_raw_json,footnote_refs_json,ref_by_block_id"
+
+func (s *Store) UpsertDocument(ctx context.Context, doc *model.CanonicalDocument) error {
+	b, r := doc.Book, doc.Revision
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO books (`+bookCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(book_id) DO UPDATE SET title=excluded.title,author=excluded.author,language=excluded.language,
+ genre=excluded.genre,format=excluded.format,sha256=excluded.sha256,source_path=excluded.source_path,
+ active_rev_id=excluded.active_rev_id,updated_at=excluded.updated_at`, b.BookID, b.Title, b.Author, b.Language, b.Genre, b.Format, b.SHA256, b.SourcePath, r.RevisionID, b.CreatedAt.UTC(), b.UpdatedAt.UTC())
+		if err != nil {
+			return err
+		}
+
+		res, err := tx.ExecContext(ctx, `INSERT INTO revisions (revision_id,book_id,parser_name,parser_ver,doc_ir_path,char_count,created_at)
+ VALUES (?,?,?,?,?,?,?) ON CONFLICT(revision_id) DO UPDATE SET parser_name=excluded.parser_name,
+ parser_ver=excluded.parser_ver,doc_ir_path=excluded.doc_ir_path,char_count=excluded.char_count
+ WHERE revisions.book_id=excluded.book_id`, r.RevisionID, b.BookID, r.ParserName, r.ParserVer, r.DocIRPath, r.CharCount, r.CreatedAt.UTC())
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return fmt.Errorf("revision %q belongs to another book", r.RevisionID)
+		}
+
+		// Parser IDs can repeat across revisions. Keep revision metadata and only the active text.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM blocks WHERE book_id=?", b.BookID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM sections WHERE book_id=?", b.BookID); err != nil {
+			return err
+		}
+		for _, v := range doc.Sections {
+			_, err := tx.ExecContext(ctx, "INSERT INTO sections ("+sectionCols+") VALUES (?,?,?,?,?,?,?,?,?,?)", v.SectionID, b.BookID, r.RevisionID, v.Seq, jsonField{v.HeadingPath}, v.Title, v.PageStart, v.PageEnd, v.RuneCount, jsonField{v.BlockIDs})
+			if err != nil {
+				return err
+			}
+		}
+
+		stmt, err := tx.PrepareContext(ctx, "INSERT INTO blocks ("+blockCols+") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, blocks := range [][]model.Block{doc.Blocks, doc.Footnotes} {
+			for _, v := range blocks {
+				_, err := stmt.ExecContext(ctx, v.BlockID, b.BookID, r.RevisionID, v.SectionID, v.Seq, v.Kind, v.HeadingLevel, v.PageLabel, v.RawText, v.NormText, jsonField{v.NormToRaw}, jsonField{v.FootnoteRefs}, v.RefByBlockID)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func scanBook(row scanner) (*model.Book, error) {
+	var v model.Book
+	err := row.Scan(&v.BookID, &v.Title, &v.Author, &v.Language, &v.Genre, &v.Format, &v.SHA256, &v.SourcePath, &v.ActiveRevID, &v.CreatedAt, &v.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+func (s *Store) GetBook(ctx context.Context, id string) (*model.Book, error) {
+	return scanBook(s.db.QueryRowContext(ctx, "SELECT "+bookCols+" FROM books WHERE book_id=?", id))
+}
+
+func (s *Store) FindBookBySHA256(ctx context.Context, hash string) (*model.Book, error) {
+	return scanBook(s.db.QueryRowContext(ctx, "SELECT "+bookCols+" FROM books WHERE sha256=?", hash))
+}
+
+func (s *Store) ListBooks(ctx context.Context) ([]model.Book, error) {
+	return list(ctx, s.db, scanBook, "SELECT "+bookCols+" FROM books ORDER BY title,book_id")
+}
+
+func scanSection(row scanner) (*model.Section, error) {
+	var v model.Section
+	err := row.Scan(&v.SectionID, &v.BookID, &v.RevisionID, &v.Seq, jsonField{&v.HeadingPath}, &v.Title, &v.PageStart, &v.PageEnd, &v.RuneCount, jsonField{&v.BlockIDs})
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+const sectionByID = "SELECT " + sectionCols + " FROM sections WHERE section_id=?"
+
+func (s *Store) GetSection(ctx context.Context, id string) (*model.Section, error) {
+	return scanSection(s.db.QueryRowContext(ctx, sectionByID, id))
+}
+
+func (s *Store) ListSections(ctx context.Context, bookID, revID string) ([]model.Section, error) {
+	return list(ctx, s.db, scanSection, `SELECT `+sectionCols+` FROM sections WHERE book_id=?
+ AND revision_id=COALESCE(NULLIF(?,''),(SELECT active_rev_id FROM books WHERE book_id=?)) ORDER BY seq`, bookID, revID, bookID)
+}
+
+func scanBlock(row scanner) (*model.Block, error) {
+	var v model.Block
+	err := row.Scan(&v.BlockID, &v.BookID, &v.RevisionID, &v.SectionID, &v.Seq, &v.Kind, &v.HeadingLevel, &v.PageLabel, &v.RawText, &v.NormText, jsonField{&v.NormToRaw}, jsonField{&v.FootnoteRefs}, &v.RefByBlockID)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+const blockByID = "SELECT " + blockCols + " FROM blocks WHERE block_id=?"
+
+func (s *Store) GetBlock(ctx context.Context, id string) (*model.Block, error) {
+	return scanBlock(s.db.QueryRowContext(ctx, blockByID, id))
+}
+
+func (s *Store) GetBlockByBookSeq(ctx context.Context, id string, seq int) (*model.Block, error) {
+	return scanBlock(s.db.QueryRowContext(ctx, `SELECT `+blockCols+` FROM blocks WHERE book_id=? AND seq=? AND kind<>?
+ AND revision_id=(SELECT active_rev_id FROM books WHERE book_id=?)`, id, seq, model.BlockFootnote, id))
+}
+
+func (s *Store) ListSectionBlocks(ctx context.Context, id string) ([]model.Block, error) {
+	return list(ctx, s.db, scanBlock, "SELECT "+blockCols+" FROM blocks WHERE section_id=? AND kind<>? ORDER BY seq", id, model.BlockFootnote)
+}
+
+// GetAttributionWindow reads one snapshot even if another connection imports a new revision.
+func (s *Store) GetAttributionWindow(ctx context.Context, id string, window int) (*storage.AttributionWindow, error) {
+	var w storage.AttributionWindow
+	err := s.transaction(ctx, func(tx *sql.Tx) error {
+		target, err := scanBlock(tx.QueryRowContext(ctx, blockByID, id))
+		if err != nil {
+			return err
+		}
+		book, err := scanBook(tx.QueryRowContext(ctx, "SELECT "+bookCols+" FROM books WHERE book_id=?", target.BookID))
+		if err != nil {
+			return err
+		}
+		section, err := scanSection(tx.QueryRowContext(ctx, sectionByID, target.SectionID))
+		if err != nil {
+			return err
+		}
+		w.Target, w.Book, w.Section = *target, *book, *section
+
+		if window > 0 {
+			const neighbors = "SELECT " + blockCols + " FROM blocks WHERE book_id=? AND revision_id=? AND kind<>? AND seq "
+			args := []any{target.BookID, target.RevisionID, model.BlockFootnote, target.Seq, window}
+			w.Before, err = list(ctx, tx, scanBlock, neighbors+"< ? ORDER BY seq DESC LIMIT ?", args...)
+			if err != nil {
+				return err
+			}
+			slices.Reverse(w.Before)
+			w.After, err = list(ctx, tx, scanBlock, neighbors+"> ? ORDER BY seq LIMIT ?", args...)
+			if err != nil {
+				return err
+			}
+		}
+
+		seen := map[string]bool{}
+		for _, group := range [][]model.Block{w.Before, {*target}, w.After} {
+			for _, b := range group {
+				for _, ref := range b.FootnoteRefs {
+					if seen[ref.FootnoteID] {
+						continue
+					}
+					seen[ref.FootnoteID] = true
+					note, err := scanBlock(tx.QueryRowContext(ctx, blockByID+" AND book_id=? AND revision_id=? AND kind=?", ref.FootnoteID, target.BookID, target.RevisionID, model.BlockFootnote))
+					if err == sql.ErrNoRows {
+						continue
+					}
+					if err != nil {
+						return err
+					}
+					w.Footnotes = append(w.Footnotes, *note)
+				}
+			}
+		}
+
+		w.Anchor, err = scanAnchor(tx.QueryRowContext(ctx, `SELECT `+anchorCols+` FROM anchors
+ WHERE book_id=? AND revision_id=? AND block_id=? AND status=? ORDER BY created_at,anchor_id LIMIT 1`, target.BookID, target.RevisionID, id, model.AnchorActive))
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+		w.Backlinks, err = list(ctx, tx, scanBacklink, backlinksByBlock, id)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &w, nil
+}
+
+const anchorCols = "anchor_id,book_id,revision_id,section_id,block_id,section_path_json,page_label,exact,prefix,suffix,norm_offset_hint,status,created_at"
+
+func (s *Store) SaveAnchor(ctx context.Context, a *model.Anchor) error {
+	return s.SaveAnchors(ctx, []model.Anchor{*a})
+}
+
+func (s *Store) SaveAnchors(ctx context.Context, anchors []model.Anchor) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		for _, a := range anchors {
+			_, err := tx.ExecContext(ctx, `INSERT INTO anchors (`+anchorCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(anchor_id) DO UPDATE SET book_id=excluded.book_id,revision_id=excluded.revision_id,
+ section_id=excluded.section_id,block_id=excluded.block_id,section_path_json=excluded.section_path_json,
+ page_label=excluded.page_label,exact=excluded.exact,prefix=excluded.prefix,suffix=excluded.suffix,
+ norm_offset_hint=excluded.norm_offset_hint,status=excluded.status`, a.AnchorID, a.BookID, a.RevisionID, a.SectionID, a.BlockID, jsonField{a.SectionPath}, a.PageLabel, a.Exact, a.Prefix, a.Suffix, a.NormOffsetHint, a.Status, a.CreatedAt.UTC())
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func scanAnchor(row scanner) (*model.Anchor, error) {
+	var v model.Anchor
+	err := row.Scan(&v.AnchorID, &v.BookID, &v.RevisionID, &v.SectionID, &v.BlockID, jsonField{&v.SectionPath}, &v.PageLabel, &v.Exact, &v.Prefix, &v.Suffix, &v.NormOffsetHint, &v.Status, &v.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+func (s *Store) GetAnchor(ctx context.Context, id string) (*model.Anchor, error) {
+	return scanAnchor(s.db.QueryRowContext(ctx, "SELECT "+anchorCols+" FROM anchors WHERE anchor_id=?", id))
+}
+
+func (s *Store) ListAnchorsByBook(ctx context.Context, id string) ([]model.Anchor, error) {
+	return list(ctx, s.db, scanAnchor, "SELECT "+anchorCols+" FROM anchors WHERE book_id=? ORDER BY created_at,anchor_id", id)
+}
+
+func (s *Store) UpdateAnchorStatus(ctx context.Context, id string, status model.AnchorStatus) error {
+	res, err := s.db.ExecContext(ctx, "UPDATE anchors SET status=? WHERE anchor_id=?", status, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		return sql.ErrNoRows
+	}
+	return err
+}
+
+func (s *Store) ReplaceConcepts(ctx context.Context, concepts []model.Concept) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM concepts"); err != nil {
+			return err
+		}
+		for _, v := range concepts {
+			_, err := tx.ExecContext(ctx, `INSERT INTO concepts (concept_id,canonical,kind,aliases_json,description,topic_id,updated_at)
+ VALUES (?,?,?,?,?,?,?)`, v.ConceptID, v.Canonical, v.Kind, jsonField{v.Aliases}, v.Description, v.TopicID, v.UpdatedAt.UTC())
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) ListConcepts(ctx context.Context) ([]model.Concept, error) {
+	return list(ctx, s.db, func(row scanner) (*model.Concept, error) {
+		var v model.Concept
+		err := row.Scan(&v.ConceptID, &v.Canonical, &v.Kind, jsonField{&v.Aliases}, &v.Description, &v.TopicID, &v.UpdatedAt)
+		return &v, err
+	}, "SELECT concept_id,canonical,kind,aliases_json,description,topic_id,updated_at FROM concepts ORDER BY canonical,concept_id")
+}
+
+func (s *Store) ReplaceWikiLinks(ctx context.Context, slug string, links []model.Link, backlinks []model.Backlink) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM links WHERE source_slug=?", slug); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM backlinks WHERE wiki_slug=?", slug); err != nil {
+			return err
+		}
+		for _, v := range links {
+			_, err := tx.ExecContext(ctx, "INSERT INTO links (source_slug,target_slug,kind,weight) VALUES (?,?,?,?)", slug, v.TargetSlug, v.Kind, v.Weight)
+			if err != nil {
+				return err
+			}
+		}
+		for _, v := range backlinks {
+			_, err := tx.ExecContext(ctx, "INSERT INTO backlinks (anchor_id,block_id,book_id,wiki_slug,wiki_title) VALUES (?,?,?,?,?)", v.AnchorID, v.BlockID, v.BookID, slug, v.WikiTitle)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) ListLinks(ctx context.Context) ([]model.Link, error) {
+	return list(ctx, s.db, func(row scanner) (*model.Link, error) {
+		var v model.Link
+		err := row.Scan(&v.SourceSlug, &v.TargetSlug, &v.Kind, &v.Weight)
+		return &v, err
+	}, "SELECT source_slug,target_slug,kind,weight FROM links ORDER BY source_slug,target_slug,kind")
+}
+
+const backlinkSelect = "SELECT anchor_id,block_id,book_id,wiki_slug,wiki_title FROM backlinks "
+const backlinksByBlock = backlinkSelect + "WHERE block_id=? ORDER BY wiki_slug,anchor_id"
+
+func scanBacklink(row scanner) (*model.Backlink, error) {
+	var v model.Backlink
+	err := row.Scan(&v.AnchorID, &v.BlockID, &v.BookID, &v.WikiSlug, &v.WikiTitle)
+	return &v, err
+}
+
+func (s *Store) ListBacklinksForAnchor(ctx context.Context, id string) ([]model.Backlink, error) {
+	return list(ctx, s.db, scanBacklink, backlinkSelect+"WHERE anchor_id=? ORDER BY wiki_slug", id)
+}
+
+func (s *Store) ListBacklinksForBlock(ctx context.Context, id string) ([]model.Backlink, error) {
+	return list(ctx, s.db, scanBacklink, backlinksByBlock, id)
+}
+
+const jobCols = "job_id,kind,mode,status,budget_usd,spent_usd,total_items,done_items,error_msg,created_at,updated_at"
+
+func (s *Store) UpsertJob(ctx context.Context, v *model.Job) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO jobs (`+jobCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(job_id) DO UPDATE SET kind=excluded.kind,mode=excluded.mode,status=excluded.status,
+ budget_usd=excluded.budget_usd,spent_usd=excluded.spent_usd,total_items=excluded.total_items,
+ done_items=excluded.done_items,error_msg=excluded.error_msg,updated_at=excluded.updated_at`,
+		v.JobID, v.Kind, v.Mode, v.Status, v.BudgetUSD, v.SpentUSD, v.TotalItems, v.DoneItems, v.ErrorMsg, v.CreatedAt.UTC(), v.UpdatedAt.UTC())
+	return err
+}
+
+func scanJob(row scanner) (*model.Job, error) {
+	var v model.Job
+	err := row.Scan(&v.JobID, &v.Kind, &v.Mode, &v.Status, &v.BudgetUSD, &v.SpentUSD, &v.TotalItems, &v.DoneItems, &v.ErrorMsg, &v.CreatedAt, &v.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &v, nil
+}
+
+func (s *Store) GetJob(ctx context.Context, id string) (*model.Job, error) {
+	return scanJob(s.db.QueryRowContext(ctx, "SELECT "+jobCols+" FROM jobs WHERE job_id=?", id))
+}
+
+func (s *Store) ListJobs(ctx context.Context, limit int) ([]model.Job, error) {
+	if limit <= 0 {
+		limit = -1
+	}
+	return list(ctx, s.db, scanJob, "SELECT "+jobCols+" FROM jobs ORDER BY updated_at DESC,job_id LIMIT ?", limit)
+}
+
+func (s *Store) MarkJobItem(ctx context.Context, v model.JobItem) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO job_items (job_id,item_key,status,error_msg,updated_at) VALUES (?,?,?,?,?)
+ ON CONFLICT(job_id,item_key) DO UPDATE SET status=excluded.status,error_msg=excluded.error_msg,updated_at=excluded.updated_at`,
+		v.JobID, v.ItemKey, v.Status, v.ErrorMsg, v.UpdatedAt.UTC())
+	return err
+}
+
+func (s *Store) ListDoneJobItems(ctx context.Context, id string) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx, "SELECT item_key FROM job_items WHERE job_id=? AND status=?", id, model.JobCompleted)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	done := map[string]bool{}
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		done[key] = true
+	}
+	return done, rows.Err()
+}

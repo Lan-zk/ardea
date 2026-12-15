@@ -1,0 +1,302 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/Lan-zk/ardea/internal/library"
+	"github.com/Lan-zk/ardea/internal/service"
+	"github.com/Lan-zk/ardea/internal/storage"
+)
+
+type cliOptions struct {
+	libraryDir string
+	jsonOutput bool
+}
+
+func newRootCmd() *cobra.Command {
+	opts := &cliOptions{}
+
+	root := &cobra.Command{
+		Use:   "ardea",
+		Short: "Ardea — local-first personal book library knowledge engine",
+	}
+	root.PersistentFlags().StringVarP(&opts.libraryDir, "library", "L", ".", "Path to Ardea library directory")
+	root.PersistentFlags().BoolVar(&opts.jsonOutput, "json", false, "Output structured JSON")
+
+	root.AddCommand(
+		newInitCmd(opts),
+		newAddCmd(opts),
+		newSearchCmd(opts),
+		newReadCmd(opts),
+		newReindexCmd(opts),
+		newBooksCmd(opts),
+	)
+	return root
+}
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func newInitCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "init [dir]",
+		Short: "Initialize a new Ardea library directory",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			target := opts.libraryDir
+			if len(args) == 1 {
+				target = args[0]
+			}
+			res, err := library.Init(target)
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(res)
+			}
+			fmt.Printf("Initialized Ardea library at %s (%d files created)\n", res.Root, len(res.CreatedFiles))
+			return nil
+		},
+	}
+}
+
+func newAddCmd(opts *cliOptions) *cobra.Command {
+	var (
+		parserName string
+		title      string
+		author     string
+		genre      string
+		reparse    bool
+	)
+	cmd := &cobra.Command{
+		Use:   "add <path...>",
+		Short: "Import and index book files into the library (zero LLM tokens)",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			var results []*service.AddResult
+			for _, p := range args {
+				res, err := svc.AddBook(context.Background(), p, service.AddOptions{
+					Parser:  parserName,
+					Title:   title,
+					Author:  author,
+					Genre:   genre,
+					Reparse: reparse,
+				})
+				if err != nil {
+					return err
+				}
+				results = append(results, res)
+				if !opts.jsonOutput {
+					if res.Skipped {
+						fmt.Printf("[skipped] %s (%s) already indexed\n", res.Title, res.BookID)
+					} else {
+						fmt.Printf("[added] %s (%s) — %d sections, %d blocks, %d footnotes, %d chars\n",
+							res.Title, res.BookID, res.Sections, res.Blocks, res.Footnotes, res.CharCount)
+						for _, w := range res.Warnings {
+							fmt.Printf("  warning: %s\n", w)
+						}
+					}
+				}
+			}
+			if opts.jsonOutput {
+				return printJSON(results)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&parserName, "parser", "auto", "Parser to use (auto|markdown|txt|epub|pdfium|<plugin>)")
+	cmd.Flags().StringVar(&title, "title", "", "Override book title")
+	cmd.Flags().StringVar(&author, "author", "", "Override book author")
+	cmd.Flags().StringVar(&genre, "genre", "", "Assign book genre")
+	cmd.Flags().BoolVar(&reparse, "reparse", false, "Force re-parse even if source hash is already indexed")
+	return cmd
+}
+
+func newSearchCmd(opts *cliOptions) *cobra.Command {
+	var (
+		mode    string
+		bookIDs []string
+		genres  []string
+		limit   int
+	)
+	cmd := &cobra.Command{
+		Use:   "search <query>",
+		Short: "Search across the book library (lexical, semantic, or hybrid RRF)",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			hits, err := svc.Search(context.Background(), storage.SearchQuery{
+				Query:   strings.Join(args, " "),
+				Mode:    storage.SearchMode(mode),
+				BookIDs: bookIDs,
+				Genres:  genres,
+				Limit:   limit,
+			})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(hits)
+			}
+			if len(hits) == 0 {
+				fmt.Println("No matches found.")
+				return nil
+			}
+			for i, h := range hits {
+				loc := h.BookID
+				if h.BlockID != "" {
+					loc = h.BlockID
+				} else if h.SectionID != "" {
+					loc = h.SectionID
+				}
+				fmt.Printf("%2d. [%s | %.4f] %s (%s %s)\n    %s\n",
+					i+1, h.Source, h.Score, h.BookTitle, loc, h.PageLabel, strings.TrimSpace(h.Snippet))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&mode, "mode", "hybrid", "Search mode: lexical|semantic|hybrid")
+	cmd.Flags().StringSliceVar(&bookIDs, "book", nil, "Filter by book_id")
+	cmd.Flags().StringSliceVar(&genres, "genre", nil, "Filter by genre")
+	cmd.Flags().IntVar(&limit, "limit", 10, "Maximum results to return")
+	return cmd
+}
+
+func newReadCmd(opts *cliOptions) *cobra.Command {
+	var window int
+	cmd := &cobra.Command{
+		Use:   "read <anchor_id|book_id:seq|block_id>",
+		Short: "Read a passage with its attribution window and footnotes",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			win, err := svc.Read(context.Background(), args[0], window)
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(win)
+			}
+			fmt.Printf("《%s》", win.Book.Title)
+			if len(win.Section.HeadingPath) > 0 {
+				fmt.Printf(" — %s", strings.Join(win.Section.HeadingPath, " / "))
+			}
+			if win.Target.PageLabel != "" {
+				fmt.Printf(" (%s)", win.Target.PageLabel)
+			}
+			fmt.Println("\n---")
+			for _, b := range win.Before {
+				fmt.Printf("  %s\n", b.RawText)
+			}
+			fmt.Printf("> [%d] %s\n", win.Target.Seq, win.Target.RawText)
+			for _, a := range win.After {
+				fmt.Printf("  %s\n", a.RawText)
+			}
+			if len(win.Footnotes) > 0 {
+				fmt.Println("\nFootnotes:")
+				for _, fn := range win.Footnotes {
+					fmt.Printf("  - %s\n", fn.RawText)
+				}
+			}
+			if len(win.Backlinks) > 0 {
+				fmt.Println("\nReferenced by Wiki:")
+				for _, bl := range win.Backlinks {
+					fmt.Printf("  - [[%s]] (%s)\n", bl.WikiSlug, bl.WikiTitle)
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().IntVar(&window, "window", -1, "Number of surrounding context blocks")
+	return cmd
+}
+
+func newReindexCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "reindex",
+		Short: "Destroy .ardea/ and rebuild all indexes from source and build files",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			res, err := svc.Reindex(context.Background())
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(res)
+			}
+			fmt.Printf("Reindexed %d books (%d sections, %d anchors)\n",
+				res.BooksIndexed, res.SectionsLoaded, res.AnchorsLoaded)
+			return nil
+		},
+	}
+}
+
+func newBooksCmd(opts *cliOptions) *cobra.Command {
+	booksCmd := &cobra.Command{
+		Use:   "books",
+		Short: "Manage books in the library",
+	}
+	lsCmd := &cobra.Command{
+		Use:   "ls",
+		Short: "List registered books",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			books, err := svc.Meta.ListBooks(context.Background())
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(books)
+			}
+			for _, b := range books {
+				fmt.Printf("%s\t%s\t%s\n", b.BookID, b.Format, b.Title)
+			}
+			return nil
+		},
+	}
+	booksCmd.AddCommand(lsCmd)
+	return booksCmd
+}
+
+func main() {
+	if err := newRootCmd().Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}

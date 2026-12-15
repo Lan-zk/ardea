@@ -39,6 +39,17 @@ func document(o ParseOptions, name string) *model.CanonicalDocument {
 	}
 }
 
+func idScope(bookID, revID string) string {
+	switch {
+	case revID != "":
+		return revID + "_"
+	case bookID != "":
+		return bookID + "_"
+	default:
+		return ""
+	}
+}
+
 func addBlock(d *model.CanonicalDocument, kind model.BlockKind, raw string, level int, page string) *model.Block {
 	list := &d.Blocks
 	prefix := "blk"
@@ -47,7 +58,8 @@ func addBlock(d *model.CanonicalDocument, kind model.BlockKind, raw string, leve
 		prefix = "fn"
 	}
 	seq := len(*list) + 1
-	b := model.Block{BlockID: fmt.Sprintf("%s%06d", prefix, seq), BookID: d.Book.BookID, RevisionID: d.Revision.RevisionID, Kind: kind, RawText: raw, HeadingLevel: level, PageLabel: page, Seq: seq}
+	scope := idScope(d.Book.BookID, d.Revision.RevisionID)
+	b := model.Block{BlockID: fmt.Sprintf("%s%s%06d", scope, prefix, seq), BookID: d.Book.BookID, RevisionID: d.Revision.RevisionID, Kind: kind, RawText: raw, HeadingLevel: level, PageLabel: page, Seq: seq}
 	b.NormText, b.NormToRaw = anchor.Normalize(raw)
 	*list = append(*list, b)
 	return &(*list)[seq-1]
@@ -119,7 +131,8 @@ func Sectionize(d *model.CanonicalDocument, minRunes, maxRunes int) {
 		d.Revision.CharCount += total
 		for start < end {
 			seq := len(d.Sections) + 1
-			s := model.Section{SectionID: fmt.Sprintf("s%04d", seq), Seq: seq, BookID: d.Book.BookID, RevisionID: d.Revision.RevisionID, Title: title, HeadingPath: append([]string(nil), heading...)}
+			scope := idScope(d.Book.BookID, d.Revision.RevisionID)
+			s := model.Section{SectionID: fmt.Sprintf("%ss%04d", scope, seq), Seq: seq, BookID: d.Book.BookID, RevisionID: d.Revision.RevisionID, Title: title, HeadingPath: append([]string(nil), heading...)}
 			parts := max(1, (total+maxRunes-1)/maxRunes)
 			target := max(minRunes, total/parts)
 			for start < end {

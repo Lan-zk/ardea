@@ -6,9 +6,9 @@
 .env
 .env.*
 bin/
-ardea
-ardea-desktop
-ardea-mcp
+/ardea
+/ardea-desktop
+/ardea-mcp
 *.test
 coverage.out
 .ardea/

@@ -1,0 +1,511 @@
+package bleve
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/storage"
+)
+
+func sampleDocument() *model.CanonicalDocument {
+	return &model.CanonicalDocument{
+		SchemaVersion: "1",
+		Book: model.Book{
+			BookID:   "b_city",
+			Title:    "上帝之城",
+			Author:   "奥古斯丁",
+			Language: "zh",
+			Genre:    "theology",
+		},
+		Revision: model.Revision{
+			RevisionID: "rev_city_1",
+			BookID:     "b_city",
+			ParserName: "markdown",
+		},
+		Sections: []model.Section{
+			{
+				SectionID:   "s_city_1",
+				BookID:      "b_city",
+				RevisionID:  "rev_city_1",
+				Seq:         1,
+				HeadingPath: []string{"第十四卷", "第二十八章"},
+				Title:       "两座城",
+				PageStart:   "p. 412",
+				BlockIDs:    []string{"blk_city_1", "blk_city_2", "fn_city_1"},
+			},
+		},
+		Blocks: []model.Block{
+			{
+				BlockID:   "blk_city_1",
+				BookID:    "b_city",
+				SectionID: "s_city_1",
+				Seq:       1,
+				Kind:      model.BlockParagraph,
+				PageLabel: "p. 412",
+				NormText:  "奥古斯汀在忏悔录中论述了恩典与主权，并以隐喻解释两座城。",
+			},
+			{
+				BlockID:   "blk_city_2",
+				BookID:    "b_city",
+				SectionID: "s_city_1",
+				Seq:       2,
+				Kind:      model.BlockQuote,
+				PageLabel: "p. 413",
+				NormText:  "Augustine examines grace, sovereignty, and the City of God.",
+			},
+		},
+		Footnotes: []model.Block{
+			{
+				BlockID:   "fn_city_1",
+				BookID:    "b_city",
+				SectionID: "s_city_1",
+				Seq:       3,
+				Kind:      model.BlockFootnote,
+				PageLabel: "p. 412",
+				NormText:  "脚注：恩典一词源自拉丁文 gratia。",
+			},
+		},
+	}
+}
+
+func simpleDocument(bookID, title, genre, sectionID, blockID, text string) *model.CanonicalDocument {
+	return &model.CanonicalDocument{
+		SchemaVersion: "1",
+		Book: model.Book{
+			BookID: bookID,
+			Title:  title,
+			Genre:  genre,
+		},
+		Revision: model.Revision{RevisionID: "rev_" + bookID, BookID: bookID, ParserName: "txt"},
+		Sections: []model.Section{
+			{
+				SectionID:   sectionID,
+				BookID:      bookID,
+				RevisionID:  "rev_" + bookID,
+				Seq:         1,
+				HeadingPath: []string{"第一章"},
+				Title:       title,
+				PageStart:   "p. 1",
+				BlockIDs:    []string{blockID},
+			},
+		},
+		Blocks: []model.Block{
+			{
+				BlockID:   blockID,
+				BookID:    bookID,
+				SectionID: sectionID,
+				Seq:       1,
+				Kind:      model.BlockParagraph,
+				PageLabel: "p. 1",
+				NormText:  text,
+			},
+		},
+	}
+}
+
+func openTestIndex(t *testing.T) (*Index, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "bleve")
+	idx, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = idx.Close()
+	})
+	return idx, path
+}
+
+func mustIndex(t *testing.T, idx *Index, doc *model.CanonicalDocument, conceptMap map[string][]string) {
+	t.Helper()
+	if err := idx.IndexDocument(context.Background(), doc, conceptMap); err != nil {
+		t.Fatalf("IndexDocument(%s): %v", doc.Book.BookID, err)
+	}
+}
+
+func mustSearch(t *testing.T, idx *Index, q storage.SearchQuery) []storage.SearchHit {
+	t.Helper()
+	if q.Limit == 0 {
+		q.Limit = 20
+	}
+	hits, err := idx.Search(context.Background(), q)
+	if err != nil {
+		t.Fatalf("Search(%q): %v", q.Query, err)
+	}
+	return hits
+}
+
+func findHit(hits []storage.SearchHit, docID string) *storage.SearchHit {
+	for i := range hits {
+		if hits[i].DocID == docID {
+			return &hits[i]
+		}
+	}
+	return nil
+}
+
+func TestSearchChineseCoreWordsEnglishAndFootnotes(t *testing.T) {
+	idx, _ := openTestIndex(t)
+	mustIndex(t, idx, sampleDocument(), nil)
+
+	// 2-char Chinese core words.
+	for _, query := range []string{"恩典", "主权", "隐喻"} {
+		hits := mustSearch(t, idx, storage.SearchQuery{Query: query})
+		if findHit(hits, "blk_city_1") == nil {
+			t.Fatalf("query %q did not hit blk_city_1: %+v", query, hits)
+		}
+		if findHit(hits, "s_city_1") == nil {
+			t.Fatalf("query %q did not hit section s_city_1: %+v", query, hits)
+		}
+	}
+
+	// OOV transliterated name: must be recalled reliably.
+	oovDoc := simpleDocument("b_oov", "译名考", "history", "s_oov", "blk_oov", "奥古斯汀的旧译名在近代译本中仍可见到。")
+	mustIndex(t, idx, oovDoc, nil)
+	if hits := mustSearch(t, idx, storage.SearchQuery{Query: "奥古斯汀"}); findHit(hits, "blk_oov") == nil {
+		t.Fatalf("OOV name query missed blk_oov: %+v", hits)
+	}
+
+	// Another unlikely-in-dictionary 2-char Chinese word.
+	rareDoc := simpleDocument("b_rare", "生僻词测试", "history", "s_rare", "blk_rare", "珺瑀二字罕见于词典。")
+	mustIndex(t, idx, rareDoc, nil)
+	if hits := mustSearch(t, idx, storage.SearchQuery{Query: "珺瑀"}); findHit(hits, "blk_rare") == nil {
+		t.Fatalf("rare 2-char query missed blk_rare: %+v", hits)
+	}
+
+	// English terms (case-insensitive) and phrase query.
+	for _, query := range []string{"grace", "GRACE", "City of God"} {
+		hits := mustSearch(t, idx, storage.SearchQuery{Query: query})
+		if findHit(hits, "blk_city_2") == nil {
+			t.Fatalf("English query %q missed blk_city_2: %+v", query, hits)
+		}
+	}
+
+	// Footnote documents are indexed as kind "block".
+	footHits := mustSearch(t, idx, storage.SearchQuery{Query: "脚注"})
+	fn := findHit(footHits, "fn_city_1")
+	if fn == nil {
+		t.Fatalf("footnote query missed fn_city_1: %+v", footHits)
+	}
+	if fn.Kind != "block" || fn.BlockID != "fn_city_1" || fn.SectionID != "s_city_1" {
+		t.Fatalf("unexpected footnote hit metadata: %+v", fn)
+	}
+
+	// Section / block metadata, highlighting snippet, and source mapping.
+	graceHits := mustSearch(t, idx, storage.SearchQuery{Query: "恩典"})
+	blk := findHit(graceHits, "blk_city_1")
+	if blk == nil {
+		t.Fatalf("missing blk_city_1 hit: %+v", graceHits)
+	}
+	if blk.Kind != "block" || blk.BookID != "b_city" || blk.BookTitle != "上帝之城" {
+		t.Fatalf("unexpected block hit metadata: %+v", blk)
+	}
+	if blk.SectionID != "s_city_1" || blk.BlockID != "blk_city_1" || blk.PageLabel != "p. 412" {
+		t.Fatalf("unexpected block hit ids/page: %+v", blk)
+	}
+	if len(blk.SectionPath) != 2 || blk.SectionPath[0] != "第十四卷" || blk.SectionPath[1] != "第二十八章" {
+		t.Fatalf("unexpected section path: %+v", blk.SectionPath)
+	}
+	if blk.Source != "lexical" {
+		t.Fatalf("source = %q, want lexical", blk.Source)
+	}
+	if blk.Score <= 0 {
+		t.Fatalf("score = %v, want > 0", blk.Score)
+	}
+	if !strings.Contains(blk.Snippet, "恩典") {
+		t.Fatalf("snippet %q does not contain 恩典", blk.Snippet)
+	}
+	if strings.Contains(blk.Snippet, "<mark>") {
+		t.Fatalf("snippet should be clean text without highlight tags: %q", blk.Snippet)
+	}
+
+	section := findHit(graceHits, "s_city_1")
+	if section == nil {
+		t.Fatalf("missing section hit: %+v", graceHits)
+	}
+	if section.Kind != "section" || section.SectionID != "s_city_1" || section.BlockID != "" {
+		t.Fatalf("unexpected section hit metadata: %+v", section)
+	}
+}
+
+func TestSearchSanitizesParticlesAndSpecialCharacters(t *testing.T) {
+	idx, _ := openTestIndex(t)
+	mustIndex(t, idx, sampleDocument(), nil)
+
+	queries := []string{
+		"为什么恩典？+ - = && || > < ! ( ) { } [ ] ^ \" ~ * ? : \\ /",
+		"请问恩典是什么？吗呢",
+		"恩典呢",
+	}
+	for _, query := range queries {
+		hits := mustSearch(t, idx, storage.SearchQuery{Query: query})
+		if findHit(hits, "blk_city_1") == nil {
+			t.Fatalf("sanitized query %q missed blk_city_1: %+v", query, hits)
+		}
+	}
+
+	hits := mustSearch(t, idx, storage.SearchQuery{Query: "。？！请问"})
+	if len(hits) != 0 {
+		t.Fatalf("particle-only query should return no hits, got %+v", hits)
+	}
+}
+
+func TestSanitizeQuery(t *testing.T) {
+	cases := map[string]string{
+		"请问恩典是什么？":    "恩典是",
+		"为什么主权? 如何隐喻": "主权 隐喻",
+		"City of God": "City of God",
+		"恩典+主权-sum*":  "恩典 主权 sum",
+		"吗呢":          "",
+	}
+	for input, want := range cases {
+		if got := sanitizeQuery(input); got != want {
+			t.Errorf("sanitizeQuery(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestSearchBookAndGenreFilters(t *testing.T) {
+	idx, _ := openTestIndex(t)
+	mustIndex(t, idx, simpleDocument("b1", "神学卷一", "theology", "s1", "blk1", "恩典与主权是神学核心。"), nil)
+	mustIndex(t, idx, simpleDocument("b2", "历史卷一", "history", "s2", "blk2", "恩典在历史中的展开。"), nil)
+
+	all := mustSearch(t, idx, storage.SearchQuery{Query: "恩典"})
+	if findHit(all, "blk1") == nil || findHit(all, "blk2") == nil {
+		t.Fatalf("unfiltered search should include both books: %+v", all)
+	}
+
+	b2 := mustSearch(t, idx, storage.SearchQuery{Query: "恩典", BookIDs: []string{"b2"}})
+	if len(b2) == 0 {
+		t.Fatal("BookIDs filter returned no hits")
+	}
+	if findHit(b2, "blk2") == nil {
+		t.Fatalf("BookIDs filter missed blk2: %+v", b2)
+	}
+	for _, hit := range b2 {
+		if hit.BookID != "b2" {
+			t.Fatalf("BookIDs filter leaked book %q: %+v", hit.BookID, hit)
+		}
+	}
+
+	theology := mustSearch(t, idx, storage.SearchQuery{Query: "恩典", Genres: []string{"theology"}})
+	if len(theology) == 0 || findHit(theology, "blk1") == nil {
+		t.Fatalf("Genres filter missed blk1: %+v", theology)
+	}
+	for _, hit := range theology {
+		if hit.BookID != "b1" {
+			t.Fatalf("Genres filter leaked book %q: %+v", hit.BookID, hit)
+		}
+	}
+
+	empty := mustSearch(t, idx, storage.SearchQuery{
+		Query:   "恩典",
+		BookIDs: []string{"b1"},
+		Genres:  []string{"history"},
+	})
+	if len(empty) != 0 {
+		t.Fatalf("contradictory filters should return no hits, got %+v", empty)
+	}
+
+	both := mustSearch(t, idx, storage.SearchQuery{Query: "恩典", BookIDs: []string{"b1", "b2"}})
+	if findHit(both, "blk1") == nil || findHit(both, "blk2") == nil {
+		t.Fatalf("multi-book filter should include both: %+v", both)
+	}
+}
+
+func TestSearchMaxPerBook(t *testing.T) {
+	idx, _ := openTestIndex(t)
+	mustIndex(t, idx, simpleDocument("b1", "神学", "theology", "s1", "blk1", "恩典与恩典的重复论述。"), nil)
+	mustIndex(t, idx, simpleDocument("b2", "历史", "history", "s2", "blk2", "恩典的展开。"), nil)
+
+	hits := mustSearch(t, idx, storage.SearchQuery{Query: "恩典", Limit: 2, MaxPerBook: 1})
+	if len(hits) != 2 {
+		t.Fatalf("expected 2 hits with MaxPerBook=1, got %d: %+v", len(hits), hits)
+	}
+	if hits[0].BookID == hits[1].BookID {
+		t.Fatalf("MaxPerBook=1 returned duplicate books: %+v", hits)
+	}
+}
+
+func TestConceptIDsSynonymRecall(t *testing.T) {
+	idx, _ := openTestIndex(t)
+	conceptMap := map[string][]string{
+		"c_augustine": {"奥古斯丁", "奥古斯汀", "Augustine"},
+	}
+	doc := simpleDocument("b_aug", "忏悔录", "theology", "s_aug", "blk_aug", "奥古斯丁在《忏悔录》中反思爱的秩序。")
+	mustIndex(t, idx, doc, conceptMap)
+
+	// "Augustine" has no literal overlap with the Chinese block; recall must come via concept_ids.
+	hits := mustSearch(t, idx, storage.SearchQuery{Query: "Augustine"})
+	if findHit(hits, "blk_aug") == nil {
+		t.Fatalf("concept alias query Augustine missed blk_aug: %+v", hits)
+	}
+
+	// Alias in the other script maps to the same concept id.
+	hits = mustSearch(t, idx, storage.SearchQuery{Query: "奥古斯汀"})
+	if findHit(hits, "blk_aug") == nil {
+		t.Fatalf("concept alias query 奥古斯汀 missed blk_aug: %+v", hits)
+	}
+
+	// Explicit ConceptIDs filter works without a text query.
+	hits = mustSearch(t, idx, storage.SearchQuery{ConceptIDs: []string{"c_augustine"}})
+	if findHit(hits, "blk_aug") == nil {
+		t.Fatalf("ConceptIDs query missed blk_aug: %+v", hits)
+	}
+
+	// Supported alias/term -> concept ID map orientation.
+	idx2, _ := openTestIndex(t)
+	doc2 := simpleDocument("b_alt", "神学纲要", "theology", "s_alt", "blk_alt", "圣奥古斯丁论述恩典。")
+	mustIndex(t, idx2, doc2, map[string][]string{"圣奥古斯丁": {"c_augustine"}})
+	hits = mustSearch(t, idx2, storage.SearchQuery{Query: "c_augustine"})
+	if findHit(hits, "blk_alt") == nil {
+		t.Fatalf("term->ID concept map did not populate concept_ids: %+v", hits)
+	}
+}
+
+func TestDeleteBook(t *testing.T) {
+	idx, _ := openTestIndex(t)
+	doc1 := sampleDocument()
+	mustIndex(t, idx, doc1, nil)
+	mustIndex(t, idx, simpleDocument("b_keep", "存留之书", "history", "s_keep", "blk_keep", "恩典仍在。"), nil)
+
+	if hits := mustSearch(t, idx, storage.SearchQuery{Query: "恩典"}); findHit(hits, "blk_city_1") == nil {
+		t.Fatalf("expected b_city docs before delete: %+v", hits)
+	}
+	if err := idx.DeleteBook(context.Background(), "b_city"); err != nil {
+		t.Fatalf("DeleteBook: %v", err)
+	}
+
+	hits := mustSearch(t, idx, storage.SearchQuery{Query: "恩典"})
+	if findHit(hits, "blk_city_1") != nil || findHit(hits, "s_city_1") != nil || findHit(hits, "fn_city_1") != nil {
+		t.Fatalf("DeleteBook left b_city docs behind: %+v", hits)
+	}
+	if findHit(hits, "blk_keep") == nil {
+		t.Fatalf("DeleteBook removed unrelated book: %+v", hits)
+	}
+	if hits := mustSearch(t, idx, storage.SearchQuery{Query: "脚注"}); findHit(hits, "fn_city_1") != nil {
+		t.Fatalf("DeleteBook left footnote behind: %+v", hits)
+	}
+	if err := idx.DeleteBook(context.Background(), "missing-book"); err != nil {
+		t.Fatalf("DeleteBook on missing book: %v", err)
+	}
+}
+
+func TestDeleteBookPaginatesAndPersists(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bleve")
+	idx, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	doc := simpleDocument("b_big", "大书", "history", "s_big", "blk_big_0", "恩典")
+	for i := 1; i < 600; i++ {
+		doc.Blocks = append(doc.Blocks, model.Block{
+			BlockID:   fmt.Sprintf("blk_big_%d", i),
+			BookID:    "b_big",
+			SectionID: "s_big",
+			Seq:       i + 1,
+			Kind:      model.BlockParagraph,
+			NormText:  fmt.Sprintf("恩典段落 %d", i),
+		})
+	}
+	mustIndex(t, idx, doc, nil)
+
+	if err := idx.DeleteBook(context.Background(), "b_big"); err != nil {
+		t.Fatalf("DeleteBook: %v", err)
+	}
+	if hits := mustSearch(t, idx, storage.SearchQuery{Query: "恩典"}); len(hits) != 0 {
+		t.Fatalf("DeleteBook left hits behind: %+v", hits)
+	}
+	if err := idx.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	if hits := mustSearch(t, reopened, storage.SearchQuery{Query: "恩典"}); len(hits) != 0 {
+		t.Fatalf("deleted book returned after reopen: %+v", hits)
+	}
+}
+
+func TestPersistenceAfterCloseReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bleve")
+	idx, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	conceptMap := map[string][]string{
+		"c_augustine": {"奥古斯丁", "奥古斯汀", "Augustine"},
+	}
+	doc := sampleDocument()
+	mustIndex(t, idx, doc, conceptMap)
+	idx.AddTerms([]string{"圣奥古斯丁"})
+
+	if err := idx.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+
+	hits := mustSearch(t, reopened, storage.SearchQuery{Query: "恩典"})
+	blk := findHit(hits, "blk_city_1")
+	if blk == nil {
+		t.Fatalf("persisted Chinese search missed blk_city_1: %+v", hits)
+	}
+	if blk.BookTitle != "上帝之城" || len(blk.SectionPath) != 2 || blk.PageLabel != "p. 412" {
+		t.Fatalf("persisted metadata lost: %+v", blk)
+	}
+	if blk.Snippet == "" {
+		t.Fatal("persisted hit snippet is empty")
+	}
+	if findHit(hits, "fn_city_1") == nil {
+		t.Fatalf("persisted footnote search failed: %+v", hits)
+	}
+
+	if hits := mustSearch(t, reopened, storage.SearchQuery{Query: "Augustine"}); findHit(hits, "blk_city_2") == nil {
+		t.Fatalf("persisted concept alias search failed: %+v", hits)
+	}
+	if hits := mustSearch(t, reopened, storage.SearchQuery{Query: "City of God"}); findHit(hits, "blk_city_2") == nil {
+		t.Fatalf("persisted English phrase search failed: %+v", hits)
+	}
+}
+
+func TestAddTermsSegmenter(t *testing.T) {
+	idx, _ := openTestIndex(t)
+	idx.AddTerms([]string{"嵌合隐喻", "", "   "})
+	idx.AddTerms([]string{"嵌合隐喻"}) // duplicate must not panic or corrupt the dictionary
+
+	seg, err := sharedSegmenter()
+	if err != nil {
+		t.Fatalf("sharedSegmenter: %v", err)
+	}
+	segMu.RLock()
+	words := seg.Cut("嵌合隐喻的说明")
+	segMu.RUnlock()
+	found := false
+	for _, word := range words {
+		if word == "嵌合隐喻" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("AddTerms did not add 嵌合隐喻 to gse dictionary; Cut = %v", words)
+	}
+}
+
+func TestOpenRejectsEmptyPath(t *testing.T) {
+	if _, err := Open("  "); err == nil {
+		t.Fatal("Open with empty path should fail")
+	}
+}
