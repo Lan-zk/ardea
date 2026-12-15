@@ -1,0 +1,609 @@
+// Package api serves a single local Ardea library.
+package api
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/pelletier/go-toml/v2"
+
+	"github.com/Lan-zk/ardea/internal/library"
+	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/pipeline"
+	"github.com/Lan-zk/ardea/internal/service"
+	"github.com/Lan-zk/ardea/internal/storage"
+	"github.com/Lan-zk/ardea/internal/wiki"
+)
+
+type Server struct {
+	svc    *service.Service
+	stores sync.RWMutex // Reindex replaces all store handles. Config writes replace Lib.Config.
+	writer sync.Mutex   // One library mutation at a time, including background builds.
+	ctx    context.Context
+	cancel context.CancelFunc
+	socket string
+	latest atomic.Pointer[stream]
+}
+
+func NewServer(svc *service.Service) *Server {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Server{svc: svc, ctx: ctx, cancel: cancel}
+}
+
+func (s *Server) engine() *pipeline.Engine {
+	v := s.svc
+	return pipeline.NewEngine(v.Lib, v.Meta, v.Lexical, v.Vector, v.Provider, v.Budget)
+}
+
+func (s *Server) ListenAndServe(ctx context.Context, addr, unixSock string) error {
+	network := "tcp"
+	if unixSock != "" {
+		network, addr = "unix", unixSock
+		if err := os.MkdirAll(filepath.Dir(addr), 0700); err != nil {
+			return err
+		}
+	} else if addr == "" {
+		addr = "127.0.0.1:7331"
+	}
+	ln, err := net.Listen(network, addr)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	if network == "unix" {
+		if err = os.Chmod(addr, 0600); err != nil {
+			return err
+		}
+		s.socket, err = filepath.Abs(addr)
+		if err != nil {
+			return err
+		}
+	}
+	srv := &http.Server{Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second, BaseContext: func(net.Listener) context.Context { return ctx }}
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		s.cancel()
+		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		err = srv.Shutdown(shutdown)
+		if err != nil {
+			_ = srv.Close()
+		}
+		<-done
+	}
+	s.cancel()
+	// The caller can close the service as soon as we return.
+	s.writer.Lock()
+	s.writer.Unlock()
+	return err
+}
+
+type clientError struct{ error }
+
+func invalid(msg string) error { return clientError{errors.New(msg)} }
+
+func respond(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, status int, msg string) {
+	respond(w, status, map[string]string{"error": msg})
+}
+
+func decode[T any](r *http.Request, v *T) error {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v); err != nil {
+		return invalid(err.Error())
+	}
+	if v == nil || dec.Decode(new(any)) != io.EOF {
+		return invalid("expected one JSON object")
+	}
+	return nil
+}
+
+func number(q url.Values, key string, fallback int) (int, error) {
+	if !q.Has(key) {
+		return fallback, nil
+	}
+	n, err := strconv.Atoi(q.Get(key))
+	if err != nil || n < 0 {
+		return 0, invalid("invalid " + key)
+	}
+	return n, nil
+}
+
+func localOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	return u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()
+}
+
+// Handler shares build state across HTTP connections to this library.
+func (s *Server) Handler() http.Handler {
+	const buildRoute = "POST /api/v1/build"
+	mux := http.NewServeMux()
+	svc := s.svc
+	route := func(pattern string, fn func(*http.Request) (any, error)) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == "POST" || r.Method == "PUT" {
+				if !s.writer.TryLock() {
+					fail(w, 409, "library is busy")
+					return
+				}
+				// A successful build transfers the lock to the background worker.
+				if pattern != buildRoute {
+					defer s.writer.Unlock()
+				}
+			}
+			if pattern == "POST /api/v1/reindex" || pattern == "PUT /api/v1/config" {
+				s.stores.Lock()
+				defer s.stores.Unlock()
+			} else {
+				s.stores.RLock()
+				defer s.stores.RUnlock()
+			}
+			result, err := fn(r)
+			status := http.StatusOK
+			if pattern == buildRoute {
+				if err != nil {
+					s.writer.Unlock()
+				}
+				status = http.StatusAccepted
+			}
+			if err != nil {
+				switch {
+				case errors.Is(err, os.ErrNotExist), errors.Is(err, sql.ErrNoRows):
+					status = 404
+				case errors.As(err, new(clientError)):
+					status = 400
+				default:
+					status = 500
+				}
+				fail(w, status, err.Error())
+				return
+			}
+			respond(w, status, result)
+		})
+	}
+	route("GET /api/v1/health", func(r *http.Request) (any, error) {
+		return map[string]string{"status": "ok", "library": svc.Lib.Config.Library.Name}, nil
+	})
+	route("GET /api/v1/library", s.libraryInfo)
+	route("GET /api/v1/books", func(r *http.Request) (any, error) { return svc.Meta.ListBooks(r.Context()) })
+	route("POST /api/v1/books", func(r *http.Request) (any, error) {
+		var in struct {
+			Path string
+			service.AddOptions
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(in.Path) == "" {
+			return nil, invalid("missing path")
+		}
+		return svc.AddBook(r.Context(), in.Path, in.AddOptions)
+	})
+	route("GET /api/v1/map", func(r *http.Request) (any, error) { return s.engine().LoadMap(r.Context()) })
+	route("GET /api/v1/wiki", func(r *http.Request) (any, error) { return pipeline.ListWikiPages(svc.Lib) })
+	route("GET /api/v1/wiki/{slug}", func(r *http.Request) (any, error) { return pipeline.ReadWikiPage(svc.Lib, r.PathValue("slug")) })
+	route("PUT /api/v1/wiki/{slug}", s.editWiki)
+	route("POST /api/v1/wiki/{slug}/rebuild", func(r *http.Request) (any, error) {
+		return s.engine().RebuildWikiPage(r.Context(), r.PathValue("slug"))
+	})
+	route("GET /api/v1/read", func(r *http.Request) (any, error) {
+		q := r.URL.Query()
+		window, err := number(q, "window", -1)
+		if err != nil {
+			return nil, err
+		}
+		ref := q.Get("ref")
+		if ref == "" {
+			return nil, invalid("missing ref")
+		}
+		if _, seq, ok := strings.Cut(ref, ":"); ok {
+			if _, err := strconv.Atoi(seq); err != nil {
+				return nil, invalid("invalid book:seq reference")
+			}
+		}
+		return svc.Read(r.Context(), ref, window)
+	})
+	route("GET /api/v1/anchors/{id}", func(r *http.Request) (any, error) { return svc.Read(r.Context(), r.PathValue("id"), 1) })
+	route("GET /api/v1/search", func(r *http.Request) (any, error) {
+		q := r.URL.Query()
+		limit, err := number(q, "limit", 20)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(q.Get("q")) == "" {
+			return nil, invalid("missing q")
+		}
+		mode := storage.SearchMode(q.Get("mode"))
+		switch mode {
+		case "", storage.SearchLexical, storage.SearchHybrid, storage.SearchSemantic:
+		default:
+			return nil, invalid("invalid search mode")
+		}
+		return svc.Search(r.Context(), storage.SearchQuery{Query: q.Get("q"), Mode: mode, BookIDs: q["book"], Genres: q["genre"], Limit: limit})
+	})
+	route("POST /api/v1/query", func(r *http.Request) (any, error) {
+		var in struct {
+			Question  string
+			Save      bool
+			SaveSlug  string `json:"save_slug"`
+			PageType  string `json:"page_type"`
+			MaxWindow int    `json:"max_window"`
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(in.Question) == "" || in.MaxWindow < 0 {
+			return nil, invalid("invalid question or max_window")
+		}
+		return s.engine().Query(r.Context(), pipeline.QueryOptions{
+			Question: in.Question, Save: in.Save, SaveSlug: in.SaveSlug,
+			PageType: in.PageType, MaxWindow: in.MaxWindow,
+		})
+	})
+	route(buildRoute, s.startBuild)
+	route("POST /api/v1/lint", func(r *http.Request) (any, error) {
+		var opts pipeline.LintOptions
+		if err := decode(r, &opts); err != nil {
+			return nil, err
+		}
+		return s.engine().Lint(r.Context(), opts)
+	})
+	route("POST /api/v1/reindex", s.reindex)
+	route("GET /api/v1/jobs", func(r *http.Request) (any, error) {
+		limit, err := number(r.URL.Query(), "limit", 0)
+		if err != nil {
+			return nil, err
+		}
+		return svc.Meta.ListJobs(r.Context(), limit)
+	})
+	route("GET /api/v1/jobs/{id}", func(r *http.Request) (any, error) { return svc.Meta.GetJob(r.Context(), r.PathValue("id")) })
+	mux.HandleFunc("GET /api/v1/jobs/{id}/events", s.events)
+	route("GET /api/v1/config", func(r *http.Request) (any, error) { return publicConfig(svc.Lib.Config), nil })
+	route("PUT /api/v1/config", s.updateConfig)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Add("Vary", "Origin")
+		if origin := r.Header.Get("Origin"); origin != "" {
+			if !localOrigin(origin) {
+				fail(w, 403, "origin denied")
+				return
+			}
+			h.Set("Access-Control-Allow-Origin", origin)
+			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+			h.Set("Access-Control-Allow-Headers", "Content-Type")
+		}
+		if r.Method == "OPTIONS" {
+			w.WriteHeader(204)
+			return
+		}
+		if handler, pattern := mux.Handler(r); pattern == "" {
+			// Preserve ServeMux's Allow header while replacing its text error.
+			handler.ServeHTTP(errorWriter{w}, r)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+		mux.ServeHTTP(w, r)
+	})
+}
+
+type errorWriter struct{ http.ResponseWriter }
+
+func (w errorWriter) WriteHeader(status int)      { fail(w.ResponseWriter, status, http.StatusText(status)) }
+func (w errorWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+func publicConfig(cfg model.LibraryConfig) model.LibraryConfig {
+	cfg.LLM.APIKey = ""
+	cfg.Embedding.APIKey = ""
+	return cfg
+}
+
+func (s *Server) libraryInfo(r *http.Request) (any, error) {
+	v := s.svc
+	books, err := v.Meta.ListBooks(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	concepts, err := v.Meta.ListConcepts(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	pages, err := pipeline.ListWikiPages(v.Lib)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{
+		"config": publicConfig(v.Lib.Config), "book_count": len(books), "concept_count": len(concepts), "wiki_count": len(pages),
+		"curation": map[string]any{"aliases": v.Lib.Aliases.Aliases, "merges": v.Lib.Merges, "pins": v.Lib.Pins},
+	}, nil
+}
+
+func replace(dir, path string, data []byte) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	tmp := ".ardea-" + rand.Text()
+	f, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(tmp)
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return root.Rename(tmp, path)
+}
+
+func (s *Server) editWiki(r *http.Request) (any, error) {
+	var in struct{ Markdown *string }
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	if in.Markdown == nil {
+		return nil, invalid("missing markdown")
+	}
+	lib := s.svc.Lib
+	old, err := pipeline.ReadWikiPage(lib, r.PathValue("slug"))
+	if err != nil {
+		return nil, err
+	}
+	// ParsePage treats an unclosed frontmatter block as plain Markdown.
+	raw := strings.ReplaceAll(*in.Markdown, "\r\n", "\n")
+	if strings.HasPrefix(raw, "---\n") && !strings.Contains(raw[4:], "\n---\n") {
+		return nil, invalid("unclosed frontmatter")
+	}
+	page, err := wiki.ParsePage(old.RelPath, *in.Markdown)
+	if err != nil {
+		return nil, invalid(err.Error())
+	}
+	if page.Slug != old.Slug {
+		return nil, invalid("cannot change page slug")
+	}
+	return page, replace(lib.WikiDir(), page.RelPath, []byte(page.RawMarkdown))
+}
+
+// Service.Open constructs the provider and parser registry once. Changes to
+// those settings take effect when the service is reopened.
+func (s *Server) updateConfig(r *http.Request) (any, error) {
+	lib := s.svc.Lib
+	path := filepath.Join(lib.Root, "ardea.toml")
+	// Start with disk values so environment secrets never enter ardea.toml.
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cfg model.LibraryConfig
+	if err = toml.Unmarshal(data, &cfg); err != nil {
+		return nil, err
+	}
+	llmKey, embedKey := cfg.LLM.APIKey, cfg.Embedding.APIKey
+	if err = decode(r, &cfg); err != nil {
+		return nil, err
+	}
+	if cfg.LLM.APIKey == "" {
+		cfg.LLM.APIKey = llmKey
+	}
+	if cfg.Embedding.APIKey == "" {
+		cfg.Embedding.APIKey = embedKey
+	}
+	data, err = toml.Marshal(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err = replace(lib.Root, "ardea.toml", data); err != nil {
+		return nil, err
+	}
+	loaded, err := library.LoadConfig(path)
+	if err != nil {
+		return nil, err
+	}
+	lib.Config = loaded
+	return publicConfig(loaded), nil
+}
+
+// Reindex removes .ardea, which may also contain the live listener.
+func (s *Server) reindex(r *http.Request) (result any, err error) {
+	dir := filepath.Join(s.svc.Lib.Root, ".ardea")
+	if strings.HasPrefix(s.socket, dir+string(os.PathSeparator)) {
+		tmp := filepath.Join(s.svc.Lib.Root, ".api-"+rand.Text())
+		if err = os.Rename(s.socket, tmp); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if mkdirErr := os.MkdirAll(filepath.Dir(s.socket), 0700); mkdirErr != nil {
+				err = errors.Join(err, mkdirErr)
+				return
+			}
+			err = errors.Join(err, os.Rename(tmp, s.socket))
+		}()
+	}
+	s.latest.Store(nil)
+	return s.svc.Reindex(r.Context())
+}
+
+// Keep the latest progress and terminal event. Slow clients can skip intermediate
+// updates without blocking the pipeline or losing the final result.
+type stream struct {
+	id                 string
+	mu                 sync.Mutex
+	progress, terminal string
+	changed            chan struct{}
+}
+
+func (b *stream) publish(kind string, data any) {
+	raw, _ := json.Marshal(data)
+	event := fmt.Sprintf("event: %s\ndata: %s\n\n", kind, raw)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if kind == "progress" {
+		b.progress = event
+	} else {
+		b.terminal = event
+	}
+	close(b.changed)
+	b.changed = make(chan struct{})
+}
+
+func (s *Server) startBuild(r *http.Request) (any, error) {
+	// Accept both Go field names and snake_case clients.
+	var in struct {
+		pipeline.BuildOptions
+		Budget *float64 `json:"budget_usd"`
+		Dry    *bool    `json:"dry_run"`
+		Books  []string `json:"book_ids"`
+		Force  *bool    `json:"force_rebuild"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	opts := in.BuildOptions
+	if in.Budget != nil {
+		opts.BudgetUSD = *in.Budget
+	}
+	if in.Dry != nil {
+		opts.DryRun = *in.Dry
+	}
+	if in.Books != nil {
+		opts.BookIDs = in.Books
+	}
+	if in.Force != nil {
+		opts.ForceRebuild = *in.Force
+	}
+	if opts.Mode == "" {
+		opts.Mode = s.svc.Lib.Config.Build.DefaultMode
+	}
+	if opts.Mode == "" {
+		opts.Mode = "full"
+	}
+	if (opts.Mode != "full" && opts.Mode != "preview") || opts.BudgetUSD < 0 || opts.Concurrency < 0 {
+		return nil, invalid("invalid build options")
+	}
+	now := time.Now().UTC()
+	job := model.Job{JobID: "build_" + rand.Text(), Kind: "build", Status: model.JobRunning, Mode: opts.Mode, BudgetUSD: opts.BudgetUSD, CreatedAt: now, UpdatedAt: now}
+	if err := s.svc.Meta.UpsertJob(r.Context(), &job); err != nil {
+		return nil, err
+	}
+	b := &stream{id: job.JobID, changed: make(chan struct{})}
+	s.latest.Store(b)
+	go s.runBuild(b, job, opts)
+	return map[string]string{"job_id": job.JobID}, nil
+}
+
+func (s *Server) runBuild(b *stream, job model.Job, opts pipeline.BuildOptions) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	defer cancel()
+	var saveErr error
+	opts.ProgressFn = func(stage string, done, total int, msg string) {
+		job.DoneItems, job.TotalItems, job.UpdatedAt = done, total, time.Now().UTC()
+		if saveErr == nil {
+			saveErr = s.svc.Meta.UpsertJob(ctx, &job)
+			if saveErr != nil {
+				cancel()
+			}
+		}
+		b.publish("progress", map[string]any{"job_id": job.JobID, "stage": stage, "done": done, "total": total, "message": msg})
+	}
+	result, err := s.engine().RunBuild(ctx, opts)
+	if result != nil {
+		job.SpentUSD = result.SpentUSD
+	}
+	job.Status = model.JobCompleted
+	if err = errors.Join(err, saveErr); err != nil {
+		job.Status = model.JobFailed
+		if s.ctx.Err() != nil {
+			job.Status = model.JobCanceled
+		}
+		job.ErrorMsg = err.Error()
+	}
+	job.UpdatedAt = time.Now().UTC()
+	if err = s.svc.Meta.UpsertJob(context.WithoutCancel(ctx), &job); err != nil {
+		job.Status = model.JobFailed
+		job.ErrorMsg = err.Error()
+	}
+	s.writer.Unlock()
+	b.publish("done", struct {
+		model.Job
+		Result *pipeline.BuildResult `json:"result,omitempty"`
+	}{job, result})
+}
+
+func (s *Server) events(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	b := s.latest.Load()
+	if b == nil || b.id != id {
+		s.stores.RLock()
+		job, err := s.svc.Meta.GetJob(r.Context(), id)
+		s.stores.RUnlock()
+		if errors.Is(err, sql.ErrNoRows) {
+			fail(w, 404, "job not found")
+			return
+		}
+		if err != nil {
+			fail(w, 500, err.Error())
+			return
+		}
+		if job.Status == model.JobRunning || job.Status == model.JobPending {
+			fail(w, 409, "no active stream for job")
+			return
+		}
+		b = &stream{changed: make(chan struct{})}
+		b.publish("done", job)
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	rc := http.NewResponseController(w)
+	last := ""
+	for {
+		b.mu.Lock()
+		progress, terminal, changed := b.progress, b.terminal, b.changed
+		b.mu.Unlock()
+		if progress != last {
+			if _, err := io.WriteString(w, progress); err != nil {
+				return
+			}
+			last = progress
+		}
+		if terminal != "" {
+			_, _ = io.WriteString(w, terminal)
+			return
+		}
+		if rc.Flush() != nil {
+			return
+		}
+		select {
+		case <-changed:
+		case <-r.Context().Done():
+			return
+		}
+	}
+}

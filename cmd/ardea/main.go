@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
+	"github.com/Lan-zk/ardea/internal/api"
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/service"
@@ -40,6 +43,9 @@ func newRootCmd() *cobra.Command {
 		newBuildCmd(opts),
 		newMapCmd(opts),
 		newWikiCmd(opts),
+		newQueryCmd(opts),
+		newLintCmd(opts),
+		newServeCmd(opts),
 	)
 	return root
 }
@@ -480,6 +486,120 @@ func newWikiCmd(opts *cliOptions) *cobra.Command {
 	}
 	wikiCmd.AddCommand(lsCmd, showCmd, rebuildCmd)
 	return wikiCmd
+}
+
+func newQueryCmd(opts *cliOptions) *cobra.Command {
+	var (
+		save      bool
+		saveSlug  string
+		pageType  string
+		maxWindow int
+	)
+	cmd := &cobra.Command{
+		Use:   "query <question>",
+		Short: "Ask a cross-book question grounded in Wiki pages, cards, and attribution windows",
+		Args:  cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			res, err := newEngine(svc).Query(context.Background(), pipeline.QueryOptions{
+				Question:  strings.Join(args, " "),
+				Save:      save || saveSlug != "",
+				SaveSlug:  saveSlug,
+				PageType:  pageType,
+				MaxWindow: maxWindow,
+			})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(res)
+			}
+			fmt.Println(res.Answer)
+			if res.SavedPath != "" {
+				fmt.Printf("\nSaved to %s (slug: %s)\n", res.SavedPath, res.SavedSlug)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&save, "save", false, "Save the grounded answer as a synthesis/question Wiki page")
+	cmd.Flags().StringVar(&saveSlug, "slug", "", "Custom slug when saving the Wiki page (implies --save)")
+	cmd.Flags().StringVar(&pageType, "type", "synthesis", "Saved page type: synthesis|question")
+	cmd.Flags().IntVar(&maxWindow, "window", 1, "Attribution window size around cited blocks")
+	return cmd
+}
+
+func newLintCmd(opts *cliOptions) *cobra.Command {
+	var deep bool
+	cmd := &cobra.Command{
+		Use:   "lint",
+		Short: "Check Wiki integrity (0-token anchor/quote/link check, or --deep stance audit)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			rep, err := newEngine(svc).Lint(context.Background(), pipeline.LintOptions{
+				Deep: deep,
+			})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(rep)
+			}
+			fmt.Printf("Checked %d pages, %d anchors: %d errors, %d warnings\n",
+				rep.PagesChecked, rep.AnchorsChecked, rep.ErrorCount, rep.WarningCount)
+			for _, iss := range rep.Issues {
+				fmt.Printf("  [%s] %s (%s:%d): %s\n", iss.Severity, iss.Kind, iss.File, iss.Line, iss.Message)
+			}
+			if len(rep.CoverageGaps) > 0 {
+				fmt.Println("\nCoverage Gaps:")
+				for _, g := range rep.CoverageGaps {
+					fmt.Printf("  - %s\n", g)
+				}
+			}
+			if rep.ErrorCount > 0 {
+				return fmt.Errorf("lint failed with %d error(s)", rep.ErrorCount)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&deep, "deep", false, "Run LLM deep stance-inversion audit on high-risk contrastive citations")
+	return cmd
+}
+
+func newServeCmd(opts *cliOptions) *cobra.Command {
+	var (
+		addr     string
+		unixSock string
+	)
+	cmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Start local HTTP JSON + SSE daemon API",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			srv := api.NewServer(svc)
+			return srv.ListenAndServe(ctx, addr, unixSock)
+		},
+	}
+	cmd.Flags().StringVar(&addr, "addr", "127.0.0.1:7331", "TCP listen address")
+	cmd.Flags().StringVar(&unixSock, "unix", "", "Optional Unix domain socket path")
+	return cmd
 }
 
 func main() {

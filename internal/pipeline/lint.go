@@ -1,0 +1,480 @@
+package pipeline
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"maps"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode"
+
+	"github.com/Lan-zk/ardea/internal/anchor"
+	"github.com/Lan-zk/ardea/internal/llm"
+	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/storage"
+)
+
+type LintOptions struct {
+	Deep bool `json:"deep"`
+}
+
+type LintIssue struct {
+	Severity string `json:"severity"`
+	Kind     string `json:"kind"`
+	File     string `json:"file"`
+	Line     int    `json:"line"`
+	Message  string `json:"message"`
+	AnchorID string `json:"anchor_id,omitempty"`
+}
+
+type LintReport struct {
+	Issues         []LintIssue `json:"issues"`
+	CoverageGaps   []string    `json:"coverage_gaps,omitempty"`
+	PagesChecked   int         `json:"pages_checked"`
+	AnchorsChecked int         `json:"anchors_checked"`
+	ErrorCount     int         `json:"error_count"`
+	WarningCount   int         `json:"warning_count"`
+}
+
+var (
+	reLintAnchor      = regexp.MustCompile(`\[\^(a_[0-9a-f]{8})\]`)
+	reLintFootnoteDef = regexp.MustCompile(`^\[\^(a_[0-9a-f]{8})\]:`)
+	reLintAnyFootnote = regexp.MustCompile(`^\[\^[^\]]+\]:`)
+	reLintWikiLink    = regexp.MustCompile(`\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]`)
+	reLintQuote       = regexp.MustCompile(`\{\{quote:a_[0-9a-f]{8}\}\}`)
+)
+
+var lintContrastMarkers = []string{"虽然", "然而", "但是", "谬", "反驳", "however", "although", "refute"}
+
+const deepLintFormat = `JSON: {"stance_inversion":false,"message":"...","coverage_gaps":["..."]}`
+
+type lintCitation struct {
+	anchorID string
+	anchor   *model.Anchor
+	file     string
+	line     int
+	text     string
+}
+
+type deepAuditResponse struct {
+	StanceInversion bool   `json:"stance_inversion"`
+	Message         string `json:"message"`
+	Explanation     string `json:"explanation"`
+	Issues          []struct {
+		Kind        string `json:"kind"`
+		Severity    string `json:"severity"`
+		Message     string `json:"message"`
+		Explanation string `json:"explanation"`
+		AnchorID    string `json:"anchor_id"`
+		File        string `json:"file"`
+		Line        int    `json:"line"`
+	} `json:"issues"`
+	CoverageGaps []string `json:"coverage_gaps"`
+}
+
+// Lint runs deterministic wiki health checks and, when requested, deep LLM
+// stance audits on cited anchors whose attribution window has contrastive cues.
+func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	report := &LintReport{}
+	pages, err := ListWikiPages(e.Lib)
+	if err != nil {
+		return nil, err
+	}
+	knownSlugs := map[string]bool{}
+	for _, p := range pages {
+		knownSlugs[p.Slug] = true
+	}
+	anchorCache := map[string]*model.Anchor{}
+	missingAnchors := map[string]bool{}
+	checkedAnchors := map[string]bool{}
+	var citations []lintCitation
+
+	lookupAnchor := func(id string) (*model.Anchor, bool, error) {
+		if missingAnchors[id] {
+			return nil, false, nil
+		}
+		if a, ok := anchorCache[id]; ok {
+			return a, true, nil
+		}
+		if e.Meta == nil {
+			missingAnchors[id] = true
+			return nil, false, nil
+		}
+		a, err := e.Meta.GetAnchor(ctx, id)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				missingAnchors[id] = true
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		if a == nil {
+			missingAnchors[id] = true
+			return nil, false, nil
+		}
+		anchorCache[id] = a
+		return a, true, nil
+	}
+	addIssue := func(issue LintIssue) {
+		switch issue.Severity {
+		case "error":
+			report.ErrorCount++
+		case "warning":
+			report.WarningCount++
+		}
+		report.Issues = append(report.Issues, issue)
+	}
+
+	for _, p := range pages {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if lintSkipPage(p.RelPath) {
+			continue
+		}
+		report.PagesChecked++
+		lines := strings.Split(strings.ReplaceAll(p.RawMarkdown, "\r\n", "\n"), "\n")
+		inLiteralSection := false
+		for i := 0; i < len(lines); i++ {
+			line := lines[i]
+			lineNo := i + 1
+			trimmed := strings.TrimSpace(line)
+
+			if strings.HasPrefix(line, "## ") {
+				heading := strings.TrimSpace(strings.TrimPrefix(line, "## "))
+				inLiteralSection = strings.Contains(heading, "原文明示")
+			}
+
+			isFootnoteDef := false
+			if m := reLintFootnoteDef.FindStringSubmatch(line); m != nil {
+				isFootnoteDef = true
+				id := m[1]
+				def := line
+				next := i + 1
+				for next < len(lines) && strings.HasPrefix(lines[next], "    ") {
+					def += "\n" + lines[next]
+					next++
+				}
+				a, exists, lookupErr := lookupAnchor(id)
+				if lookupErr != nil {
+					return nil, lookupErr
+				}
+				if exists {
+					if quoted, ok := extractFootnoteQuote(def); ok && !quoteMatchesAnchor(quoted, a.Exact) {
+						addIssue(LintIssue{
+							Severity: "error", Kind: "quote_mismatch",
+							File: p.RelPath, Line: lineNo,
+							Message:  fmt.Sprintf("脚注 %s 引文与原锚点不一致", id),
+							AnchorID: id,
+						})
+					}
+				}
+				i = next - 1
+			}
+
+			for _, m := range reLintAnchor.FindAllStringSubmatch(line, -1) {
+				id := m[1]
+				checkedAnchors[id] = true
+				a, exists, lookupErr := lookupAnchor(id)
+				if lookupErr != nil {
+					return nil, lookupErr
+				}
+				if !exists {
+					addIssue(LintIssue{
+						Severity: "error", Kind: "missing_anchor",
+						File: p.RelPath, Line: lineNo,
+						Message:  fmt.Sprintf("锚点 %s 不存在", id),
+						AnchorID: id,
+					})
+					continue
+				}
+				if a.Status == model.AnchorOrphaned {
+					addIssue(LintIssue{
+						Severity: "warning", Kind: "orphaned_anchor",
+						File: p.RelPath, Line: lineNo,
+						Message:  fmt.Sprintf("锚点 %s 已孤立（orphaned）", id),
+						AnchorID: id,
+					})
+				}
+				if !isFootnoteDef && !lintHasFootnoteDefinition(line) {
+					citations = append(citations, lintCitation{
+						anchorID: id, anchor: a, file: p.RelPath, line: lineNo, text: trimmed,
+					})
+				}
+			}
+
+			for _, m := range reLintWikiLink.FindAllStringSubmatch(line, -1) {
+				target := strings.TrimSpace(m[1])
+				if target == "" {
+					continue
+				}
+				if !knownSlugs[target] {
+					addIssue(LintIssue{
+						Severity: "warning", Kind: "dead_wikilink",
+						File: p.RelPath, Line: lineNo,
+						Message: fmt.Sprintf("双链目标 [[%s]] 不存在", target),
+					})
+				}
+			}
+
+			if inLiteralSection && !lintHasFootnoteDefinition(line) && trimmed != "" {
+				if !strings.HasPrefix(trimmed, "#") &&
+					!reLintAnyFootnote.MatchString(trimmed) &&
+					!reLintAnchor.MatchString(line) &&
+					!reLintQuote.MatchString(line) &&
+					lintIsClaimLine(trimmed) {
+					addIssue(LintIssue{
+						Severity: "warning", Kind: "uncited_claim",
+						File: p.RelPath, Line: lineNo,
+						Message: "原文明示段落包含未附锚点的内容行",
+					})
+				}
+			}
+		}
+	}
+	report.AnchorsChecked = len(checkedAnchors)
+
+	if e.Meta != nil {
+		concepts, err := e.Meta.ListConcepts(ctx)
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range concepts {
+			if !conceptReferenced(c, pages) {
+				addIssue(LintIssue{
+					Severity: "warning", Kind: "orphan_concept",
+					Message: fmt.Sprintf("概念 %s（%s）未被任何 Wiki 页面引用", c.ConceptID, c.Canonical),
+				})
+			}
+		}
+	}
+
+	if opts.Deep && len(citations) > 0 {
+		if e.Provider == nil {
+			return nil, errors.New("deep lint requires a model provider")
+		}
+		prompt := e.Lib.Prompts["lint_deep.md"]
+		if strings.TrimSpace(prompt) == "" {
+			return nil, errors.New("missing prompt lint_deep.md")
+		}
+		byAnchor := map[string][]lintCitation{}
+		for _, c := range citations {
+			if c.anchor == nil || c.anchor.Status != model.AnchorActive {
+				continue
+			}
+			byAnchor[c.anchorID] = append(byAnchor[c.anchorID], c)
+		}
+		window := e.Lib.Config.Search.DefaultWindow
+		if window <= 0 {
+			window = 1
+		}
+		cfg := e.Lib.Config.LLM
+		auditModel := cfg.AuditModel
+		if auditModel == "" {
+			auditModel = cfg.StrongModel
+		}
+		if auditModel == "" {
+			auditModel = cfg.FastModel
+		}
+		gapsSeen := map[string]bool{}
+		for _, id := range slices.Sorted(maps.Keys(byAnchor)) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			refs := byAnchor[id]
+			a := refs[0].anchor
+			win, err := e.Meta.GetAttributionWindow(ctx, a.BlockID, window)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				return nil, err
+			}
+			if win == nil || !lintWindowHasContrast(win) {
+				continue
+			}
+			var input strings.Builder
+			fmt.Fprintf(&input, "锚点：[^%s]\n原文：%q\n\nWiki 引用位置：\n", a.AnchorID, a.Exact)
+			for _, r := range refs {
+				fmt.Fprintf(&input, "- %s:%d %s\n", r.file, r.line, r.text)
+			}
+			fmt.Fprintf(&input, "\n原典归因窗口：\n%s", lintRenderWindow(win))
+
+			var audit deepAuditResponse
+			if _, err := e.Provider.ChatJSON(ctx, llm.ChatRequest{
+				Model:       auditModel,
+				Temperature: cfg.Temperature,
+				MaxTokens:   1024,
+				Messages: []llm.Message{
+					{Role: "system", Content: prompt + "\n" + deepLintFormat},
+					{Role: "user", Content: input.String()},
+				},
+			}, &audit); err != nil {
+				return nil, err
+			}
+			addedStance := false
+			for _, iss := range audit.Issues {
+				kind := strings.TrimSpace(iss.Kind)
+				if kind == "" {
+					kind = "stance_inversion"
+				}
+				severity := strings.ToLower(strings.TrimSpace(iss.Severity))
+				if severity != "error" && severity != "warning" && severity != "info" {
+					severity = "error"
+				}
+				file := iss.File
+				if file == "" {
+					file = refs[0].file
+				}
+				line := iss.Line
+				if line == 0 {
+					line = refs[0].line
+				}
+				anchorID := iss.AnchorID
+				if anchorID == "" {
+					anchorID = id
+				}
+				msg := firstNonEmptyString(iss.Message, iss.Explanation, audit.Message, audit.Explanation, "模型判定存在立场倒置")
+				addIssue(LintIssue{
+					Severity: severity, Kind: kind, File: file, Line: line,
+					Message: msg, AnchorID: anchorID,
+				})
+				if kind == "stance_inversion" {
+					addedStance = true
+				}
+			}
+			if audit.StanceInversion && !addedStance {
+				msg := firstNonEmptyString(audit.Message, audit.Explanation, "模型判定存在立场倒置")
+				addIssue(LintIssue{
+					Severity: "error", Kind: "stance_inversion",
+					File: refs[0].file, Line: refs[0].line,
+					Message: msg, AnchorID: id,
+				})
+			}
+			for _, gap := range audit.CoverageGaps {
+				gap = strings.TrimSpace(gap)
+				if gap != "" && !gapsSeen[gap] {
+					gapsSeen[gap] = true
+					report.CoverageGaps = append(report.CoverageGaps, gap)
+				}
+			}
+		}
+	}
+	return report, nil
+}
+
+func lintSkipPage(rel string) bool {
+	base := filepath.Base(filepath.ToSlash(rel))
+	return base == "index.md" || base == "log.md"
+}
+
+func lintHasFootnoteDefinition(line string) bool {
+	return reLintAnyFootnote.MatchString(line)
+}
+
+func extractFootnoteQuote(def string) (string, bool) {
+	s := strings.TrimRight(def, " \t\r\n")
+	if strings.HasSuffix(s, `"`) {
+		if idx := strings.Index(s, `"`); idx >= 0 && idx < len(s)-1 {
+			return s[idx+1 : len(s)-1], true
+		}
+	}
+	if strings.HasSuffix(s, "”") {
+		if idx := strings.Index(s, "“"); idx >= 0 && idx+len("“") < len(s)-len("”") {
+			return s[idx+len("“") : len(s)-len("”")], true
+		}
+	}
+	return "", false
+}
+
+func quoteMatchesAnchor(quoted, exact string) bool {
+	if quoted == exact {
+		return true
+	}
+	q1, _ := anchor.Normalize(quoted)
+	q2, _ := anchor.Normalize(exact)
+	return q1 == q2
+}
+
+func lintIsClaimLine(s string) bool {
+	s = strings.TrimSpace(s)
+	s = strings.TrimLeft(s, ">*-+_ \t")
+	if strings.TrimSpace(s) == "" {
+		return false
+	}
+	return strings.IndexFunc(s, func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r)
+	}) >= 0
+}
+
+func conceptReferenced(c model.Concept, pages []model.WikiPage) bool {
+	for _, p := range pages {
+		if p.Slug == c.ConceptID ||
+			slices.Contains(p.Frontmatter.Concepts, c.ConceptID) ||
+			slices.Contains(p.WikiLinks, c.ConceptID) ||
+			strings.Contains(p.Body, c.ConceptID) {
+			return true
+		}
+		if c.Canonical != "" && strings.Contains(p.Body, c.Canonical) {
+			return true
+		}
+		for _, alias := range c.Aliases {
+			if alias != "" && strings.Contains(p.Body, alias) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func lintWindowHasContrast(w *storage.AttributionWindow) bool {
+	parts := []string{w.Book.Title, w.Target.RawText, w.Target.NormText}
+	for _, b := range w.Before {
+		parts = append(parts, b.RawText, b.NormText)
+	}
+	for _, b := range w.After {
+		parts = append(parts, b.RawText, b.NormText)
+	}
+	for _, b := range w.Footnotes {
+		parts = append(parts, b.RawText, b.NormText)
+	}
+	text := strings.ToLower(strings.Join(parts, "\n"))
+	for _, marker := range lintContrastMarkers {
+		if strings.Contains(text, strings.ToLower(marker)) {
+			return true
+		}
+	}
+	return false
+}
+
+func lintRenderWindow(w *storage.AttributionWindow) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "《%s》 %s\n", w.Book.Title, strings.Join(w.Section.HeadingPath, " / "))
+	for _, blk := range w.Before {
+		fmt.Fprintf(&b, "%s\n", blk.RawText)
+	}
+	fmt.Fprintf(&b, ">> %s\n", w.Target.RawText)
+	for _, blk := range w.After {
+		fmt.Fprintf(&b, "%s\n", blk.RawText)
+	}
+	for _, blk := range w.Footnotes {
+		fmt.Fprintf(&b, "注：%s\n", blk.RawText)
+	}
+	return b.String()
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}

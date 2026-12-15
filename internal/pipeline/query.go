@@ -1,0 +1,561 @@
+package pipeline
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/Lan-zk/ardea/internal/anchor"
+	"github.com/Lan-zk/ardea/internal/llm"
+	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/storage"
+	"github.com/Lan-zk/ardea/internal/wiki"
+)
+
+type QueryOptions struct {
+	Question  string
+	Save      bool
+	SaveSlug  string
+	PageType  string
+	MaxWindow int
+}
+
+type QueryResult struct {
+	Question       string   `json:"question"`
+	Answer         string   `json:"answer"`
+	CitedAnchorIDs []string `json:"cited_anchor_ids,omitempty"`
+	SavedSlug      string   `json:"saved_slug,omitempty"`
+	SavedPath      string   `json:"saved_path,omitempty"`
+	SpentUSD       float64  `json:"spent_usd"`
+}
+
+// Query answers a question from existing Wiki pages, section cards, and
+// attribution windows, then optionally saves the answer as a Wiki page.
+func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	question := strings.TrimSpace(opts.Question)
+	if question == "" {
+		return nil, errors.New("query: empty question")
+	}
+	if e.Provider == nil {
+		return nil, errors.New("query requires a model provider")
+	}
+	window := opts.MaxWindow
+	if window <= 0 {
+		window = e.Lib.Config.Search.DefaultWindow
+	}
+	if window <= 0 {
+		window = 1
+	}
+
+	terms := queryTerms(question)
+	wikiContext, err := e.queryWikiPages(terms)
+	if err != nil {
+		return nil, err
+	}
+	cards, err := e.readCards(ctx)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	selectedCards := selectQueryCards(cards, terms, 5)
+	blockIDs, err := e.queryBlockIDs(ctx, question)
+	if err != nil {
+		return nil, err
+	}
+	if len(blockIDs) == 0 {
+		blockIDs = e.blockIDsFromCards(ctx, selectedCards)
+	}
+	var windows []*storage.AttributionWindow
+	for _, blockID := range blockIDs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		w, err := e.Meta.GetAttributionWindow(ctx, blockID, window)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			continue
+		}
+		if w != nil {
+			windows = append(windows, w)
+		}
+	}
+
+	prompt := e.Lib.Prompts["query.md"]
+	if strings.TrimSpace(prompt) == "" {
+		return nil, errors.New("missing prompt query.md")
+	}
+	contextText := e.queryPromptContext(ctx, question, wikiContext, selectedCards, windows)
+	cfg := e.Lib.Config.LLM
+	modelName := cfg.StrongModel
+	if modelName == "" {
+		modelName = cfg.FastModel
+	}
+	resp, err := e.Provider.ChatText(ctx, llm.ChatRequest{
+		Model:       modelName,
+		Temperature: cfg.Temperature,
+		MaxTokens:   2048,
+		Messages: []llm.Message{
+			{Role: "system", Content: prompt},
+			{Role: "user", Content: contextText},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil || strings.TrimSpace(resp.Content) == "" {
+		return nil, errors.New("query: empty answer")
+	}
+	filled, _, err := anchor.BackfillMarkdown(resp.Content, func(id string) (*model.Anchor, *model.Book, error) {
+		a, err := e.Meta.GetAnchor(ctx, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		if a == nil {
+			return nil, nil, fmt.Errorf("unknown citation %s", id)
+		}
+		book, err := e.Meta.GetBook(ctx, a.BookID)
+		return a, book, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	result := &QueryResult{
+		Question:       question,
+		Answer:         filled,
+		CitedAnchorIDs: wiki.ExtractAnchorIDs(filled),
+		SpentUSD:       resp.CostUSD,
+	}
+	if opts.Save {
+		if err := e.saveQueryPage(ctx, opts, question, filled, result); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func queryTerms(q string) []string {
+	seen := map[string]bool{}
+	var terms []string
+	add := func(s string) {
+		s = fold(s)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		terms = append(terms, s)
+	}
+	var han, word []rune
+	flushWord := func() {
+		if len(word) >= 2 || (len(word) == 1 && unicode.IsDigit(word[0])) {
+			add(string(word))
+		}
+		word = word[:0]
+	}
+	flushHan := func() {
+		if len(han) == 1 {
+			add(string(han))
+		} else {
+			for i := 0; i+1 < len(han); i++ {
+				add(string(han[i : i+2]))
+			}
+		}
+		han = han[:0]
+	}
+	for _, r := range q {
+		switch {
+		case unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r):
+			flushWord()
+			han = append(han, r)
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
+			flushHan()
+			word = append(word, r)
+		default:
+			flushHan()
+			flushWord()
+		}
+	}
+	flushHan()
+	flushWord()
+	return terms
+}
+
+func queryScore(text string, terms []string) int {
+	folded := fold(text)
+	score := 0
+	for _, t := range terms {
+		if strings.Contains(folded, t) {
+			score++
+		}
+	}
+	return score
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= n {
+		return string(r)
+	}
+	return string(r[:n]) + "…"
+}
+
+func (e *Engine) queryWikiPages(terms []string) (string, error) {
+	pages, err := ListWikiPages(e.Lib)
+	if err != nil {
+		return "", err
+	}
+	type rankedPage struct {
+		page  model.WikiPage
+		score int
+	}
+	var ranked []rankedPage
+	for _, p := range pages {
+		if filepath.Base(p.RelPath) == "index.md" || filepath.Base(p.RelPath) == "log.md" {
+			continue
+		}
+		score := queryScore(p.Frontmatter.Title, terms) * 3
+		score += queryScore(p.Slug, terms) * 2
+		score += queryScore(p.Body, terms)
+		if score > 0 {
+			ranked = append(ranked, rankedPage{page: p, score: score})
+		}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool {
+		if ranked[i].score != ranked[j].score {
+			return ranked[i].score > ranked[j].score
+		}
+		return ranked[i].page.Slug < ranked[j].page.Slug
+	})
+	if len(ranked) > 3 {
+		ranked = ranked[:3]
+	}
+	var b strings.Builder
+	for _, rp := range ranked {
+		p := rp.page
+		fmt.Fprintf(&b, "\n### Wiki 页面 [[%s]] %s（type=%s）\n%s\n",
+			p.Slug, p.Frontmatter.Title, p.Frontmatter.PageType, truncateRunes(p.Body, 1200))
+	}
+	return b.String(), nil
+}
+
+func selectQueryCards(cards []model.SectionCard, terms []string, limit int) []model.SectionCard {
+	type scoredCard struct {
+		card  model.SectionCard
+		score int
+	}
+	var matched []scoredCard
+	for _, c := range cards {
+		fields := []string{c.CardID, c.BookID, c.Summary, strings.Join(c.HeadingPath, " ")}
+		for _, m := range c.Mentions {
+			fields = append(fields, m.Surface)
+		}
+		for _, cl := range c.Claims {
+			fields = append(fields, cl.Claim, cl.EvidenceQuote, cl.Speaker)
+		}
+		score := queryScore(strings.Join(fields, " "), terms)
+		if score > 0 {
+			matched = append(matched, scoredCard{card: c, score: score})
+		}
+	}
+	sort.SliceStable(matched, func(i, j int) bool {
+		if matched[i].score != matched[j].score {
+			return matched[i].score > matched[j].score
+		}
+		return matched[i].card.CardID < matched[j].card.CardID
+	})
+	var out []model.SectionCard
+	for _, m := range matched {
+		out = append(out, m.card)
+		if len(out) >= limit {
+			break
+		}
+	}
+	// Keep some card context even when the question and cards use different languages.
+	minCards := min(2, len(cards))
+	if len(out) < minCards {
+		seen := map[string]bool{}
+		for _, c := range out {
+			seen[c.CardID] = true
+		}
+		for _, c := range cards {
+			if len(out) >= minCards {
+				break
+			}
+			if !seen[c.CardID] {
+				out = append(out, c)
+				seen[c.CardID] = true
+			}
+		}
+	}
+	return out
+}
+
+func (e *Engine) queryBlockIDs(ctx context.Context, question string) ([]string, error) {
+	var hitLists [][]storage.SearchHit
+	if e.Lexical != nil {
+		hits, err := e.Lexical.Search(ctx, storage.SearchQuery{Query: question, Limit: 10})
+		if err != nil {
+			return nil, err
+		}
+		hitLists = append(hitLists, hits)
+	}
+	if e.Vector != nil && e.Vector.Len() > 0 && e.Provider != nil {
+		vecs, err := e.Provider.Embed(ctx, []string{question})
+		if err != nil {
+			return nil, err
+		}
+		if len(vecs) > 0 {
+			hits, err := e.Vector.Search(vecs[0], 10, nil)
+			if err != nil {
+				return nil, err
+			}
+			hitLists = append(hitLists, hits)
+		}
+	}
+	seen := map[string]bool{}
+	var ids []string
+	add := func(id string) {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+	maxLen := 0
+	for _, hits := range hitLists {
+		if len(hits) > maxLen {
+			maxLen = len(hits)
+		}
+	}
+	for i := 0; i < maxLen && len(ids) < 6; i++ {
+		for _, hits := range hitLists {
+			if i >= len(hits) {
+				continue
+			}
+			h := hits[i]
+			id := h.BlockID
+			if id == "" && h.SectionID != "" {
+				id = e.firstBlockID(ctx, h.SectionID)
+			}
+			add(id)
+			if len(ids) >= 6 {
+				break
+			}
+		}
+	}
+	return ids, nil
+}
+
+func (e *Engine) firstBlockID(ctx context.Context, sectionID string) string {
+	if e.Meta == nil {
+		return ""
+	}
+	sec, err := e.Meta.GetSection(ctx, sectionID)
+	if err != nil || sec == nil {
+		return ""
+	}
+	if len(sec.BlockIDs) > 0 {
+		return sec.BlockIDs[0]
+	}
+	blocks, err := e.Meta.ListSectionBlocks(ctx, sectionID)
+	if err != nil || len(blocks) == 0 {
+		return ""
+	}
+	for _, b := range blocks {
+		if b.Kind != model.BlockHeading {
+			return b.BlockID
+		}
+	}
+	return blocks[0].BlockID
+}
+
+func (e *Engine) blockIDsFromCards(ctx context.Context, cards []model.SectionCard) []string {
+	if e.Meta == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var ids []string
+	for _, c := range cards {
+		for _, cl := range c.Claims {
+			if cl.AnchorID == "" {
+				continue
+			}
+			a, err := e.Meta.GetAnchor(ctx, cl.AnchorID)
+			if err != nil || a == nil || a.BlockID == "" || seen[a.BlockID] {
+				continue
+			}
+			seen[a.BlockID] = true
+			ids = append(ids, a.BlockID)
+			if len(ids) >= 4 {
+				return ids
+			}
+		}
+	}
+	return ids
+}
+
+func (e *Engine) anchorsForBlock(ctx context.Context, cache map[string][]model.Anchor, bookID, blockID string) []model.Anchor {
+	if e.Meta == nil {
+		return nil
+	}
+	list, ok := cache[bookID]
+	if !ok {
+		list, _ = e.Meta.ListAnchorsByBook(ctx, bookID)
+		cache[bookID] = list
+	}
+	var out []model.Anchor
+	for _, a := range list {
+		if a.BlockID == blockID && a.Status == model.AnchorActive {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+func (e *Engine) queryPromptContext(ctx context.Context, question, wikiContext string, cards []model.SectionCard, windows []*storage.AttributionWindow) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "问题：%s\n", question)
+	if wikiContext != "" {
+		b.WriteString("\n## 已有 Wiki 页面\n")
+		b.WriteString(wikiContext)
+	}
+	if len(cards) > 0 {
+		b.WriteString("\n## 节卡片（Section Cards）\n")
+		for _, c := range cards {
+			fmt.Fprintf(&b, "\n### %s | book=%s | %s\n摘要：%s\n",
+				c.CardID, c.BookID, strings.Join(c.HeadingPath, " / "), c.Summary)
+			if len(c.Mentions) > 0 {
+				names := make([]string, 0, len(c.Mentions))
+				for _, m := range c.Mentions {
+					names = append(names, m.Surface)
+				}
+				fmt.Fprintf(&b, "提及：%s\n", strings.Join(names, "、"))
+			}
+			for _, cl := range c.Claims {
+				fmt.Fprintf(&b, "- 论断：%s（stance=%s, speaker=%s）锚点：[^%s] 原文证据：%q\n",
+					cl.Claim, cl.AuthorStance, cl.Speaker, cl.AnchorID, cl.EvidenceQuote)
+			}
+		}
+	}
+	if len(windows) > 0 {
+		anchorCache := map[string][]model.Anchor{}
+		b.WriteString("\n## 原典归因窗口（Attribution Windows）\n")
+		for _, w := range windows {
+			fmt.Fprintf(&b, "\n### 《%s》 — %s\n", w.Book.Title, strings.Join(w.Section.HeadingPath, " / "))
+			if w.Target.PageLabel != "" {
+				fmt.Fprintf(&b, "页码：%s\n", w.Target.PageLabel)
+			}
+			seenAnchors := map[string]bool{}
+			if w.Anchor != nil {
+				seenAnchors[w.Anchor.AnchorID] = true
+				fmt.Fprintf(&b, "可用锚点：[^%s] 原文：%q\n", w.Anchor.AnchorID, w.Anchor.Exact)
+			}
+			for _, a := range e.anchorsForBlock(ctx, anchorCache, w.Book.BookID, w.Target.BlockID) {
+				if seenAnchors[a.AnchorID] {
+					continue
+				}
+				seenAnchors[a.AnchorID] = true
+				fmt.Fprintf(&b, "可用锚点：[^%s] 原文：%q\n", a.AnchorID, a.Exact)
+			}
+			for _, blk := range w.Before {
+				fmt.Fprintf(&b, "前文：%s\n", blk.RawText)
+			}
+			fmt.Fprintf(&b, "命中段（block=%s）：%s\n", w.Target.BlockID, w.Target.RawText)
+			for _, blk := range w.After {
+				fmt.Fprintf(&b, "后文：%s\n", blk.RawText)
+			}
+			for _, blk := range w.Footnotes {
+				fmt.Fprintf(&b, "脚注：%s\n", blk.RawText)
+			}
+		}
+	}
+	return b.String()
+}
+
+func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question, body string, result *QueryResult) error {
+	pageType := "synthesis"
+	if opts.PageType == "question" {
+		pageType = "question"
+	}
+	schema, ok := e.Lib.PageTypes[pageType]
+	dir := schema.Directory
+	if !ok || dir == "" {
+		if pageType == "question" {
+			dir = "questions"
+		} else {
+			dir = "syntheses"
+		}
+	}
+	slug := strings.TrimSpace(opts.SaveSlug)
+	if slug == "" {
+		slug = shortID("q", question)
+	}
+	if slug == "" {
+		return errors.New("empty page slug")
+	}
+	rel := filepath.Join(dir, slug+".md")
+	if !filepath.IsLocal(rel) {
+		return fmt.Errorf("invalid page path %q", rel)
+	}
+	title := schema.TitlePrefix + question
+	if title == "" {
+		title = question
+	}
+	fm := model.WikiFrontmatter{
+		Title:     title,
+		Slug:      slug,
+		PageType:  pageType,
+		UpdatedAt: time.Now().UTC(),
+	}
+	raw, err := wiki.RenderPage(fm, body)
+	if err != nil {
+		return err
+	}
+	if err := writeAtomic(filepath.Join(e.Lib.WikiDir(), rel), []byte(raw)); err != nil {
+		return err
+	}
+	page, err := wiki.ParsePage(rel, raw)
+	if err != nil {
+		return err
+	}
+	if err := e.syncPage(ctx, page); err != nil {
+		return err
+	}
+	if err := appendIndexLink(e.Lib.WikiDir(), slug, title); err != nil {
+		return err
+	}
+	if err := wiki.AppendLog(e.Lib.WikiDir(), "query", fmt.Sprintf("保存问答页面 [[%s]]：%s", slug, question)); err != nil {
+		return err
+	}
+	result.SavedSlug = slug
+	result.SavedPath = filepath.ToSlash(rel)
+	return nil
+}
+
+func appendIndexLink(wikiDir, slug, title string) error {
+	path := filepath.Join(wikiDir, "index.md")
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	content := string(data)
+	if strings.Contains(content, "[["+slug+"]]") || strings.Contains(content, "[["+slug+"|") {
+		return nil
+	}
+	if content == "" {
+		content = "# 知识地图（Knowledge Map）\n"
+	}
+	if !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	content += fmt.Sprintf("\n- [[%s]] %s\n", slug, title)
+	return writeAtomic(path, []byte(content))
+}
