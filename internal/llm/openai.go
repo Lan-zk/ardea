@@ -153,26 +153,56 @@ func (p *OpenAIProvider) ChatJSON(ctx context.Context, req ChatRequest, target a
 	if err != nil {
 		return nil, err
 	}
-	cleaned := stripCodeFences(resp.Content)
+	cleaned := extractJSON(stripCodeFences(resp.Content))
 	if err := json.Unmarshal([]byte(cleaned), target); err != nil {
-		// A cached value that no longer parses (e.g. corrupted/legacy entry) falls back to a live call.
-		if resp.CacheHit {
-			liveReq := req
-			liveReq.BypassCache = true
-			resp, err = p.chat(ctx, liveReq, true)
-			if err != nil {
-				return nil, err
-			}
-			cleaned = stripCodeFences(resp.Content)
-			if err := json.Unmarshal([]byte(cleaned), target); err != nil {
-				return nil, fmt.Errorf("llm: decode JSON response: %w", err)
-			}
-		} else {
+		// Retry once live with a higher token budget and explicit compact-JSON reminder.
+		liveReq := req
+		liveReq.BypassCache = true
+		if liveReq.MaxTokens < 16384 {
+			liveReq.MaxTokens = 16384
+		}
+		msgs := make([]Message, len(req.Messages), len(req.Messages)+1)
+		copy(msgs, req.Messages)
+		msgs = append(msgs, Message{Role: "user", Content: "Return valid compact JSON only."})
+		liveReq.Messages = msgs
+
+		resp, err = p.chat(ctx, liveReq, true)
+		if err != nil {
+			return nil, err
+		}
+		cleaned = extractJSON(stripCodeFences(resp.Content))
+		if err := json.Unmarshal([]byte(cleaned), target); err != nil {
 			return nil, fmt.Errorf("llm: decode JSON response: %w", err)
 		}
 	}
 	resp.Content = cleaned
 	return resp, nil
+}
+
+func extractJSON(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "{") || strings.HasPrefix(s, "[") {
+		return s
+	}
+	startObj := strings.IndexByte(s, '{')
+	startArr := strings.IndexByte(s, '[')
+	start := -1
+	var closeCh byte
+	if startObj >= 0 && (startArr < 0 || startObj < startArr) {
+		start = startObj
+		closeCh = '}'
+	} else if startArr >= 0 {
+		start = startArr
+		closeCh = ']'
+	}
+	if start < 0 {
+		return s
+	}
+	end := strings.LastIndexByte(s, closeCh)
+	if end <= start {
+		return s[start:]
+	}
+	return strings.TrimSpace(s[start : end+1])
 }
 
 func stripCodeFences(s string) string {
@@ -295,7 +325,7 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode boo
 		CostUSD:          cost,
 	}
 
-	if !req.BypassCache && p.cache != nil {
+	if !req.BypassCache && p.cache != nil && strings.TrimSpace(content) != "" {
 		if err := p.cache.Put(fingerprint, &CacheEntry{
 			Fingerprint:      fingerprint,
 			Kind:             "chat",

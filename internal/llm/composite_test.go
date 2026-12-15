@@ -61,3 +61,36 @@ func TestChatJSONResponseFormatFallbackAndLocalEmbedder(t *testing.T) {
 		t.Fatalf("unexpected local embed dims: %d", len(vecs))
 	}
 }
+
+func TestChatJSONRetryOnEmptyResponse(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		content := ""
+		if n > 1 {
+			content = `Here is the JSON: {"ok":true}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": content}}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 5},
+		})
+	}))
+	defer srv.Close()
+
+	chat := llm.NewOpenAIProvider(llm.OpenAIConfig{
+		BaseURL:    srv.URL,
+		ChatModel:  "test-model",
+		MaxRetries: 0,
+	})
+	var out struct {
+		OK bool `json:"ok"`
+	}
+	if _, err := chat.ChatJSON(context.Background(), llm.ChatRequest{
+		Messages: []llm.Message{{Role: "user", Content: "hi"}},
+	}, &out); err != nil {
+		t.Fatalf("ChatJSON empty retry failed: %v", err)
+	}
+	if !out.OK || calls.Load() != 2 {
+		t.Fatalf("expected retry success on call 2, got ok=%v calls=%d", out.OK, calls.Load())
+	}
+}
