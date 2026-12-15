@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
@@ -172,16 +173,18 @@ type AddOptions struct {
 
 // AddResult summarizes the outcome of AddBook.
 type AddResult struct {
-	BookID     string   `json:"book_id"`
-	RevisionID string   `json:"revision_id"`
-	Title      string   `json:"title"`
-	Format     string   `json:"format"`
-	Sections   int      `json:"sections"`
-	Blocks     int      `json:"blocks"`
-	Footnotes  int      `json:"footnotes"`
-	CharCount  int      `json:"char_count"`
-	Skipped    bool     `json:"skipped"`
-	Warnings   []string `json:"warnings,omitempty"`
+	BookID          string   `json:"book_id"`
+	RevisionID      string   `json:"revision_id"`
+	Title           string   `json:"title"`
+	Format          string   `json:"format"`
+	Sections        int      `json:"sections"`
+	Blocks          int      `json:"blocks"`
+	Footnotes       int      `json:"footnotes"`
+	CharCount       int      `json:"char_count"`
+	ReboundAnchors  int      `json:"rebound_anchors,omitempty"`
+	OrphanedAnchors int      `json:"orphaned_anchors,omitempty"`
+	Skipped         bool     `json:"skipped"`
+	Warnings        []string `json:"warnings,omitempty"`
 }
 
 // AddBook archives a source file in CAS, parses it into Canonical IR, and indexes it in SQLite + Bleve.
@@ -271,21 +274,35 @@ func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) 
 		return nil, fmt.Errorf("upsert sqlite: %w", err)
 	}
 
+	var reboundAnchors, orphanedAnchors int
+	if opts.Reparse {
+		if oldAnchors, err := s.Meta.ListAnchorsByBook(ctx, doc.Book.BookID); err == nil && len(oldAnchors) > 0 {
+			migrated, stats := anchor.MigrateAnchors(oldAnchors, doc)
+			if err := s.Meta.SaveAnchors(ctx, migrated); err != nil {
+				return nil, fmt.Errorf("save migrated anchors: %w", err)
+			}
+			reboundAnchors = stats.ReboundTier1 + stats.ReboundTier2 + stats.ReboundTier3
+			orphanedAnchors = stats.Orphaned
+		}
+	}
+
 	conceptMap := s.buildConceptMap(ctx)
 	if err := s.Lexical.IndexDocument(ctx, doc, conceptMap); err != nil {
 		return nil, fmt.Errorf("index bleve: %w", err)
 	}
 
 	return &AddResult{
-		BookID:     doc.Book.BookID,
-		RevisionID: doc.Revision.RevisionID,
-		Title:      doc.Book.Title,
-		Format:     doc.Book.Format,
-		Sections:   len(doc.Sections),
-		Blocks:     len(doc.Blocks),
-		Footnotes:  len(doc.Footnotes),
-		CharCount:  doc.Revision.CharCount,
-		Warnings:   doc.Warnings,
+		BookID:          doc.Book.BookID,
+		RevisionID:      doc.Revision.RevisionID,
+		Title:           doc.Book.Title,
+		Format:          doc.Book.Format,
+		Sections:        len(doc.Sections),
+		Blocks:          len(doc.Blocks),
+		Footnotes:       len(doc.Footnotes),
+		CharCount:       doc.Revision.CharCount,
+		ReboundAnchors:  reboundAnchors,
+		OrphanedAnchors: orphanedAnchors,
+		Warnings:        doc.Warnings,
 	}, nil
 }
 

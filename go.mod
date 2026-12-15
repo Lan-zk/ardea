@@ -10,6 +10,7 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/spf13/cobra v1.10.2
+	github.com/vivaui/viva v0.6.0
 	github.com/yuin/goldmark v1.8.7
 	golang.org/x/net v0.65.0
 	golang.org/x/text v0.45.0
@@ -40,6 +41,7 @@ require (
 	github.com/blevesearch/zapx/v17 v17.2.5 // indirect
 	github.com/chewxy/math32 v1.10.1 // indirect
 	github.com/dustin/go-humanize v1.1.0 // indirect
+	github.com/ebitengine/purego v0.11.1 // indirect
 	github.com/golang/snappy v1.0.0 // indirect
 	github.com/google/renameio v1.0.1 // indirect
 	github.com/google/uuid v1.6.0 // indirect

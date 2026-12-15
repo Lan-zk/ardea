@@ -121,6 +121,9 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 					} else {
 						fmt.Printf("[added] %s (%s) — %d sections, %d blocks, %d footnotes, %d chars\n",
 							res.Title, res.BookID, res.Sections, res.Blocks, res.Footnotes, res.CharCount)
+						if res.ReboundAnchors > 0 || res.OrphanedAnchors > 0 {
+							fmt.Printf("  anchors migrated: %d rebound, %d orphaned\n", res.ReboundAnchors, res.OrphanedAnchors)
+						}
 						for _, w := range res.Warnings {
 							fmt.Printf("  warning: %s\n", w)
 						}
