@@ -1,0 +1,280 @@
+package pipeline
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Lan-zk/ardea/internal/anchor"
+	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/wiki"
+)
+
+const cardFormat = `JSON: {
+ "summary":"...",
+ "mentions":[{"surface":"...","kind":"concept|entity|work|term"}],
+ "claims":[{"claim":"...","speaker":"...","author_stance":"endorse|report|refute|ironic|uncertain",
+ "modality":"certain|probable|hypothetical","evidence_quote":"..."}]
+}`
+
+type sectionTask struct {
+	doc   *model.CanonicalDocument
+	sec   model.Section
+	text  string
+	cards map[string]model.SectionCard
+	done  bool
+}
+
+func (t sectionTask) key() string { return t.doc.Revision.RevisionID + ":" + t.sec.SectionID }
+func (t sectionTask) input() string {
+	return fmt.Sprintf("[%s | %s]\n%s", t.doc.Book.Title, strings.Join(t.sec.HeadingPath, " / "), t.text)
+}
+
+func loadCards(path string) ([]model.SectionCard, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	var cards []model.SectionCard
+	for {
+		var c model.SectionCard
+		err = dec.Decode(&c)
+		if err == io.EOF {
+			return cards, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		cards = append(cards, c)
+	}
+}
+
+func (e *Engine) readCards(ctx context.Context) ([]model.SectionCard, error) {
+	books, err := e.Meta.ListBooks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	active := map[string]string{}
+	for _, book := range books {
+		active[book.BookID] = book.ActiveRevID
+	}
+	dir := filepath.Dir(e.Lib.CardsPath(""))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var all []model.SectionCard
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".jsonl" {
+			continue
+		}
+		cards, err := loadCards(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		for _, c := range cards {
+			if active[c.BookID] == c.RevisionID {
+				all = append(all, c)
+			}
+		}
+	}
+	return all, nil
+}
+
+func selected(sections []model.Section, mode string) []model.Section {
+	if mode != "preview" || len(sections) <= 5 {
+		return sections
+	}
+	var out []model.Section
+	for i := 0; i < 5; i++ {
+		out = append(out, sections[i*(len(sections)-1)/4])
+	}
+	return out
+}
+
+func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]sectionTask, error) {
+	done, err := b.Meta.ListDoneJobItems(ctx, "build_s1_"+b.opts.Mode)
+	if err != nil {
+		return nil, err
+	}
+	var tasks []sectionTask
+	for _, doc := range docs {
+		existing, err := loadCards(b.Lib.CardsPath(doc.Book.BookID))
+		if err != nil {
+			return nil, err
+		}
+		cards := map[string]model.SectionCard{}
+		for _, c := range existing {
+			if c.RevisionID == doc.Revision.RevisionID {
+				cards[c.SectionID] = c
+			}
+		}
+		texts := map[string][]string{}
+		for _, block := range doc.Blocks {
+			texts[block.SectionID] = append(texts[block.SectionID], block.RawText)
+		}
+		for _, sec := range selected(doc.Sections, b.opts.Mode) {
+			t := sectionTask{doc: doc, sec: sec, text: strings.Join(texts[sec.SectionID], "\n"), cards: cards}
+			_, exists := cards[sec.SectionID]
+			t.done = done[t.key()] && exists
+			tasks = append(tasks, t)
+		}
+	}
+	return tasks, nil
+}
+
+func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
+	now := time.Now().UTC()
+	job := model.Job{JobID: "build_s1_" + b.opts.Mode, Kind: "build", Mode: b.opts.Mode, Status: model.JobRunning, BudgetUSD: b.opts.BudgetUSD, TotalItems: len(tasks), CreatedAt: now, UpdatedAt: now}
+	pending := make(chan sectionTask, len(tasks))
+	for _, t := range tasks {
+		if t.done {
+			job.DoneItems++
+		} else {
+			pending <- t
+		}
+	}
+	close(pending)
+	if err = b.Meta.UpsertJob(ctx, &job); err != nil {
+		return err
+	}
+	defer func() {
+		job.Status = model.JobCompleted
+		if err != nil {
+			job.Status = model.JobFailed
+			job.ErrorMsg = err.Error()
+			if ctx.Err() != nil {
+				job.Status = model.JobCanceled
+			}
+		}
+		job.UpdatedAt = time.Now().UTC()
+		job.SpentUSD = b.spent()
+		err = errors.Join(err, b.Meta.UpsertJob(context.WithoutCancel(ctx), &job))
+	}()
+	b.opts.ProgressFn("S1", job.DoneItems, len(tasks), "抽取节卡片")
+	work, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	// Serialize the file replacement and checkpoint. A crash before MarkJobItem
+	// replays the section by ID, without appending a duplicate card.
+	commit := func(t sectionTask, c model.SectionCard, anchors []model.Anchor, v []float32) error {
+		mu.Lock()
+		defer mu.Unlock()
+		if err := work.Err(); err != nil {
+			return err
+		}
+		if err := b.Meta.SaveAnchors(work, anchors); err != nil {
+			return err
+		}
+		meta := map[string]string{"book_id": c.BookID, "book_title": t.doc.Book.Title, "section_id": c.SectionID, "snippet": c.Summary, "page_label": t.sec.PageStart}
+		if len(t.sec.BlockIDs) > 0 {
+			meta["block_id"] = t.sec.BlockIDs[0]
+		}
+		if err := b.Vector.Upsert(c.SectionID, v, meta); err != nil {
+			return err
+		}
+		if err := b.Vector.Save(); err != nil {
+			return err
+		}
+		t.cards[c.SectionID] = c
+		var data bytes.Buffer
+		enc := json.NewEncoder(&data)
+		for _, sec := range t.doc.Sections {
+			if card, ok := t.cards[sec.SectionID]; ok {
+				if err := enc.Encode(card); err != nil {
+					return err
+				}
+			}
+		}
+		if err := writeAtomic(b.Lib.CardsPath(c.BookID), data.Bytes()); err != nil {
+			return err
+		}
+		if err := b.Meta.MarkJobItem(work, model.JobItem{JobID: job.JobID, ItemKey: t.key(), Status: model.JobCompleted, UpdatedAt: time.Now().UTC()}); err != nil {
+			return err
+		}
+		b.result.CardsCreated++
+		job.DoneItems++
+		b.opts.ProgressFn("S1", job.DoneItems, len(tasks), c.SectionID)
+		return nil
+	}
+	for range min(b.opts.Concurrency, len(pending)) {
+		wg.Go(func() {
+			for t := range pending {
+				if work.Err() != nil {
+					return
+				}
+				card, anchors, v, err := b.extractOne(work, t)
+				if err == nil {
+					err = commit(t, card, anchors, v)
+				}
+				if err != nil {
+					cancel(fmt.Errorf("%s: %w", t.key(), err))
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	return context.Cause(work)
+}
+
+func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCard, []model.Anchor, []float32, error) {
+	c := model.SectionCard{
+		CardID: shortID("card", t.key()), BookID: t.doc.Book.BookID,
+		RevisionID: t.doc.Revision.RevisionID, SectionID: t.sec.SectionID,
+		HeadingPath: t.sec.HeadingPath, Model: b.Lib.Config.LLM.FastModel,
+		PromptHash: wiki.HashText(b.Lib.Prompts["s1_card.md"] + cardFormat),
+		CreatedAt:  time.Now().UTC(),
+	}
+	var anchors []model.Anchor
+	input := t.input()
+	for attempt := 0; attempt < 2; attempt++ {
+		var response model.SectionCard
+		if _, err := b.chat(ctx, "s1_card.md", cardFormat, input, &response); err != nil {
+			return c, nil, nil, err
+		}
+		if attempt == 0 {
+			c.Summary = response.Summary
+			c.Mentions = response.Mentions
+		}
+		var rejected []model.Claim
+		for _, claim := range response.Claims {
+			a, err := anchor.MintAnchor(t.doc, t.sec.SectionID, claim.EvidenceQuote)
+			if err != nil || !model.ValidAuthorStance(claim.AuthorStance) || strings.TrimSpace(claim.Claim) == "" {
+				rejected = append(rejected, claim)
+				continue
+			}
+			claim.AnchorID = a.AnchorID
+			if !slices.Contains(c.Claims, claim) {
+				c.Claims = append(c.Claims, claim)
+				anchors = append(anchors, *a)
+			}
+		}
+		if len(rejected) == 0 {
+			break
+		}
+		bad, _ := json.Marshal(rejected)
+		input += "\n仅修正以下无效 claims，使用本节逐字原文和合法 author_stance，无法核实则删除。\n" + string(bad)
+	}
+	t.text = c.Summary + "\n" + t.text
+	vectors, err := b.embed(ctx, []string{t.input()})
+	if err != nil {
+		return c, nil, nil, err
+	}
+	return c, anchors, vectors[0], nil
+}

@@ -1,0 +1,375 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/Lan-zk/ardea/internal/library"
+	"github.com/Lan-zk/ardea/internal/llm"
+	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/service"
+	"github.com/Lan-zk/ardea/internal/storage"
+)
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+type mockAPI struct {
+	t                                 *testing.T
+	calls, extractions, patches, full atomic.Int32
+}
+
+func (m *mockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	m.calls.Add(1)
+	var req struct {
+		Input    []string
+		Messages []llm.Message
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		m.t.Error(err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if strings.HasSuffix(r.URL.Path, "/embeddings") {
+		var data []any
+		for i, s := range req.Input {
+			v := []float32{1, 0}
+			if s == "Grace" {
+				v = []float32{0, 1}
+			}
+			data = append(data, map[string]any{"index": i, "embedding": v})
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": data, "usage": map[string]int{"prompt_tokens": 10}})
+		return
+	}
+	if len(req.Messages) != 2 {
+		m.t.Errorf("messages %v", req.Messages)
+		return
+	}
+	prompt, input := req.Messages[0].Content, req.Messages[1].Content
+	var content string
+	switch {
+	case strings.Contains(prompt, "S1"):
+		m.extractions.Add(1)
+		name := "Augustine"
+		stance := model.StanceEndorse
+		if strings.Contains(input, "奥古斯丁") {
+			name = "奥古斯丁"
+			stance = model.StanceReport
+		}
+		if strings.Contains(input, "奥古斯汀") {
+			name = "奥古斯汀"
+			stance = model.StanceRefute
+		}
+		card := model.SectionCard{Summary: "Grace", Mentions: []model.Mention{{Surface: name, Kind: "entity"}, {Surface: "Grace", Kind: "concept"}}, Claims: []model.Claim{
+			{Claim: "grounded", AuthorStance: stance, EvidenceQuote: "Grace is a gift."},
+			{Claim: "fabrication", AuthorStance: stance, EvidenceQuote: "never happened"},
+			{Claim: "bad stance", AuthorStance: "invented", EvidenceQuote: "Grace"},
+		}}
+		data, _ := json.Marshal(card)
+		content = string(data)
+	case strings.Contains(prompt, "S2"):
+		var pairs []candidate
+		if err := json.Unmarshal([]byte(input), &pairs); err != nil {
+			m.t.Error(err)
+		}
+		var merges [][]string
+		for _, p := range pairs {
+			merges = append(merges, []string{p.A, p.B})
+		}
+		data, _ := json.Marshal(map[string]any{"merges": merges})
+		content = string(data)
+	case strings.Contains(prompt, "S3"):
+		content = `{"title":"恩典","intro":"探讨恩典。"}`
+	case strings.Contains(prompt, "S4"):
+		var payload struct {
+			Existing string `json:"existing_body"`
+			Cards    []model.SectionCard
+			Sections []string
+		}
+		if err := json.Unmarshal([]byte(input), &payload); err != nil {
+			m.t.Error(err)
+			return
+		}
+		if strings.Contains(prompt, "Patch") {
+			m.patches.Add(1)
+			if payload.Existing == "" || len(payload.Cards) != 1 {
+				m.t.Errorf("bad patch input %s", input)
+			}
+		} else {
+			m.full.Add(1)
+		}
+		if len(payload.Cards) == 0 || len(payload.Cards[0].Claims) != 1 || len(payload.Sections) < 2 {
+			m.t.Errorf("bad inputs %s", input)
+			return
+		}
+		id := payload.Cards[0].Claims[0].AnchorID
+		content = fmt.Sprintf("## %s\n\nMachine prose. [[index]]\n\n## %s\n\n{{quote:%s}} Evidence [^%s]", payload.Sections[0], payload.Sections[1], id, id)
+	default:
+		m.t.Errorf("unexpected prompt %s", prompt)
+		return
+	}
+	json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": content}}}, "usage": map[string]int{"prompt_tokens": 100, "completion_tokens": 40}})
+}
+
+func TestPipeline(t *testing.T) {
+	ctx := t.Context()
+	api := &mockAPI{t: t}
+	server := httptest.NewServer(api)
+	defer server.Close()
+	root := t.TempDir()
+	_, err := library.Init(root)
+	check(t, err)
+	budget := llm.NewBudgetTracker(1)
+	provider := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: server.URL, Budget: budget, EmbeddingModel: "text-embedding-3-small"})
+	svc, err := service.Open(root, service.WithProvider(provider))
+	check(t, err)
+	defer func() { check(t, svc.Close()) }()
+	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provider, budget)
+	add := func(name string, n int) *service.AddResult {
+		path := filepath.Join(root, name+".md")
+		var text strings.Builder
+		for i := range n {
+			fmt.Fprintf(&text, "# Chapter %d\n\n%s: Grace is a gift.\n\n", i, name)
+		}
+		check(t, os.WriteFile(path, []byte(text.String()), 0644))
+		book, err := svc.AddBook(ctx, path, service.AddOptions{Title: name})
+		check(t, err)
+		if book.Sections != n {
+			t.Fatalf("got %d sections", book.Sections)
+		}
+		return book
+	}
+	first := add("Augustine", 7)
+	second := add("奥古斯丁", 1)
+	dry, err := e.RunBuild(ctx, BuildOptions{DryRun: true})
+	check(t, err)
+	if r := dry.DryRun; r.Books != 2 || r.SectionsSelected != 8 || r.EstimatedPromptTokens <= 0 || r.EstimatedCompletionTokens <= 0 || r.EstimatedUSD <= 0 {
+		t.Fatalf("dry run %+v", r)
+	}
+	preview, err := e.RunBuild(ctx, BuildOptions{DryRun: true, Mode: "preview", BookIDs: []string{first.BookID}})
+	check(t, err)
+	if preview.DryRun.SectionsSelected != 5 || api.calls.Load() != 0 {
+		t.Fatalf("preview %+v calls %d", preview, api.calls.Load())
+	}
+	_, err = e.RunBuild(ctx, BuildOptions{BudgetUSD: 1e-8})
+	if !errors.Is(err, llm.ErrBudgetExceeded) || api.calls.Load() != 0 {
+		t.Fatalf("budget %v", err)
+	}
+	interrupted, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_, err = e.RunBuild(interrupted, BuildOptions{Concurrency: 1, ProgressFn: func(stage string, done, total int, msg string) {
+		if stage == "S1" && done == 1 {
+			cancel()
+		}
+	}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel: %v", err)
+	}
+	job, err := e.Meta.GetJob(ctx, "build_s1_full")
+	check(t, err)
+	done, err := e.Meta.ListDoneJobItems(ctx, job.JobID)
+	check(t, err)
+	partial, err := e.readCards(ctx)
+	check(t, err)
+	if job.Status != model.JobCanceled || job.DoneItems != 1 || len(done) != 1 || len(partial) != 1 {
+		t.Fatalf("checkpoint %+v %v", job, done)
+	}
+	result, err := e.RunBuild(ctx, BuildOptions{Concurrency: 3})
+	check(t, err)
+	if result.CardsCreated != 7 || result.ConceptsCount != 2 || result.TopicsCount != 1 || result.PagesWritten < 5 || result.SpentUSD <= 0 || api.extractions.Load() != 16 || e.Vector.Len() != 8 {
+		t.Fatalf("resume %+v calls %d", result, api.extractions.Load())
+	}
+	for _, book := range []*service.AddResult{first, second} {
+		cards, err := loadCards(e.Lib.CardsPath(book.BookID))
+		check(t, err)
+		if len(cards) != book.Sections {
+			t.Fatalf("cards %d", len(cards))
+		}
+		for _, c := range cards {
+			if len(c.Claims) != 1 || c.Claims[0].Claim != "grounded" || !model.ValidAuthorStance(c.Claims[0].AuthorStance) {
+				t.Fatalf("gate %+v", c)
+			}
+			if c.SectionID == partial[0].SectionID && !c.CreatedAt.Equal(partial[0].CreatedAt) {
+				t.Fatal("repeated checkpoint")
+			}
+		}
+	}
+	before := api.calls.Load()
+	tree, err := e.BuildMapTree(ctx)
+	check(t, err)
+	if len(tree.Edges) == 0 || len(tree.Topics[0].Subtopics) == 0 || before != api.calls.Load() {
+		t.Fatalf("map %+v", tree)
+	}
+	names := conceptLookup(tree.Concepts)
+	if names["Augustine"] == "" || names["Augustine"] != names["奥古斯丁"] {
+		t.Fatalf("merge %v", names)
+	}
+	hits, err := e.Lexical.Search(ctx, storage.SearchQuery{ConceptIDs: []string{names["Augustine"]}, Limit: 30})
+	check(t, err)
+	found := map[string]bool{}
+	for _, h := range hits {
+		found[h.BookID] = true
+	}
+	if len(found) != 2 {
+		t.Fatalf("concept lookup %+v", hits)
+	}
+	pages, err := ListWikiPages(e.Lib)
+	check(t, err)
+	types := map[string]int{}
+	for _, p := range pages {
+		types[p.Frontmatter.PageType]++
+	}
+	if types["source"] != 2 || types["concept"] != 1 || types["entity"] != 1 || types["topic"] != 1 || types["index"] != 1 {
+		t.Fatalf("page types %v", types)
+	}
+	log, err := ReadWikiPage(e.Lib, "log")
+	check(t, err)
+	if !strings.Contains(log.Body, "[build]") {
+		t.Fatal("no build log")
+	}
+	links, err := e.Meta.ListLinks(ctx)
+	check(t, err)
+	if len(links) < 5 {
+		t.Fatal("missing links")
+	}
+	slug := names["Grace"]
+	page, err := ReadWikiPage(e.Lib, slug)
+	check(t, err)
+	if !strings.Contains(page.Body, "“Grace is a gift.”") || len(page.AnchorIDs) != 1 {
+		t.Fatalf("backfill %s", page.Body)
+	}
+	path := filepath.Join(e.Lib.WikiDir(), page.RelPath)
+	const human = "手写判断，保留标点。\n\n第二段 **原样保留**。"
+	check(t, os.WriteFile(path, []byte(strings.Replace(page.RawMarkdown, "Machine prose.", human, 1)), 0644))
+	check(t, os.WriteFile(filepath.Join(root, "curation", "merges.yaml"), []byte("do_not_merge: [[Augustine, 奥古斯丁]]\nforce_merge: [[Augustine, 奥古斯汀], [奥古斯汀, 奥古斯丁]]\n"), 0644))
+	add("奥古斯汀", 1)
+	update, err := e.RunBuild(ctx, BuildOptions{})
+	check(t, err)
+	if update.HumanPreserved == 0 || api.patches.Load() == 0 || update.CardsCreated != 1 {
+		t.Fatalf("update %+v", update)
+	}
+	concepts, err := e.Meta.ListConcepts(ctx)
+	check(t, err)
+	names = conceptLookup(concepts)
+	if names["Augustine"] == names["奥古斯丁"] || names["Augustine"] != names["奥古斯汀"] {
+		t.Fatalf("transitive ban %v", names)
+	}
+	page, err = ReadWikiPage(e.Lib, slug)
+	check(t, err)
+	if !strings.Contains(page.Body, human) {
+		t.Fatal(page.Body)
+	}
+	full, patch := api.full.Load(), api.patches.Load()
+	unchanged, err := e.RunBuild(ctx, BuildOptions{})
+	check(t, err)
+	if unchanged.PagesWritten != 0 || api.full.Load() != full || api.patches.Load() != patch {
+		t.Fatal("unchanged pages regenerated")
+	}
+	page, err = e.RebuildWikiPage(ctx, slug)
+	check(t, err)
+	if !strings.Contains(page.Body, human) || api.full.Load() != full+1 {
+		t.Fatal("lost ownership on forced rebuild")
+	}
+	locked := strings.Replace(page.RawMarkdown, "locked: false", "locked: true", 1)
+	check(t, os.WriteFile(path, []byte(locked), 0644))
+	page, err = e.RebuildWikiPage(ctx, slug)
+	check(t, err)
+	if page.RawMarkdown != locked || api.full.Load() != full+1 {
+		t.Fatal("locked page changed")
+	}
+	pages, err = ListWikiPages(e.Lib)
+	check(t, err)
+	for _, p := range pages {
+		if strings.Contains(p.Body, "{{quote:") {
+			t.Fatal("unresolved quote")
+		}
+		for _, id := range p.AnchorIDs {
+			a, err := e.Meta.GetAnchor(ctx, id)
+			check(t, err)
+			backlinks, err := e.Meta.ListBacklinksForAnchor(ctx, id)
+			check(t, err)
+			if a.Status != model.AnchorActive || !slices.ContainsFunc(backlinks, func(l model.Backlink) bool { return l.WikiSlug == p.Slug && l.BlockID == a.BlockID }) {
+				t.Fatalf("citation %s in %s", id, p.Slug)
+			}
+		}
+	}
+}
+
+func TestCommunityAndSampling(t *testing.T) {
+	edges := []model.Link{{SourceSlug: "a", TargetSlug: "b", Weight: 5}, {SourceSlug: "b", TargetSlug: "c", Weight: 0.1}, {SourceSlug: "c", TargetSlug: "d", Weight: 4}}
+	levels := ClusterLouvain([]string{"a", "b", "c", "d", "e"}, edges)
+	if fmt.Sprint(levels[len(levels)-1]) != "[[a b] [c d] [e]]" {
+		t.Fatal(levels)
+	}
+	cards := []model.SectionCard{
+		{BookID: "1", Claims: []model.Claim{{AuthorStance: model.StanceEndorse}}},
+		{BookID: "1", Claims: []model.Claim{{AuthorStance: model.StanceReport}}},
+		{BookID: "2", Claims: []model.Claim{{AuthorStance: model.StanceEndorse}}},
+		{BookID: "2", Claims: []model.Claim{{AuthorStance: model.StanceRefute}}},
+	}
+	picked := sample(cards, 2)
+	if picked[1].BookID != "2" || picked[1].Claims[0].AuthorStance != model.StanceRefute {
+		t.Fatal(picked)
+	}
+}
+
+func TestLouvainContraction(t *testing.T) {
+	// Each pair is strongest locally. Contracting pairs exposes two larger communities.
+	ids := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+	var edges []model.Link
+	for i, a := range ids {
+		for j := i + 1; j < len(ids); j++ {
+			if i/4 != j/4 {
+				continue
+			}
+			weight := 1.0
+			if i/2 == j/2 {
+				weight = 3
+			}
+			edges = append(edges, model.Link{SourceSlug: a, TargetSlug: ids[j], Weight: weight})
+		}
+	}
+	levels := ClusterLouvain(ids, edges)
+	if fmt.Sprint(levels) != "[[[a b] [c d] [e f] [g h]] [[a b c d] [e f g h]]]" {
+		t.Fatal(levels)
+	}
+}
+
+func TestPreviewAndCuration(t *testing.T) {
+	sections := make([]model.Section, 13)
+	for i := range sections {
+		sections[i].Seq = i + 1
+	}
+	var seq []int
+	for _, s := range selected(sections, "preview") {
+		seq = append(seq, s.Seq)
+	}
+	if !slices.Equal(seq, []int{1, 4, 7, 10, 13}) {
+		t.Fatal(seq)
+	}
+	if fold("St. AUGUSTINE") != fold("st-augustine") {
+		t.Fatal("normalization")
+	}
+	g := groups{parent: map[string]string{}, bans: [][]string{{"A", "D"}}}
+	g.join("A", "B")
+	g.join("C", "D")
+	g.join("B", "C")
+	if g.root("A") == g.root("D") || g.root("B") != g.root("A") || g.root("D") != g.root("C") {
+		t.Fatal(g.parent)
+	}
+}

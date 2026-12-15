@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Lan-zk/ardea/internal/library"
+	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/service"
 	"github.com/Lan-zk/ardea/internal/storage"
 )
@@ -36,6 +37,9 @@ func newRootCmd() *cobra.Command {
 		newReadCmd(opts),
 		newReindexCmd(opts),
 		newBooksCmd(opts),
+		newBuildCmd(opts),
+		newMapCmd(opts),
+		newWikiCmd(opts),
 	)
 	return root
 }
@@ -44,6 +48,10 @@ func printJSON(v any) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+func newEngine(svc *service.Service) *pipeline.Engine {
+	return pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, svc.Budget)
 }
 
 func newInitCmd(opts *cliOptions) *cobra.Command {
@@ -292,6 +300,186 @@ func newBooksCmd(opts *cliOptions) *cobra.Command {
 	}
 	booksCmd.AddCommand(lsCmd)
 	return booksCmd
+}
+
+func newBuildCmd(opts *cliOptions) *cobra.Command {
+	var (
+		mode        string
+		budget      float64
+		dryRun      bool
+		bookIDs     []string
+		concurrency int
+		force       bool
+	)
+	cmd := &cobra.Command{
+		Use:   "build",
+		Short: "Run LLM-Wiki S1-S4 pipeline (cards, concept merge, map, wiki pages)",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var svcOpts []service.Option
+			if budget > 0 {
+				svcOpts = append(svcOpts, service.WithBudget(budget))
+			}
+			svc, err := service.Open(opts.libraryDir, svcOpts...)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			res, err := newEngine(svc).RunBuild(context.Background(), pipeline.BuildOptions{
+				Mode:         mode,
+				BudgetUSD:    budget,
+				DryRun:       dryRun,
+				BookIDs:      bookIDs,
+				Concurrency:  concurrency,
+				ForceRebuild: force,
+				ProgressFn: func(stage string, done, total int, msg string) {
+					if !opts.jsonOutput {
+						fmt.Fprintf(os.Stderr, "[%s %d/%d] %s\n", stage, done, total, msg)
+					}
+				},
+			})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(res)
+			}
+			if res.DryRun != nil {
+				fmt.Printf("Dry-run estimate: %d books, %d sections, ~%d prompt tokens, ~%d completion tokens, ~$%.4f USD\n",
+					res.DryRun.Books, res.DryRun.SectionsSelected, res.DryRun.EstimatedPromptTokens, res.DryRun.EstimatedCompletionTokens, res.DryRun.EstimatedUSD)
+				return nil
+			}
+			fmt.Printf("Build complete: %d cards, %d concepts, %d topics, %d wiki pages (%d human-preserved sections), spent $%.4f\n",
+				res.CardsCreated, res.ConceptsCount, res.TopicsCount, res.PagesWritten, res.HumanPreserved, res.SpentUSD)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&mode, "mode", "full", "Build mode: full|preview")
+	cmd.Flags().Float64Var(&budget, "budget", 0, "Maximum USD budget override (<=0 uses ardea.toml default)")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Estimate token and USD cost without calling LLM")
+	cmd.Flags().StringSliceVar(&bookIDs, "book", nil, "Limit build to specific book_id(s)")
+	cmd.Flags().IntVar(&concurrency, "concurrency", 0, "Max concurrent S1 section workers")
+	cmd.Flags().BoolVar(&force, "force", false, "Force full Wiki recompilation")
+	return cmd
+}
+
+func newMapCmd(opts *cliOptions) *cobra.Command {
+	var depth int
+	cmd := &cobra.Command{
+		Use:   "map",
+		Short: "Display the hierarchical knowledge map",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			tree, err := newEngine(svc).LoadMap(context.Background())
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(tree)
+			}
+			if len(tree.Topics) == 0 {
+				fmt.Println("Knowledge map is empty. Run `ardea build` first.")
+				return nil
+			}
+			for _, topic := range tree.Topics {
+				fmt.Printf("● %s — %s\n", topic.Title, topic.Intro)
+				if depth >= 2 {
+					for _, sub := range topic.Subtopics {
+						fmt.Printf("  ├─ %s (%d concepts)\n", sub.Title, len(sub.ConceptIDs))
+						if depth >= 3 {
+							for _, cid := range sub.ConceptIDs {
+								fmt.Printf("  │  └─ %s\n", cid)
+							}
+						}
+					}
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().IntVar(&depth, "depth", 2, "Tree display depth (1-3)")
+	return cmd
+}
+
+func newWikiCmd(opts *cliOptions) *cobra.Command {
+	wikiCmd := &cobra.Command{
+		Use:   "wiki",
+		Short: "Browse and rebuild compiled Wiki pages",
+	}
+	lsCmd := &cobra.Command{
+		Use:   "ls",
+		Short: "List all Wiki pages",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			lib, err := library.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			pages, err := pipeline.ListWikiPages(lib)
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(pages)
+			}
+			for _, p := range pages {
+				lockTag := ""
+				if p.Frontmatter.Locked {
+					lockTag = " [locked]"
+				}
+				fmt.Printf("%-10s %-24s %s%s\n", p.Frontmatter.PageType, p.Slug, p.Frontmatter.Title, lockTag)
+			}
+			return nil
+		},
+	}
+	showCmd := &cobra.Command{
+		Use:   "show <slug>",
+		Short: "Display a Wiki page by slug",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			lib, err := library.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			page, err := pipeline.ReadWikiPage(lib, args[0])
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(page)
+			}
+			fmt.Print(page.RawMarkdown)
+			return nil
+		},
+	}
+	rebuildCmd := &cobra.Command{
+		Use:   "rebuild <slug>",
+		Short: "Force full recompilation of a single Wiki page (preserving human-edited sections)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			page, err := newEngine(svc).RebuildWikiPage(context.Background(), args[0])
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(page)
+			}
+			fmt.Printf("Rebuilt wiki page %s (%s)\n", page.Slug, page.RelPath)
+			return nil
+		},
+	}
+	wikiCmd.AddCommand(lsCmd, showCmd, rebuildCmd)
+	return wikiCmd
 }
 
 func main() {
