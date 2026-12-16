@@ -297,9 +297,12 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		file = "s4_patch.md"
 		existing = old.Body
 		var previous pageMetadata
-		if strings.HasPrefix(old.RawMarkdown, "---\n") {
-			if err = yaml.NewDecoder(strings.NewReader(old.RawMarkdown)).Decode(&previous); err != nil {
-				return err
+		normRaw := strings.ReplaceAll(old.RawMarkdown, "\r\n", "\n")
+		if strings.HasPrefix(normRaw, "---\n") {
+			if end := strings.Index(normRaw[4:], "\n---\n"); end >= 0 {
+				if err = yaml.Unmarshal([]byte(normRaw[4:4+end]), &previous); err != nil {
+					return err
+				}
 			}
 		}
 		known := map[string]bool{}
