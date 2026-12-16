@@ -53,7 +53,8 @@ CGO_ENABLED=0 go build -o bin/ardea ./cmd/ardea
 ./bin/ardea -L ./my-library lint --deep --counterfactual
 ./bin/ardea -L ./my-library serve --addr 127.0.0.1:7331
 
-# 6. 原生 GPU 桌面端（Viva）、无状态 MCP 网关、多形态导出与 Docling 插件
+# 6. 原生 GPU 桌面端（Viva）、一键安装 macOS Dev 应用、MCP 与多形态导出
+bash scripts/install_dev_app.sh   # 打包安装 Ardea Dev.app 并链接 ~/.local/bin/ardea
 go run ./cmd/ardea-desktop -L ./my-library
 ./bin/ardea -L ./my-library mcp
 ./bin/ardea -L ./my-library export --format obsidian --out ./vault-out

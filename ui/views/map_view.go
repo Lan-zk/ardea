@@ -12,7 +12,9 @@ import (
 var tint = gfx.RGB24(0xeff6f4)
 var ink = gfx.RGB24(0x126556)
 
-func panel(c v.C) v.Box { return v.Scroll(c).FillHeight().Pad(14).Gap(8).Radius(12).Background(tint) }
+func panel(c v.C) v.Box {
+	return v.Scroll(c).FillHeight().MinHeight(0).Pad(14).Gap(8).Radius(12).Background(tint)
+}
 
 func heading(c v.C, s string) { v.Text(c, s).FontSize(17).Bold().Color(ink) }
 

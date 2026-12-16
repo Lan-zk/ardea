@@ -195,23 +195,26 @@ func (s *Service) ReloadConfig() error {
 	return nil
 }
 
-// Close releases all underlying storage handles.
+// Close releases all underlying storage handles idempotently.
 func (s *Service) Close() error {
 	var errs []error
 	if s.Vector != nil {
 		if err := s.Vector.Close(); err != nil {
 			errs = append(errs, err)
 		}
+		s.Vector = nil
 	}
 	if s.Lexical != nil {
 		if err := s.Lexical.Close(); err != nil {
 			errs = append(errs, err)
 		}
+		s.Lexical = nil
 	}
 	if s.Meta != nil {
 		if err := s.Meta.Close(); err != nil {
 			errs = append(errs, err)
 		}
+		s.Meta = nil
 	}
 	return errors.Join(errs...)
 }

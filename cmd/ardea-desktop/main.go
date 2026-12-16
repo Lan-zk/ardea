@@ -4,6 +4,7 @@ import (
 	"flag"
 	"log"
 
+	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/service"
 	"github.com/Lan-zk/ardea/ui"
@@ -11,10 +12,14 @@ import (
 	"github.com/vivaui/viva/gfx"
 )
 
+// defaultDevLibrary can be injected at build time (-ldflags "-X main.defaultDevLibrary=...")
+// so launching Ardea Dev.app directly opens the ready-to-test library.
+var defaultDevLibrary string
+
 func main() {
 	var dir string
-	flag.StringVar(&dir, "library", ".", "library directory")
-	flag.StringVar(&dir, "L", ".", "library directory")
+	flag.StringVar(&dir, "library", "", "library directory (defaults to last opened or dev library)")
+	flag.StringVar(&dir, "L", "", "library directory (defaults to last opened or dev library)")
 	flag.Parse()
 	if err := run(dir); err != nil {
 		log.Fatal(err)
@@ -22,11 +27,14 @@ func main() {
 }
 
 func run(dir string) error {
-	s, err := service.Open(dir)
+	resolved, err := library.ResolveDesktopLibrary(dir, defaultDevLibrary, "")
 	if err != nil {
 		return err
 	}
-	defer s.Close()
+	s, err := service.Open(resolved)
+	if err != nil {
+		return err
+	}
 	e := pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Vector, s.Provider, s.Budget)
 	a := ui.NewApp(s, e)
 	defer a.Close()

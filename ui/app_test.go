@@ -159,6 +159,27 @@ func TestDesktop(t *testing.T) {
 	if !strings.Contains(m.reader.Window.Target.RawText, "苍鹭") {
 		t.Fatal("incorrect lexical hit")
 	}
+
+	// Test native file picker book import
+	extraBook := filepath.Join(t.TempDir(), "extra.md")
+	must(t, os.WriteFile(extraBook, []byte("# 第二书\n\n这是通过界面导入的补充书目。\n"), 0o644))
+	must(t, d.QueueOpenFiles([]string{extraBook}, nil))
+	click(t, d, "Import Books")
+	m.workers.Wait()
+	must(t, d.Pump())
+	if !strings.HasPrefix(m.status, "Imported") || len(m.books) != 2 {
+		t.Fatalf("unexpected import result: status=%q books=%d", m.status, len(m.books))
+	}
+
+	// Test native directory picker library switch (auto-initializes empty dir)
+	newLib := filepath.Join(t.TempDir(), "switched-lib")
+	must(t, os.MkdirAll(newLib, 0o755))
+	must(t, d.QueueOpenDirectory(newLib, nil))
+	click(t, d, "Switch Library")
+	check("reader")
+	if len(m.books) != 0 || m.svc.Lib.Root != newLib {
+		t.Fatalf("expected switched empty library %s, got %s (%d books)", newLib, m.svc.Lib.Root, len(m.books))
+	}
 }
 
 func BenchmarkWarmMap(b *testing.B) {

@@ -1,0 +1,9 @@
+[app]
+name = "Ardea Dev"
+id = "dev.ardea.desktop.dev"
+version = "0.1.0-dev"
+executable = "ardea-desktop"
+package = "./cmd/ardea-desktop"
+
+[mac]
+category = "public.app-category.productivity"

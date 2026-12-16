@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync"
 
+	"github.com/Lan-zk/ardea/internal/configimport"
+	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/pipeline"
@@ -52,6 +55,87 @@ func NewApp(s *service.Service, e *pipeline.Engine) *App {
 func (a *App) Close() {
 	a.cancel()
 	a.workers.Wait()
+	if a.svc != nil {
+		_ = a.svc.Close()
+	}
+}
+
+func (a *App) importBooks(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	if a.busy || a.wiki.Editing {
+		a.status = "Finish the current job or edit first"
+		return
+	}
+	a.busy = true
+	a.status = fmt.Sprintf("Importing %d book(s)…", len(paths))
+	a.workers.Add(1)
+	go func() {
+		defer a.workers.Done()
+		added, skipped := 0, 0
+		for i, p := range paths {
+			a.publish(fmt.Sprintf("Import · %d/%d · %s", i+1, len(paths), filepath.Base(p)), false)
+			res, err := a.svc.AddBook(a.ctx, p, service.AddOptions{})
+			if err != nil {
+				a.publish("Import failed: "+err.Error(), true)
+				return
+			}
+			if res.Skipped {
+				skipped++
+			} else {
+				added++
+			}
+		}
+		a.publish(fmt.Sprintf("Imported · %d added, %d skipped", added, skipped), true)
+	}()
+}
+
+func (a *App) switchLibrary(dir string) {
+	if dir == "" {
+		return
+	}
+	if a.busy || a.wiki.Editing {
+		a.status = "Finish the current job or edit first"
+		return
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		a.status = err.Error()
+		return
+	}
+	if _, statErr := os.Stat(filepath.Join(abs, "ardea.toml")); os.IsNotExist(statErr) {
+		if _, initErr := library.Init(abs); initErr != nil {
+			a.status = initErr.Error()
+			return
+		}
+		if snap, err := configimport.DiscoverMagpie(""); err == nil {
+			if src, err := snap.FindSource(""); err == nil {
+				if lib, err := library.Open(abs); err == nil {
+					configimport.ApplyMagpieSource(&lib.Config, src, "", "")
+					_ = configimport.SaveConfigAtomic(lib.Root, lib.Config)
+				}
+			}
+		}
+	}
+
+	nextSvc, err := service.Open(abs)
+	if err != nil {
+		a.status = err.Error()
+		return
+	}
+	if a.svc != nil {
+		_ = a.svc.Close()
+	}
+	a.svc = nextSvc
+	a.engine = pipeline.NewEngine(nextSvc.Lib, nextSvc.Meta, nextSvc.Lexical, nextSvc.Vector, nextSvc.Provider, nextSvc.Budget)
+	a.wiki = views.Wiki{}
+	a.reader = views.Reader{}
+	a.settings.Load(nextSvc.Lib.Config)
+	a.settings.DetectMagpie()
+	_ = library.SaveDesktopState("", abs)
+	a.reload()
+	a.status = "Opened " + filepath.Base(abs)
 }
 
 func (a *App) reload() {

@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"errors"
+
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
@@ -27,6 +29,18 @@ func (a *App) draw(c v.C) {
 				}
 			}
 			v.Row(c).Grow(1)
+			if v.Button(c, "Import Books").Outline().Disabled(a.busy || a.wiki.Editing).Clicked() {
+				paths, err := app.OpenFiles(app.OpenFileOptions{
+					Title:         "Import Books",
+					AllowMultiple: true,
+					Filters:       []app.FileFilter{{Name: "Books", Pattern: "*.epub;*.pdf;*.md;*.txt"}},
+				})
+				if err != nil && !errors.Is(err, app.ErrCanceled) {
+					a.status = err.Error()
+				} else if len(paths) > 0 {
+					a.importBooks(paths)
+				}
+			}
 			if v.Button(c, "Search   ⌘ K").Outline().Clicked() || v.Shortcut(c, v.Primary, "K") {
 				a.palette.Open = true
 			}
@@ -58,10 +72,18 @@ func (a *App) draw(c v.C) {
 				}
 			}
 		})
-		v.Row(c).FillWidth().Gap(18).Items(v.Center).Children(func() {
-			v.Text(c, a.svc.Lib.Root).Muted().Grow(1).Ellipsis()
-			v.Text(c, a.counts).Muted()
-			v.Wrap(c, a.status).Width(340).Bold()
+		v.Row(c).FillWidth().Gap(12).Items(v.Center).Children(func() {
+			if v.Button(c, "Switch Library").Outline().Disabled(a.busy || a.wiki.Editing).Clicked() {
+				dir, err := app.OpenDirectory(app.OpenDirectoryOptions{Title: "Open or Create Ardea Library"})
+				if err != nil && !errors.Is(err, app.ErrCanceled) {
+					a.status = err.Error()
+				} else if dir != "" {
+					a.switchLibrary(dir)
+				}
+			}
+			v.Text(c, a.svc.Lib.Root).Muted().Grow(1).MinWidth(0).Ellipsis()
+			v.Text(c, a.counts).Muted().MinWidth(265)
+			v.Wrap(c, a.status).Width(260).Bold()
 		})
 		if a.palette.Open {
 			a.palette.Draw(c, a.ctx, a.svc, a.pages, a.open, func(id string) { a.jump(id, true) })
