@@ -29,6 +29,14 @@ type Store struct {
 	meta map[string]map[string]string
 }
 
+// NewMemoryStore creates an in-memory vector index for ephemeral nearest-neighbor search.
+func NewMemoryStore() *Store {
+	return &Store{
+		vecs: make(map[string][]float32),
+		meta: make(map[string]map[string]string),
+	}
+}
+
 func Open(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("hnsw: store path is empty")

@@ -14,6 +14,7 @@ import (
 
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/storage/hnsw"
 )
 
 func fold(s string) string {
@@ -159,7 +160,7 @@ func bilingualPairs(docs []*model.CanonicalDocument, cards []model.SectionCard, 
 	for _, card := range cards {
 		scan(card.Summary)
 		for _, claim := range card.Claims {
-			scan(claim.Claim)
+			scan(claim.Proposition)
 			scan(claim.EvidenceQuote)
 		}
 		for _, m := range card.Mentions {
@@ -254,12 +255,22 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	}
 	inline := bilingualPairs(docs, cards, kinds, g)
 	var pairs []candidate
+	s2Schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"merges": map[string]any{
+				"type":  "array",
+				"items": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+		},
+		"required": []string{"merges"},
+	}
 	adjudicate := func() error {
 		data, _ := json.Marshal(pairs)
 		var verdict struct {
 			Merges [][]string `json:"merges"`
 		}
-		if _, err := b.chat(ctx, "s2_merge.md", `仅返回确认等价的候选对，原样保留名称。JSON: {"merges":[["a","b"]]}`, string(data), &verdict); err != nil {
+		if _, err := b.chatWithSchema(ctx, "s2_merge.md", `仅返回确认等价的候选对，原样保留名称。JSON: {"merges":[["a","b"]]}`, string(data), s2Schema, &verdict); err != nil {
 			return err
 		}
 		for _, p := range pairs {
@@ -272,20 +283,70 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		pairs = nil
 		return nil
 	}
+	mem := hnsw.NewMemoryStore()
+	posByName := make(map[string]int, len(names))
+	for i, name := range names {
+		posByName[name] = i
+		if i < len(vecs) && len(vecs[i]) > 0 {
+			_ = mem.Upsert(name, vecs[i], map[string]string{"section_id": name})
+		}
+	}
+	seenPair := map[[2]string]bool{}
+	var candidatePairs [][2]string
+	addPair := func(a, c string) {
+		if a == c || a == "" || c == "" {
+			return
+		}
+		if a > c {
+			a, c = c, a
+		}
+		key := [2]string{a, c}
+		if seenPair[key] || !g.allowed(a, c) {
+			return
+		}
+		seenPair[key] = true
+		candidatePairs = append(candidatePairs, key)
+	}
+	for p := range inline {
+		addPair(p[0], p[1])
+	}
+	topK := min(13, len(names))
 	for i, a := range names {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		for j := i + 1; j < len(names); j++ {
-			other := names[j]
-			if !g.allowed(a, other) || (!inline[[2]string{a, other}] && cosine(vecs[i], vecs[j]) < 0.65) {
+		if i >= len(vecs) || len(vecs[i]) == 0 || topK <= 1 {
+			continue
+		}
+		hits, searchErr := mem.Search(vecs[i], topK, nil)
+		if searchErr != nil {
+			continue
+		}
+		for _, h := range hits {
+			other := h.DocID
+			if other == "" {
+				other = h.SectionID
+			}
+			j, ok := posByName[other]
+			if !ok || other == a {
 				continue
 			}
-			pairs = append(pairs, candidate{a, other, summaries[a], summaries[other]})
-			if len(pairs) == 16 {
-				if err := adjudicate(); err != nil {
-					return nil, nil, err
-				}
+			if cosine(vecs[i], vecs[j]) >= 0.72 {
+				addPair(a, other)
+			}
+		}
+	}
+	for _, p := range candidatePairs {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		if !g.allowed(p[0], p[1]) {
+			continue
+		}
+		pairs = append(pairs, candidate{p[0], p[1], summaries[p[0]], summaries[p[1]]})
+		if len(pairs) == 16 {
+			if err := adjudicate(); err != nil {
+				return nil, nil, err
 			}
 		}
 	}

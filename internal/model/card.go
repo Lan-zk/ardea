@@ -44,8 +44,8 @@ type Mention struct {
 
 // Claim is a structured proposition tied to a verified verbatim anchor.
 type Claim struct {
-	Claim         string       `json:"claim"`
-	Speaker       string       `json:"speaker"`
+	Proposition   string       `json:"proposition"`
+	Proposer      string       `json:"proposer"`
 	AuthorStance  AuthorStance `json:"author_stance"`
 	Modality      Modality     `json:"modality"`
 	EvidenceQuote string       `json:"evidence_quote,omitempty"`
@@ -74,8 +74,8 @@ func BuildSectionEmbedInput(bookTitle string, headingPath []string, summary stri
 		parts = append(parts, summary)
 	}
 	for _, cl := range claims {
-		if cl.Claim != "" {
-			parts = append(parts, cl.Claim)
+		if cl.Proposition != "" {
+			parts = append(parts, cl.Proposition)
 		}
 	}
 	if sectionText != "" {

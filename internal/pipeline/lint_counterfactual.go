@@ -38,8 +38,7 @@ func (e *Engine) runCounterfactualAudit(ctx context.Context, pages []model.WikiP
 				continue
 			}
 			seen := map[string]bool{}
-			for _, ref := range reLintAnchor.FindAllStringSubmatch(line, -1) {
-				id := ref[1]
+			for _, id := range lintLineAnchorIDs(line, page.Frontmatter.Anchors) {
 				if seen[id] {
 					continue
 				}

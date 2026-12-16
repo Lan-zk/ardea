@@ -21,6 +21,7 @@ type WikiFrontmatter struct {
 	Topic           string            `yaml:"topic,omitempty" json:"topic,omitempty"`
 	Concepts        []string          `yaml:"concepts,omitempty" json:"concepts,omitempty"`
 	Locked          bool              `yaml:"locked" json:"locked"`
+	Anchors         map[string]string `yaml:"anchors,omitempty" json:"anchors,omitempty"`
 	SourceCardsHash string            `yaml:"source_cards_hash,omitempty" json:"source_cards_hash,omitempty"`
 	SectionHashes   map[string]string `yaml:"section_hashes,omitempty" json:"section_hashes,omitempty"`
 	UpdatedAt       time.Time         `yaml:"updated_at" json:"updated_at"`

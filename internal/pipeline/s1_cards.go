@@ -22,9 +22,42 @@ import (
 const cardFormat = `JSON: {
  "summary":"...",
  "mentions":[{"surface":"...","kind":"concept|entity|work|term"}],
- "claims":[{"claim":"...","speaker":"...","author_stance":"endorse|report|refute|ironic|uncertain",
+ "claims":[{"proposition":"...","proposer":"...","author_stance":"endorse|report|refute|ironic|uncertain",
  "modality":"certain|probable|hypothetical","evidence_quote":"..."}]
 }`
+
+var s1CardSchema = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"summary": map[string]any{"type": "string"},
+		"mentions": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"surface": map[string]any{"type": "string"},
+					"kind":    map[string]any{"type": "string", "enum": []string{"concept", "entity", "work", "term"}},
+				},
+				"required": []string{"surface", "kind"},
+			},
+		},
+		"claims": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"proposition":    map[string]any{"type": "string"},
+					"proposer":       map[string]any{"type": "string"},
+					"author_stance":  map[string]any{"type": "string", "enum": []string{"endorse", "report", "refute", "ironic", "uncertain"}},
+					"modality":       map[string]any{"type": "string", "enum": []string{"certain", "probable", "hypothetical"}},
+					"evidence_quote": map[string]any{"type": "string"},
+				},
+				"required": []string{"proposition", "proposer", "author_stance", "modality", "evidence_quote"},
+			},
+		},
+	},
+	"required": []string{"summary", "mentions", "claims"},
+}
 
 type sectionTask struct {
 	doc   *model.CanonicalDocument
@@ -295,7 +328,7 @@ func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCar
 	input := t.input()
 	for attempt := 0; attempt < 2; attempt++ {
 		var response model.SectionCard
-		if _, err := b.chat(ctx, "s1_card.md", cardFormat, input, &response); err != nil {
+		if _, err := b.chatWithSchema(ctx, "s1_card.md", cardFormat, input, s1CardSchema, &response); err != nil {
 			return c, nil, nil, err
 		}
 		if attempt == 0 {
@@ -305,7 +338,7 @@ func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCar
 		var rejected []model.Claim
 		for _, claim := range response.Claims {
 			a, err := anchor.MintAnchor(t.doc, t.sec.SectionID, claim.EvidenceQuote)
-			if err != nil || !model.ValidAuthorStance(claim.AuthorStance) || strings.TrimSpace(claim.Claim) == "" {
+			if err != nil || !model.ValidAuthorStance(claim.AuthorStance) || strings.TrimSpace(claim.Proposition) == "" {
 				rejected = append(rejected, claim)
 				continue
 			}

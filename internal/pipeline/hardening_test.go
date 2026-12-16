@@ -147,7 +147,7 @@ func TestFreeEmbeddingBound(t *testing.T) {
 	}
 }
 
-func TestSampledPageHash(t *testing.T) {
+func TestAllCardsPageHash(t *testing.T) {
 	e, _, _ := m5Setup(t)
 	ctx := t.Context()
 	e.Lib.WikiRules.MaxCardsPerPage = 1
@@ -155,14 +155,14 @@ func TestSampledPageHash(t *testing.T) {
 	check(t, err)
 	other := cards[0]
 	other.CardID = "other"
-	other.Summary = "not sampled"
+	other.Summary = "beyond max_cards_per_page"
 	cards = append(cards, other)
 	tree, err := e.LoadMap(ctx)
 	check(t, err)
 	b := e.newBuild(BuildOptions{})
 	check(t, b.compile(ctx, cards, tree, ""))
-	if b.result.PagesWritten != 0 {
-		t.Fatal("unsampled card changed page hash")
+	if b.result.PagesWritten == 0 {
+		t.Fatal("adding a card beyond max_cards_per_page must trigger page update")
 	}
 }
 
@@ -205,8 +205,8 @@ func TestWikiQualityHelpers(t *testing.T) {
 	cards := []model.SectionCard{{
 		CardID: "card1",
 		Claims: []model.Claim{
-			{Claim: "圣灵在信徒心中动工。", EvidenceQuote: "圣灵引导人悔改"},
-			{Claim: "另一条无关论断。", EvidenceQuote: "完全不提那个词"},
+			{Proposition: "圣灵在信徒心中动工。", EvidenceQuote: "圣灵引导人悔改"},
+			{Proposition: "另一条无关论断。", EvidenceQuote: "完全不提那个词"},
 		},
 	}}
 	if n := conceptDirectEvidenceCount(c, cards); n != 1 {
@@ -216,7 +216,7 @@ func TestWikiQualityHelpers(t *testing.T) {
 		t.Fatalf("shell count = %d", n)
 	}
 	scoped := scopeCardsForConcept(c, cards)
-	if len(scoped) != 1 || len(scoped[0].Claims) != 1 || scoped[0].Claims[0].Claim != "圣灵在信徒心中动工。" {
+	if len(scoped) != 1 || len(scoped[0].Claims) != 1 || scoped[0].Claims[0].Proposition != "圣灵在信徒心中动工。" {
 		t.Fatalf("scoped = %+v", scoped)
 	}
 }
@@ -228,7 +228,7 @@ func TestPageCardsDirectEvidenceRecallAndLockedQuerySave(t *testing.T) {
 	cardNoMention := model.SectionCard{
 		CardID: "card_nomention",
 		BookID: "b1",
-		Claims: []model.Claim{{Claim: "福音的信息就是基督并他钉十字架。", EvidenceQuote: "基督并他钉十字架的福音"}},
+		Claims: []model.Claim{{Proposition: "福音的信息就是基督并他钉十字架。", EvidenceQuote: "基督并他钉十字架的福音"}},
 	}
 	groups := pageCards([]model.SectionCard{cardNoMention}, []model.Concept{gospel})
 	if len(groups["c_gospel"]) != 1 || len(groups["t_main"]) != 1 {

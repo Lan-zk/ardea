@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Lan-zk/ardea/internal/anchor"
@@ -120,7 +121,7 @@ func conceptTerms(c model.Concept) []string {
 }
 
 func claimMatchesTerms(claim model.Claim, terms []string) bool {
-	haystack := strings.ToLower(claim.Claim + "\n" + claim.EvidenceQuote + "\n" + claim.Speaker)
+	haystack := strings.ToLower(claim.Proposition + "\n" + claim.EvidenceQuote + "\n" + claim.Proposer)
 	for _, term := range terms {
 		if strings.Contains(haystack, term) {
 			return true
@@ -230,17 +231,17 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 	if hasDirect && len(concepts) > 5 {
 		concepts = slices.DeleteFunc(concepts, func(c model.Concept) bool { return direct[c.ConceptID] == 0 })
 	}
+	slices.SortFunc(concepts, func(a, c model.Concept) int {
+		if diff := direct[c.ConceptID] - direct[a.ConceptID]; diff != 0 {
+			return diff
+		}
+		if diff := len(groups[c.ConceptID]) - len(groups[a.ConceptID]); diff != 0 {
+			return diff
+		}
+		return strings.Compare(a.ConceptID, c.ConceptID)
+	})
 	topicsList := slices.Clone(tree.Topics)
 	if b.opts.Mode == "preview" {
-		slices.SortFunc(concepts, func(a, c model.Concept) int {
-			if diff := direct[c.ConceptID] - direct[a.ConceptID]; diff != 0 {
-				return diff
-			}
-			if diff := len(groups[c.ConceptID]) - len(groups[a.ConceptID]); diff != 0 {
-				return diff
-			}
-			return strings.Compare(a.ConceptID, c.ConceptID)
-		})
 		if len(concepts) > 5 {
 			concepts = concepts[:5]
 		}
@@ -252,6 +253,13 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 		})
 		if len(topicsList) > 3 {
 			topicsList = topicsList[:3]
+		}
+	} else if len(concepts) > 15 {
+		concepts = slices.DeleteFunc(concepts, func(c model.Concept) bool {
+			return len(groups[c.ConceptID]) < 2 && direct[c.ConceptID] < 3
+		})
+		if len(concepts) > 24 {
+			concepts = concepts[:24]
 		}
 	}
 	for _, c := range concepts {
@@ -337,23 +345,47 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 		}
 	}
 	b.opts.ProgressFn("S4", 0, len(pages), "编译 Wiki")
-	for i, p := range pages {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if schema, ok := b.Lib.PageTypes[p.fm.PageType]; ok {
-			if err := b.compilePage(ctx, p, schema, links); err != nil {
-				return fmt.Errorf("%s: %w", p.fm.Slug, err)
-			}
-		}
-		b.opts.ProgressFn("S4", i+1, len(pages), p.fm.Slug)
+	work, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	queue := make(chan pageSpec, len(pages))
+	for _, p := range pages {
+		queue <- p
 	}
-	return nil
+	close(queue)
+	doneCount := 0
+	var wg sync.WaitGroup
+	workers := min(max(1, b.opts.Concurrency), max(1, len(pages)))
+	for range workers {
+		wg.Go(func() {
+			for p := range queue {
+				if work.Err() != nil {
+					return
+				}
+				if schema, ok := b.Lib.PageTypes[p.fm.PageType]; ok {
+					if err := b.compilePage(work, p, schema, links); err != nil {
+						cancel(fmt.Errorf("%s: %w", p.fm.Slug, err))
+						return
+					}
+				}
+				b.s4Mu.Lock()
+				doneCount++
+				cur := doneCount
+				b.s4Mu.Unlock()
+				b.opts.ProgressFn("S4", cur, len(pages), p.fm.Slug)
+			}
+		})
+	}
+	wg.Wait()
+	return context.Cause(work)
 }
 
 func cardHashes(cards []model.SectionCard) ([]string, string, error) {
-	hashes := make([]string, len(cards))
-	for i, c := range cards {
+	sorted := slices.Clone(cards)
+	slices.SortFunc(sorted, func(a, b model.SectionCard) int {
+		return strings.Compare(a.CardID, b.CardID)
+	})
+	hashes := make([]string, len(sorted))
+	for i, c := range sorted {
 		data, err := json.Marshal(c)
 		if err != nil {
 			return nil, "", err
@@ -382,24 +414,63 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		return err
 	}
 	if old != nil && old.Frontmatter.Locked {
+		b.s4Mu.Lock()
 		b.result.HumanPreserved++
-		return b.syncPage(ctx, old)
+		err := b.syncPage(ctx, old)
+		b.s4Mu.Unlock()
+		return err
 	}
-	p.cards = sample(p.cards, b.Lib.WikiRules.MaxCardsPerPage)
-	hashes, hash, err := cardHashes(p.cards)
+	allCards := slices.Clone(p.cards)
+	hashes, hash, err := cardHashes(allCards)
 	if err != nil {
 		return err
 	}
 	fm.SourceCardsHash = hash
+	maxCards := b.Lib.WikiRules.MaxCardsPerPage
+	var hubSubpages []availableLink
+	if maxCards > 0 && len(allCards) > maxCards && (fm.PageType == "concept" || fm.PageType == "entity" || fm.PageType == "topic") && !strings.Contains(fm.Slug, "_d") {
+		subgroups, subNames := b.splitCardsBySubdimension(ctx, fm.Title, allCards)
+		if len(subgroups) >= 2 {
+			for idx, subCards := range subgroups {
+				subSlug := fmt.Sprintf("%s_d%d", p.fm.Slug, idx+1)
+				subTitle := subNames[idx]
+				if subTitle == "" {
+					subTitle = fmt.Sprintf("%s：分论 %d", p.fm.Title, idx+1)
+				}
+				subSpec := pageSpec{
+					fm: model.WikiFrontmatter{
+						Slug:     subSlug,
+						PageType: fm.PageType,
+						Title:    subTitle,
+						Topic:    p.fm.Topic,
+						Concepts: p.fm.Concepts,
+					},
+					cards:   subCards,
+					concept: p.concept,
+				}
+				hubSubpages = append(hubSubpages, availableLink{Slug: subSlug, Title: schema.TitlePrefix + subTitle, PageType: fm.PageType})
+				if err := b.compilePage(ctx, subSpec, schema, links); err != nil {
+					return fmt.Errorf("%s: %w", subSlug, err)
+				}
+			}
+			links = append(links, hubSubpages...)
+		}
+	}
+	p.cards = sample(allCards, maxCards)
 	file := schema.PromptFile
 	if file == "" {
 		file = "s4_compile.md"
 	}
 	var existing string
+	var removedAnchors []string
+	var removedCardsCount int
 	inputs := p.cards
 	if old != nil && !b.opts.ForceRebuild {
 		if old.Frontmatter.SourceCardsHash == fm.SourceCardsHash {
-			return b.syncPage(ctx, old)
+			b.s4Mu.Lock()
+			err := b.syncPage(ctx, old)
+			b.s4Mu.Unlock()
+			return err
 		}
 		file = "s4_patch.md"
 		existing = old.Body
@@ -416,13 +487,40 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		for _, h := range previous.Inputs {
 			known[h] = true
 		}
-		inputs = nil
-		for i, h := range hashes {
-			if !known[h] {
-				inputs = append(inputs, p.cards[i])
+		curHashSet := map[string]bool{}
+		for _, h := range hashes {
+			curHashSet[h] = true
+		}
+		for _, prevH := range previous.Inputs {
+			if !curHashSet[prevH] {
+				removedCardsCount++
 			}
 		}
-		if len(inputs) == 0 {
+		activeAnchors := map[string]bool{}
+		for _, card := range allCards {
+			for _, cl := range card.Claims {
+				if cl.AnchorID != "" {
+					activeAnchors[cl.AnchorID] = true
+				}
+			}
+		}
+		for _, oldID := range old.AnchorIDs {
+			if !activeAnchors[oldID] {
+				removedAnchors = append(removedAnchors, oldID)
+			}
+		}
+		// Identify newly added or changed cards across allCards so new evidence beyond top-24 is included.
+		allSorted := slices.Clone(allCards)
+		slices.SortFunc(allSorted, func(a, b model.SectionCard) int { return strings.Compare(a.CardID, b.CardID) })
+		var changed []model.SectionCard
+		for i, h := range hashes {
+			if !known[h] {
+				changed = append(changed, allSorted[i])
+			}
+		}
+		if len(changed) > 0 {
+			inputs = sample(changed, maxCards)
+		} else {
 			inputs = p.cards
 		}
 	}
@@ -455,6 +553,7 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		"title": fm.Title, "slug": fm.Slug, "page_type": fm.PageType,
 		"description": schema.Description, "sections": schema.Sections,
 		"existing_body": existing, "cards": inputs, "available_links": links,
+		"hub_subpages": hubSubpages, "removed_anchors": removedAnchors, "removed_cards_count": removedCardsCount,
 		"build_mode": b.opts.Mode, "book_coverage": coverage,
 		"language": b.Lib.Config.Library.OutputLanguage,
 	})
@@ -520,7 +619,7 @@ func SyncWikiPage(ctx context.Context, meta storage.MetaStore, page *model.WikiP
 		links = append(links, model.Link{SourceSlug: page.Slug, TargetSlug: slug, Kind: "wikilink", Weight: 1})
 	}
 	var backlinks []model.Backlink
-	for _, id := range wiki.ExtractAnchorIDs(page.Body) {
+	for _, id := range wiki.ExtractAnchorIDsWithMap(page.Body, page.Frontmatter.Anchors) {
 		a, err := activeAnchorFromMeta(ctx, meta, id)
 		if err != nil {
 			return err
@@ -599,8 +698,11 @@ func unescapeWikiLinks(md string) string {
 
 func (b *build) savePage(ctx context.Context, rel string, old *model.WikiPage, fm model.WikiFrontmatter, body string, inputs []string) error {
 	if old != nil && old.Frontmatter.Locked {
+		b.s4Mu.Lock()
 		b.result.HumanPreserved++
-		return b.syncPage(ctx, old)
+		err := b.syncPage(ctx, old)
+		b.s4Mu.Unlock()
+		return err
 	}
 	var err error
 	body, err = b.sanitizeAnchors(ctx, unescapeWikiLinks(body))
@@ -615,10 +717,6 @@ func (b *build) savePage(ctx context.Context, rel string, old *model.WikiPage, f
 		book, err := b.Meta.GetBook(ctx, a.BookID)
 		return a, book, err
 	}
-	filled, _, err := anchor.BackfillMarkdown(body, lookup)
-	if err != nil {
-		return err
-	}
 	if old != nil {
 		// A user-added heading has no machine baseline, even if the model copied it.
 		_, secs := wiki.SplitSections(old.Body)
@@ -628,16 +726,17 @@ func (b *build) savePage(ctx context.Context, rel string, old *model.WikiPage, f
 			}
 		}
 	}
-	merged, human := wiki.MergePreservingHumanSections(old, filled)
-	if len(human) > 0 {
-		// A preserved section may restore references or displace the final footnotes.
-		merged, _, err = anchor.BackfillMarkdown(merged, lookup)
-		if err != nil {
-			return err
-		}
+	merged, human := wiki.MergePreservingHumanSections(old, body)
+	if old != nil && len(old.Frontmatter.Anchors) > 0 {
+		merged = anchor.ExpandNumberedCitations(merged, old.Frontmatter.Anchors)
 	}
+	filled, anchorMap, _, err := anchor.BackfillNumberedMarkdown(merged, lookup)
+	if err != nil {
+		return err
+	}
+	fm.Anchors = anchorMap
 	fm.UpdatedAt = time.Now().UTC()
-	raw, err := wiki.RenderPage(fm, merged)
+	raw, err := wiki.RenderPage(fm, filled)
 	if err != nil {
 		return err
 	}
@@ -645,16 +744,17 @@ func (b *build) savePage(ctx context.Context, rel string, old *model.WikiPage, f
 	if err != nil {
 		return err
 	}
-	// RenderPage recalculates all hashes. Retain the last machine baseline for
-	// human-owned sections so ownership survives subsequent rebuilds.
+	// RenderPage recalculates all hashes. Retain human ownership across renumbering.
 	for _, h := range human {
-		page.Frontmatter.SectionHashes[h] = old.Frontmatter.SectionHashes[h]
+		page.Frontmatter.SectionHashes[h] = "human"
 	}
 	header, err := yaml.Marshal(pageMetadata{page.Frontmatter, inputs})
 	if err != nil {
 		return err
 	}
 	raw = "---\n" + string(header) + "---\n\n" + page.Body
+	b.s4Mu.Lock()
+	defer b.s4Mu.Unlock()
 	if err = writeAtomic(filepath.Join(b.Lib.WikiDir(), rel), []byte(raw)); err != nil {
 		return err
 	}
@@ -664,4 +764,73 @@ func (b *build) savePage(ctx context.Context, rel string, old *model.WikiPage, f
 	}
 	b.result.HumanPreserved += len(human)
 	return b.syncPage(ctx, page)
+}
+
+func (b *build) splitCardsBySubdimension(ctx context.Context, title string, cards []model.SectionCard) ([][]model.SectionCard, []string) {
+	if len(cards) <= 4 {
+		return nil, nil
+	}
+	texts := make([]string, len(cards))
+	cardByID := make(map[string]model.SectionCard, len(cards))
+	ids := make([]string, len(cards))
+	for i, c := range cards {
+		ids[i] = c.CardID
+		cardByID[c.CardID] = c
+		texts[i] = strings.Join(c.HeadingPath, " / ") + ": " + c.Summary
+	}
+	vecs, err := b.embed(ctx, texts)
+	if err != nil || len(vecs) != len(cards) {
+		return nil, nil
+	}
+	var edges []model.Link
+	for i := range cards {
+		for j := i + 1; j < len(cards); j++ {
+			if sim := cosine(vecs[i], vecs[j]); sim >= 0.72 {
+				edges = append(edges, model.Link{SourceSlug: ids[i], TargetSlug: ids[j], Weight: sim, Kind: "semantic"})
+			}
+		}
+	}
+	levels := ClusterLouvain(ids, edges)
+	groups := levels[len(levels)-1]
+	if len(groups) < 2 {
+		return nil, nil
+	}
+	// Sort largest groups first and merge excess/tiny clusters into the 5th group so we get 2-5 rich subpages.
+	slices.SortFunc(groups, func(a, b []string) int { return len(b) - len(a) })
+	if len(groups) > 5 {
+		for _, extra := range groups[5:] {
+			groups[4] = append(groups[4], extra...)
+		}
+		groups = groups[:5]
+	}
+	var subCards [][]model.SectionCard
+	var subNames []string
+	for idx, grp := range groups {
+		var sc []model.SectionCard
+		var examples []string
+		for _, cid := range grp {
+			c := cardByID[cid]
+			sc = append(sc, c)
+			if len(examples) < 3 {
+				examples = append(examples, strings.Join(c.HeadingPath, " / ")+" — "+c.Summary)
+			}
+		}
+		if len(sc) == 0 {
+			continue
+		}
+		var label struct {
+			Title string `json:"title"`
+		}
+		_, _ = b.chat(ctx, "s3_name.md", `JSON: {"title":"简明子维度短名"}`, fmt.Sprintf("母主题：%s\n%s", title, strings.Join(examples, "\n")), &label)
+		name := strings.TrimSpace(label.Title)
+		if name == "" {
+			name = fmt.Sprintf("%s：维度 %d", title, idx+1)
+		}
+		subCards = append(subCards, sc)
+		subNames = append(subNames, name)
+	}
+	if len(subCards) < 2 {
+		return nil, nil
+	}
+	return subCards, subNames
 }

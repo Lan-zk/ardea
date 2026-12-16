@@ -52,7 +52,7 @@ func (m *m5MockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var content string
 	switch {
 	case strings.Contains(prompt, "S1"):
-		content = `{"summary":"Grace","mentions":[{"surface":"Grace","kind":"concept"}],"claims":[{"claim":"Grace is a gift","author_stance":"endorse","evidence_quote":"Grace is a gift."}]}`
+		content = `{"summary":"Grace","mentions":[{"surface":"Grace","kind":"concept"}],"claims":[{"proposition":"Grace is a gift","proposer":"author","author_stance":"endorse","evidence_quote":"Grace is a gift."}]}`
 	case strings.Contains(prompt, "S2"):
 		content = `{"merges":[]}`
 	case strings.Contains(prompt, "S3"):
@@ -71,14 +71,14 @@ func (m *m5MockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			in.Sections[0], id, in.Sections[1], id)
 	case strings.Contains(prompt, "Lint Deep"):
 		m.deepCalls.Add(1)
-		if regexp.MustCompile(`a_[0-9a-f]{8}`).FindString(input) == "" {
+		if regexp.MustCompile(`a_[0-9a-f]{8,32}`).FindString(input) == "" {
 			m.t.Errorf("deep lint input has no anchor: %s", input)
 			return
 		}
 		content = `{"stance_inversion":true,"message":"作者实际反驳该观点","coverage_gaps":["缺少对立传统专论"]}`
 	case strings.Contains(prompt, "Query"):
 		m.queryCalls.Add(1)
-		id := regexp.MustCompile(`a_[0-9a-f]{8}`).FindString(input)
+		id := regexp.MustCompile(`a_[0-9a-f]{8,32}`).FindString(input)
 		if id == "" {
 			m.t.Errorf("query input has no anchor: %s", input)
 			return

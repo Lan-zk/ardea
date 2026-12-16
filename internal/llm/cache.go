@@ -85,10 +85,17 @@ func chatFingerprintWithEnv(req ChatRequest, baseURL string, jsonMode bool, temp
 
 // EmbeddingFingerprint returns a stable SHA-256 fingerprint for an embedding input.
 func EmbeddingFingerprint(model, text string) string {
+	return EmbeddingFingerprintWithLimit(model, 0, text)
+}
+
+// EmbeddingFingerprintWithLimit includes maxInputRunes so chunked vs unchunked embeddings never collide.
+func EmbeddingFingerprintWithLimit(model string, maxInputRunes int, text string) string {
 	h := sha256.New()
 	h.Write([]byte("embed"))
 	h.Write([]byte{0})
 	h.Write([]byte(model))
+	h.Write([]byte{0})
+	h.Write([]byte(strconv.Itoa(maxInputRunes)))
 	h.Write([]byte{0})
 	h.Write([]byte(text))
 	return hex.EncodeToString(h.Sum(nil))

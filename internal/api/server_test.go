@@ -69,7 +69,7 @@ func mockLLM(t *testing.T, release <-chan struct{}) http.HandlerFunc {
 				t.Error("build never released")
 				return
 			}
-			content = `{"summary":"Grace","mentions":[{"surface":"Grace","kind":"concept"}],"claims":[{"claim":"A gift","author_stance":"endorse","evidence_quote":"Grace is a gift."}]}`
+			content = `{"summary":"Grace","mentions":[{"surface":"Grace","kind":"concept"}],"claims":[{"proposition":"A gift","proposer":"author","author_stance":"endorse","evidence_quote":"Grace is a gift."}]}`
 		case strings.Contains(prompt, "S2"):
 			content = `{"merges":[]}`
 		case strings.Contains(prompt, "S3"):
@@ -85,7 +85,7 @@ func mockLLM(t *testing.T, release <-chan struct{}) http.HandlerFunc {
 			}
 			content = fmt.Sprintf("## %s\n\nMachine prose.\n\n## %s\n\nGrace [^%s]", in.Sections[0], in.Sections[1], in.Cards[0].Claims[0].AnchorID)
 		default:
-			id := regexp.MustCompile(`a_[0-9a-f]{8}`).FindString(input)
+			id := regexp.MustCompile(`a_[0-9a-f]{8,32}`).FindString(input)
 			content = "Grace is a gift. [^" + id + "]"
 		}
 		_ = enc.Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": content}}}})

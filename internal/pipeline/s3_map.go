@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/storage/hnsw"
 )
 
 type TopicNode struct {
@@ -162,23 +163,73 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	for _, c := range concepts {
 		names[c.ConceptID] = c.Canonical
 	}
-	for i, a := range ids {
+	edgeMap := map[[2]string]*model.Link{}
+	for pair, cnt := range counts {
+		if cnt <= 0 {
+			continue
+		}
+		a, c := pair[0], pair[1]
+		if a > c {
+			a, c = c, a
+		}
+		key := [2]string{a, c}
+		if _, ok := vectors[a]; !ok {
+			continue
+		}
+		if _, ok := vectors[c]; !ok {
+			continue
+		}
+		edgeMap[key] = &model.Link{SourceSlug: a, TargetSlug: c, Weight: float64(cnt), Kind: "cooccur"}
+	}
+	mem := hnsw.NewMemoryStore()
+	for _, id := range ids {
+		if len(vectors[id]) > 0 {
+			_ = mem.Upsert(id, vectors[id], map[string]string{"section_id": id})
+		}
+	}
+	topK := min(9, len(ids))
+	for _, a := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		for _, other := range ids[i+1:] {
-			weight := float64(counts[[2]string{a, other}])
-			kind := "cooccur"
-			if weight == 0 {
-				kind = "semantic"
+		if len(vectors[a]) == 0 || topK <= 1 {
+			continue
+		}
+		hits, searchErr := mem.Search(vectors[a], topK, nil)
+		if searchErr != nil {
+			continue
+		}
+		for _, h := range hits {
+			other := h.DocID
+			if other == "" {
+				other = h.SectionID
 			}
-			if sim := cosine(vectors[a], vectors[other]); sim >= 0.7 {
-				weight += sim
+			if other == "" || other == a || len(vectors[other]) == 0 {
+				continue
 			}
-			if weight > 0 {
-				tree.Edges = append(tree.Edges, model.Link{SourceSlug: a, TargetSlug: other, Weight: weight, Kind: kind})
+			sim := cosine(vectors[a], vectors[other])
+			if sim < 0.78 {
+				continue
+			}
+			x, y := a, other
+			if x > y {
+				x, y = y, x
+			}
+			key := [2]string{x, y}
+			if existing, ok := edgeMap[key]; ok {
+				existing.Weight += sim
+			} else {
+				edgeMap[key] = &model.Link{SourceSlug: x, TargetSlug: y, Weight: sim, Kind: "semantic"}
 			}
 		}
+	}
+	for _, key := range slices.SortedFunc(maps.Keys(edgeMap), func(a, b [2]string) int {
+		if a[0] != b[0] {
+			return strings.Compare(a[0], b[0])
+		}
+		return strings.Compare(a[1], b[1])
+	}) {
+		tree.Edges = append(tree.Edges, *edgeMap[key])
 	}
 	levels := ClusterLouvain(ids, tree.Edges)
 	subgroups := levels[max(0, len(levels)-2)]
@@ -226,7 +277,16 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 			Intro     string   `json:"intro"`
 			Subtopics []string `json:"subtopics"`
 		}
-		if _, err := b.chat(ctx, "s3_name.md", `JSON: {"title":"主题","intro":"一句话导语","subtopics":["可选子主题名"]}`, userInput, &label); err != nil {
+		s3Schema := map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"title":    map[string]any{"type": "string"},
+				"intro":    map[string]any{"type": "string"},
+				"subtopics": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+			"required": []string{"title", "intro"},
+		}
+		if _, err := b.chatWithSchema(ctx, "s3_name.md", `JSON: {"title":"主题","intro":"一句话导语","subtopics":["可选子主题名"]}`, userInput, s3Schema, &label); err != nil {
 			return nil, err
 		}
 		topic.Title, topic.Intro = label.Title, label.Intro

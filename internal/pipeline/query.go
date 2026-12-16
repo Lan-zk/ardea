@@ -264,7 +264,7 @@ func selectQueryCards(cards []model.SectionCard, terms []string, limit int) []mo
 			fields = append(fields, m.Surface)
 		}
 		for _, cl := range c.Claims {
-			fields = append(fields, cl.Claim, cl.EvidenceQuote, cl.Speaker)
+			fields = append(fields, cl.Proposition, cl.EvidenceQuote, cl.Proposer)
 		}
 		score := queryScore(strings.Join(fields, " "), terms)
 		if score > 0 {
@@ -526,8 +526,8 @@ func (e *Engine) queryPromptContext(ctx context.Context, question, wikiContext s
 				fmt.Fprintf(&b, "提及：%s\n", strings.Join(names, "、"))
 			}
 			for _, cl := range c.Claims {
-				fmt.Fprintf(&b, "- 论断：%s（stance=%s, speaker=%s）锚点：[^%s] 原文证据：%q\n",
-					cl.Claim, cl.AuthorStance, cl.Speaker, cl.AnchorID, cl.EvidenceQuote)
+				fmt.Fprintf(&b, "- 命题：%s（proposer=%s, author_stance=%s）锚点：[^%s] 原文证据：%q\n",
+					cl.Proposition, cl.Proposer, cl.AuthorStance, cl.AnchorID, cl.EvidenceQuote)
 			}
 		}
 	}
@@ -603,13 +603,28 @@ func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question,
 		return fmt.Errorf("wiki page %q is locked", slug)
 	}
 	merged, human := wiki.MergePreservingHumanSections(old, body)
+	if old != nil && len(old.Frontmatter.Anchors) > 0 {
+		merged = anchor.ExpandNumberedCitations(merged, old.Frontmatter.Anchors)
+	}
+	filled, anchorMap, _, err := anchor.BackfillNumberedMarkdown(merged, func(id string) (*model.Anchor, *model.Book, error) {
+		a, err := e.activeAnchor(ctx, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		book, err := e.Meta.GetBook(ctx, a.BookID)
+		return a, book, err
+	})
+	if err != nil {
+		return err
+	}
 	fm := model.WikiFrontmatter{
 		Title:     title,
 		Slug:      slug,
 		PageType:  pageType,
+		Anchors:   anchorMap,
 		UpdatedAt: time.Now().UTC(),
 	}
-	raw, err := wiki.RenderPage(fm, merged)
+	raw, err := wiki.RenderPage(fm, filled)
 	if err != nil {
 		return err
 	}
@@ -619,11 +634,7 @@ func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question,
 	}
 	if len(human) > 0 && old != nil {
 		for _, h := range human {
-			if prev, ok := old.Frontmatter.SectionHashes[h]; ok {
-				page.Frontmatter.SectionHashes[h] = prev
-			} else {
-				page.Frontmatter.SectionHashes[h] = "human"
-			}
+			page.Frontmatter.SectionHashes[h] = "human"
 		}
 		header, err := yaml.Marshal(page.Frontmatter)
 		if err != nil {

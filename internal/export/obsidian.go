@@ -122,7 +122,8 @@ func exportPages(ctx context.Context, lib *library.Library, meta storage.MetaSto
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		body, notes, err := prepare(ctx, meta, p.Body)
+		expanded := anchor.ExpandNumberedCitations(p.Body, p.Frontmatter.Anchors)
+		body, notes, err := prepare(ctx, meta, expanded)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", p.RelPath, err)
 		}

@@ -30,6 +30,14 @@ func metaPath(path string) string {
 	return path + ".meta.json"
 }
 
+// NewMemoryStore creates an in-memory HNSW index for ephemeral nearest-neighbor search (no disk I/O).
+func NewMemoryStore() *Store {
+	return &Store{
+		graph: hnswlib.NewGraph[string](),
+		meta:  make(map[string]map[string]string),
+	}
+}
+
 // Open loads a persisted graph and metadata from path, or starts a new empty
 // cosine-distance graph when the file does not exist yet.
 func Open(path string) (*Store, error) {

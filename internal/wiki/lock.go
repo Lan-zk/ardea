@@ -17,8 +17,9 @@ import (
 )
 
 var (
-	reAnchorRef = regexp.MustCompile(`\[\^(a_[0-9a-f]{8})\]`)
-	reWikiLink  = regexp.MustCompile(`\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]`)
+	reAnchorRef   = regexp.MustCompile(`\[\^(a_[0-9a-f]{8,32})\]`)
+	reNumberedRef = regexp.MustCompile(`\[\^(\d+)\]`)
+	reWikiLink    = regexp.MustCompile(`\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]`)
 )
 
 // SectionBlock represents a top-level or H2 markdown section in a Wiki page.
@@ -62,7 +63,7 @@ func ParsePage(relPath, raw string) (*model.WikiPage, error) {
 		Frontmatter: fm,
 		Body:        strings.TrimLeft(body, "\n"),
 		RawMarkdown: raw,
-		AnchorIDs:   ExtractAnchorIDs(body),
+		AnchorIDs:   ExtractAnchorIDsWithMap(body, fm.Anchors),
 		WikiLinks:   ExtractWikiLinks(body),
 	}, nil
 }
@@ -263,13 +264,27 @@ func HashText(s string) string {
 	return "sha256:" + hex.EncodeToString(sum[:16])
 }
 
-// ExtractAnchorIDs returns deduplicated sorted anchor IDs cited as [^a_xxxxxxxx] in Markdown.
+// ExtractAnchorIDs returns deduplicated sorted anchor IDs cited as [^a_...] in Markdown.
 func ExtractAnchorIDs(md string) []string {
-	matches := reAnchorRef.FindAllStringSubmatch(md, -1)
-	seen := make(map[string]struct{}, len(matches))
-	for _, m := range matches {
+	return ExtractAnchorIDsWithMap(md, nil)
+}
+
+// ExtractAnchorIDsWithMap returns deduplicated sorted anchor IDs cited as [^a_...] or [^n]
+// (resolved through the frontmatter anchors map).
+func ExtractAnchorIDsWithMap(md string, anchors map[string]string) []string {
+	seen := make(map[string]struct{})
+	for _, m := range reAnchorRef.FindAllStringSubmatch(md, -1) {
 		if len(m) > 1 {
 			seen[m[1]] = struct{}{}
+		}
+	}
+	if len(anchors) > 0 {
+		for _, m := range reNumberedRef.FindAllStringSubmatch(md, -1) {
+			if len(m) > 1 {
+				if id := anchors[m[1]]; id != "" {
+					seen[id] = struct{}{}
+				}
+			}
 		}
 	}
 	out := make([]string, 0, len(seen))

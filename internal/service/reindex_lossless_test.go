@@ -111,7 +111,7 @@ func TestReindexRestoresAnchorsConceptsWikiLinksAndVectors(t *testing.T) {
 	card := model.SectionCard{
 		CardID: "card_test", BookID: res.BookID, RevisionID: res.RevisionID, SectionID: sec.SectionID,
 		HeadingPath: sec.HeadingPath, Summary: "恩典摘要",
-		Claims: []model.Claim{{Claim: "恩典是礼物", AuthorStance: model.StanceEndorse, EvidenceQuote: quote, AnchorID: a.AnchorID}},
+		Claims: []model.Claim{{Proposition: "恩典是礼物", AuthorStance: model.StanceEndorse, EvidenceQuote: quote, AnchorID: a.AnchorID}},
 	}
 	cardsPath := filepath.Join(libDir, "build", "cards", res.BookID+".jsonl")
 	if err := os.MkdirAll(filepath.Dir(cardsPath), 0o755); err != nil {
@@ -278,7 +278,7 @@ func TestReindexAnchorFallbackFromCards(t *testing.T) {
 	card := model.SectionCard{
 		CardID: "card_test", BookID: res.BookID, RevisionID: res.RevisionID, SectionID: sec.SectionID,
 		HeadingPath: sec.HeadingPath, Summary: "恩典摘要",
-		Claims: []model.Claim{{Claim: "恩典是礼物", AuthorStance: model.StanceEndorse, EvidenceQuote: quote, AnchorID: a.AnchorID}},
+		Claims: []model.Claim{{Proposition: "恩典是礼物", AuthorStance: model.StanceEndorse, EvidenceQuote: quote, AnchorID: a.AnchorID}},
 	}
 	cardsPath := filepath.Join(libDir, "build", "cards", res.BookID+".jsonl")
 	if err := os.MkdirAll(filepath.Dir(cardsPath), 0o755); err != nil {

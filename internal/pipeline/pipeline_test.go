@@ -76,9 +76,9 @@ func (m *mockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			stance = model.StanceRefute
 		}
 		card := model.SectionCard{Summary: "Grace", Mentions: []model.Mention{{Surface: name, Kind: "entity"}, {Surface: "Grace", Kind: "concept"}}, Claims: []model.Claim{
-			{Claim: "grounded", AuthorStance: stance, EvidenceQuote: "Grace is a gift."},
-			{Claim: "fabrication", AuthorStance: stance, EvidenceQuote: "never happened"},
-			{Claim: "bad stance", AuthorStance: "invented", EvidenceQuote: "Grace"},
+			{Proposition: "grounded", Proposer: "author", AuthorStance: stance, EvidenceQuote: "Grace is a gift."},
+			{Proposition: "fabrication", Proposer: "author", AuthorStance: stance, EvidenceQuote: "never happened"},
+			{Proposition: "bad stance", Proposer: "author", AuthorStance: "invented", EvidenceQuote: "Grace"},
 		}}
 		data, _ := json.Marshal(card)
 		content = string(data)
@@ -201,7 +201,7 @@ func TestPipeline(t *testing.T) {
 			t.Fatalf("cards %d", len(cards))
 		}
 		for _, c := range cards {
-			if len(c.Claims) != 1 || c.Claims[0].Claim != "grounded" || !model.ValidAuthorStance(c.Claims[0].AuthorStance) {
+			if len(c.Claims) != 1 || c.Claims[0].Proposition != "grounded" || !model.ValidAuthorStance(c.Claims[0].AuthorStance) {
 				t.Fatalf("gate %+v", c)
 			}
 			if c.SectionID == partial[0].SectionID && !c.CreatedAt.Equal(partial[0].CreatedAt) {

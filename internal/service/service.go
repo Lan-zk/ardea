@@ -199,12 +199,14 @@ func buildProvider(lib *library.Library, cache *llm.FileCache, budget *llm.Budge
 		embKey = lib.Config.LLM.APIKey
 	}
 	embedder := llm.NewOpenAIProvider(llm.OpenAIConfig{
-		BaseURL:        embBase,
-		APIKey:         embKey,
-		EmbeddingModel: lib.Config.Embedding.Model,
-		EmbedBatchSize: lib.Config.Embedding.BatchSize,
-		Cache:          cache,
-		Budget:         budget,
+		BaseURL:          embBase,
+		FallbackBaseURLs: lib.Config.Embedding.FallbackBaseURLs,
+		APIKey:           embKey,
+		EmbeddingModel:   lib.Config.Embedding.Model,
+		EmbedBatchSize:   lib.Config.Embedding.BatchSize,
+		MaxInputRunes:    lib.Config.Embedding.MaxInputRunes,
+		Cache:            cache,
+		Budget:           budget,
 	})
 	return &llm.CompositeProvider{
 		Chat:      chat,
@@ -551,6 +553,9 @@ func (s *Service) Search(ctx context.Context, q storage.SearchQuery) ([]storage.
 func (s *Service) searchSemantic(ctx context.Context, q storage.SearchQuery) ([]storage.SearchHit, error) {
 	if s.Provider == nil {
 		return nil, fmt.Errorf("no embedding provider configured")
+	}
+	if cp, ok := s.Provider.(*llm.CompositeProvider); ok && cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
+		return nil, errors.New("semantic search requires a configured real embedding model (local/none is disabled; configure [embedding] in ardea.toml)")
 	}
 	if s.Vector == nil || s.Vector.Len() == 0 {
 		return nil, nil

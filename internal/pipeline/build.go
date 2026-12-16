@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/llm"
@@ -63,6 +64,7 @@ type build struct {
 	result *BuildResult
 	ledger *llm.BudgetTracker
 	start  float64
+	s4Mu   sync.Mutex
 }
 
 func (e *Engine) newBuild(opts BuildOptions) *build {
@@ -96,6 +98,11 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	}
 	if opts.Mode != "full" && opts.Mode != "preview" {
 		return nil, fmt.Errorf("unknown build mode %q", opts.Mode)
+	}
+	if !opts.DryRun {
+		if cp, ok := e.Provider.(*llm.CompositeProvider); ok && cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
+			return nil, errors.New("build requires a configured real embedding model (local/none is disabled; configure [embedding] in ardea.toml)")
+		}
 	}
 	b := e.newBuild(opts)
 	defer func() { b.result.SpentUSD = b.spent() }()
@@ -235,6 +242,10 @@ func (b *build) estimate(books int, tasks []sectionTask, cards []model.SectionCa
 }
 
 func (b *build) chat(ctx context.Context, file, format, input string, target any) (string, error) {
+	return b.chatWithSchema(ctx, file, format, input, nil, target)
+}
+
+func (b *build) chatWithSchema(ctx context.Context, file, format, input string, schema map[string]any, target any) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -249,6 +260,7 @@ func (b *build) chat(ctx context.Context, file, format, input string, target any
 	}
 	req := llm.ChatRequest{
 		Model: name, Temperature: cfg.Temperature, MaxTokens: limit,
+		JSONSchema:  schema,
 		BypassCache: b.opts.ForceRebuild && target == nil,
 		Messages: []llm.Message{
 			{Role: "system", Content: prompt + "\n" + format},
@@ -315,7 +327,7 @@ func (b *build) embed(ctx context.Context, texts []string) ([][]float32, error) 
 
 func shortID(prefix, s string) string {
 	sum := sha256.Sum256([]byte(s))
-	return fmt.Sprintf("%s_%x", prefix, sum[:4])
+	return fmt.Sprintf("%s_%x", prefix, sum[:8])
 }
 
 func writeAtomic(path string, data []byte) error {

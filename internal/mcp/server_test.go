@@ -88,7 +88,7 @@ func TestStdioEndToEnd(t *testing.T) {
 		var content string
 		switch {
 		case strings.Contains(prompt, "S1"):
-			content = `{"summary":"Grace","mentions":[{"surface":"Grace","kind":"concept"}],"claims":[{"claim":"Grace is a gift","author_stance":"endorse","evidence_quote":"Grace is a gift."}]}`
+			content = `{"summary":"Grace","mentions":[{"surface":"Grace","kind":"concept"}],"claims":[{"proposition":"Grace is a gift","proposer":"author","author_stance":"endorse","evidence_quote":"Grace is a gift."}]}`
 		case strings.Contains(prompt, "S2"):
 			content = `{"merges":[]}`
 		case strings.Contains(prompt, "S3"):
@@ -106,7 +106,7 @@ func TestStdioEndToEnd(t *testing.T) {
 			content = fmt.Sprintf("## %s\n\nGrace is a gift. [^%s]\n\n## %s\n\nGrace is a gift. [^%s]",
 				in.Sections[0], id, in.Sections[1], id)
 		case strings.Contains(prompt, "Query"):
-			id := regexp.MustCompile(`a_[0-9a-f]{8}`).FindString(input)
+			id := regexp.MustCompile(`a_[0-9a-f]{8,32}`).FindString(input)
 			if id == "" {
 				t.Errorf("query input has no anchor: %s", input)
 				return

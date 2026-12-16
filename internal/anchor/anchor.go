@@ -50,7 +50,7 @@ func MintAnchor(doc *model.CanonicalDocument, sectionID, evidenceQuote string) (
 			after := []rune(text.String()[at+len(q):])
 			hash := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d|%s", doc.Book.BookID, doc.Revision.RevisionID, sectionID, at, exact)))
 			return &model.Anchor{
-				AnchorID: fmt.Sprintf("a_%x", hash[:4]), BookID: doc.Book.BookID, RevisionID: doc.Revision.RevisionID,
+				AnchorID: fmt.Sprintf("a_%x", hash[:16]), BookID: doc.Book.BookID, RevisionID: doc.Revision.RevisionID,
 				SectionID: sectionID, BlockID: b.BlockID, SectionPath: slices.Clone(path), PageLabel: b.PageLabel,
 				Exact: exact, Prefix: string(before[max(0, len(before)-40):]), Suffix: string(after[:min(40, len(after))]),
 				NormOffsetHint: at, Status: model.AnchorActive, CreatedAt: time.Now().UTC(),

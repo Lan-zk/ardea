@@ -9,8 +9,12 @@ import (
 	"github.com/Lan-zk/ardea/internal/model"
 )
 
-var definition = regexp.MustCompile(`(?m)^\[\^a_[\w-]+\]:[^\n]*(?:\n    [^\n]*)*(?:\n|$)`)
-var citation = regexp.MustCompile(`\{\{quote:(a_[\w-]+)\}\}|\[\^(a_[\w-]+)\]`)
+var (
+	definition         = regexp.MustCompile(`(?m)^\[\^a_[\w-]+\]:[^\n]*(?:\n    [^\n]*)*(?:\n|$)`)
+	numberedDefinition = regexp.MustCompile(`(?m)^\[\^\d+\]:[^\n]*(?:\n    [^\n]*)*(?:\n|$)`)
+	numberedRef        = regexp.MustCompile(`\[\^(\d+)\]`)
+	citation           = regexp.MustCompile(`\{\{quote:(a_[\w-]+)\}\}|\[\^(a_[\w-]+)\]`)
+)
 
 var outerQuotes = map[rune]string{
 	'“': "”",
@@ -37,9 +41,42 @@ func FormatBookTitle(title string) string {
 	return "《" + title + "》"
 }
 
+// ExpandNumberedCitations strips numbered footnote definitions and restores [^n] references
+// back to [^a_...] anchor IDs using the frontmatter anchors map.
+func ExpandNumberedCitations(md string, anchors map[string]string) string {
+	norm := strings.ReplaceAll(md, "\r\n", "\n")
+	body := numberedDefinition.ReplaceAllString(norm, "")
+	if len(anchors) == 0 {
+		return body
+	}
+	return numberedRef.ReplaceAllStringFunc(body, func(tok string) string {
+		m := numberedRef.FindStringSubmatch(tok)
+		if len(m) > 1 {
+			if id := anchors[m[1]]; id != "" {
+				return "[^" + id + "]"
+			}
+		}
+		return tok
+	})
+}
+
 func BackfillMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book, error)) (string, []string, error) {
+	filled, _, ids, err := backfill(md, false, lookup)
+	return filled, ids, err
+}
+
+// BackfillNumberedMarkdown replaces {{quote:a_...}} and [^a_...] with clean sequential [^1]..[^N]
+// citations and returns the frontmatter anchor mapping {"1": "a_..."}.
+func BackfillNumberedMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book, error)) (string, map[string]string, []string, error) {
+	return backfill(md, true, lookup)
+}
+
+func backfill(md string, numbered bool, lookup func(string) (*model.Anchor, *model.Book, error)) (string, map[string]string, []string, error) {
 	body := definition.ReplaceAllString(md, "")
+	body = numberedDefinition.ReplaceAllString(body, "")
 	quotes := map[string]string{}
+	labelByID := map[string]string{}
+	anchorMap := map[string]string{}
 	var ids, defs []string
 	var out strings.Builder
 	last := 0
@@ -80,18 +117,24 @@ func BackfillMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book
 		if _, ok := quotes[id]; !ok {
 			a, b, err := lookup(id)
 			if err != nil {
-				return "", nil, err
+				return "", nil, nil, err
 			}
 			if a == nil || b == nil {
-				return "", nil, fmt.Errorf("unknown citation %s", id)
+				return "", nil, nil, fmt.Errorf("unknown citation %s", id)
 			}
 			quotes[id] = a.Exact
 			ids = append(ids, id)
+			label := id
+			if numbered {
+				label = fmt.Sprintf("%d", len(ids))
+				anchorMap[label] = id
+			}
+			labelByID[id] = label
 			page := a.PageLabel
 			if page != "" {
 				page = "(" + page + ")"
 			}
-			defs = append(defs, fmt.Sprintf(`[^%s]: %s%s: "%s"`, id, FormatBookTitle(b.Title), page, strings.ReplaceAll(a.Exact, "\n", "\n    ")))
+			defs = append(defs, fmt.Sprintf(`[^%s]: %s%s: "%s"`, label, FormatBookTitle(b.Title), page, strings.ReplaceAll(a.Exact, "\n", "\n    ")))
 		}
 		out.WriteString(gap)
 		if inline {
@@ -100,12 +143,12 @@ func BackfillMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book
 			}
 			fmt.Fprintf(&out, "“%s”", quotes[id])
 		}
-		fmt.Fprintf(&out, "[^%s]", id)
+		fmt.Fprintf(&out, "[^%s]", labelByID[id])
 		last = nextLast
 	}
 	if len(ids) == 0 {
-		return body, nil, nil
+		return body, nil, nil, nil
 	}
 	out.WriteString(body[last:])
-	return strings.TrimRight(out.String(), "\r\n") + "\n\n" + strings.Join(defs, "\n") + "\n", ids, nil
+	return strings.TrimRight(out.String(), "\r\n") + "\n\n" + strings.Join(defs, "\n") + "\n", anchorMap, ids, nil
 }

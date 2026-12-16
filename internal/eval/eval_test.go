@@ -80,7 +80,7 @@ func extract(input string) model.SectionCard {
 		} else if strings.HasPrefix(heading, "Chapter") {
 			stance, speaker = model.StanceReport, "character"
 		}
-		card.Claims = append(card.Claims, model.Claim{Claim: m[1], EvidenceQuote: m[1], Speaker: speaker, AuthorStance: stance, Modality: model.ModalityCertain})
+		card.Claims = append(card.Claims, model.Claim{Proposition: m[1], EvidenceQuote: m[1], Proposer: speaker, AuthorStance: stance, Modality: model.ModalityCertain})
 	}
 	return card
 }
@@ -146,7 +146,7 @@ func mock(t *testing.T) http.HandlerFunc {
 				fmt.Fprintf(&md, "## %s\n\n", section)
 				for _, card := range payload.Cards {
 					for _, claim := range card.Claims {
-						fmt.Fprintf(&md, "%s (%s) {{quote:%s}}\n\n", claim.Speaker, claim.AuthorStance, claim.AnchorID)
+						fmt.Fprintf(&md, "%s (%s) {{quote:%s}}\n\n", claim.Proposer, claim.AuthorStance, claim.AnchorID)
 					}
 				}
 			}
@@ -338,7 +338,7 @@ func TestGolden(t *testing.T) {
 		var card model.SectionCard
 		check(t, json.Unmarshal(data, &card))
 		for text, want := range map[string]model.AuthorStance{g.refuted: model.StanceRefute, g.endorsed: model.StanceEndorse} {
-			i := slices.IndexFunc(card.Claims, func(c model.Claim) bool { return c.Claim == text })
+			i := slices.IndexFunc(card.Claims, func(c model.Claim) bool { return c.Proposition == text })
 			if i < 0 {
 				t.Logf("missing claim %q", text)
 				continue

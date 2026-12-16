@@ -33,13 +33,15 @@ type LLMConfig struct {
 
 // EmbeddingConfig configures vector embedding generation.
 type EmbeddingConfig struct {
-	Provider  string `toml:"provider" json:"provider"`
-	BaseURL   string `toml:"base_url" json:"base_url"`
-	APIKeyEnv string `toml:"api_key_env" json:"api_key_env"`
-	APIKey    string `toml:"api_key" json:"api_key"`
-	Model     string `toml:"model" json:"model"`
-	Dimension int    `toml:"dimension" json:"dimension"`
-	BatchSize int    `toml:"batch_size" json:"batch_size"`
+	Provider         string   `toml:"provider" json:"provider"`
+	BaseURL          string   `toml:"base_url" json:"base_url"`
+	FallbackBaseURLs []string `toml:"fallback_base_urls,omitempty" json:"fallback_base_urls,omitempty"`
+	APIKeyEnv        string   `toml:"api_key_env" json:"api_key_env"`
+	APIKey           string   `toml:"api_key" json:"api_key"`
+	Model            string   `toml:"model" json:"model"`
+	Dimension        int      `toml:"dimension" json:"dimension"`
+	BatchSize        int      `toml:"batch_size" json:"batch_size"`
+	MaxInputRunes    int      `toml:"max_input_runes,omitempty" json:"max_input_runes,omitempty"`
 }
 
 // SearchConfig controls hybrid retrieval defaults.

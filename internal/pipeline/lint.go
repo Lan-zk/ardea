@@ -43,12 +43,29 @@ type LintReport struct {
 }
 
 var (
-	reLintAnchor      = regexp.MustCompile(`\[\^(a_[0-9a-f]{8})\]`)
-	reLintFootnoteDef = regexp.MustCompile(`^\[\^(a_[0-9a-f]{8})\]:`)
+	reLintAnchor      = regexp.MustCompile(`\[\^(a_[0-9a-f]{8,32})\]`)
+	reLintFootnoteDef = regexp.MustCompile(`^\[\^(a_[0-9a-f]{8,32})\]:`)
+	reLintNumberedRef = regexp.MustCompile(`\[\^(\d+)\]`)
+	reLintNumberedDef = regexp.MustCompile(`^\[\^(\d+)\]:`)
 	reLintAnyFootnote = regexp.MustCompile(`^\[\^[^\]]+\]:`)
 	reLintWikiLink    = regexp.MustCompile(`\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]`)
-	reLintQuote       = regexp.MustCompile(`\{\{quote:a_[0-9a-f]{8}\}\}`)
+	reLintQuote       = regexp.MustCompile(`\{\{quote:a_[0-9a-f]{8,32}\}\}`)
 )
+
+func lintLineAnchorIDs(line string, anchors map[string]string) []string {
+	var ids []string
+	for _, m := range reLintAnchor.FindAllStringSubmatch(line, -1) {
+		ids = append(ids, m[1])
+	}
+	if len(anchors) > 0 {
+		for _, m := range reLintNumberedRef.FindAllStringSubmatch(line, -1) {
+			if id := anchors[m[1]]; id != "" {
+				ids = append(ids, id)
+			}
+		}
+	}
+	return ids
+}
 
 var lintContrastMarkers = []string{"虽然", "然而", "但是", "谬", "反驳", "however", "although", "refute"}
 
@@ -161,7 +178,7 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 					}
 					groups = pageCards(cards, concepts)
 				}
-				_, hash, err := cardHashes(sample(groups[p.Slug], e.Lib.WikiRules.MaxCardsPerPage))
+				_, hash, err := cardHashes(groups[p.Slug])
 				if err != nil {
 					return nil, err
 				}
@@ -183,34 +200,57 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 			}
 
 			isFootnoteDef := false
+			var defAnchorID string
 			if m := reLintFootnoteDef.FindStringSubmatch(line); m != nil {
 				isFootnoteDef = true
-				id := m[1]
+				defAnchorID = m[1]
+			} else if m := reLintNumberedDef.FindStringSubmatch(line); m != nil {
+				isFootnoteDef = true
+				defAnchorID = fm.Anchors[m[1]]
+				if defAnchorID == "" {
+					addIssue(LintIssue{
+						Severity: "error", Kind: "unbound_footnote",
+						File: p.RelPath, Line: lineNo,
+						Message: fmt.Sprintf("脚注 [^%s] 未在 frontmatter anchors 中绑定锚点", m[1]),
+					})
+				}
+			}
+			if isFootnoteDef {
 				def := line
 				next := i + 1
 				for next < len(lines) && strings.HasPrefix(lines[next], "    ") {
 					def += "\n" + lines[next]
 					next++
 				}
-				a, exists, lookupErr := lookupAnchor(id)
-				if lookupErr != nil {
-					return nil, lookupErr
-				}
-				if exists {
-					if quoted, ok := extractFootnoteQuote(def); ok && !quoteMatchesAnchor(quoted, a.Exact) {
-						addIssue(LintIssue{
-							Severity: "error", Kind: "quote_mismatch",
-							File: p.RelPath, Line: lineNo,
-							Message:  fmt.Sprintf("脚注 %s 引文与原锚点不一致", id),
-							AnchorID: id,
-						})
+				if defAnchorID != "" {
+					a, exists, lookupErr := lookupAnchor(defAnchorID)
+					if lookupErr != nil {
+						return nil, lookupErr
+					}
+					if exists {
+						if quoted, ok := extractFootnoteQuote(def); ok && !quoteMatchesAnchor(quoted, a.Exact) {
+							addIssue(LintIssue{
+								Severity: "error", Kind: "quote_mismatch",
+								File: p.RelPath, Line: lineNo,
+								Message:  fmt.Sprintf("脚注 %s 引文与原锚点不一致", defAnchorID),
+								AnchorID: defAnchorID,
+							})
+						}
 					}
 				}
 				i = next - 1
 			}
 
-			for _, m := range reLintAnchor.FindAllStringSubmatch(line, -1) {
-				id := m[1]
+			for _, m := range reLintNumberedRef.FindAllStringSubmatch(line, -1) {
+				if fm.Anchors[m[1]] == "" && !isFootnoteDef {
+					addIssue(LintIssue{
+						Severity: "error", Kind: "unbound_footnote",
+						File: p.RelPath, Line: lineNo,
+						Message: fmt.Sprintf("引用 [^%s] 未在 frontmatter anchors 中绑定锚点", m[1]),
+					})
+				}
+			}
+			for _, id := range lintLineAnchorIDs(line, fm.Anchors) {
 				checkedAnchors[id] = true
 				a, exists, lookupErr := lookupAnchor(id)
 				if lookupErr != nil {
@@ -258,6 +298,7 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 				if !strings.HasPrefix(trimmed, "#") &&
 					!reLintAnyFootnote.MatchString(trimmed) &&
 					!reLintAnchor.MatchString(line) &&
+					!reLintNumberedRef.MatchString(line) &&
 					!reLintQuote.MatchString(line) &&
 					lintIsClaimLine(trimmed) {
 					addIssue(LintIssue{
