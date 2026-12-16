@@ -4,12 +4,30 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Lan-zk/ardea/internal/model"
 )
 
 var definition = regexp.MustCompile(`(?m)^\[\^a_[\w-]+\]:[^\n]*(?:\n    [^\n]*)*(?:\n|$)`)
 var citation = regexp.MustCompile(`\{\{quote:(a_[\w-]+)\}\}|\[\^(a_[\w-]+)\]`)
+
+var outerQuotes = map[rune]string{
+	'“': "”",
+	'"': `"`,
+	'「': "」",
+	'『': "』",
+}
+
+func consumeOptionalSameRef(s, id string) int {
+	trimmed := strings.TrimLeft(s, " \t")
+	ws := len(s) - len(trimmed)
+	ref := "[^" + id + "]"
+	if strings.HasPrefix(trimmed, ref) {
+		return ws + len(ref)
+	}
+	return 0
+}
 
 func BackfillMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book, error)) (string, []string, error) {
 	body := definition.ReplaceAllString(md, "")
@@ -19,6 +37,9 @@ func BackfillMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book
 	last := 0
 	previousQuote := ""
 	for _, m := range citation.FindAllStringSubmatchIndex(body, -1) {
+		if m[0] < last {
+			continue
+		}
 		inline := m[2] >= 0
 		group := 4
 		if inline {
@@ -32,6 +53,22 @@ func BackfillMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book
 			continue
 		}
 		previousQuote = ""
+		nextLast := m[1]
+		if inline {
+			if r, size := utf8.DecodeLastRuneInString(gap); size > 0 {
+				if closeQ, ok := outerQuotes[r]; ok {
+					rest := body[m[1]:]
+					if strings.HasPrefix(rest, closeQ) {
+						gap = gap[:len(gap)-size]
+						nextLast += len(closeQ)
+						nextLast += consumeOptionalSameRef(body[nextLast:], id)
+					} else if n := consumeOptionalSameRef(rest, id); n > 0 && strings.HasPrefix(rest[n:], closeQ) {
+						gap = gap[:len(gap)-size]
+						nextLast += n + len(closeQ)
+					}
+				}
+			}
+		}
 		if _, ok := quotes[id]; !ok {
 			a, b, err := lookup(id)
 			if err != nil {
@@ -50,11 +87,13 @@ func BackfillMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book
 		}
 		out.WriteString(gap)
 		if inline {
-			previousQuote = id
+			if nextLast == m[1] {
+				previousQuote = id
+			}
 			fmt.Fprintf(&out, "“%s”", quotes[id])
 		}
 		fmt.Fprintf(&out, "[^%s]", id)
-		last = m[1]
+		last = nextLast
 	}
 	if len(ids) == 0 {
 		return body, nil, nil

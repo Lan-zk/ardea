@@ -195,24 +195,57 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 			}
 			examples = append(examples, example)
 		}
-		var label struct {
-			Title string `json:"title"`
-			Intro string `json:"intro"`
+		var subGroups [][]string
+		for _, sub := range subgroups {
+			if topicOf[sub[0]] != topic.TopicID {
+				continue
+			}
+			sortedSub := slices.Clone(sub)
+			slices.SortFunc(sortedSub, func(a, c string) int {
+				if diff := frequency[c] - frequency[a]; diff != 0 {
+					return diff
+				}
+				return strings.Compare(names[a], names[c])
+			})
+			subGroups = append(subGroups, sortedSub)
 		}
-		if _, err := b.chat(ctx, "s3_name.md", `JSON: {"title":"主题","intro":"一句话导语"}`, strings.Join(examples, "\n"), &label); err != nil {
+		userInput := strings.Join(examples, "\n")
+		if len(subGroups) >= 2 {
+			var subLines []string
+			for idx, sub := range subGroups {
+				var rep []string
+				for _, id := range sub[:min(5, len(sub))] {
+					rep = append(rep, names[id])
+				}
+				subLines = append(subLines, fmt.Sprintf("%d. %s", idx+1, strings.Join(rep, "、")))
+			}
+			userInput += "\nsubgroups:\n" + strings.Join(subLines, "\n")
+		}
+		var label struct {
+			Title     string   `json:"title"`
+			Intro     string   `json:"intro"`
+			Subtopics []string `json:"subtopics"`
+		}
+		if _, err := b.chat(ctx, "s3_name.md", `JSON: {"title":"主题","intro":"一句话导语","subtopics":["可选子主题名"]}`, userInput, &label); err != nil {
 			return nil, err
 		}
 		topic.Title, topic.Intro = label.Title, label.Intro
 		if topic.Title == "" {
 			topic.Title = names[group[0]]
 		}
-		for _, sub := range subgroups {
-			if topicOf[sub[0]] != topic.TopicID {
-				continue
+		for idx, sub := range subGroups {
+			subTitle := ""
+			if len(label.Subtopics) == len(subGroups) {
+				subTitle = strings.TrimSpace(label.Subtopics[idx])
 			}
-			lead := slices.MaxFunc(sub, func(a, b string) int { return frequency[a] - frequency[b] })
-			node := TopicNode{Title: names[lead], ConceptIDs: sub}
-			topic.Subtopics = append(topic.Subtopics, node)
+			if subTitle == "" {
+				var top []string
+				for _, id := range sub[:min(2, len(sub))] {
+					top = append(top, names[id])
+				}
+				subTitle = strings.Join(top, "·")
+			}
+			topic.Subtopics = append(topic.Subtopics, TopicNode{Title: subTitle, ConceptIDs: sub})
 		}
 		tree.Topics = append(tree.Topics, topic)
 	}
@@ -243,13 +276,36 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 		}
 		return title
 	}
+	sortConceptIDs := func(list []string) []string {
+		sorted := slices.Clone(list)
+		slices.SortFunc(sorted, func(a, c string) int {
+			if compiled[a] != compiled[c] {
+				if compiled[a] {
+					return -1
+				}
+				return 1
+			}
+			if diff := frequency[c] - frequency[a]; diff != 0 {
+				return diff
+			}
+			return strings.Compare(names[a], names[c])
+		})
+		return sorted
+	}
 	var index strings.Builder
 	fmt.Fprintf(&index, "# 知识地图（%d 个概念）\n", len(ids))
 	for _, topic := range tree.Topics {
 		fmt.Fprintf(&index, "\n## %s（%d 个概念）\n\n%s\n", link(topic.TopicID, topic.Title), len(topic.ConceptIDs), topic.Intro)
+		if len(topic.Subtopics) <= 1 {
+			index.WriteString("\n")
+			for _, id := range sortConceptIDs(topic.ConceptIDs) {
+				fmt.Fprintf(&index, "- %s\n", link(id, names[id]))
+			}
+			continue
+		}
 		for _, node := range topic.Subtopics {
 			fmt.Fprintf(&index, "\n### %s（%d）\n\n", node.Title, len(node.ConceptIDs))
-			for _, id := range node.ConceptIDs {
+			for _, id := range sortConceptIDs(node.ConceptIDs) {
 				fmt.Fprintf(&index, "- %s\n", link(id, names[id]))
 			}
 		}

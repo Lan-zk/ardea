@@ -84,6 +84,36 @@ type candidate struct {
 	ContextB string `json:"context_b"`
 }
 
+var (
+	reColonVerseRef    = regexp.MustCompile(`[\p{Han}A-Za-z]+\s*\d+\s*[：:︰]\s*\d+`)
+	reHanNumVerseRef   = regexp.MustCompile(`^[\p{Han}]{1,4}[一二三四五六七八九十百]+\d+(?:[-–—]\d+)?$`)
+	reSectionLocator   = regexp.MustCompile(`^第\s*[0-9一二三四五六七八九十百千]+\s*[章节篇卷回条款页]$`)
+)
+
+func isNoisyConceptSurface(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return true
+	}
+	hasLetter := false
+	hasNonASCII := false
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			hasLetter = true
+		}
+		if r > unicode.MaxASCII {
+			hasNonASCII = true
+		}
+	}
+	if !hasLetter {
+		return true
+	}
+	if !hasNonASCII && len(s) <= 1 {
+		return true
+	}
+	return reColonVerseRef.MatchString(s) || reHanNumVerseRef.MatchString(s) || reSectionLocator.MatchString(s)
+}
+
 var bilingualName = regexp.MustCompile(`([\p{Han}·]+|[A-Za-z][A-Za-z.'’-]*(?: +[A-Za-z][A-Za-z.'’-]*){0,5}) *[（(] *([\p{Han}·]+|[A-Za-z][A-Za-z.'’ -]*) *[）)]`)
 
 func hasHan(s string) bool {
@@ -159,7 +189,7 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	for _, c := range cards {
 		for _, m := range c.Mentions {
 			s := strings.TrimSpace(m.Surface)
-			if s == "" {
+			if isNoisyConceptSurface(s) {
 				continue
 			}
 			g.parent[s] = s

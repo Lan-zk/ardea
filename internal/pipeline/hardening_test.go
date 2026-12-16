@@ -167,9 +167,56 @@ func TestSampledPageHash(t *testing.T) {
 }
 
 func TestStructuralClaimLines(t *testing.T) {
-	for _, s := range []string{"### " + strings.Repeat("小标题", 10), "---", "简短引言", strings.Repeat("引言", 15) + "：", "| :------------- | ---------------: |"} {
+	for _, s := range []string{
+		"### " + strings.Repeat("小标题", 10),
+		"---",
+		"简短引言",
+		strings.Repeat("引言", 15) + "：",
+		"| :------------- | ---------------: |",
+		"以下直接引用原文，均属原文明示；每段前仅作简短导引，不作外部补白。",
+		"本库直接论及传福音的来源目前只有 [[b_312217938092|传福音与神的主权]] 一部，以下界定均据该书原文。",
+		"- **名称**：圣灵。**出处**：本页全部材料出自 [[b_312217938092|传福音与神的主权]]。",
+	} {
 		if lintIsClaimLine(s) {
 			t.Fatal(s)
 		}
+	}
+	if !lintIsClaimLine("作者明确主张神在恩典中的主权不仅不妨碍传福音，反而是传福音唯一真正的支持力与原动力。") {
+		t.Fatal("genuine uncited claim must still be flagged")
+	}
+}
+
+func TestWikiQualityHelpers(t *testing.T) {
+	if got := unescapeWikiLinks(`参见 \[[b_123|书名]] 与 \[[c_456|概念\]]`); got != "参见 [[b_123|书名]] 与 [[c_456|概念]]" {
+		t.Fatalf("unescapeWikiLinks: %q", got)
+	}
+	for _, noisy := range []string{"", "123", "a", "弗1︰11", "罗10:17", "罗十17", "林后五14", "第3章", "第一章"} {
+		if !isNoisyConceptSurface(noisy) {
+			t.Fatalf("expected noisy: %q", noisy)
+		}
+	}
+	for _, valid := range []string{"神", "恩典", "圣经", "AI", "二律背反", "个人主义"} {
+		if isNoisyConceptSurface(valid) {
+			t.Fatalf("expected valid: %q", valid)
+		}
+	}
+	c := model.Concept{ConceptID: "c_holy", Canonical: "圣灵", Aliases: []string{"Holy Spirit"}}
+	shell := model.Concept{ConceptID: "c_shell", Canonical: "空壳词"}
+	cards := []model.SectionCard{{
+		CardID: "card1",
+		Claims: []model.Claim{
+			{Claim: "圣灵在信徒心中动工。", EvidenceQuote: "圣灵引导人悔改"},
+			{Claim: "另一条无关论断。", EvidenceQuote: "完全不提那个词"},
+		},
+	}}
+	if n := conceptDirectEvidenceCount(c, cards); n != 1 {
+		t.Fatalf("direct count = %d", n)
+	}
+	if n := conceptDirectEvidenceCount(shell, cards); n != 0 {
+		t.Fatalf("shell count = %d", n)
+	}
+	scoped := scopeCardsForConcept(c, cards)
+	if len(scoped) != 1 || len(scoped[0].Claims) != 1 || scoped[0].Claims[0].Claim != "圣灵在信徒心中动工。" {
+		t.Fatalf("scoped = %+v", scoped)
 	}
 }

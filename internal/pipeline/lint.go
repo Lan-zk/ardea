@@ -432,11 +432,31 @@ func quoteMatchesAnchor(quoted, exact string) bool {
 	return q1 == q2
 }
 
+var lintMetaPrefixes = []string{
+	"以下", "本页", "本库", "当前库中", "注：", "说明：",
+	"名称：", "出处：", "方法论说明：",
+	"名称**：", "出处**：", "说明**：", "方法论说明**：",
+}
+
+var lintMetaPhrases = []string{
+	"以下直接引用", "以下界定均据", "以下内容均据", "不作外部补白", "库中空白",
+}
+
 func lintIsClaimLine(s string) bool {
 	s = strings.TrimSpace(s)
 	s = strings.TrimLeft(s, ">*-+_ \t")
 	if utf8.RuneCountInString(s) <= 25 || strings.HasSuffix(s, ":") || strings.HasSuffix(s, "：") || strings.HasPrefix(s, "#") {
 		return false
+	}
+	for _, prefix := range lintMetaPrefixes {
+		if strings.HasPrefix(s, prefix) {
+			return false
+		}
+	}
+	for _, phrase := range lintMetaPhrases {
+		if strings.Contains(s, phrase) {
+			return false
+		}
 	}
 	return strings.IndexFunc(s, func(r rune) bool {
 		return unicode.IsLetter(r) || unicode.IsDigit(r)

@@ -88,8 +88,71 @@ func (e *Engine) RebuildWikiPage(ctx context.Context, slug string) (*model.WikiP
 }
 
 type pageSpec struct {
-	fm    model.WikiFrontmatter
-	cards []model.SectionCard
+	fm      model.WikiFrontmatter
+	cards   []model.SectionCard
+	concept *model.Concept
+}
+
+func conceptTerms(c model.Concept) []string {
+	var terms []string
+	for _, s := range append([]string{c.Canonical}, c.Aliases...) {
+		s = strings.TrimSpace(strings.ToLower(s))
+		if s != "" && !slices.Contains(terms, s) {
+			terms = append(terms, s)
+		}
+	}
+	return terms
+}
+
+func claimMatchesTerms(claim model.Claim, terms []string) bool {
+	haystack := strings.ToLower(claim.Claim + "\n" + claim.EvidenceQuote + "\n" + claim.Speaker)
+	for _, term := range terms {
+		if strings.Contains(haystack, term) {
+			return true
+		}
+	}
+	return false
+}
+
+func conceptDirectEvidenceCount(c model.Concept, cards []model.SectionCard) int {
+	terms := conceptTerms(c)
+	if len(terms) == 0 {
+		return 0
+	}
+	count := 0
+	for _, card := range cards {
+		for _, claim := range card.Claims {
+			if claimMatchesTerms(claim, terms) {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func scopeCardsForConcept(c model.Concept, cards []model.SectionCard) []model.SectionCard {
+	terms := conceptTerms(c)
+	if len(terms) == 0 {
+		return cards
+	}
+	var scoped []model.SectionCard
+	for _, card := range cards {
+		var matched []model.Claim
+		for _, claim := range card.Claims {
+			if claimMatchesTerms(claim, terms) {
+				matched = append(matched, claim)
+			}
+		}
+		if len(matched) > 0 {
+			copyCard := card
+			copyCard.Claims = matched
+			scoped = append(scoped, copyCard)
+		}
+	}
+	if len(scoped) == 0 {
+		return cards
+	}
+	return scoped
 }
 
 func pageCards(cards []model.SectionCard, concepts []model.Concept) map[string][]model.SectionCard {
@@ -123,13 +186,28 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 	var out []pageSpec
 	for _, book := range books {
 		if group := groups[book.BookID]; len(group) > 0 {
-			out = append(out, pageSpec{model.WikiFrontmatter{Slug: book.BookID, PageType: "source", Title: book.Title}, group})
+			out = append(out, pageSpec{fm: model.WikiFrontmatter{Slug: book.BookID, PageType: "source", Title: book.Title}, cards: group})
 		}
 	}
 	concepts := slices.Clone(tree.Concepts)
+	direct := map[string]int{}
+	hasDirect := false
+	for _, c := range concepts {
+		n := conceptDirectEvidenceCount(c, groups[c.ConceptID])
+		direct[c.ConceptID] = n
+		if n > 0 {
+			hasDirect = true
+		}
+	}
+	if hasDirect && len(concepts) > 5 {
+		concepts = slices.DeleteFunc(concepts, func(c model.Concept) bool { return direct[c.ConceptID] == 0 })
+	}
 	topicsList := slices.Clone(tree.Topics)
 	if b.opts.Mode == "preview" {
 		slices.SortFunc(concepts, func(a, c model.Concept) int {
+			if diff := direct[c.ConceptID] - direct[a.ConceptID]; diff != 0 {
+				return diff
+			}
 			if diff := len(groups[c.ConceptID]) - len(groups[a.ConceptID]); diff != 0 {
 				return diff
 			}
@@ -149,14 +227,15 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 		}
 	}
 	for _, c := range concepts {
+		c := c
 		kind := c.Kind
 		if _, ok := b.Lib.PageTypes[kind]; !ok {
 			kind = "concept"
 		}
-		out = append(out, pageSpec{model.WikiFrontmatter{Slug: c.ConceptID, PageType: kind, Title: c.Canonical, Topic: c.TopicID, Concepts: []string{c.ConceptID}}, groups[c.ConceptID]})
+		out = append(out, pageSpec{fm: model.WikiFrontmatter{Slug: c.ConceptID, PageType: kind, Title: c.Canonical, Topic: c.TopicID, Concepts: []string{c.ConceptID}}, cards: groups[c.ConceptID], concept: &c})
 	}
 	for _, t := range topicsList {
-		out = append(out, pageSpec{model.WikiFrontmatter{Slug: t.TopicID, PageType: "topic", Title: t.Title, Topic: t.TopicID, Concepts: t.ConceptIDs}, groups[t.TopicID]})
+		out = append(out, pageSpec{fm: model.WikiFrontmatter{Slug: t.TopicID, PageType: "topic", Title: t.Title, Topic: t.TopicID, Concepts: t.ConceptIDs}, cards: groups[t.TopicID]})
 	}
 	return out, nil
 }
@@ -319,6 +398,9 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 			inputs = p.cards
 		}
 	}
+	if p.concept != nil && (fm.PageType == "concept" || fm.PageType == "entity") {
+		inputs = scopeCardsForConcept(*p.concept, inputs)
+	}
 	payload, err := json.Marshal(map[string]any{
 		"title": fm.Title, "slug": fm.Slug, "page_type": fm.PageType,
 		"description": schema.Description, "sections": schema.Sections,
@@ -328,7 +410,7 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	if err != nil {
 		return err
 	}
-	body, err := b.chat(ctx, file, "输出完整 Markdown 正文，按 sections 使用 ## 标题。区分原文明示、跨书归纳、库中空白。仅使用所给证据的真实 ID，不要生成脚注定义。原文引用只写 `{{quote:a_xxxx}}`（不要在后面再加 `[^a_xxxx]`）；概括性论断只写 `[^a_xxxx]`。不要同一处写两次相同锚点。请在正文中自然地用 [[slug|标题]] 链接相关概念、主题和来源，只能使用 available_links 中的其他页面。", string(payload), nil)
+	body, err := b.chat(ctx, file, "输出完整 Markdown 正文，按 sections 使用 ## 标题。区分原文明示、跨书归纳、库中空白。仅使用所给证据的真实 ID，不要生成脚注定义。正文论述默认用“凝练转述 + `[^a_xxxx]`”，仅在独立引文块或关键定义处写 `{{quote:a_xxxx}}`，严禁在 `{{quote:a_xxxx}}` 外再套引号或紧跟 `[^a_xxxx]`。不要同一处写两次相同锚点。请在正文中自然地用 [[slug|标题]] 链接相关概念、主题和来源，只能使用 available_links 中的其他页面，严禁写成 `\\[[` 转义形式。", string(payload), nil)
 	if err != nil {
 		return err
 	}
@@ -386,12 +468,20 @@ func (e *Engine) sanitizeAnchors(ctx context.Context, md string) string {
 	})
 }
 
+var reEscapedWikiLink = regexp.MustCompile(`\\\[+\[([^\n\]]+?)\\?\]\\?\]`)
+
+func unescapeWikiLinks(md string) string {
+	md = reEscapedWikiLink.ReplaceAllString(md, "[[$1]]")
+	md = strings.ReplaceAll(md, `\[[`, "[[")
+	return md
+}
+
 func (b *build) savePage(ctx context.Context, rel string, old *model.WikiPage, fm model.WikiFrontmatter, body string, inputs []string) error {
 	if old != nil && old.Frontmatter.Locked {
 		b.result.HumanPreserved++
 		return b.syncPage(ctx, old)
 	}
-	body = b.sanitizeAnchors(ctx, body)
+	body = b.sanitizeAnchors(ctx, unescapeWikiLinks(body))
 	lookup := func(id string) (*model.Anchor, *model.Book, error) {
 		a, err := b.activeAnchor(ctx, id)
 		if err != nil {

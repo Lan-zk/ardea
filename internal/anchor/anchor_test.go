@@ -91,3 +91,19 @@ func TestBackfillAdjacentReference(t *testing.T) {
 		t.Fatal(got, err)
 	}
 }
+
+func TestBackfillStripsOuterQuotes(t *testing.T) {
+	lookup := func(id string) (*model.Anchor, *model.Book, error) {
+		return &model.Anchor{Exact: "原文"}, &model.Book{Title: "书"}, nil
+	}
+	in := `：“{{quote:a_1}}” / “{{quote:a_1}}”[^a_1] / “{{quote:a_1}}[^a_1]” / "{{quote:a_1}}" / 「{{quote:a_1}}」[^a_2]`
+	want := "：“原文”[^a_1] / “原文”[^a_1] / “原文”[^a_1] / “原文”[^a_1] / “原文”[^a_1][^a_2]\n\n[^a_1]: 《书》: \"原文\"\n[^a_2]: 《书》: \"原文\"\n"
+	got, _, err := BackfillMarkdown(in, lookup)
+	if err != nil || got != want {
+		t.Fatalf("got:\n%q\nwant:\n%q\nerr:%v", got, want, err)
+	}
+	again, _, err := BackfillMarkdown(got, lookup)
+	if err != nil || again != got {
+		t.Fatalf("not idempotent:\n%q", again)
+	}
+}
