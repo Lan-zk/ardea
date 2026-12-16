@@ -243,9 +243,9 @@ func (b *build) chat(ctx context.Context, file, format, input string, target any
 		return "", fmt.Errorf("missing prompt %s", file)
 	}
 	cfg := b.Lib.Config.LLM
-	name, limit := cfg.FastModel, 8192
+	name, limit := cfg.FastModel, 16384
 	if target == nil {
-		name, limit = cfg.StrongModel, 8192
+		name, limit = cfg.StrongModel, 16384
 	}
 	req := llm.ChatRequest{
 		Model: name, Temperature: cfg.Temperature, MaxTokens: limit,

@@ -160,7 +160,16 @@ func (p *OpenAIProvider) WithBudget(budget *BudgetTracker) ModelProvider {
 }
 
 func (p *OpenAIProvider) ChatText(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
-	return p.chat(ctx, req, false)
+	resp, err := p.chat(ctx, req, false)
+	if err != nil && strings.Contains(err.Error(), "cut at its length") {
+		liveReq := req
+		liveReq.BypassCache = true
+		if liveReq.MaxTokens < 24576 {
+			liveReq.MaxTokens = 24576
+		}
+		return p.chat(ctx, liveReq, false)
+	}
+	return resp, err
 }
 
 func (p *OpenAIProvider) ChatJSON(ctx context.Context, req ChatRequest, target any) (*ChatResponse, error) {
