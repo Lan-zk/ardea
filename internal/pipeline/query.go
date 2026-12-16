@@ -115,7 +115,7 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	if resp == nil || strings.TrimSpace(resp.Content) == "" {
 		return nil, errors.New("query: empty answer")
 	}
-	filled, _, err := anchor.BackfillMarkdown(resp.Content, func(id string) (*model.Anchor, *model.Book, error) {
+	filled, _, err := anchor.BackfillMarkdown(e.sanitizeAnchors(ctx, resp.Content), func(id string) (*model.Anchor, *model.Book, error) {
 		a, err := e.Meta.GetAnchor(ctx, id)
 		if err != nil {
 			return nil, nil, err
@@ -342,7 +342,8 @@ func (e *Engine) queryBlockIDs(ctx context.Context, question string) ([]string, 
 			}
 			h := hits[i]
 			id := h.BlockID
-			if id == "" && h.SectionID != "" {
+			// Section hits can carry a heading ID for search ranking. Resolve the body only for attribution.
+			if (id == "" || h.Kind == "section") && h.SectionID != "" {
 				id = e.firstBlockID(ctx, h.SectionID)
 			}
 			add(id)
@@ -362,9 +363,6 @@ func (e *Engine) firstBlockID(ctx context.Context, sectionID string) string {
 	if err != nil || sec == nil {
 		return ""
 	}
-	if len(sec.BlockIDs) > 0 {
-		return sec.BlockIDs[0]
-	}
 	blocks, err := e.Meta.ListSectionBlocks(ctx, sectionID)
 	if err != nil || len(blocks) == 0 {
 		return ""
@@ -373,6 +371,9 @@ func (e *Engine) firstBlockID(ctx context.Context, sectionID string) string {
 		if b.Kind != model.BlockHeading {
 			return b.BlockID
 		}
+	}
+	if len(sec.BlockIDs) > 0 {
+		return sec.BlockIDs[0]
 	}
 	return blocks[0].BlockID
 }
@@ -556,6 +557,18 @@ func appendIndexLink(wikiDir, slug, title string) error {
 	if !strings.HasSuffix(content, "\n") {
 		content += "\n"
 	}
-	content += fmt.Sprintf("\n- [[%s]] %s\n", slug, title)
+	const heading = "## 问答沉淀\n"
+	pos := strings.Index("\n"+content, "\n"+heading)
+	if pos < 0 {
+		content += "\n" + heading
+	}
+	end := len(content)
+	if pos >= 0 {
+		start := pos + len(heading) - 1
+		if next := strings.Index(content[start:], "\n## "); next >= 0 {
+			end = start + next
+		}
+	}
+	content = content[:end] + fmt.Sprintf("\n- [[%s]] %s\n", slug, title) + content[end:]
 	return writeAtomic(path, []byte(content))
 }

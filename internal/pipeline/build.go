@@ -207,13 +207,17 @@ func (b *build) estimate(books int, tasks []sectionTask, cards []model.SectionCa
 		changed[t.doc.Book.BookID] = true
 		r.SectionsSelected++
 		add(cfg.LLM.FastModel, 1, llm.EstimateTokens(b.Lib.Prompts["s1_card.md"]+cardFormat+t.input()), 512)
-		add(cfg.Embedding.Model, 1, llm.EstimateTokens(t.input())+128, 0)
+		if b.paidEmbedding() {
+			add(cfg.Embedding.Model, 1, llm.EstimateTokens(t.input())+128, 0)
+		}
 	}
 	// Before extraction, assume one new surface per section, one candidate
 	// per surface, and roughly ten concepts per topic. Ignore retries and cache hits.
 	terms := len(surfaces) + r.SectionsSelected
 	topics := (terms + 9) / 10
-	add(cfg.Embedding.Model, terms, 8, 0)
+	if b.paidEmbedding() {
+		add(cfg.Embedding.Model, terms, 8, 0)
+	}
 	if terms > 1 {
 		add(cfg.LLM.FastModel, (terms+15)/16, llm.EstimateTokens(b.Lib.Prompts["s2_merge.md"])+min(terms, 16)*256, 256)
 	}
@@ -276,16 +280,26 @@ func (b *build) embed(ctx context.Context, texts []string) ([][]float32, error) 
 	if len(texts) == 0 {
 		return nil, nil
 	}
-	cost := llm.EstimateCost(b.Lib.Config.Embedding.Model, llm.EstimateTokens(strings.Join(texts, " ")), 0)
-	if err := b.ledger.ReserveOrFail(cost); err != nil {
-		return nil, err
+	inputs := make([]string, len(texts))
+	for i, text := range texts {
+		r := []rune(text)
+		inputs[i] = string(r[:min(len(r), 4000)])
 	}
-	vecs, err := b.Provider.Embed(ctx, texts)
+	var cost float64
+	if b.paidEmbedding() {
+		cost = llm.EstimateCost(b.Lib.Config.Embedding.Model, llm.EstimateTokens(strings.Join(inputs, " ")), 0)
+		if err := b.ledger.ReserveOrFail(cost); err != nil {
+			return nil, err
+		}
+	}
+	vecs, err := b.Provider.Embed(ctx, inputs)
+	if b.paidEmbedding() {
+		if err != nil {
+			cost = 0
+		}
+		err = errors.Join(err, b.ledger.Record(cost))
+	}
 	if err != nil {
-		_ = b.ledger.Record(0)
-		return nil, err
-	}
-	if err = b.ledger.Record(cost); err != nil {
 		return nil, err
 	}
 	if len(vecs) != len(texts) {
@@ -319,4 +333,9 @@ func writeAtomic(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(f.Name(), path)
+}
+
+func (b *build) paidEmbedding() bool {
+	provider := b.Lib.Config.Embedding.Provider
+	return provider != "local" && provider != "none"
 }

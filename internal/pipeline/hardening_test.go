@@ -1,0 +1,175 @@
+package pipeline
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Lan-zk/ardea/internal/llm"
+	"github.com/Lan-zk/ardea/internal/model"
+)
+
+func TestPreviewBody(t *testing.T) {
+	sections := []model.Section{{RuneCount: 199}}
+	for i := 1; i <= 9; i++ {
+		sections = append(sections, model.Section{Seq: i, RuneCount: 200})
+	}
+	got := selected(sections, "preview")
+	if len(got) != 5 {
+		t.Fatal(got)
+	}
+	for i, s := range got {
+		if s.Seq != 2*i+1 {
+			t.Fatal(got)
+		}
+	}
+	if len(selected(sections[:2], "preview")) != 1 || len(selected(sections[:1], "preview")) != 1 {
+		t.Fatal("short book selection")
+	}
+}
+
+func TestAnchorFileBodyBlockAndStaleness(t *testing.T) {
+	ctx := t.Context()
+	e, _, id := m5Setup(t)
+	a, err := e.Meta.GetAnchor(ctx, id)
+	check(t, err)
+	data, err := os.ReadFile(filepath.Join(e.Lib.Root, "build", "anchors", a.BookID+".jsonl"))
+	check(t, err)
+	var saved model.Anchor
+	check(t, json.Unmarshal(data, &saved))
+	if saved.AnchorID != id || saved.Prefix == "" || saved.Prefix != a.Prefix || saved.Suffix != a.Suffix || saved.NormOffsetHint != a.NormOffsetHint {
+		t.Fatalf("anchor %+v vs %+v", saved, a)
+	}
+	blocks, err := e.Meta.ListSectionBlocks(ctx, a.SectionID)
+	check(t, err)
+	if blocks[0].Kind != model.BlockHeading || e.firstBlockID(ctx, a.SectionID) != a.BlockID {
+		t.Fatalf("blocks %+v", blocks)
+	}
+	cards, err := e.readCards(ctx)
+	check(t, err)
+	cards[0].Summary += " changed"
+	raw, err := json.Marshal(cards[0])
+	check(t, err)
+	check(t, writeAtomic(e.Lib.CardsPath(a.BookID), raw))
+	report, err := e.Lint(ctx, LintOptions{})
+	check(t, err)
+	stale := map[string]bool{}
+	for _, issue := range report.Issues {
+		if issue.Kind == "stale_page" && issue.Severity == "warning" && issue.Line == 1 {
+			stale[issue.File] = true
+		}
+	}
+	if len(stale) != 3 {
+		t.Fatalf("want source, topic, concept: %+v", report)
+	}
+}
+
+func TestInlineAliasStableID(t *testing.T) {
+	e, _, _ := m5Setup(t)
+	server := httptest.NewServer(&mockAPI{t: t})
+	defer server.Close()
+	e.Lib.Config.Embedding.Provider = "local"
+	e.Provider = &llm.CompositeProvider{UseLocal: true, Local: llm.NewLocalEmbedder(512), Chat: llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: server.URL})}
+	b := e.newBuild(BuildOptions{})
+	for _, summary := range []string{"作者西缅查理（Charles Simeon）", "Charles Simeon (西缅查理)"} {
+		check(t, e.Meta.ReplaceConcepts(t.Context(), []model.Concept{{ConceptID: "c_prior", Canonical: "西缅查理"}}))
+		cards := []model.SectionCard{{Summary: summary, Mentions: []model.Mention{{Surface: "Charles Simeon"}, {Surface: "西缅查理"}}}}
+		concepts, _, err := b.mergeConcepts(t.Context(), cards)
+		check(t, err)
+		lookup := conceptLookup(concepts)
+		if len(concepts) != 1 || lookup["Charles Simeon"] != "c_prior" || lookup["西缅查理"] != "c_prior" {
+			t.Fatal(concepts)
+		}
+	}
+}
+
+func TestPreviewIndexLinks(t *testing.T) {
+	ctx := t.Context()
+	e, _, _ := m5Setup(t)
+	cards, err := e.readCards(ctx)
+	check(t, err)
+	var concepts []model.Concept
+	vectors := map[string][]float32{}
+	var inputs []model.SectionCard
+	for i := range 7 {
+		name := fmt.Sprintf("Name%d", i)
+		id := shortID("c", name)
+		concepts = append(concepts, model.Concept{ConceptID: id, Canonical: name, Kind: "concept"})
+		vectors[id] = make([]float32, 7)
+		vectors[id][i] = 1
+		card := cards[0]
+		card.Mentions = []model.Mention{{Surface: name}}
+		inputs = append(inputs, card)
+	}
+	b := e.newBuild(BuildOptions{Mode: "preview"})
+	tree, err := b.createMap(ctx, inputs, concepts, vectors)
+	check(t, err)
+	check(t, b.compile(ctx, inputs, tree, ""))
+	index, err := ReadWikiPage(e.Lib, "index")
+	check(t, err)
+	if len(index.WikiLinks) != 8 || strings.Count(index.Body, "- ") != 7 {
+		t.Fatal(index.Body)
+	}
+	for _, slug := range index.WikiLinks {
+		_, err := ReadWikiPage(e.Lib, slug)
+		check(t, err)
+	}
+}
+
+type captureEmbedding struct {
+	llm.ModelProvider
+	input string
+}
+
+func (p *captureEmbedding) Embed(_ context.Context, inputs []string) ([][]float32, error) {
+	p.input = inputs[0]
+	return [][]float32{{1}}, nil
+}
+
+func TestFreeEmbeddingBound(t *testing.T) {
+	e, _, _ := m5Setup(t)
+	provider := &captureEmbedding{}
+	e.Provider = provider
+	e.Lib.Config.Embedding.Model = "text-embedding-3-small"
+	for _, name := range []string{"local", "none"} {
+		e.Lib.Config.Embedding.Provider = name
+		b := e.newBuild(BuildOptions{BudgetUSD: 1e-10})
+		_, err := b.embed(t.Context(), []string{strings.Repeat("中", 4001)})
+		check(t, err)
+		if provider.input != strings.Repeat("中", 4000) || b.ledger.Spent() != 0 {
+			t.Fatal(name)
+		}
+	}
+}
+
+func TestSampledPageHash(t *testing.T) {
+	e, _, _ := m5Setup(t)
+	ctx := t.Context()
+	e.Lib.WikiRules.MaxCardsPerPage = 1
+	cards, err := e.readCards(ctx)
+	check(t, err)
+	other := cards[0]
+	other.CardID = "other"
+	other.Summary = "not sampled"
+	cards = append(cards, other)
+	tree, err := e.LoadMap(ctx)
+	check(t, err)
+	b := e.newBuild(BuildOptions{})
+	check(t, b.compile(ctx, cards, tree, ""))
+	if b.result.PagesWritten != 0 {
+		t.Fatal("unsampled card changed page hash")
+	}
+}
+
+func TestStructuralClaimLines(t *testing.T) {
+	for _, s := range []string{"### " + strings.Repeat("小标题", 10), "---", "简短引言", strings.Repeat("引言", 15) + "：", "| :------------- | ---------------: |"} {
+		if lintIsClaimLine(s) {
+			t.Fatal(s)
+		}
+	}
+}

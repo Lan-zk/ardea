@@ -213,7 +213,7 @@ func newReadCmd(opts *cliOptions) *cobra.Command {
 		Short: "Read a passage with its attribution window and footnotes",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := service.Open(opts.libraryDir)
+			svc, err := service.Open(opts.libraryDir, service.WithSkipBleve())
 			if err != nil {
 				return err
 			}
@@ -295,7 +295,7 @@ func newBooksCmd(opts *cliOptions) *cobra.Command {
 		Use:   "ls",
 		Short: "List registered books",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := service.Open(opts.libraryDir)
+			svc, err := service.Open(opts.libraryDir, service.WithSkipBleve())
 			if err != nil {
 				return err
 			}
@@ -385,7 +385,7 @@ func newMapCmd(opts *cliOptions) *cobra.Command {
 		Use:   "map",
 		Short: "Display the hierarchical knowledge map",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := service.Open(opts.libraryDir)
+			svc, err := service.Open(opts.libraryDir, service.WithSkipBleve())
 			if err != nil {
 				return err
 			}
@@ -552,7 +552,7 @@ func newLintCmd(opts *cliOptions) *cobra.Command {
 		Use:   "lint",
 		Short: "Check Wiki integrity (0-token anchor/quote/link check, or --deep/--counterfactual stance audit)",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := service.Open(opts.libraryDir)
+			svc, err := service.Open(opts.libraryDir, service.WithSkipBleve())
 			if err != nil {
 				return err
 			}
@@ -647,7 +647,7 @@ func newExportCmd(opts *cliOptions) *cobra.Command {
 		Use:   "export",
 		Short: "Export Wiki and citations to Obsidian vault or self-contained static HTML site",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := service.Open(opts.libraryDir)
+			svc, err := service.Open(opts.libraryDir, service.WithSkipBleve())
 			if err != nil {
 				return err
 			}
@@ -775,7 +775,7 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 		Use:   "test",
 		Short: "Verify live LLM connectivity with a minimal probe request",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := service.Open(opts.libraryDir)
+			svc, err := service.Open(opts.libraryDir, service.WithSkipBleve())
 			if err != nil {
 				return err
 			}

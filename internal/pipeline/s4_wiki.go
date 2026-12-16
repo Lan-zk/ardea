@@ -92,32 +92,37 @@ type pageSpec struct {
 	cards []model.SectionCard
 }
 
+func pageCards(cards []model.SectionCard, concepts []model.Concept) map[string][]model.SectionCard {
+	groups := map[string][]model.SectionCard{}
+	lookup := conceptLookup(concepts)
+	topics := map[string]string{}
+	for _, c := range concepts {
+		topics[c.ConceptID] = c.TopicID
+	}
+	for _, card := range cards {
+		groups[card.BookID] = append(groups[card.BookID], card)
+		seen := map[string]bool{}
+		for _, id := range cardConcepts(card, lookup) {
+			groups[id] = append(groups[id], card)
+			topic := topics[id]
+			if !seen[topic] {
+				groups[topic] = append(groups[topic], card)
+				seen[topic] = true
+			}
+		}
+	}
+	return groups
+}
+
 func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapTree) ([]pageSpec, error) {
 	books, err := b.Meta.ListBooks(ctx)
 	if err != nil {
 		return nil, err
 	}
-	byBook, byConcept, byTopic := map[string][]model.SectionCard{}, map[string][]model.SectionCard{}, map[string][]model.SectionCard{}
-	lookup := conceptLookup(tree.Concepts)
-	topics := map[string]string{}
-	for _, c := range tree.Concepts {
-		topics[c.ConceptID] = c.TopicID
-	}
-	for _, card := range cards {
-		byBook[card.BookID] = append(byBook[card.BookID], card)
-		seen := map[string]bool{}
-		for _, id := range cardConcepts(card, lookup) {
-			byConcept[id] = append(byConcept[id], card)
-			topic := topics[id]
-			if !seen[topic] {
-				byTopic[topic] = append(byTopic[topic], card)
-				seen[topic] = true
-			}
-		}
-	}
+	groups := pageCards(cards, tree.Concepts)
 	var out []pageSpec
 	for _, book := range books {
-		if group := byBook[book.BookID]; len(group) > 0 {
+		if group := groups[book.BookID]; len(group) > 0 {
 			out = append(out, pageSpec{model.WikiFrontmatter{Slug: book.BookID, PageType: "source", Title: book.Title}, group})
 		}
 	}
@@ -125,7 +130,7 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 	topicsList := slices.Clone(tree.Topics)
 	if b.opts.Mode == "preview" {
 		slices.SortFunc(concepts, func(a, c model.Concept) int {
-			if diff := len(byConcept[c.ConceptID]) - len(byConcept[a.ConceptID]); diff != 0 {
+			if diff := len(groups[c.ConceptID]) - len(groups[a.ConceptID]); diff != 0 {
 				return diff
 			}
 			return strings.Compare(a.ConceptID, c.ConceptID)
@@ -134,7 +139,7 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 			concepts = concepts[:5]
 		}
 		slices.SortFunc(topicsList, func(a, c TopicCluster) int {
-			if diff := len(byTopic[c.TopicID]) - len(byTopic[a.TopicID]); diff != 0 {
+			if diff := len(groups[c.TopicID]) - len(groups[a.TopicID]); diff != 0 {
 				return diff
 			}
 			return strings.Compare(a.TopicID, c.TopicID)
@@ -148,10 +153,10 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 		if _, ok := b.Lib.PageTypes[kind]; !ok {
 			kind = "concept"
 		}
-		out = append(out, pageSpec{model.WikiFrontmatter{Slug: c.ConceptID, PageType: kind, Title: c.Canonical, Topic: c.TopicID, Concepts: []string{c.ConceptID}}, byConcept[c.ConceptID]})
+		out = append(out, pageSpec{model.WikiFrontmatter{Slug: c.ConceptID, PageType: kind, Title: c.Canonical, Topic: c.TopicID, Concepts: []string{c.ConceptID}}, groups[c.ConceptID]})
 	}
 	for _, t := range topicsList {
-		out = append(out, pageSpec{model.WikiFrontmatter{Slug: t.TopicID, PageType: "topic", Title: t.Title, Topic: t.TopicID, Concepts: t.ConceptIDs}, byTopic[t.TopicID]})
+		out = append(out, pageSpec{model.WikiFrontmatter{Slug: t.TopicID, PageType: "topic", Title: t.Title, Topic: t.TopicID, Concepts: t.ConceptIDs}, groups[t.TopicID]})
 	}
 	return out, nil
 }
@@ -190,6 +195,12 @@ func sample(cards []model.SectionCard, limit int) []model.SectionCard {
 	return out
 }
 
+type availableLink struct {
+	Slug     string `json:"slug"`
+	Title    string `json:"title"`
+	PageType string `json:"page_type"`
+}
+
 func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *MapTree, slug string) error {
 	pages, err := b.pages(ctx, cards, tree)
 	if err != nil {
@@ -201,19 +212,48 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 			return fmt.Errorf("no compilation inputs for %q: %w", slug, os.ErrNotExist)
 		}
 	}
+	existing, err := ListWikiPages(b.Lib)
+	if err != nil {
+		return err
+	}
+	var links []availableLink
+	seen := map[string]bool{}
+	for _, p := range pages {
+		if schema, ok := b.Lib.PageTypes[p.fm.PageType]; ok {
+			links = append(links, availableLink{p.fm.Slug, schema.TitlePrefix + p.fm.Title, p.fm.PageType})
+			seen[p.fm.Slug] = true
+		}
+	}
+	for _, p := range existing {
+		if !seen[p.Slug] {
+			links = append(links, availableLink{p.Slug, p.Frontmatter.Title, p.Frontmatter.PageType})
+		}
+	}
 	b.opts.ProgressFn("S4", 0, len(pages), "编译 Wiki")
 	for i, p := range pages {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if schema, ok := b.Lib.PageTypes[p.fm.PageType]; ok {
-			if err := b.compilePage(ctx, p, schema); err != nil {
+			if err := b.compilePage(ctx, p, schema, links); err != nil {
 				return fmt.Errorf("%s: %w", p.fm.Slug, err)
 			}
 		}
 		b.opts.ProgressFn("S4", i+1, len(pages), p.fm.Slug)
 	}
-	return wiki.AppendLog(b.Lib.WikiDir(), "build", fmt.Sprintf("写入 %d 页，保留 %d 处人工内容。", b.result.PagesWritten, b.result.HumanPreserved))
+	return nil
+}
+
+func cardHashes(cards []model.SectionCard) ([]string, string, error) {
+	hashes := make([]string, len(cards))
+	for i, c := range cards {
+		data, err := json.Marshal(c)
+		if err != nil {
+			return nil, "", err
+		}
+		hashes[i] = wiki.HashText(string(data))
+	}
+	return hashes, wiki.HashText(strings.Join(hashes, "\n")), nil
 }
 
 // Store the input fingerprints alongside the aggregate hash so patches can
@@ -223,7 +263,7 @@ type pageMetadata struct {
 	Inputs                []string `yaml:"source_card_hashes,omitempty"`
 }
 
-func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTypeSchema) error {
+func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTypeSchema, links []availableLink) error {
 	fm := p.fm
 	fm.Title = schema.TitlePrefix + fm.Title
 	rel := filepath.Join(schema.Directory, fm.Slug+".md")
@@ -238,15 +278,12 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		b.result.HumanPreserved++
 		return b.syncPage(ctx, old)
 	}
-	hashes := make([]string, len(p.cards))
-	for i, c := range p.cards {
-		data, err := json.Marshal(c)
-		if err != nil {
-			return err
-		}
-		hashes[i] = wiki.HashText(string(data))
+	p.cards = sample(p.cards, b.Lib.WikiRules.MaxCardsPerPage)
+	hashes, hash, err := cardHashes(p.cards)
+	if err != nil {
+		return err
 	}
-	fm.SourceCardsHash = wiki.HashText(strings.Join(hashes, "\n"))
+	fm.SourceCardsHash = hash
 	file := schema.PromptFile
 	if file == "" {
 		file = "s4_compile.md"
@@ -282,13 +319,13 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	payload, err := json.Marshal(map[string]any{
 		"title": fm.Title, "slug": fm.Slug, "page_type": fm.PageType,
 		"description": schema.Description, "sections": schema.Sections,
-		"existing_body": existing, "cards": sample(inputs, b.Lib.WikiRules.MaxCardsPerPage),
+		"existing_body": existing, "cards": inputs, "available_links": links,
 		"language": b.Lib.Config.Library.OutputLanguage,
 	})
 	if err != nil {
 		return err
 	}
-	body, err := b.chat(ctx, file, "输出完整 Markdown 正文，按 sections 使用 ## 标题。区分原文明示、跨书归纳、库中空白。仅使用所给证据的真实 ID，原文用 {{quote:a_xxxx}}，论断用 [^a_xxxx]，不要生成脚注定义。", string(payload), nil)
+	body, err := b.chat(ctx, file, "输出完整 Markdown 正文，按 sections 使用 ## 标题。区分原文明示、跨书归纳、库中空白。仅使用所给证据的真实 ID，不要生成脚注定义。原文引用只写 `{{quote:a_xxxx}}`（不要在后面再加 `[^a_xxxx]`）；概括性论断只写 `[^a_xxxx]`。不要同一处写两次相同锚点。请在正文中自然地用 [[slug|标题]] 链接相关概念、主题和来源，只能使用 available_links 中的其他页面。", string(payload), nil)
 	if err != nil {
 		return err
 	}
@@ -330,7 +367,7 @@ func (e *Engine) syncPage(ctx context.Context, page *model.WikiPage) error {
 	return e.Meta.ReplaceWikiLinks(ctx, page.Slug, links, backlinks)
 }
 
-var reAnyAnchorTag = regexp.MustCompile(`\{\{quote:(a_[0-9a-f]{8})\}\}|\[\^(a_[0-9a-f]{8})\]`)
+var reAnyAnchorTag = regexp.MustCompile(`\{\{quote:(a_[\w-]+)\}\}|\[\^(a_[\w-]+)\]`)
 
 func (e *Engine) sanitizeAnchors(ctx context.Context, md string) string {
 	return reAnyAnchorTag.ReplaceAllStringFunc(md, func(tok string) string {
@@ -404,6 +441,9 @@ func (b *build) savePage(ctx context.Context, rel string, old *model.WikiPage, f
 		return err
 	}
 	b.result.PagesWritten++
+	if err := wiki.AppendLog(b.Lib.WikiDir(), "build", "写入 "+rel); err != nil {
+		return err
+	}
 	b.result.HumanPreserved += len(human)
 	return b.syncPage(ctx, page)
 }

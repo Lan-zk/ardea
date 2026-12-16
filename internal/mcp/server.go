@@ -300,7 +300,10 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 		if err != nil {
 			return err.Error(), true
 		}
-		return jsonText(page)
+		return jsonText(map[string]any{
+			"slug": page.Slug, "rel_path": page.RelPath, "frontmatter": page.Frontmatter,
+			"body": page.Body, "anchor_ids": page.AnchorIDs, "wiki_links": page.WikiLinks,
+		})
 
 	case "read_anchor_window":
 		var a struct {

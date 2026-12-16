@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/llm"
@@ -88,6 +89,14 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 	if err != nil {
 		return nil, err
 	}
+	var concepts []model.Concept
+	var groups map[string][]model.SectionCard
+	if e.Meta != nil {
+		concepts, err = e.Meta.ListConcepts(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	knownSlugs := map[string]bool{}
 	for _, p := range pages {
 		knownSlugs[p.Slug] = true
@@ -141,6 +150,26 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 			continue
 		}
 		report.PagesChecked++
+		fm := p.Frontmatter
+		if e.Meta != nil && fm.SourceCardsHash != "" {
+			switch fm.PageType {
+			case "source", "concept", "topic", "entity", "work":
+				if groups == nil {
+					cards, err := e.readCards(ctx)
+					if err != nil {
+						return nil, err
+					}
+					groups = pageCards(cards, concepts)
+				}
+				_, hash, err := cardHashes(sample(groups[p.Slug], e.Lib.WikiRules.MaxCardsPerPage))
+				if err != nil {
+					return nil, err
+				}
+				if hash != fm.SourceCardsHash {
+					addIssue(LintIssue{Severity: "warning", Kind: "stale_page", File: p.RelPath, Line: 1, Message: "来源卡片已变化，请重新编译页面"})
+				}
+			}
+		}
 		lines := strings.Split(strings.ReplaceAll(p.RawMarkdown, "\r\n", "\n"), "\n")
 		inLiteralSection := false
 		for i := 0; i < len(lines); i++ {
@@ -242,18 +271,12 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 	}
 	report.AnchorsChecked = len(checkedAnchors)
 
-	if e.Meta != nil {
-		concepts, err := e.Meta.ListConcepts(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, c := range concepts {
-			if !conceptReferenced(c, pages) {
-				addIssue(LintIssue{
-					Severity: "warning", Kind: "orphan_concept",
-					Message: fmt.Sprintf("概念 %s（%s）未被任何 Wiki 页面引用", c.ConceptID, c.Canonical),
-				})
-			}
+	for _, c := range concepts {
+		if !conceptReferenced(c, pages) {
+			addIssue(LintIssue{
+				Severity: "warning", Kind: "orphan_concept",
+				Message: fmt.Sprintf("概念 %s（%s）未被任何 Wiki 页面引用", c.ConceptID, c.Canonical),
+			})
 		}
 	}
 
@@ -412,7 +435,7 @@ func quoteMatchesAnchor(quoted, exact string) bool {
 func lintIsClaimLine(s string) bool {
 	s = strings.TrimSpace(s)
 	s = strings.TrimLeft(s, ">*-+_ \t")
-	if strings.TrimSpace(s) == "" {
+	if utf8.RuneCountInString(s) <= 25 || strings.HasSuffix(s, ":") || strings.HasSuffix(s, "：") || strings.HasPrefix(s, "#") {
 		return false
 	}
 	return strings.IndexFunc(s, func(r rune) bool {

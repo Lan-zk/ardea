@@ -143,10 +143,12 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	tree := &MapTree{Concepts: concepts}
 	lookup := conceptLookup(concepts)
 	counts := map[[2]string]int{}
+	frequency := map[string]int{}
 	summary := map[string]string{}
 	for _, card := range cards {
 		ids := cardConcepts(card, lookup)
 		for i, a := range ids {
+			frequency[a]++
 			if summary[a] == "" {
 				summary[a] = card.Summary
 			}
@@ -181,8 +183,7 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	levels := ClusterLouvain(ids, tree.Edges)
 	subgroups := levels[max(0, len(levels)-2)]
 	topicOf := map[string]string{}
-	var index strings.Builder
-	fmt.Fprintf(&index, "# 知识地图（%d 个概念）\n", len(ids))
+
 	for _, group := range levels[len(levels)-1] {
 		topic := TopicCluster{TopicID: shortID("t", strings.Join(group, ",")), ConceptIDs: group}
 		var examples []string
@@ -205,17 +206,13 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 		if topic.Title == "" {
 			topic.Title = names[group[0]]
 		}
-		fmt.Fprintf(&index, "\n## [[%s|%s]]（%d 个概念）\n\n%s\n", topic.TopicID, topic.Title, len(group), topic.Intro)
 		for _, sub := range subgroups {
 			if topicOf[sub[0]] != topic.TopicID {
 				continue
 			}
-			node := TopicNode{Title: names[sub[0]], ConceptIDs: sub}
+			lead := slices.MaxFunc(sub, func(a, b string) int { return frequency[a] - frequency[b] })
+			node := TopicNode{Title: names[lead], ConceptIDs: sub}
 			topic.Subtopics = append(topic.Subtopics, node)
-			fmt.Fprintf(&index, "\n### %s（%d）\n\n", node.Title, len(sub))
-			for _, id := range sub {
-				fmt.Fprintf(&index, "- [[%s|%s]]\n", id, names[id])
-			}
 		}
 		tree.Topics = append(tree.Topics, topic)
 	}
@@ -231,6 +228,31 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	}
 	if err = writeAtomic(b.mapPath(), data); err != nil {
 		return nil, err
+	}
+	specs, err := b.pages(ctx, cards, tree)
+	if err != nil {
+		return nil, err
+	}
+	compiled := map[string]bool{}
+	for _, p := range specs {
+		_, compiled[p.fm.Slug] = b.Lib.PageTypes[p.fm.PageType]
+	}
+	link := func(id, title string) string {
+		if compiled[id] {
+			return fmt.Sprintf("[[%s|%s]]", id, title)
+		}
+		return title
+	}
+	var index strings.Builder
+	fmt.Fprintf(&index, "# 知识地图（%d 个概念）\n", len(ids))
+	for _, topic := range tree.Topics {
+		fmt.Fprintf(&index, "\n## %s（%d 个概念）\n\n%s\n", link(topic.TopicID, topic.Title), len(topic.ConceptIDs), topic.Intro)
+		for _, node := range topic.Subtopics {
+			fmt.Fprintf(&index, "\n### %s（%d）\n\n", node.Title, len(node.ConceptIDs))
+			for _, id := range node.ConceptIDs {
+				fmt.Fprintf(&index, "- %s\n", link(id, names[id]))
+			}
+		}
 	}
 	old, err := readPage(b.Lib, "index.md")
 	if err != nil && !os.IsNotExist(err) {

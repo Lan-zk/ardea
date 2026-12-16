@@ -96,7 +96,19 @@ func (e *Engine) readCards(ctx context.Context) ([]model.SectionCard, error) {
 }
 
 func selected(sections []model.Section, mode string) []model.Section {
-	if mode != "preview" || len(sections) <= 5 {
+	if mode != "preview" {
+		return sections
+	}
+	var body []model.Section
+	for _, sec := range sections {
+		if sec.RuneCount >= 200 {
+			body = append(body, sec)
+		}
+	}
+	if len(body) > 0 {
+		sections = body
+	}
+	if len(sections) <= 5 {
 		return sections
 	}
 	var out []model.Section
@@ -179,6 +191,21 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 			return err
 		}
 		if err := b.Meta.SaveAnchors(work, anchors); err != nil {
+			return err
+		}
+		// Snapshot the upserted rows under the same lock as the card checkpoint.
+		records, err := b.Meta.ListAnchorsByBook(work, c.BookID)
+		if err != nil {
+			return err
+		}
+		var buf bytes.Buffer
+		encoder := json.NewEncoder(&buf)
+		for _, a := range records {
+			if err := encoder.Encode(a); err != nil {
+				return err
+			}
+		}
+		if err := writeAtomic(filepath.Join(b.Lib.Root, "build", "anchors", c.BookID+".jsonl"), buf.Bytes()); err != nil {
 			return err
 		}
 		meta := map[string]string{"book_id": c.BookID, "book_title": t.doc.Book.Title, "section_id": c.SectionID, "snippet": c.Summary, "page_label": t.sec.PageStart}
@@ -271,7 +298,11 @@ func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCar
 		bad, _ := json.Marshal(rejected)
 		input += "\n仅修正以下无效 claims，使用本节逐字原文和合法 author_stance，无法核实则删除。\n" + string(bad)
 	}
-	t.text = c.Summary + "\n" + t.text
+	parts := []string{c.Summary}
+	for _, claim := range c.Claims {
+		parts = append(parts, claim.Claim)
+	}
+	t.text = strings.Join(append(parts, t.text), "\n")
 	vectors, err := b.embed(ctx, []string{t.input()})
 	if err != nil {
 		return c, nil, nil, err

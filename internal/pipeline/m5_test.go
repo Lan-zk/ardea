@@ -83,7 +83,7 @@ func (m *m5MockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			m.t.Errorf("query input has no anchor: %s", input)
 			return
 		}
-		content = fmt.Sprintf("## 原典证据链（原文明示）\n\n{{quote:%s}} Grace is a gift. [^%s]", id, id)
+		content = fmt.Sprintf("## 原典证据链（原文明示）\n\n{{quote:%s}} Grace is a gift. [^%s] [^a_fake-id] {{quote:a_FAKE-id}}", id, id)
 	default:
 		m.t.Errorf("unexpected prompt %s", prompt)
 		return
@@ -147,7 +147,7 @@ func TestM5QuerySaveAndLintClean(t *testing.T) {
 		MaxWindow: 1,
 	})
 	check(t, err)
-	if res.Question != "What is Grace?" || !strings.Contains(res.Answer, "Grace is a gift") || res.SpentUSD <= 0 {
+	if strings.Contains(res.Answer, "-id") || res.Question != "What is Grace?" || !strings.Contains(res.Answer, "Grace is a gift") || res.SpentUSD <= 0 {
 		t.Fatalf("unexpected query result: %+v", res)
 	}
 	if !slices.Contains(res.CitedAnchorIDs, anchorID) || api.queryCalls.Load() == 0 {
@@ -166,7 +166,7 @@ func TestM5QuerySaveAndLintClean(t *testing.T) {
 	}
 	indexPage, err := ReadWikiPage(e.Lib, "index")
 	check(t, err)
-	if !strings.Contains(indexPage.RawMarkdown, "[[grace-synthesis]]") {
+	if !strings.Contains(indexPage.RawMarkdown, "## 问答沉淀\n\n- [[grace-synthesis]]") {
 		t.Fatalf("index missing saved link: %s", indexPage.RawMarkdown)
 	}
 	logPage, err := ReadWikiPage(e.Lib, "log")
@@ -213,7 +213,7 @@ func TestM5LintTamperedAnchorAndQuote(t *testing.T) {
 		"",
 		"## 原典证据链（原文明示）",
 		"",
-		"无锚点断言",
+		"这是一个没有附带任何原文锚点的完整论断，应该触发未引用警告。",
 		"",
 		"可疑引用 [^a_deadbeef]",
 		"",

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -83,7 +84,66 @@ type candidate struct {
 	ContextB string `json:"context_b"`
 }
 
+var bilingualName = regexp.MustCompile(`([\p{Han}·]+|[A-Za-z][A-Za-z.'’-]*(?: +[A-Za-z][A-Za-z.'’-]*){0,5}) *[（(] *([\p{Han}·]+|[A-Za-z][A-Za-z.'’ -]*) *[）)]`)
+
+func hasHan(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool { return unicode.Is(unicode.Han, r) }) >= 0
+}
+
+// Parentheses nominate candidates even when the two scripts share no vector features.
+func bilingualPairs(docs []*model.CanonicalDocument, cards []model.SectionCard, kinds map[string]string, g groups) map[[2]string]bool {
+	pairs := map[[2]string]bool{}
+	scan := func(text string) {
+		for _, m := range bilingualName.FindAllStringSubmatch(text, -1) {
+			a, c := m[1], strings.TrimSpace(m[2])
+			if hasHan(a) == hasHan(c) {
+				continue
+			}
+			// A preceding sentence may be captured with the name. Prefer the longest known suffix.
+			for start := range a {
+				if _, ok := kinds[a[start:]]; ok {
+					a = a[start:]
+					break
+				}
+			}
+			if _, ok := kinds[a]; !ok {
+				continue
+			}
+			if _, ok := kinds[c]; !ok {
+				continue
+			}
+			a, c = g.root(a), g.root(c)
+			if a > c {
+				a, c = c, a
+			}
+			pairs[[2]string{a, c}] = true
+		}
+	}
+	for _, doc := range docs {
+		for _, block := range doc.Blocks {
+			if strings.ContainsAny(block.RawText, "（(") {
+				scan(block.RawText)
+			}
+		}
+	}
+	for _, card := range cards {
+		scan(card.Summary)
+		for _, claim := range card.Claims {
+			scan(claim.Claim)
+			scan(claim.EvidenceQuote)
+		}
+		for _, m := range card.Mentions {
+			scan(m.Surface)
+		}
+	}
+	return pairs
+}
+
 func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([]model.Concept, map[string][]float32, error) {
+	existing, err := b.Meta.ListConcepts(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	aliases, merges, _, err := library.LoadCuration(filepath.Join(b.Lib.Root, "curation"))
 	if err != nil {
 		return nil, nil, err
@@ -108,6 +168,20 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 				summaries[s] = c.Summary
 			}
 		}
+	}
+	// Keep compound mentions searchable while presenting their two names for adjudication.
+	for _, surface := range slices.Sorted(maps.Keys(kinds)) {
+		m := bilingualName.FindStringSubmatch(surface)
+		if m == nil || m[0] != surface || hasHan(m[1]) == hasHan(m[2]) {
+			continue
+		}
+		for _, part := range []string{m[1], strings.TrimSpace(m[2])} {
+			if _, ok := kinds[part]; !ok {
+				g.parent[part] = part
+				kinds[part], summaries[part] = kinds[surface], summaries[surface]
+			}
+		}
+		g.join(m[1], surface)
 	}
 	for _, name := range slices.Sorted(maps.Keys(aliases.Aliases)) {
 		for _, alias := range aliases.Aliases[name] {
@@ -144,6 +218,11 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	if err != nil {
 		return nil, nil, err
 	}
+	docs, err := b.documents(ctx, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	inline := bilingualPairs(docs, cards, kinds, g)
 	var pairs []candidate
 	adjudicate := func() error {
 		data, _ := json.Marshal(pairs)
@@ -169,7 +248,7 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		}
 		for j := i + 1; j < len(names); j++ {
 			other := names[j]
-			if !g.allowed(a, other) || cosine(vecs[i], vecs[j]) < 0.65 {
+			if !g.allowed(a, other) || (!inline[[2]string{a, other}] && cosine(vecs[i], vecs[j]) < 0.65) {
 				continue
 			}
 			pairs = append(pairs, candidate{a, other, summaries[a], summaries[other]})
@@ -196,11 +275,36 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 			members[root] = append(members[root], s)
 		}
 	}
+	// After a split, prefer the surface that originally generated the ID.
+	// Otherwise its new cluster could generate the same ID a second time.
+	preserved := map[string]string{}
+	for _, old := range existing {
+		var target string
+		for _, surface := range append([]string{old.Canonical}, old.Aliases...) {
+			root := g.root(surface)
+			if !roots[root] || preserved[root] != "" {
+				continue
+			}
+			if target == "" {
+				target = root
+			}
+			if shortID("c", root) == old.ConceptID {
+				target = root
+				break
+			}
+		}
+		if target != "" {
+			preserved[target] = old.ConceptID
+		}
+	}
 	for i, name := range names {
 		if g.root(name) != name {
 			continue
 		}
-		id := shortID("c", name)
+		id := preserved[name]
+		if id == "" {
+			id = shortID("c", name)
+		}
 		kind := kinds[name]
 		if kind == "" {
 			for _, alias := range members[name] {
@@ -222,10 +326,6 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		return nil, nil, err
 	}
 	b.Lexical.AddTerms(terms)
-	docs, err := b.documents(ctx, nil)
-	if err != nil {
-		return nil, nil, err
-	}
 	for _, doc := range docs {
 		if err = b.Lexical.IndexDocument(ctx, doc, index); err != nil {
 			return nil, nil, err
