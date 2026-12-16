@@ -287,12 +287,12 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode boo
 		return nil, err
 	}
 	if result.finishReason == "length" {
-		if req.MaxTokens >= 16384 {
+		if req.MaxTokens >= 32768 {
 			return nil, ErrOutputTruncated
 		}
 		retryReq := req
 		retryReq.BypassCache = true
-		retryReq.MaxTokens = 16384
+		retryReq.MaxTokens = 32768
 		result, err = p.sendChat(ctx, retryReq, jsonMode, promptEst)
 		if err != nil {
 			return nil, err

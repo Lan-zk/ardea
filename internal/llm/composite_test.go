@@ -151,8 +151,8 @@ func TestChatTruncationGuard(t *testing.T) {
 	mu.Lock()
 	gotMax := append([]int(nil), maxTokens...)
 	mu.Unlock()
-	if len(gotMax) != 2 || gotMax[0] != 1024 || gotMax[1] != 16384 {
-		t.Fatalf("max_tokens attempts = %v, want [1024 16384]", gotMax)
+	if len(gotMax) != 2 || gotMax[0] != 1024 || gotMax[1] != 32768 {
+		t.Fatalf("max_tokens attempts = %v, want [1024 32768]", gotMax)
 	}
 
 	// An always-truncated response must return ErrOutputTruncated and never touch the cache.
@@ -197,11 +197,11 @@ func TestChatTruncationGuard(t *testing.T) {
 		t.Fatalf("truncated response was cached: %v", entries)
 	}
 
-	// Already at 16384 tokens: no further retry.
+	// Already at 32768 tokens: no further retry.
 	alwaysCalls.Store(0)
 	_, err = truncating.ChatText(context.Background(), llm.ChatRequest{
 		Messages:    []llm.Message{{Role: "user", Content: "hi"}},
-		MaxTokens:   16384,
+		MaxTokens:   32768,
 		BypassCache: true,
 	})
 	if !errors.Is(err, llm.ErrOutputTruncated) || alwaysCalls.Load() != 1 {
