@@ -3,12 +3,15 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"math"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -76,6 +79,25 @@ func cosine(a, b []float32) float64 {
 		return 0
 	}
 	return dot / math.Sqrt(x*y)
+}
+
+func sameKindCompatible(k1, k2 string) bool {
+	a := strings.ToLower(strings.TrimSpace(k1))
+	b := strings.ToLower(strings.TrimSpace(k2))
+	if a == "" || b == "" || a == b {
+		return true
+	}
+	group := func(k string) string {
+		switch k {
+		case "concept", "term", "event":
+			return "concept"
+		case "org", "organization":
+			return "org"
+		default:
+			return k
+		}
+	}
+	return group(a) == group(b)
 }
 
 type candidate struct {
@@ -171,6 +193,10 @@ func bilingualPairs(docs []*model.CanonicalDocument, cards []model.SectionCard, 
 }
 
 func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([]model.Concept, map[string][]float32, error) {
+	cards = slices.Clone(cards)
+	slices.SortFunc(cards, func(a, c model.SectionCard) int {
+		return strings.Compare(a.CardID, c.CardID)
+	})
 	existing, err := b.Meta.ListConcepts(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -254,7 +280,6 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		return nil, nil, err
 	}
 	inline := bilingualPairs(docs, cards, kinds, g)
-	var pairs []candidate
 	s2Schema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -264,32 +289,6 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 			},
 		},
 		"required": []string{"merges"},
-	}
-	adjudicate := func() error {
-		data, _ := json.Marshal(pairs)
-		var verdict struct {
-			Merges [][]string `json:"merges"`
-		}
-		if _, err := b.chatWithSchema(ctx, "s2_merge.md", `仅返回确认等价的候选对，原样保留名称。JSON: {"merges":[["a","b"]]}`, string(data), s2Schema, &verdict); err != nil {
-			return err
-		}
-		for _, p := range pairs {
-			for _, m := range verdict.Merges {
-				if len(m) == 2 && ((p.A == m[0] && p.B == m[1]) || (p.A == m[1] && p.B == m[0])) {
-					g.join(p.A, p.B)
-				}
-			}
-		}
-		pairs = nil
-		return nil
-	}
-	mem := hnsw.NewMemoryStore()
-	posByName := make(map[string]int, len(names))
-	for i, name := range names {
-		posByName[name] = i
-		if i < len(vecs) && len(vecs[i]) > 0 {
-			_ = mem.Upsert(name, vecs[i], map[string]string{"section_id": name})
-		}
 	}
 	seenPair := map[[2]string]bool{}
 	var candidatePairs [][2]string
@@ -310,49 +309,81 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	for p := range inline {
 		addPair(p[0], p[1])
 	}
-	topK := min(13, len(names))
-	for i, a := range names {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		if i >= len(vecs) || len(vecs[i]) == 0 || topK <= 1 {
-			continue
-		}
-		hits, searchErr := mem.Search(vecs[i], topK, nil)
-		if searchErr != nil {
-			continue
-		}
-		for _, h := range hits {
-			other := h.DocID
-			if other == "" {
-				other = h.SectionID
-			}
-			j, ok := posByName[other]
-			if !ok || other == a {
-				continue
-			}
-			if cosine(vecs[i], vecs[j]) >= 0.72 {
-				addPair(a, other)
+	neighbors, err := topKNeighbors(ctx, names, vecs, 12, 0.80)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, a := range names {
+		for _, h := range neighbors[a] {
+			if sameKindCompatible(kinds[a], kinds[h.ID]) {
+				addPair(a, h.ID)
 			}
 		}
 	}
-	for _, p := range candidatePairs {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+	slices.SortFunc(candidatePairs, func(a, c [2]string) int {
+		if a[0] != c[0] {
+			return strings.Compare(a[0], c[0])
 		}
-		if !g.allowed(p[0], p[1]) {
-			continue
+		return strings.Compare(a[1], c[1])
+	})
+
+	const batchSize = 16
+	var batches [][]candidate
+	for i := 0; i < len(candidatePairs); i += batchSize {
+		end := min(i+batchSize, len(candidatePairs))
+		batch := make([]candidate, 0, end-i)
+		for _, p := range candidatePairs[i:end] {
+			batch = append(batch, candidate{p[0], p[1], summaries[p[0]], summaries[p[1]]})
 		}
-		pairs = append(pairs, candidate{p[0], p[1], summaries[p[0]], summaries[p[1]]})
-		if len(pairs) == 16 {
-			if err := adjudicate(); err != nil {
-				return nil, nil, err
-			}
-		}
+		batches = append(batches, batch)
 	}
-	if len(pairs) > 0 {
-		if err := adjudicate(); err != nil {
+
+	if len(batches) > 0 {
+		results := make([][][]string, len(batches))
+		work, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		queue := make(chan int, len(batches))
+		for i := range batches {
+			queue <- i
+		}
+		close(queue)
+
+		var done atomic.Int64
+		var wg sync.WaitGroup
+		workers := min(max(1, b.opts.Concurrency), len(batches))
+		for range workers {
+			wg.Go(func() {
+				for idx := range queue {
+					if work.Err() != nil {
+						return
+					}
+					data, _ := json.Marshal(batches[idx])
+					var verdict struct {
+						Merges [][]string `json:"merges"`
+					}
+					if _, err := b.chatWithSchema(work, "s2_merge.md", `仅返回确认等价的候选对，原样保留名称。JSON: {"merges":[["a","b"]]}`, string(data), s2Schema, &verdict); err != nil {
+						cancel(err)
+						return
+					}
+					results[idx] = verdict.Merges
+					cur := int(done.Add(1))
+					b.opts.ProgressFn("S2", cur, len(batches), fmt.Sprintf("批次 %d/%d", cur, len(batches)))
+				}
+			})
+		}
+		wg.Wait()
+		if err := context.Cause(work); err != nil {
 			return nil, nil, err
+		}
+
+		for idx, batch := range batches {
+			for _, p := range batch {
+				for _, m := range results[idx] {
+					if len(m) == 2 && ((p.A == m[0] && p.B == m[1]) || (p.A == m[1] && p.B == m[0])) {
+						g.join(p.A, p.B)
+					}
+				}
+			}
 		}
 	}
 
@@ -366,9 +397,16 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 			members[root] = append(members[root], s)
 		}
 	}
+	naturalIDs := map[string]bool{}
+	for _, name := range names {
+		if g.root(name) == name {
+			naturalIDs[shortID("c", name)] = true
+		}
+	}
 	// After a split, prefer the surface that originally generated the ID.
 	// Otherwise its new cluster could generate the same ID a second time.
 	preserved := map[string]string{}
+	usedIDs := map[string]bool{}
 	for _, old := range existing {
 		var target string
 		for _, surface := range append([]string{old.Canonical}, old.Aliases...) {
@@ -384,8 +422,9 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 				break
 			}
 		}
-		if target != "" {
+		if target != "" && !usedIDs[old.ConceptID] && (shortID("c", target) == old.ConceptID || !naturalIDs[old.ConceptID]) {
 			preserved[target] = old.ConceptID
+			usedIDs[old.ConceptID] = true
 		}
 	}
 	for i, name := range names {
@@ -395,7 +434,11 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		id := preserved[name]
 		if id == "" {
 			id = shortID("c", name)
+			for suffix := 2; usedIDs[id]; suffix++ {
+				id = shortID("c", fmt.Sprintf("%s#%d", name, suffix))
+			}
 		}
+		usedIDs[id] = true
 		kind := kinds[name]
 		if kind == "" {
 			for _, alias := range members[name] {
@@ -447,4 +490,102 @@ func cardConcepts(card model.SectionCard, lookup map[string]string) []string {
 		}
 	}
 	return slices.Sorted(maps.Keys(ids))
+}
+
+type neighborHit struct {
+	ID  string
+	Sim float64
+}
+
+// topKNeighbors returns up to k nearest neighbors per id with cosine >= minSim,
+// sorted deterministically by (Sim desc, ID asc).
+func topKNeighbors(ctx context.Context, ids []string, vecs [][]float32, k int, minSim float64) (map[string][]neighborHit, error) {
+	out := make(map[string][]neighborHit, len(ids))
+	if k <= 0 || len(ids) <= 1 {
+		return out, nil
+	}
+	sortHits := func(hits []neighborHit) []neighborHit {
+		slices.SortFunc(hits, func(a, b neighborHit) int {
+			if a.Sim != b.Sim {
+				if a.Sim > b.Sim {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.ID, b.ID)
+		})
+		if len(hits) > k {
+			hits = hits[:k]
+		}
+		return hits
+	}
+
+	if len(ids) <= 5000 {
+		perIdx := make([][]neighborHit, len(ids))
+		for i := range ids {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if i >= len(vecs) || len(vecs[i]) == 0 {
+				continue
+			}
+			for j := i + 1; j < len(ids) && j < len(vecs); j++ {
+				if len(vecs[j]) == 0 {
+					continue
+				}
+				sim := cosine(vecs[i], vecs[j])
+				if sim >= minSim {
+					perIdx[i] = append(perIdx[i], neighborHit{ID: ids[j], Sim: sim})
+					perIdx[j] = append(perIdx[j], neighborHit{ID: ids[i], Sim: sim})
+				}
+			}
+		}
+		for i, id := range ids {
+			if len(perIdx[i]) > 0 {
+				out[id] = sortHits(perIdx[i])
+			}
+		}
+		return out, nil
+	}
+
+	mem := hnsw.NewMemoryStore()
+	posByID := make(map[string]int, len(ids))
+	for i, id := range ids {
+		posByID[id] = i
+		if i < len(vecs) && len(vecs[i]) > 0 {
+			_ = mem.Upsert(id, vecs[i], map[string]string{"section_id": id})
+		}
+	}
+	searchK := min(k+1, len(ids))
+	for i, id := range ids {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if i >= len(vecs) || len(vecs[i]) == 0 || searchK <= 1 {
+			continue
+		}
+		hits, searchErr := mem.Search(vecs[i], searchK, nil)
+		if searchErr != nil {
+			continue
+		}
+		var list []neighborHit
+		for _, h := range hits {
+			other := h.DocID
+			if other == "" {
+				other = h.SectionID
+			}
+			j, ok := posByID[other]
+			if !ok || other == id {
+				continue
+			}
+			sim := cosine(vecs[i], vecs[j])
+			if sim >= minSim {
+				list = append(list, neighborHit{ID: other, Sim: sim})
+			}
+		}
+		if len(list) > 0 {
+			out[id] = sortHits(list)
+		}
+	}
+	return out, nil
 }

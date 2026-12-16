@@ -108,6 +108,9 @@ func (e *Engine) readCards(ctx context.Context) ([]model.SectionCard, error) {
 	dir := filepath.Dir(e.Lib.CardsPath(""))
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var all []model.SectionCard

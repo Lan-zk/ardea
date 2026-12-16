@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/library"
+	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/wiki"
@@ -340,10 +342,19 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 		}
 	}
 	for _, p := range existing {
-		if !seen[p.Slug] {
-			links = append(links, availableLink{p.Slug, p.Frontmatter.Title, p.Frontmatter.PageType})
+		if seen[p.Slug] {
+			continue
 		}
+		if slug == "" && (p.Frontmatter.PageType == "topic" || p.Frontmatter.PageType == "concept" || p.Frontmatter.PageType == "entity") && !p.Frontmatter.Locked {
+			if base, _, ok := strings.Cut(p.Slug, "_d"); !ok || !seen[base] {
+				continue
+			}
+		}
+		links = append(links, availableLink{p.Slug, p.Frontmatter.Title, p.Frontmatter.PageType})
 	}
+	b.s4Mu.Lock()
+	b.activeSlugs = map[string]bool{}
+	b.s4Mu.Unlock()
 	b.opts.ProgressFn("S4", 0, len(pages), "编译 Wiki")
 	work, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -353,6 +364,7 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 	}
 	close(queue)
 	doneCount := 0
+	var pageErrs []error
 	var wg sync.WaitGroup
 	workers := min(max(1, b.opts.Concurrency), max(1, len(pages)))
 	for range workers {
@@ -363,8 +375,14 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 				}
 				if schema, ok := b.Lib.PageTypes[p.fm.PageType]; ok {
 					if err := b.compilePage(work, p, schema, links); err != nil {
-						cancel(fmt.Errorf("%s: %w", p.fm.Slug, err))
-						return
+						wrapped := fmt.Errorf("%s: %w", p.fm.Slug, err)
+						if isFatalBuildErr(err) {
+							cancel(wrapped)
+							return
+						}
+						b.s4Mu.Lock()
+						pageErrs = append(pageErrs, wrapped)
+						b.s4Mu.Unlock()
 					}
 				}
 				b.s4Mu.Lock()
@@ -376,7 +394,35 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 		})
 	}
 	wg.Wait()
-	return context.Cause(work)
+	if err := context.Cause(work); err != nil {
+		return err
+	}
+	if len(pageErrs) > 0 {
+		return errors.Join(pageErrs...)
+	}
+	if slug == "" {
+		b.s4Mu.Lock()
+		active := maps.Clone(b.activeSlugs)
+		b.s4Mu.Unlock()
+		for _, p := range existing {
+			if active[p.Slug] || p.Frontmatter.Locked {
+				continue
+			}
+			switch p.Frontmatter.PageType {
+			case "topic", "concept", "entity":
+				_ = os.Remove(filepath.Join(b.Lib.WikiDir(), p.RelPath))
+			}
+		}
+	}
+	return nil
+}
+
+func isFatalBuildErr(err error) bool {
+	if errors.Is(err, llm.ErrBudgetExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "HTTP 401") || strings.Contains(msg, "HTTP 403")
 }
 
 func cardHashes(cards []model.SectionCard) ([]string, string, error) {
@@ -409,6 +455,12 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	if !filepath.IsLocal(rel) {
 		return fmt.Errorf("invalid page path %q", rel)
 	}
+	b.s4Mu.Lock()
+	if b.activeSlugs == nil {
+		b.activeSlugs = map[string]bool{}
+	}
+	b.activeSlugs[fm.Slug] = true
+	b.s4Mu.Unlock()
 	old, err := readPage(b.Lib, rel)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -427,17 +479,49 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	}
 	fm.SourceCardsHash = hash
 	maxCards := b.Lib.WikiRules.MaxCardsPerPage
+	if old != nil && !b.opts.ForceRebuild && old.Frontmatter.SourceCardsHash == fm.SourceCardsHash {
+		subRefRe := regexp.MustCompile(regexp.QuoteMeta(p.fm.Slug) + `_d\d+`)
+		seenSub := map[string]bool{}
+		var existingSubs []*model.WikiPage
+		allSubsPresent := true
+		for _, subSlug := range subRefRe.FindAllString(old.Body, -1) {
+			if seenSub[subSlug] {
+				continue
+			}
+			seenSub[subSlug] = true
+			subPage, subErr := readPage(b.Lib, filepath.Join(schema.Directory, subSlug+".md"))
+			if subErr != nil {
+				allSubsPresent = false
+				break
+			}
+			existingSubs = append(existingSubs, subPage)
+		}
+		if allSubsPresent {
+			b.s4Mu.Lock()
+			err := b.syncPage(ctx, old)
+			for _, subPage := range existingSubs {
+				b.activeSlugs[subPage.Slug] = true
+				if err == nil {
+					err = b.syncPage(ctx, subPage)
+				}
+			}
+			b.s4Mu.Unlock()
+			return err
+		}
+	}
+
 	var hubSubpages []availableLink
 	if maxCards > 0 && len(allCards) > maxCards && (fm.PageType == "concept" || fm.PageType == "entity" || fm.PageType == "topic") && !strings.Contains(fm.Slug, "_d") {
-		subgroups, subNames := b.splitCardsBySubdimension(ctx, fm.Title, allCards)
+		subgroups, subNames := b.splitCardsBySubdimension(ctx, fm.Title, allCards, maxCards)
 		if len(subgroups) >= 2 {
+			subSpecs := make([]pageSpec, len(subgroups))
 			for idx, subCards := range subgroups {
 				subSlug := fmt.Sprintf("%s_d%d", p.fm.Slug, idx+1)
 				subTitle := subNames[idx]
 				if subTitle == "" {
 					subTitle = fmt.Sprintf("%s：分论 %d", p.fm.Title, idx+1)
 				}
-				subSpec := pageSpec{
+				subSpecs[idx] = pageSpec{
 					fm: model.WikiFrontmatter{
 						Slug:     subSlug,
 						PageType: fm.PageType,
@@ -449,8 +533,31 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 					concept: p.concept,
 				}
 				hubSubpages = append(hubSubpages, availableLink{Slug: subSlug, Title: schema.TitlePrefix + subTitle, PageType: fm.PageType})
-				if err := b.compilePage(ctx, subSpec, schema, links); err != nil {
-					return fmt.Errorf("%s: %w", subSlug, err)
+			}
+			subErrs := make([]error, len(subSpecs))
+			var subWG sync.WaitGroup
+			for idx, sp := range subSpecs {
+				subWG.Go(func() {
+					if err := b.compilePage(ctx, sp, schema, links); err != nil {
+						subErrs[idx] = fmt.Errorf("%s: %w", sp.fm.Slug, err)
+					}
+				})
+			}
+			subWG.Wait()
+			if err := errors.Join(subErrs...); err != nil {
+				return err
+			}
+			for k := len(subgroups) + 1; k <= 20; k++ {
+				staleRel := filepath.Join(schema.Directory, fmt.Sprintf("%s_d%d.md", p.fm.Slug, k))
+				stalePage, rErr := readPage(b.Lib, staleRel)
+				if rErr != nil {
+					if errors.Is(rErr, os.ErrNotExist) {
+						continue
+					}
+					break
+				}
+				if !stalePage.Frontmatter.Locked {
+					_ = os.Remove(filepath.Join(b.Lib.WikiDir(), staleRel))
 				}
 			}
 			links = append(links, hubSubpages...)
@@ -766,25 +873,33 @@ func (b *build) savePage(ctx context.Context, rel string, old *model.WikiPage, f
 	return b.syncPage(ctx, page)
 }
 
-func (b *build) splitCardsBySubdimension(ctx context.Context, title string, cards []model.SectionCard) ([][]model.SectionCard, []string) {
+func (b *build) splitCardsBySubdimension(ctx context.Context, title string, cards []model.SectionCard, maxCards int) ([][]model.SectionCard, []string) {
 	if len(cards) <= 4 {
 		return nil, nil
 	}
-	texts := make([]string, len(cards))
-	cardByID := make(map[string]model.SectionCard, len(cards))
-	ids := make([]string, len(cards))
-	for i, c := range cards {
+	sortedCards := slices.Clone(cards)
+	slices.SortFunc(sortedCards, func(a, b model.SectionCard) int {
+		return strings.Compare(a.CardID, b.CardID)
+	})
+	texts := make([]string, len(sortedCards))
+	cardByID := make(map[string]model.SectionCard, len(sortedCards))
+	ids := make([]string, len(sortedCards))
+	for i, c := range sortedCards {
 		ids[i] = c.CardID
 		cardByID[c.CardID] = c
 		texts[i] = strings.Join(c.HeadingPath, " / ") + ": " + c.Summary
 	}
 	vecs, err := b.embed(ctx, texts)
-	if err != nil || len(vecs) != len(cards) {
+	if err != nil || len(vecs) != len(sortedCards) {
 		return nil, nil
 	}
+	vecByID := make(map[string][]float32, len(sortedCards))
+	for i, id := range ids {
+		vecByID[id] = vecs[i]
+	}
 	var edges []model.Link
-	for i := range cards {
-		for j := i + 1; j < len(cards); j++ {
+	for i := range sortedCards {
+		for j := i + 1; j < len(sortedCards); j++ {
 			if sim := cosine(vecs[i], vecs[j]); sim >= 0.72 {
 				edges = append(edges, model.Link{SourceSlug: ids[i], TargetSlug: ids[j], Weight: sim, Kind: "semantic"})
 			}
@@ -795,16 +910,49 @@ func (b *build) splitCardsBySubdimension(ctx context.Context, title string, card
 	if len(groups) < 2 {
 		return nil, nil
 	}
-	// Sort largest groups first and merge excess/tiny clusters into the 5th group so we get 2-5 rich subpages.
-	slices.SortFunc(groups, func(a, b []string) int { return len(b) - len(a) })
-	if len(groups) > 5 {
-		for _, extra := range groups[5:] {
-			groups[4] = append(groups[4], extra...)
-		}
-		groups = groups[:5]
+	for i := range groups {
+		slices.Sort(groups[i])
 	}
+	slices.SortFunc(groups, func(a, b []string) int {
+		if diff := len(b) - len(a); diff != 0 {
+			return diff
+		}
+		return strings.Compare(a[0], b[0])
+	})
+
+	targetK := 4
+	if maxCards > 0 {
+		targetK = min(4, max(2, (len(sortedCards)+maxCards-1)/maxCards))
+	}
+	for len(groups) > targetK {
+		lastIdx := len(groups) - 1
+		small := groups[lastIdx]
+		sc := meanCentroid(small, vecByID)
+		bestIdx := 0
+		bestSim := -2.0
+		for i := 0; i < lastIdx; i++ {
+			sim := -1.0
+			if gc := meanCentroid(groups[i], vecByID); len(sc) > 0 && len(gc) > 0 {
+				sim = cosine(sc, gc)
+			}
+			if sim > bestSim || (sim == bestSim && len(groups[i]) < len(groups[bestIdx])) {
+				bestSim = sim
+				bestIdx = i
+			}
+		}
+		groups[bestIdx] = append(groups[bestIdx], small...)
+		slices.Sort(groups[bestIdx])
+		groups = groups[:lastIdx]
+		slices.SortFunc(groups, func(a, b []string) int {
+			if diff := len(b) - len(a); diff != 0 {
+				return diff
+			}
+			return strings.Compare(a[0], b[0])
+		})
+	}
+
 	var subCards [][]model.SectionCard
-	var subNames []string
+	var dimPrompts []string
 	for idx, grp := range groups {
 		var sc []model.SectionCard
 		var examples []string
@@ -818,19 +966,37 @@ func (b *build) splitCardsBySubdimension(ctx context.Context, title string, card
 		if len(sc) == 0 {
 			continue
 		}
-		var label struct {
-			Title string `json:"title"`
-		}
-		_, _ = b.chat(ctx, "s3_name.md", `JSON: {"title":"简明子维度短名"}`, fmt.Sprintf("母主题：%s\n%s", title, strings.Join(examples, "\n")), &label)
-		name := strings.TrimSpace(label.Title)
-		if name == "" {
-			name = fmt.Sprintf("%s：维度 %d", title, idx+1)
-		}
 		subCards = append(subCards, sc)
-		subNames = append(subNames, name)
+		dimPrompts = append(dimPrompts, fmt.Sprintf("%d. %s", idx+1, strings.Join(examples, "；")))
 	}
 	if len(subCards) < 2 {
 		return nil, nil
+	}
+
+	var label struct {
+		Titles []string `json:"titles"`
+	}
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"titles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		},
+		"required": []string{"titles"},
+	}
+	promptInput := fmt.Sprintf("母主题：%s\n请为以下 %d 个子维度各自拟定一个简明短名（按顺序返回 %d 个元素）：\n%s",
+		title, len(subCards), len(subCards), strings.Join(dimPrompts, "\n"))
+	_, _ = b.chatWithSchema(ctx, "s3_name.md", `JSON: {"titles":["维度1短名","维度2短名"]}`, promptInput, schema, &label)
+
+	subNames := make([]string, len(subCards))
+	for idx := range subCards {
+		name := ""
+		if idx < len(label.Titles) {
+			name = strings.TrimSpace(label.Titles[idx])
+		}
+		if isInvalidTopicTitle(name) {
+			name = fmt.Sprintf("%s：维度 %d", title, idx+1)
+		}
+		subNames[idx] = name
 	}
 	return subCards, subNames
 }

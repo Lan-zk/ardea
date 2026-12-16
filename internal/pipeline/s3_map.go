@@ -11,7 +11,6 @@ import (
 	"strings"
 
 	"github.com/Lan-zk/ardea/internal/model"
-	"github.com/Lan-zk/ardea/internal/storage/hnsw"
 )
 
 type TopicNode struct {
@@ -141,6 +140,10 @@ func ClusterLouvain(ids []string, edges []model.Link) [][][]string {
 }
 
 func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concepts []model.Concept, vectors map[string][]float32) (*MapTree, error) {
+	cards = slices.Clone(cards)
+	slices.SortFunc(cards, func(a, c model.SectionCard) int {
+		return strings.Compare(a.CardID, c.CardID)
+	})
 	tree := &MapTree{Concepts: concepts}
 	lookup := conceptLookup(concepts)
 	counts := map[[2]string]int{}
@@ -181,45 +184,25 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 		}
 		edgeMap[key] = &model.Link{SourceSlug: a, TargetSlug: c, Weight: float64(cnt), Kind: "cooccur"}
 	}
-	mem := hnsw.NewMemoryStore()
-	for _, id := range ids {
-		if len(vectors[id]) > 0 {
-			_ = mem.Upsert(id, vectors[id], map[string]string{"section_id": id})
-		}
+	idVecs := make([][]float32, len(ids))
+	for i, id := range ids {
+		idVecs[i] = vectors[id]
 	}
-	topK := min(9, len(ids))
+	neighbors, err := topKNeighbors(ctx, ids, idVecs, 8, 0.78)
+	if err != nil {
+		return nil, err
+	}
 	for _, a := range ids {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if len(vectors[a]) == 0 || topK <= 1 {
-			continue
-		}
-		hits, searchErr := mem.Search(vectors[a], topK, nil)
-		if searchErr != nil {
-			continue
-		}
-		for _, h := range hits {
-			other := h.DocID
-			if other == "" {
-				other = h.SectionID
-			}
-			if other == "" || other == a || len(vectors[other]) == 0 {
-				continue
-			}
-			sim := cosine(vectors[a], vectors[other])
-			if sim < 0.78 {
-				continue
-			}
-			x, y := a, other
+		for _, h := range neighbors[a] {
+			x, y := a, h.ID
 			if x > y {
 				x, y = y, x
 			}
 			key := [2]string{x, y}
 			if existing, ok := edgeMap[key]; ok {
-				existing.Weight += sim
+				existing.Weight += h.Sim
 			} else {
-				edgeMap[key] = &model.Link{SourceSlug: x, TargetSlug: y, Weight: sim, Kind: "semantic"}
+				edgeMap[key] = &model.Link{SourceSlug: x, TargetSlug: y, Weight: h.Sim, Kind: "semantic"}
 			}
 		}
 	}
@@ -233,22 +216,30 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	}
 	levels := ClusterLouvain(ids, tree.Edges)
 	subgroups := levels[max(0, len(levels)-2)]
+	topGroups := mergeOrphanClusters(levels[len(levels)-1], vectors, frequency, summary)
 	topicOf := map[string]string{}
+	for _, group := range topGroups {
+		tid := shortID("t", strings.Join(group, ","))
+		for _, id := range group {
+			topicOf[id] = tid
+		}
+	}
 
-	for _, group := range levels[len(levels)-1] {
+	for _, group := range topGroups {
 		topic := TopicCluster{TopicID: shortID("t", strings.Join(group, ",")), ConceptIDs: group}
 		var examples []string
 		for _, id := range group {
-			topicOf[id] = topic.TopicID
 			example := names[id]
 			if len(examples) < 3 {
-				example += " — " + summary[id]
+				if sum := strings.TrimSpace(summary[id]); sum != "" {
+					example += " — " + sum
+				}
 			}
 			examples = append(examples, example)
 		}
 		var subGroups [][]string
 		for _, sub := range subgroups {
-			if topicOf[sub[0]] != topic.TopicID {
+			if len(sub) == 0 || topicOf[sub[0]] != topic.TopicID {
 				continue
 			}
 			sortedSub := slices.Clone(sub)
@@ -280,8 +271,8 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 		s3Schema := map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"title":    map[string]any{"type": "string"},
-				"intro":    map[string]any{"type": "string"},
+				"title":     map[string]any{"type": "string"},
+				"intro":     map[string]any{"type": "string"},
 				"subtopics": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			},
 			"required": []string{"title", "intro"},
@@ -289,9 +280,25 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 		if _, err := b.chatWithSchema(ctx, "s3_name.md", `JSON: {"title":"主题","intro":"一句话导语","subtopics":["可选子主题名"]}`, userInput, s3Schema, &label); err != nil {
 			return nil, err
 		}
-		topic.Title, topic.Intro = label.Title, label.Intro
-		if topic.Title == "" {
-			topic.Title = names[group[0]]
+		topic.Title, topic.Intro = strings.TrimSpace(label.Title), strings.TrimSpace(label.Intro)
+		if isInvalidTopicTitle(topic.Title) {
+			sortedByFreq := slices.Clone(group)
+			slices.SortFunc(sortedByFreq, func(a, c string) int {
+				if diff := frequency[c] - frequency[a]; diff != 0 {
+					return diff
+				}
+				return strings.Compare(names[a], names[c])
+			})
+			var topNames []string
+			for _, id := range sortedByFreq[:min(3, len(sortedByFreq))] {
+				if n := names[id]; n != "" {
+					topNames = append(topNames, n)
+				}
+			}
+			topic.Title = strings.Join(topNames, " · ")
+			if topic.Title == "" {
+				topic.Title = topic.TopicID
+			}
 		}
 		for idx, sub := range subGroups {
 			subTitle := ""
@@ -401,3 +408,110 @@ func (e *Engine) LoadMap(ctx context.Context) (*MapTree, error) {
 }
 
 func (e *Engine) BuildMapTree(ctx context.Context) (*MapTree, error) { return e.LoadMap(ctx) }
+
+func isInvalidTopicTitle(title string) bool {
+	t := strings.TrimSpace(title)
+	return t == "" || strings.HasPrefix(t, "无法生成") || strings.Contains(t, "缺少聚类数据")
+}
+
+func meanCentroid(ids []string, vectors map[string][]float32) []float32 {
+	var sum []float64
+	count := 0
+	for _, id := range ids {
+		v := vectors[id]
+		if len(v) == 0 {
+			continue
+		}
+		if sum == nil {
+			sum = make([]float64, len(v))
+		}
+		for i := 0; i < len(sum) && i < len(v); i++ {
+			sum[i] += float64(v[i])
+		}
+		count++
+	}
+	if count == 0 || len(sum) == 0 {
+		return nil
+	}
+	out := make([]float32, len(sum))
+	inv := 1.0 / float64(count)
+	for i, s := range sum {
+		out[i] = float32(s * inv)
+	}
+	return out
+}
+
+func mergeOrphanClusters(groups [][]string, vectors map[string][]float32, frequency map[string]int, summary map[string]string) [][]string {
+	var sorted [][]string
+	for _, g := range groups {
+		if len(g) == 0 {
+			continue
+		}
+		cp := slices.Clone(g)
+		slices.Sort(cp)
+		sorted = append(sorted, cp)
+	}
+	if len(sorted) <= 1 {
+		return sorted
+	}
+	slices.SortFunc(sorted, func(a, b []string) int {
+		if diff := len(b) - len(a); diff != 0 {
+			return diff
+		}
+		return strings.Compare(a[0], b[0])
+	})
+
+	isOrphan := func(g []string) bool {
+		if len(g) == 1 {
+			return true
+		}
+		for _, id := range g {
+			if frequency[id] > 0 || strings.TrimSpace(summary[id]) != "" {
+				return false
+			}
+		}
+		return true
+	}
+
+	var keep, orphans [][]string
+	for _, g := range sorted {
+		if isOrphan(g) {
+			orphans = append(orphans, g)
+		} else {
+			keep = append(keep, g)
+		}
+	}
+	if len(keep) == 0 {
+		// All clusters were singletons/empty; keep the first as the anchor and fold the rest if any.
+		return sorted
+	}
+	centroids := make([][]float32, len(keep))
+	for i, k := range keep {
+		centroids[i] = meanCentroid(k, vectors)
+	}
+	for _, o := range orphans {
+		oc := meanCentroid(o, vectors)
+		bestIdx := 0
+		bestSim := -2.0
+		for i, kc := range centroids {
+			sim := -1.0
+			if len(oc) > 0 && len(kc) > 0 {
+				sim = cosine(oc, kc)
+			}
+			if sim > bestSim || (sim == bestSim && len(keep[i]) > len(keep[bestIdx])) {
+				bestSim = sim
+				bestIdx = i
+			}
+		}
+		keep[bestIdx] = append(keep[bestIdx], o...)
+		slices.Sort(keep[bestIdx])
+		centroids[bestIdx] = meanCentroid(keep[bestIdx], vectors)
+	}
+	slices.SortFunc(keep, func(a, b []string) int {
+		if diff := len(b) - len(a); diff != 0 {
+			return diff
+		}
+		return strings.Compare(a[0], b[0])
+	})
+	return keep
+}

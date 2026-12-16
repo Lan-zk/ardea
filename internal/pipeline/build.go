@@ -60,11 +60,13 @@ func NewEngine(lib *library.Library, meta storage.MetaStore, lex storage.Lexical
 
 type build struct {
 	*Engine
-	opts   BuildOptions
-	result *BuildResult
-	ledger *llm.BudgetTracker
-	start  float64
-	s4Mu   sync.Mutex
+	opts        BuildOptions
+	result      *BuildResult
+	ledger      *llm.BudgetTracker
+	start       float64
+	llmSem      chan struct{}
+	s4Mu        sync.Mutex
+	activeSlugs map[string]bool
 }
 
 func (e *Engine) newBuild(opts BuildOptions) *build {
@@ -74,7 +76,13 @@ func (e *Engine) newBuild(opts BuildOptions) *build {
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = max(1, e.Lib.Config.LLM.MaxConcurrency)
 	}
-	b := &build{Engine: e, opts: opts, result: &BuildResult{}, ledger: llm.NewBudgetTracker(opts.BudgetUSD)}
+	b := &build{
+		Engine: e,
+		opts:   opts,
+		result: &BuildResult{},
+		ledger: llm.NewBudgetTracker(opts.BudgetUSD),
+		llmSem: make(chan struct{}, max(1, opts.Concurrency)),
+	}
 	if e.Budget != nil {
 		b.start = e.Budget.Spent()
 	}
@@ -268,21 +276,35 @@ func (b *build) chatWithSchema(ctx context.Context, file, format, input string, 
 		},
 	}
 	estimate := llm.EstimateCost(name, llm.EstimateTokens(prompt+format+input)+16, limit)
-	if err := b.ledger.ReserveOrFail(estimate); err != nil {
+	resID, err := b.ledger.Reserve(estimate)
+	if err != nil {
 		return "", err
 	}
+	recorded := false
+	defer func() {
+		if !recorded {
+			b.ledger.ReleaseReservation(resID)
+		}
+	}()
+	if b.llmSem != nil {
+		select {
+		case b.llmSem <- struct{}{}:
+			defer func() { <-b.llmSem }()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
 	var resp *llm.ChatResponse
-	var err error
 	if target == nil {
 		resp, err = b.Provider.ChatText(ctx, req)
 	} else {
 		resp, err = b.Provider.ChatJSON(ctx, req, target)
 	}
 	if err != nil {
-		_ = b.ledger.Record(0)
 		return "", err
 	}
-	if err = b.ledger.Record(resp.CostUSD); err != nil {
+	recorded = true
+	if err = b.ledger.RecordReservation(resID, resp.CostUSD); err != nil {
 		return "", err
 	}
 	return resp.Content, nil

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
@@ -32,8 +33,11 @@ func metaPath(path string) string {
 
 // NewMemoryStore creates an in-memory HNSW index for ephemeral nearest-neighbor search (no disk I/O).
 func NewMemoryStore() *Store {
+	g := hnswlib.NewGraph[string]()
+	g.Rng = rand.New(rand.NewSource(42))
+	g.EfSearch = 64
 	return &Store{
-		graph: hnswlib.NewGraph[string](),
+		graph: g,
 		meta:  make(map[string]map[string]string),
 	}
 }

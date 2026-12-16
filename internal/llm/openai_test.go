@@ -1,0 +1,237 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestOpenAIProviderSSEStreamingWithReasoningAndKeepalive(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		if stream, _ := req["stream"].(bool); !stream {
+			t.Fatalf("expected stream=true in request, got %#v", req["stream"])
+		}
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		flusher, _ := w.(http.Flusher)
+
+		_, _ = fmt.Fprint(w, ": keepalive\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"deepseek-r\",\"choices\":[{\"delta\":{\"reasoning_content\":\"internal thought\"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"deepseek-r\",\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"deepseek-r\",\"choices\":[{\"delta\":{\"content\":\"World\"},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"deepseek-r\",\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":34,\"total_tokens\":46}}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenAIProvider(OpenAIConfig{
+		BaseURL:        srv.URL + "/v1",
+		ChatModel:      "deepseek-r",
+		RetryBaseDelay: 5 * time.Millisecond,
+	})
+	resp, err := p.ChatText(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatText failed: %v", err)
+	}
+	if resp.Content != "Hello World" {
+		t.Fatalf("unexpected content %q (reasoning_content must not leak)", resp.Content)
+	}
+	if resp.PromptTokens != 12 || resp.CompletionTokens != 34 {
+		t.Fatalf("unexpected usage: prompt=%d completion=%d", resp.PromptTokens, resp.CompletionTokens)
+	}
+}
+
+func TestOpenAIProviderSSEPrematureEOFRetries(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			// Empty premature stream with no [DONE] or finish_reason.
+			_, _ = fmt.Fprint(w, ": keepalive\n\n")
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	p := NewOpenAIProvider(OpenAIConfig{
+		BaseURL:        srv.URL + "/v1",
+		ChatModel:      "m1",
+		MaxRetries:     2,
+		RetryBaseDelay: 5 * time.Millisecond,
+	})
+	resp, err := p.ChatText(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatText failed: %v", err)
+	}
+	if resp.Content != "recovered" {
+		t.Fatalf("got %q, want %q", resp.Content, "recovered")
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("expected 2 attempts, got %d", attempts.Load())
+	}
+}
+
+func TestOpenAIProviderCapabilityFallbackOn400(t *testing.T) {
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		_, hasStreamOpts := req["stream_options"]
+		stream, _ := req["stream"].(bool)
+		_, hasRespFmt := req["response_format"]
+		seen = append(seen, fmt.Sprintf("stream=%v,opts=%v,fmt=%v", stream, hasStreamOpts, hasRespFmt))
+
+		if hasStreamOpts {
+			http.Error(w, "unsupported stream_options", http.StatusBadRequest)
+			return
+		}
+		if hasRespFmt {
+			http.Error(w, "unsupported response_format", http.StatusBadRequest)
+			return
+		}
+		if stream {
+			http.Error(w, "stream unsupported", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "m1",
+			"choices": []map[string]any{{
+				"message":       map[string]any{"role": "assistant", "content": `{"ok":true}`},
+				"finish_reason": "stop",
+			}},
+			"usage": map[string]any{"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+		})
+	}))
+	defer srv.Close()
+
+	p := NewOpenAIProvider(OpenAIConfig{
+		BaseURL:        srv.URL + "/v1",
+		ChatModel:      "m1",
+		MaxRetries:     1,
+		RetryBaseDelay: 5 * time.Millisecond,
+	})
+	var target struct {
+		OK bool `json:"ok"`
+	}
+	_, err := p.ChatJSON(context.Background(), ChatRequest{
+		Messages:   []Message{{Role: "user", Content: "hi"}},
+		JSONSchema: map[string]any{"type": "object"},
+	}, &target)
+	if err != nil {
+		t.Fatalf("ChatJSON failed: %v", err)
+	}
+	if !target.OK {
+		t.Fatalf("expected target.OK=true")
+	}
+	if len(seen) != 4 {
+		t.Fatalf("expected 4 capability fallback requests, got %v", seen)
+	}
+}
+
+func TestOpenAIProviderSSEEmptyContentFallsBackToNonStreaming(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		stream, _ := req["stream"].(bool)
+		if n <= 2 {
+			if !stream {
+				t.Fatalf("attempt %d: expected stream=true", n)
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"only thoughts\"},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+			return
+		}
+		if stream {
+			t.Fatalf("attempt %d: expected non-streaming fallback stream=false", n)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model": "m1",
+			"choices": []map[string]any{{
+				"message":       map[string]any{"role": "assistant", "content": "non-stream ok"},
+				"finish_reason": "stop",
+			}},
+		})
+	}))
+	defer srv.Close()
+
+	p := NewOpenAIProvider(OpenAIConfig{
+		BaseURL:        srv.URL + "/v1",
+		ChatModel:      "m1",
+		MaxRetries:     3,
+		RetryBaseDelay: 5 * time.Millisecond,
+	})
+	resp, err := p.ChatText(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatText failed: %v", err)
+	}
+	if resp.Content != "non-stream ok" {
+		t.Fatalf("got %q, want %q", resp.Content, "non-stream ok")
+	}
+	if attempts.Load() != 3 {
+		t.Fatalf("expected 3 attempts, got %d", attempts.Load())
+	}
+}
+
+func TestOpenAIProviderSSEInBandErrorRetries(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n == 1 {
+			_, _ = fmt.Fprint(w, "data: {\"error\":{\"message\":\"upstream dropped\"}}\n\n")
+			return
+		}
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	defer srv.Close()
+
+	p := NewOpenAIProvider(OpenAIConfig{
+		BaseURL:        srv.URL + "/v1",
+		ChatModel:      "m1",
+		MaxRetries:     2,
+		RetryBaseDelay: 5 * time.Millisecond,
+	})
+	resp, err := p.ChatText(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatText failed: %v", err)
+	}
+	if resp.Content != "ok" || attempts.Load() != 2 {
+		t.Fatalf("content=%q attempts=%d", resp.Content, attempts.Load())
+	}
+}

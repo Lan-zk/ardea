@@ -1,6 +1,7 @@
 package llm
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +22,8 @@ import (
 // ErrOutputTruncated is returned when a chat completion still hits max_tokens
 // (finish_reason=length) after the automatic retry with a larger budget.
 var ErrOutputTruncated = errors.New("llm: output truncated (finish_reason=length)")
+
+var errEmptyStreamContent = errors.New("llm: stream returned empty content")
 
 // OpenAIConfig configures an OpenAI-compatible chat and embedding provider.
 type OpenAIConfig struct {
@@ -33,8 +38,8 @@ type OpenAIConfig struct {
 	Cache            *FileCache
 	Budget           *BudgetTracker
 	HTTPClient       *http.Client
-	MaxRetries       int           // retries after the first attempt (default 2)
-	RetryBaseDelay   time.Duration // initial backoff (default 100ms)
+	MaxRetries       int           // retries after the first attempt (default 3)
+	RetryBaseDelay   time.Duration // initial backoff (default 2s)
 }
 
 // OpenAIProvider implements ModelProvider against any OpenAI-compatible API
@@ -62,14 +67,14 @@ type OpenAIProvider struct {
 func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIProvider {
 	maxRetries := cfg.MaxRetries
 	if maxRetries == 0 {
-		maxRetries = 2
+		maxRetries = 3
 	}
 	if maxRetries < 0 {
 		maxRetries = 0
 	}
 	backoff := cfg.RetryBaseDelay
 	if backoff <= 0 {
-		backoff = 100 * time.Millisecond
+		backoff = 2 * time.Second
 	}
 	batchSize := cfg.EmbedBatchSize
 	if batchSize <= 0 {
@@ -82,7 +87,12 @@ func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIProvider {
 	client := cfg.HTTPClient
 	embedClient := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 300 * time.Second}
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+		tr.TLSHandshakeTimeout = 15 * time.Second
+		tr.ResponseHeaderTimeout = 180 * time.Second
+		tr.IdleConnTimeout = 90 * time.Second
+		client = &http.Client{Transport: tr}
 		embedClient = &http.Client{Timeout: 60 * time.Second}
 	}
 	primary := normalizeBaseURL(cfg.BaseURL)
@@ -127,12 +137,18 @@ func normalizeBaseURL(raw string) string {
 	return strings.TrimRight(u.String(), "/")
 }
 
+type streamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
+}
+
 type chatCompletionRequest struct {
-	Model          string    `json:"model"`
-	Messages       []Message `json:"messages"`
-	Temperature    float64   `json:"temperature"`
-	MaxTokens      int       `json:"max_tokens,omitempty"`
-	ResponseFormat any       `json:"response_format,omitempty"`
+	Model          string         `json:"model"`
+	Messages       []Message      `json:"messages"`
+	Temperature    float64        `json:"temperature"`
+	MaxTokens      int            `json:"max_tokens,omitempty"`
+	ResponseFormat any            `json:"response_format,omitempty"`
+	Stream         bool           `json:"stream,omitempty"`
+	StreamOptions  *streamOptions `json:"stream_options,omitempty"`
 }
 
 type chatCompletionResponse struct {
@@ -351,6 +367,9 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode, de
 			return nil, ErrOutputTruncated
 		}
 	}
+	if strings.TrimSpace(result.content) == "" {
+		return nil, errors.New("llm: empty completion")
+	}
 	modelUsed := result.model
 
 	resp := &ChatResponse{
@@ -417,16 +436,9 @@ func (p *OpenAIProvider) sendChat(ctx context.Context, req ChatRequest, jsonMode
 		payload.ResponseFormat = responseFormatFor(req)
 	}
 
-	var out chatCompletionResponse
-	if err := p.postJSON(ctx, "/chat/completions", payload, &out); err != nil {
-		if jsonMode && payload.ResponseFormat != nil && (strings.Contains(err.Error(), "HTTP 400") || strings.Contains(err.Error(), "HTTP 422")) {
-			payload.ResponseFormat = nil
-			if retryErr := p.postJSON(ctx, "/chat/completions", payload, &out); retryErr != nil {
-				return nil, retryErr
-			}
-		} else {
-			return nil, err
-		}
+	out, err := p.postChat(ctx, payload)
+	if err != nil {
+		return nil, err
 	}
 	if len(out.Choices) == 0 {
 		return nil, errors.New("llm: chat response contained no choices")
@@ -807,6 +819,315 @@ func (p *OpenAIProvider) postJSON(ctx context.Context, path string, payload any,
 		backoff *= 2
 	}
 	return lastErr
+}
+
+func (p *OpenAIProvider) postChat(ctx context.Context, payload chatCompletionRequest) (*chatCompletionResponse, error) {
+	payload.Stream = true
+	payload.StreamOptions = &streamOptions{IncludeUsage: true}
+
+	base, err := p.resolveEndpoint(ctx)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := base + "/chat/completions"
+
+	attempts := p.maxRetries + 1
+	backoff := p.retryBaseDelay
+	const maxBackoff = 30 * time.Second
+	const attemptCeiling = 20 * time.Minute
+	const sseIdleTimeout = 180 * time.Second
+
+	var lastErr error
+	degradations := 0
+
+	for attempt := 0; attempt < attempts; {
+		body, err := json.Marshal(payload)
+		if err != nil {
+			return nil, fmt.Errorf("llm: marshal request: %w", err)
+		}
+		attemptCtx, cancelAttempt := context.WithTimeout(ctx, attemptCeiling)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+		if err != nil {
+			cancelAttempt()
+			return nil, fmt.Errorf("llm: build request: %w", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "text/event-stream, application/json")
+		if p.apiKey != "" {
+			req.Header.Set("Authorization", "Bearer "+p.apiKey)
+		}
+
+		resp, err := p.client.Do(req)
+		if err != nil {
+			cancelAttempt()
+			lastErr = fmt.Errorf("llm: request failed: %w", err)
+			if len(p.baseURLs) > 1 {
+				p.resolveMu.Lock()
+				p.resolvedBase = ""
+				p.resolveMu.Unlock()
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			attempt++
+			if attempt < attempts {
+				if err := sleepCtx(ctx, backoff); err != nil {
+					return nil, err
+				}
+				backoff = min(backoff*2, maxBackoff)
+				continue
+			}
+			return nil, lastErr
+		}
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			ct := strings.ToLower(resp.Header.Get("Content-Type"))
+			if strings.Contains(ct, "text/event-stream") {
+				out, sseErr := readSSEChatResponse(resp.Body, sseIdleTimeout)
+				cancelAttempt()
+				if sseErr == nil {
+					return out, nil
+				}
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				lastErr = sseErr
+				if errors.Is(sseErr, errEmptyStreamContent) && payload.Stream && attempt >= 1 {
+					payload.Stream = false
+					payload.StreamOptions = nil
+				}
+				attempt++
+				if attempt < attempts {
+					if err := sleepCtx(ctx, backoff); err != nil {
+						return nil, err
+					}
+					backoff = min(backoff*2, maxBackoff)
+					continue
+				}
+				return nil, lastErr
+			}
+
+			respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+			resp.Body.Close()
+			cancelAttempt()
+			if readErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				lastErr = fmt.Errorf("llm: read response: %w", readErr)
+				attempt++
+				if attempt < attempts {
+					if err := sleepCtx(ctx, backoff); err != nil {
+						return nil, err
+					}
+					backoff = min(backoff*2, maxBackoff)
+					continue
+				}
+				return nil, lastErr
+			}
+			var out chatCompletionResponse
+			if err := json.Unmarshal(respBody, &out); err != nil {
+				return nil, fmt.Errorf("llm: decode response: %w", err)
+			}
+			if len(out.Choices) > 0 && strings.TrimSpace(out.Choices[0].Message.Content) == "" && out.Choices[0].FinishReason != "length" {
+				lastErr = errors.New("llm: empty chat completion")
+				attempt++
+				if attempt < attempts {
+					if err := sleepCtx(ctx, backoff); err != nil {
+						return nil, err
+					}
+					backoff = min(backoff*2, maxBackoff)
+					continue
+				}
+				return nil, lastErr
+			}
+			return &out, nil
+		}
+
+		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"), maxBackoff)
+		resp.Body.Close()
+		cancelAttempt()
+
+		if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && degradations < 3 {
+			degraded := false
+			switch {
+			case payload.StreamOptions != nil:
+				payload.StreamOptions = nil
+				degraded = true
+			case payload.ResponseFormat != nil:
+				payload.ResponseFormat = nil
+				degraded = true
+			case payload.Stream:
+				payload.Stream = false
+				degraded = true
+			}
+			if degraded {
+				degradations++
+				continue
+			}
+		}
+
+		lastErr = fmt.Errorf("llm: /chat/completions returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		retryable := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+		attempt++
+		if !retryable || attempt >= attempts {
+			return nil, lastErr
+		}
+		wait := backoff
+		if retryAfter > wait {
+			wait = retryAfter
+		}
+		if err := sleepCtx(ctx, wait); err != nil {
+			return nil, err
+		}
+		backoff = min(backoff*2, maxBackoff)
+	}
+	return nil, lastErr
+}
+
+type sseChatChunk struct {
+	Model   string `json:"model"`
+	Error   any    `json:"error,omitempty"`
+	Choices []struct {
+		Delta struct {
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+		} `json:"delta"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+		TotalTokens      int `json:"total_tokens"`
+	} `json:"usage"`
+}
+
+func readSSEChatResponse(body io.ReadCloser, idleTimeout time.Duration) (*chatCompletionResponse, error) {
+	defer body.Close()
+
+	var timedOut sync.Mutex
+	isTimedOut := false
+	var timer *time.Timer
+	if idleTimeout > 0 {
+		timer = time.AfterFunc(idleTimeout, func() {
+			timedOut.Lock()
+			isTimedOut = true
+			timedOut.Unlock()
+			_ = body.Close()
+		})
+		defer timer.Stop()
+	}
+
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+	var content strings.Builder
+	var modelUsed string
+	var finishReason string
+	var promptTokens, completionTokens, totalTokens int
+	sawDone := false
+
+	for scanner.Scan() {
+		if timer != nil {
+			timer.Reset(idleTimeout)
+		}
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			sawDone = true
+			break
+		}
+		var chunk sseChatChunk
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			continue
+		}
+		if chunk.Error != nil {
+			return nil, fmt.Errorf("llm: stream error: %v", chunk.Error)
+		}
+		if chunk.Model != "" {
+			modelUsed = chunk.Model
+		}
+		if chunk.Usage != nil {
+			if chunk.Usage.PromptTokens > 0 {
+				promptTokens = chunk.Usage.PromptTokens
+			}
+			if chunk.Usage.CompletionTokens > 0 {
+				completionTokens = chunk.Usage.CompletionTokens
+			}
+			if chunk.Usage.TotalTokens > 0 {
+				totalTokens = chunk.Usage.TotalTokens
+			}
+		}
+		if len(chunk.Choices) > 0 {
+			ch := chunk.Choices[0]
+			if ch.Delta.Content != "" {
+				content.WriteString(ch.Delta.Content)
+			}
+			if ch.FinishReason != "" {
+				finishReason = ch.FinishReason
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		timedOut.Lock()
+		expired := isTimedOut
+		timedOut.Unlock()
+		if expired {
+			return nil, fmt.Errorf("llm: stream idle timeout after %s", idleTimeout)
+		}
+		return nil, fmt.Errorf("llm: read stream: %w", err)
+	}
+	if !sawDone && finishReason == "" && content.Len() == 0 {
+		return nil, errors.New("llm: stream closed prematurely without completion")
+	}
+	if strings.TrimSpace(content.String()) == "" && finishReason != "length" {
+		return nil, errEmptyStreamContent
+	}
+
+	var out chatCompletionResponse
+	out.Model = modelUsed
+	out.Usage.PromptTokens = promptTokens
+	out.Usage.CompletionTokens = completionTokens
+	out.Usage.TotalTokens = totalTokens
+	out.Choices = append(out.Choices, struct {
+		Message struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
+	}{
+		FinishReason: finishReason,
+	})
+	out.Choices[0].Message.Role = "assistant"
+	out.Choices[0].Message.Content = content.String()
+	return &out, nil
+}
+
+func parseRetryAfter(raw string, capDelay time.Duration) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	secs, err := strconv.Atoi(raw)
+	if err != nil || secs <= 0 {
+		return 0
+	}
+	d := time.Duration(secs) * time.Second
+	if capDelay > 0 && d > capDelay {
+		return capDelay
+	}
+	return d
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

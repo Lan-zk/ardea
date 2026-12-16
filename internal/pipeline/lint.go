@@ -24,6 +24,8 @@ type LintOptions struct {
 	Counterfactual bool `json:"counterfactual"`
 }
 
+var reSubpageSlug = regexp.MustCompile(`_d\d+$`)
+
 type LintIssue struct {
 	Severity string `json:"severity"`
 	Kind     string `json:"kind"`
@@ -168,7 +170,7 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 		}
 		report.PagesChecked++
 		fm := p.Frontmatter
-		if e.Meta != nil && fm.SourceCardsHash != "" {
+		if e.Meta != nil && fm.SourceCardsHash != "" && !reSubpageSlug.MatchString(p.Slug) {
 			switch fm.PageType {
 			case "source", "concept", "topic", "entity", "work":
 				if groups == nil {

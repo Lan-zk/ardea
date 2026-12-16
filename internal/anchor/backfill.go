@@ -14,6 +14,9 @@ var (
 	numberedDefinition = regexp.MustCompile(`(?m)^\[\^\d+\]:[^\n]*(?:\n    [^\n]*)*(?:\n|$)`)
 	numberedRef        = regexp.MustCompile(`\[\^(\d+)\]`)
 	citation           = regexp.MustCompile(`\{\{quote:(a_[\w-]+)\}\}|\[\^(a_[\w-]+)\]`)
+	malformedCite      = regexp.MustCompile(`\[\^(a_[0-9a-f]{12,32})[^0-9a-f\]][^\]]*\]`)
+	bareAnchorID       = regexp.MustCompile(`a_[0-9a-f]{12,32}`)
+	emptyParens        = regexp.MustCompile(`[（(]\s*[)）]`)
 )
 
 var outerQuotes = map[rune]string{
@@ -74,6 +77,7 @@ func BackfillNumberedMarkdown(md string, lookup func(string) (*model.Anchor, *mo
 func backfill(md string, numbered bool, lookup func(string) (*model.Anchor, *model.Book, error)) (string, map[string]string, []string, error) {
 	body := definition.ReplaceAllString(md, "")
 	body = numberedDefinition.ReplaceAllString(body, "")
+	body = sanitizeLeakedAnchors(body, numbered, lookup)
 	quotes := map[string]string{}
 	labelByID := map[string]string{}
 	anchorMap := map[string]string{}
@@ -141,7 +145,11 @@ func backfill(md string, numbered bool, lookup func(string) (*model.Anchor, *mod
 			if nextLast == m[1] {
 				previousQuote = id
 			}
-			fmt.Fprintf(&out, "“%s”", quotes[id])
+			if hasSingleOuterPair(quotes[id]) {
+				out.WriteString(quotes[id])
+			} else {
+				fmt.Fprintf(&out, "“%s”", quotes[id])
+			}
 		}
 		fmt.Fprintf(&out, "[^%s]", labelByID[id])
 		last = nextLast
@@ -151,4 +159,60 @@ func backfill(md string, numbered bool, lookup func(string) (*model.Anchor, *mod
 	}
 	out.WriteString(body[last:])
 	return strings.TrimRight(out.String(), "\r\n") + "\n\n" + strings.Join(defs, "\n") + "\n", anchorMap, ids, nil
+}
+
+func sanitizeLeakedAnchors(body string, cleanBare bool, lookup func(string) (*model.Anchor, *model.Book, error)) string {
+	body = malformedCite.ReplaceAllStringFunc(body, func(tok string) string {
+		m := malformedCite.FindStringSubmatch(tok)
+		if len(m) > 1 {
+			if a, b, err := lookup(m[1]); err == nil && a != nil && b != nil {
+				return "[^" + m[1] + "]"
+			}
+		}
+		return ""
+	})
+	if !cleanBare {
+		return body
+	}
+	// Protect valid {{quote:a_...}} and [^a_...] tokens while normalizing bare a_<hex> IDs.
+	var out strings.Builder
+	last := 0
+	for _, m := range citation.FindAllStringIndex(body, -1) {
+		out.WriteString(replaceBareAnchorIDs(body[last:m[0]], lookup))
+		out.WriteString(body[m[0]:m[1]])
+		last = m[1]
+	}
+	out.WriteString(replaceBareAnchorIDs(body[last:], lookup))
+	return emptyParens.ReplaceAllString(out.String(), "")
+}
+
+func replaceBareAnchorIDs(seg string, lookup func(string) (*model.Anchor, *model.Book, error)) string {
+	if !strings.Contains(seg, "a_") {
+		return seg
+	}
+	return bareAnchorID.ReplaceAllStringFunc(seg, func(id string) string {
+		if a, b, err := lookup(id); err == nil && a != nil && b != nil {
+			return "[^" + id + "]"
+		}
+		return ""
+	})
+}
+
+func hasSingleOuterPair(s string) bool {
+	if !strings.HasPrefix(s, "“") || !strings.HasSuffix(s, "”") {
+		return false
+	}
+	depth := 0
+	for i, r := range s {
+		switch r {
+		case '“':
+			depth++
+		case '”':
+			depth--
+			if depth == 0 && i+utf8.RuneLen(r) < len(s) {
+				return false
+			}
+		}
+	}
+	return depth == 0
 }

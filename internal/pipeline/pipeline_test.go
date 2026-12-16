@@ -373,3 +373,150 @@ func TestPreviewAndCuration(t *testing.T) {
 		t.Fatal(g.parent)
 	}
 }
+
+func TestSameKindCompatibleAndS3OrphanGuard(t *testing.T) {
+	if sameKindCompatible("person", "concept") {
+		t.Fatal("expected person and concept to be incompatible")
+	}
+	if !sameKindCompatible("person", "person") || !sameKindCompatible("concept", "term") {
+		t.Fatal("expected compatible kinds to return true")
+	}
+
+	clusters := [][]string{{"c1", "c2"}, {"c3", "c4"}, {"orphan"}}
+	vecs := map[string][]float32{
+		"c1":     {1, 0},
+		"c2":     {0.9, 0.1},
+		"c3":     {0, 1},
+		"c4":     {0.1, 0.9},
+		"orphan": {0.05, 0.95},
+	}
+	freq := map[string]int{"c1": 3, "c2": 2, "c3": 2, "c4": 2, "orphan": 0}
+	sum := map[string]string{"c1": "s1", "c2": "s2", "c3": "s3", "c4": "s4"}
+	merged := mergeOrphanClusters(clusters, vecs, freq, sum)
+	if len(merged) != 2 {
+		t.Fatalf("expected 2 merged clusters, got %v", merged)
+	}
+	foundOrphanInSecond := false
+	for _, g := range merged {
+		if slices.Contains(g, "orphan") && slices.Contains(g, "c3") {
+			foundOrphanInSecond = true
+		}
+	}
+	if !foundOrphanInSecond {
+		t.Fatalf("expected orphan to merge into [c3 c4] cluster, got %v", merged)
+	}
+}
+
+type stubS4Provider struct {
+	failSlug string
+	calls    atomic.Int32
+}
+
+func (s *stubS4Provider) ChatText(ctx context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
+	s.calls.Add(1)
+	if s.failSlug != "" && len(req.Messages) > 1 && strings.Contains(req.Messages[1].Content, s.failSlug) {
+		return nil, errors.New("simulated transient failure")
+	}
+	return &llm.ChatResponse{Content: "## 概述\n\n测试正文。\n", Model: "stub"}, nil
+}
+
+func (s *stubS4Provider) ChatJSON(ctx context.Context, req llm.ChatRequest, target any) (*llm.ChatResponse, error) {
+	s.calls.Add(1)
+	return &llm.ChatResponse{Content: `{}`, Model: "stub"}, nil
+}
+
+func (s *stubS4Provider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	s.calls.Add(1)
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		out[i] = []float32{1, 0}
+	}
+	return out, nil
+}
+
+func (s *stubS4Provider) EstimateCost(string, int, int) float64 { return 0 }
+
+func TestS4HubFastSkipAndPartialProgressResilience(t *testing.T) {
+	root := t.TempDir()
+	_, err := library.Init(root)
+	check(t, err)
+	svc, err := service.Open(root)
+	check(t, err)
+	defer svc.Close()
+	lib := svc.Lib
+
+	// Part 1: non-fatal error on c_fail does not prevent c_ok from completing and persisting.
+	prov := &stubS4Provider{failSlug: `"summary":"s_fail"`}
+	eng := &Engine{Lib: lib, Meta: svc.Meta, Vector: svc.Vector, Lexical: svc.Lexical, Provider: prov}
+	cards := []model.SectionCard{
+		{
+			CardID:   "card_fail",
+			BookID:   "b1",
+			Summary:  "s_fail",
+			Mentions: []model.Mention{{Surface: "失败概念", Kind: "concept"}},
+			Claims:   []model.Claim{{Proposition: "失败概念"}},
+		},
+		{
+			CardID:   "card_ok",
+			BookID:   "b1",
+			Summary:  "s_ok",
+			Mentions: []model.Mention{{Surface: "成功概念", Kind: "concept"}},
+			Claims:   []model.Claim{{Proposition: "成功概念"}},
+		},
+	}
+	tree := &MapTree{
+		Concepts: []model.Concept{
+			{ConceptID: "c_fail", Canonical: "失败概念", Kind: "concept"},
+			{ConceptID: "c_ok", Canonical: "成功概念", Kind: "concept"},
+		},
+	}
+	b := eng.newBuild(BuildOptions{Concurrency: 2})
+	err = b.compile(context.Background(), cards, tree, "")
+	if err == nil || !strings.Contains(err.Error(), "c_fail") {
+		t.Fatalf("expected c_fail error, got %v", err)
+	}
+	if _, rErr := ReadWikiPage(lib, "c_ok"); rErr != nil {
+		t.Fatalf("expected c_ok to still be written despite c_fail error: %v", rErr)
+	}
+
+	// Part 2: Hub page with matching SourceCardsHash and existing _d1 subpage skips splitCardsBySubdimension (0 calls).
+	hubPath := filepath.Join(lib.WikiDir(), "concepts", "c_hub.md")
+	subPath := filepath.Join(lib.WikiDir(), "concepts", "c_hub_d1.md")
+	check(t, os.MkdirAll(filepath.Dir(hubPath), 0o755))
+	check(t, os.WriteFile(subPath, []byte("---\nslug: c_hub_d1\ntitle: 概念：子维度1\npage_type: concept\n---\n\n# 子维度1\n"), 0o600))
+
+	zeroProv := &stubS4Provider{}
+	eng2 := &Engine{Lib: lib, Meta: svc.Meta, Vector: svc.Vector, Lexical: svc.Lexical, Provider: zeroProv}
+	b2 := eng2.newBuild(BuildOptions{Concurrency: 2})
+	lib.WikiRules.MaxCardsPerPage = 1
+	cards2 := []model.SectionCard{{CardID: "card_1", BookID: "b1", Summary: "s1"}, {CardID: "card_2", BookID: "b1", Summary: "s2"}}
+	_, hash2, err := cardHashes(cards2)
+	check(t, err)
+	check(t, os.WriteFile(hubPath, []byte(fmt.Sprintf("---\nslug: c_hub\ntitle: 概念：总览\npage_type: concept\nsource_cards_hash: %s\n---\n\n详见 [[c_hub_d1|子维度1]]。\n", hash2)), 0o600))
+
+	spec := pageSpec{fm: model.WikiFrontmatter{Slug: "c_hub", PageType: "concept", Title: "总览"}, cards: cards2}
+	check(t, b2.compilePage(context.Background(), spec, lib.PageTypes["concept"], nil))
+	if zeroProv.calls.Load() != 0 {
+		t.Fatalf("expected 0 provider calls on unchanged Hub fast-skip, got %d", zeroProv.calls.Load())
+	}
+}
+
+func TestTopKNeighborsDeterministic(t *testing.T) {
+	ids := []string{"a", "b", "c", "d", "e"}
+	vecs := [][]float32{
+		{1, 0, 0},
+		{0.95, 0.31, 0},
+		{0.95, 0.31, 0}, // intentional tie with b
+		{0.85, 0.52, 0},
+		{0, 0, 1},
+	}
+	base, err := topKNeighbors(context.Background(), ids, vecs, 2, 0.70)
+	check(t, err)
+	for run := 0; run < 10; run++ {
+		got, err := topKNeighbors(context.Background(), ids, vecs, 2, 0.70)
+		check(t, err)
+		if fmt.Sprint(got) != fmt.Sprint(base) {
+			t.Fatalf("non-deterministic topKNeighbors on run %d: got=%v base=%v", run, got, base)
+		}
+	}
+}
