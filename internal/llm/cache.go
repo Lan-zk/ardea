@@ -54,6 +54,10 @@ func ChatFingerprint(req ChatRequest) string {
 }
 
 func chatFingerprint(req ChatRequest, jsonMode bool, temperature float64) string {
+	return chatFingerprintWithEnv(req, "", jsonMode, temperature)
+}
+
+func chatFingerprintWithEnv(req ChatRequest, baseURL string, jsonMode bool, temperature float64) string {
 	canonicalMessages, _ := json.Marshal(req.Messages)
 	schemaBytes, _ := json.Marshal(req.JSONSchema)
 	schemaHash := sha256.Sum256(schemaBytes)
@@ -65,7 +69,11 @@ func chatFingerprint(req ChatRequest, jsonMode bool, temperature float64) string
 	h := sha256.New()
 	h.Write([]byte(mode))
 	h.Write([]byte{0})
+	h.Write([]byte(strings.TrimRight(baseURL, "/")))
+	h.Write([]byte{0})
 	h.Write([]byte(req.Model))
+	h.Write([]byte{0})
+	h.Write([]byte(strconv.Itoa(req.MaxTokens)))
 	h.Write([]byte{0})
 	h.Write(canonicalMessages)
 	h.Write([]byte{0})

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage"
 )
@@ -551,5 +552,40 @@ func TestAddTermsSegmenter(t *testing.T) {
 func TestOpenRejectsEmptyPath(t *testing.T) {
 	if _, err := Open("  "); err == nil {
 		t.Fatal("Open with empty path should fail")
+	}
+}
+
+func TestSearchEnglishAfterRealNormalizeAndAliasReset(t *testing.T) {
+	idx, _ := openTestIndex(t)
+	ctx := context.Background()
+	raw := "Charles Simeon preached the gospel faithfully."
+	norm, spans := anchor.Normalize(raw)
+	doc := &model.CanonicalDocument{
+		Book:     model.Book{BookID: "b_en", Title: "Evangelism", Genre: "theology"},
+		Revision: model.Revision{RevisionID: "rev_en"},
+		Sections: []model.Section{{SectionID: "sec_en", HeadingPath: []string{"Ch 1"}, BlockIDs: []string{"blk_en"}}},
+		Blocks: []model.Block{{
+			BlockID: "blk_en", SectionID: "sec_en", Kind: model.BlockParagraph,
+			RawText: raw, NormText: norm, NormToRaw: spans,
+		}},
+	}
+	idx.ReplaceConceptAliases(map[string][]string{"c_simeon": {"Charles Simeon", "西缅"}})
+	if err := idx.IndexDocument(ctx, doc, map[string][]string{"c_simeon": {"Charles Simeon", "西缅"}}); err != nil {
+		t.Fatal(err)
+	}
+	hits := mustSearch(t, idx, storage.SearchQuery{Query: "Simeon"})
+	if findHit(hits, "blk_en") == nil {
+		t.Fatalf("expected English word search 'Simeon' to hit blk_en after real Normalize(), got %+v", hits)
+	}
+	// Splitting aliases via ReplaceConceptAliases must clear old mapping.
+	idx.ReplaceConceptAliases(map[string][]string{"c_other": {"西缅"}})
+	if hits := mustSearch(t, idx, storage.SearchQuery{Query: "Charles Simeon"}); len(hits) == 0 {
+		t.Fatal("expected literal hit")
+	}
+	idx.mu.RLock()
+	mapped := idx.aliasToIDs[normalizeForMatch("Charles Simeon")]
+	idx.mu.RUnlock()
+	if len(mapped) != 0 {
+		t.Fatalf("expected stale alias cleared after ReplaceConceptAliases, got %v", mapped)
 	}
 }

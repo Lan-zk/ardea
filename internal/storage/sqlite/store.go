@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -200,6 +201,24 @@ func scanBook(row scanner) (*model.Book, error) {
 	return &v, nil
 }
 
+func (s *Store) DeleteBook(ctx context.Context, bookID string) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		for _, q := range []string{
+			"DELETE FROM backlinks WHERE book_id=?",
+			"DELETE FROM anchors WHERE book_id=?",
+			"DELETE FROM blocks WHERE book_id=?",
+			"DELETE FROM sections WHERE book_id=?",
+			"DELETE FROM revisions WHERE book_id=?",
+			"DELETE FROM books WHERE book_id=?",
+		} {
+			if _, err := tx.ExecContext(ctx, q, bookID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func (s *Store) GetBook(ctx context.Context, id string) (*model.Book, error) {
 	return scanBook(s.db.QueryRowContext(ctx, "SELECT "+bookCols+" FROM books WHERE book_id=?", id))
 }
@@ -331,6 +350,14 @@ func (s *Store) SaveAnchor(ctx context.Context, a *model.Anchor) error {
 func (s *Store) SaveAnchors(ctx context.Context, anchors []model.Anchor) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		for _, a := range anchors {
+			var existingBookID string
+			if err := tx.QueryRowContext(ctx, `SELECT book_id FROM anchors WHERE anchor_id=?`, a.AnchorID).Scan(&existingBookID); err == nil {
+				if existingBookID != a.BookID {
+					return fmt.Errorf("anchor ID collision %s: existing book %s != %s", a.AnchorID, existingBookID, a.BookID)
+				}
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
 			_, err := tx.ExecContext(ctx, `INSERT INTO anchors (`+anchorCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
  ON CONFLICT(anchor_id) DO UPDATE SET book_id=excluded.book_id,revision_id=excluded.revision_id,
  section_id=excluded.section_id,block_id=excluded.block_id,section_path_json=excluded.section_path_json,

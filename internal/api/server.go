@@ -73,6 +73,15 @@ func (s *Server) ListenAndServe(ctx context.Context, addr, unixSock string) erro
 		}
 	} else if addr == "" {
 		addr = "127.0.0.1:7331"
+	} else if os.Getenv("ARDEA_ALLOW_REMOTE") != "1" {
+		host, _, splitErr := net.SplitHostPort(addr)
+		if splitErr != nil {
+			host = addr
+		}
+		ip := net.ParseIP(strings.Trim(host, "[]"))
+		if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return fmt.Errorf("refusing non-loopback listen address %q without ARDEA_ALLOW_REMOTE=1", addr)
+		}
 	}
 	ln, err := net.Listen(network, addr)
 	if err != nil {
@@ -421,7 +430,13 @@ func (s *Server) editWiki(r *http.Request) (any, error) {
 	if page.Slug != old.Slug {
 		return nil, invalid("cannot change page slug")
 	}
-	return page, replace(lib.WikiDir(), page.RelPath, []byte(page.RawMarkdown))
+	if err := replace(lib.WikiDir(), page.RelPath, []byte(page.RawMarkdown)); err != nil {
+		return nil, err
+	}
+	if err := pipeline.SyncWikiPage(r.Context(), s.svc.Meta, page); err != nil {
+		return nil, err
+	}
+	return page, nil
 }
 
 // Service.Open constructs the provider and parser registry once. Changes to
@@ -461,14 +476,16 @@ func (s *Server) updateConfig(r *http.Request) (any, error) {
 	if stored.Embedding.APIKey != "" {
 		embedKey = stored.Embedding.APIKey
 	}
+	oldLLMProv, oldLLMBase := cfg.LLM.Provider, cfg.LLM.BaseURL
+	oldEmbProv, oldEmbBase := cfg.Embedding.Provider, cfg.Embedding.BaseURL
 	cfg.LLM.APIKey, cfg.Embedding.APIKey = llmKey, embedKey
 	if err = decode(r, &cfg); err != nil {
 		return nil, err
 	}
-	if cfg.LLM.APIKey == "" {
+	if cfg.LLM.APIKey == "" && cfg.LLM.Provider == oldLLMProv && strings.TrimRight(cfg.LLM.BaseURL, "/") == strings.TrimRight(oldLLMBase, "/") {
 		cfg.LLM.APIKey = llmKey
 	}
-	if cfg.Embedding.APIKey == "" {
+	if cfg.Embedding.APIKey == "" && cfg.Embedding.Provider == oldEmbProv && strings.TrimRight(cfg.Embedding.BaseURL, "/") == strings.TrimRight(oldEmbBase, "/") {
 		cfg.Embedding.APIKey = embedKey
 	}
 	if err = configimport.SaveConfigAtomic(lib.Root, cfg); err != nil {
@@ -509,6 +526,9 @@ func (s *Server) importMagpie(r *http.Request) (any, error) {
 		return nil, err
 	}
 	cfg := s.svc.Lib.Config
+	if cfg.Embedding.APIKeyEnv != "" && cfg.Embedding.APIKey == os.Getenv(cfg.Embedding.APIKeyEnv) {
+		cfg.Embedding.APIKey = ""
+	}
 	configimport.ApplyMagpieSource(&cfg, src, req.FastModel, req.StrongModel)
 	if err := configimport.SaveConfigAtomic(s.svc.Lib.Root, cfg); err != nil {
 		return nil, err

@@ -31,23 +31,25 @@ import (
 
 // Service coordinates library files, parsers, storage engines, and LLM providers.
 type Service struct {
-	Lib      *library.Library
-	Meta     storage.MetaStore
-	Lexical  storage.LexicalIndex
-	Vector   storage.VectorIndex
-	Parsers  *parser.Registry
-	Provider llm.ModelProvider
-	Cache    *llm.FileCache
-	Budget   *llm.BudgetTracker
+	Lib            *library.Library
+	Meta           storage.MetaStore
+	Lexical        storage.LexicalIndex
+	Vector         storage.VectorIndex
+	Parsers        *parser.Registry
+	Provider       llm.ModelProvider
+	Cache          *llm.FileCache
+	Budget         *llm.BudgetTracker
+	skipAllIndexes bool
 }
 
 // Option customizes Service construction (primarily for testing or custom providers).
 type Option func(*serviceOpts)
 
 type serviceOpts struct {
-	provider  llm.ModelProvider
-	budget    float64
-	skipBleve bool
+	provider        llm.ModelProvider
+	budget          float64
+	skipBleve       bool
+	skipAllIndexes  bool
 }
 
 // WithProvider injects a custom ModelProvider.
@@ -64,6 +66,11 @@ func WithBudget(usd float64) Option {
 // do not block on another process holding the index lock.
 func WithSkipBleve() Option {
 	return func(o *serviceOpts) { o.skipBleve = true }
+}
+
+// WithSkipAllIndexes skips opening SQLite, Bleve, and HNSW (used by reindex recovery).
+func WithSkipAllIndexes() Option {
+	return func(o *serviceOpts) { o.skipAllIndexes = true }
 }
 
 var (
@@ -85,28 +92,33 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 		}
 	}
 
-	meta, err := sqlite.Open(lib.SQLitePath())
-	if err != nil {
-		return nil, fmt.Errorf("open sqlite: %w", err)
-	}
-
+	var meta storage.MetaStore
 	var lex storage.LexicalIndex
-	if !cfgOpts.skipBleve {
-		bleveIdx, bleveErr := bleve.Open(lib.BlevePath())
-		if bleveErr != nil {
-			_ = meta.Close()
-			return nil, fmt.Errorf("open bleve: %w", bleveErr)
+	var vec storage.VectorIndex
+	if !cfgOpts.skipAllIndexes {
+		var err error
+		meta, err = sqlite.Open(lib.SQLitePath())
+		if err != nil {
+			return nil, fmt.Errorf("open sqlite: %w", err)
 		}
-		lex = bleveIdx
-	}
 
-	vec, err := hnsw.Open(lib.HNSWPath())
-	if err != nil {
-		if lex != nil {
-			_ = lex.Close()
+		if !cfgOpts.skipBleve {
+			bleveIdx, bleveErr := bleve.Open(lib.BlevePath())
+			if bleveErr != nil {
+				_ = meta.Close()
+				return nil, fmt.Errorf("open bleve: %w", bleveErr)
+			}
+			lex = bleveIdx
 		}
-		_ = meta.Close()
-		return nil, fmt.Errorf("open hnsw: %w", err)
+
+		vec, err = hnsw.Open(lib.HNSWPath())
+		if err != nil {
+			if lex != nil {
+				_ = lex.Close()
+			}
+			_ = meta.Close()
+			return nil, fmt.Errorf("open hnsw: %w", err)
+		}
 	}
 
 	reg := parser.NewDefaultRegistry()
@@ -144,14 +156,15 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 	}
 
 	return &Service{
-		Lib:      lib,
-		Meta:     meta,
-		Lexical:  lex,
-		Vector:   vec,
-		Parsers:  reg,
-		Provider: provider,
-		Cache:    cache,
-		Budget:   budget,
+		Lib:            lib,
+		Meta:           meta,
+		Lexical:        lex,
+		Vector:         vec,
+		Parsers:        reg,
+		Provider:       provider,
+		Cache:          cache,
+		Budget:         budget,
+		skipAllIndexes: cfgOpts.skipAllIndexes,
 	}, nil
 }
 
@@ -176,11 +189,13 @@ func buildProvider(lib *library.Library, cache *llm.FileCache, budget *llm.Budge
 	}
 
 	embBase := lib.Config.Embedding.BaseURL
+	embKey := lib.Config.Embedding.APIKey
 	if embBase == "" {
 		embBase = lib.Config.LLM.BaseURL
-	}
-	embKey := lib.Config.Embedding.APIKey
-	if embKey == "" {
+		if embKey == "" {
+			embKey = lib.Config.LLM.APIKey
+		}
+	} else if embKey == "" && strings.TrimRight(embBase, "/") == strings.TrimRight(lib.Config.LLM.BaseURL, "/") {
 		embKey = lib.Config.LLM.APIKey
 	}
 	embedder := llm.NewOpenAIProvider(llm.OpenAIConfig{
@@ -335,6 +350,17 @@ func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) 
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", srcPath, err)
 	}
+	if (opts.Parser == "" || opts.Parser == "auto") && parserName == "pdfium" && hasLowTextWarning(doc.Warnings) {
+		if docling, rErr := s.Parsers.Resolve(filepath.Ext(archivedPath), "docling"); rErr == nil && docling != nil {
+			upgradeOpts := parseOpts
+			upgradeOpts.ParserHint = "docling"
+			upgradeOpts.RevisionID = library.NewRevisionID("docling")
+			if upgraded, uErr := s.Parsers.Parse(ctx, upgradeOpts); uErr == nil && upgraded != nil && upgraded.Revision.CharCount > doc.Revision.CharCount {
+				doc = upgraded
+				revID = upgradeOpts.RevisionID
+			}
+		}
+	}
 
 	now := time.Now().UTC()
 	doc.SchemaVersion = "1.0"
@@ -366,8 +392,19 @@ func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) 
 			if err := s.Meta.SaveAnchors(ctx, migrated); err != nil {
 				return nil, fmt.Errorf("save migrated anchors: %w", err)
 			}
+			if err := persistBookAnchors(s.Lib, doc.Book.BookID, migrated); err != nil {
+				return nil, fmt.Errorf("persist migrated anchors: %w", err)
+			}
 			reboundAnchors = stats.ReboundTier1 + stats.ReboundTier2 + stats.ReboundTier3
 			orphanedAnchors = stats.Orphaned
+		}
+		if s.Vector != nil {
+			if err := s.Vector.DeleteByBook(doc.Book.BookID); err != nil {
+				return nil, fmt.Errorf("delete old vectors: %w", err)
+			}
+			if err := s.Vector.Save(); err != nil {
+				return nil, fmt.Errorf("save vectors after reparse: %w", err)
+			}
 		}
 	}
 
@@ -378,7 +415,13 @@ func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) 
 		}
 	}
 	if err := s.Lexical.IndexDocument(ctx, doc, conceptMap); err != nil {
+		if !opts.Reparse {
+			_ = s.Meta.DeleteBook(context.WithoutCancel(ctx), doc.Book.BookID)
+		}
 		return nil, fmt.Errorf("index bleve: %w", err)
+	}
+	if err := recordActiveRevision(s.Lib, doc.Book.BookID, doc.Revision.RevisionID); err != nil {
+		return nil, fmt.Errorf("record active revision: %w", err)
 	}
 
 	return &AddResult{
@@ -412,6 +455,39 @@ func (s *Service) Search(ctx context.Context, q storage.SearchQuery) ([]storage.
 	}
 	if q.RRFK <= 0 {
 		q.RRFK = s.Lib.Config.Search.RRFK
+	}
+	if len(q.Genres) > 0 && s.Meta != nil {
+		books, err := s.Meta.ListBooks(ctx)
+		if err != nil {
+			return nil, err
+		}
+		allowedGenres := make(map[string]bool, len(q.Genres))
+		for _, g := range q.Genres {
+			if g = strings.ToLower(strings.TrimSpace(g)); g != "" {
+				allowedGenres[g] = true
+			}
+		}
+		var allowedExisting map[string]bool
+		if len(q.BookIDs) > 0 {
+			allowedExisting = make(map[string]bool, len(q.BookIDs))
+			for _, id := range q.BookIDs {
+				allowedExisting[id] = true
+			}
+		}
+		var filtered []string
+		for _, b := range books {
+			if !allowedGenres[strings.ToLower(strings.TrimSpace(b.Genre))] {
+				continue
+			}
+			if allowedExisting != nil && !allowedExisting[b.BookID] {
+				continue
+			}
+			filtered = append(filtered, b.BookID)
+		}
+		if len(filtered) == 0 {
+			return nil, nil
+		}
+		q.BookIDs = filtered
 	}
 
 	switch q.Mode {
@@ -548,6 +624,15 @@ func (s *Service) Read(ctx context.Context, ref string, window int) (*storage.At
 	return win, nil
 }
 
+func hasLowTextWarning(warnings []string) bool {
+	for _, w := range warnings {
+		if strings.Contains(w, "Little text extracted") {
+			return true
+		}
+	}
+	return false
+}
+
 // ReindexResult summarizes a full .ardea/ rebuild.
 type ReindexResult struct {
 	BooksIndexed   int `json:"books_indexed"`
@@ -555,54 +640,66 @@ type ReindexResult struct {
 	SectionsLoaded int `json:"sections_loaded"`
 }
 
-// Reindex destroys .ardea/ and rebuilds SQLite, Bleve, and HNSW cleanly from truth/build files.
-func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
-	if s.Lexical == nil {
-		return nil, errBleveRequired
+func persistBookAnchors(lib *library.Library, bookID string, anchors []model.Anchor) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for _, a := range anchors {
+		if err := enc.Encode(a); err != nil {
+			return err
+		}
 	}
-	if err := s.Close(); err != nil {
-		return nil, fmt.Errorf("close stores before reindex: %w", err)
+	path := filepath.Join(lib.Root, "build", "anchors", bookID+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
 	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".anchors-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.Write(buf.Bytes()); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
+}
 
-	ardeaDir := filepath.Join(s.Lib.Root, ".ardea")
-	if err := os.RemoveAll(ardeaDir); err != nil {
-		return nil, fmt.Errorf("remove .ardea: %w", err)
+func revisionsPath(lib *library.Library) string {
+	return filepath.Join(lib.Root, "build", "revisions.json")
+}
+
+func loadActiveRevisions(lib *library.Library) map[string]string {
+	data, err := os.ReadFile(revisionsPath(lib))
+	if err != nil {
+		return map[string]string{}
 	}
-	if err := os.MkdirAll(ardeaDir, 0o755); err != nil {
-		return nil, fmt.Errorf("recreate .ardea: %w", err)
+	var m map[string]string
+	if err := json.Unmarshal(data, &m); err != nil || m == nil {
+		return map[string]string{}
+	}
+	return m
+}
+
+func recordActiveRevision(lib *library.Library, bookID, revID string) error {
+	m := loadActiveRevisions(lib)
+	m[bookID] = revID
+	return writeJSONAtomic(revisionsPath(lib), m)
+}
+
+// Reindex rebuilds SQLite, Bleve, and HNSW cleanly in a staging directory and swaps it into .ardea/.
+func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
+	if s.Lexical == nil && !s.skipAllIndexes {
+		return nil, errBleveRequired
 	}
 	if err := s.Lib.Reload(); err != nil {
 		return nil, err
 	}
 
-	meta, err := sqlite.Open(s.Lib.SQLitePath())
-	if err != nil {
-		return nil, err
-	}
-	lex, err := bleve.Open(s.Lib.BlevePath())
-	if err != nil {
-		_ = meta.Close()
-		return nil, err
-	}
-	vec, err := hnsw.Open(s.Lib.HNSWPath())
-	if err != nil {
-		_ = lex.Close()
-		_ = meta.Close()
-		return nil, err
-	}
-	s.Meta = meta
-	s.Lexical = lex
-	s.Vector = vec
-
-	var terms []string
-	for canonical, aliases := range s.Lib.Aliases.Aliases {
-		terms = append(terms, canonical)
-		terms = append(terms, aliases...)
-	}
-	if len(terms) > 0 {
-		s.Lexical.AddTerms(terms)
-	}
-
+	revisions := loadActiveRevisions(s.Lib)
 	irFiles, err := filepath.Glob(filepath.Join(s.Lib.Root, "build", "doc-ir", "*.json"))
 	if err != nil {
 		return nil, err
@@ -619,41 +716,166 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 		if err := json.Unmarshal(data, &doc); err != nil {
 			return nil, fmt.Errorf("decode doc-ir %s: %w", f, err)
 		}
+		targetRev := revisions[doc.Book.BookID]
 		prev, ok := latestByBook[doc.Book.BookID]
+		if targetRev != "" {
+			if doc.Revision.RevisionID == targetRev || (!ok && prev == nil) {
+				copyDoc := doc
+				latestByBook[doc.Book.BookID] = &copyDoc
+			}
+			continue
+		}
 		if !ok || doc.Revision.CreatedAt.After(prev.Revision.CreatedAt) {
 			copyDoc := doc
 			latestByBook[doc.Book.BookID] = &copyDoc
 		}
 	}
 
-	conceptMap, err := s.restoreConcepts(ctx)
+	// Pre-validate map.json and anchors files before modifying any live index.
+	if mapData, err := os.ReadFile(filepath.Join(s.Lib.Root, "build", "map.json")); err == nil && len(bytes.TrimSpace(mapData)) > 0 {
+		var tree struct {
+			Concepts []model.Concept `json:"concepts"`
+		}
+		if err := json.Unmarshal(mapData, &tree); err != nil {
+			return nil, fmt.Errorf("decode map.json: %w", err)
+		}
+	} else if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("read map.json: %w", err)
+	}
+	for bookID := range latestByBook {
+		if _, _, err := s.loadAnchorRecords(bookID); err != nil {
+			return nil, err
+		}
+	}
+
+	ardeaDir := filepath.Join(s.Lib.Root, ".ardea")
+	stagingDir := filepath.Join(s.Lib.Root, ".ardea.staging")
+	oldDir := filepath.Join(s.Lib.Root, ".ardea.old")
+	_ = os.RemoveAll(stagingDir)
+	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
+		return nil, fmt.Errorf("create staging .ardea: %w", err)
+	}
+	cleanupStaging := true
+	defer func() {
+		if cleanupStaging {
+			_ = os.RemoveAll(stagingDir)
+		}
+	}()
+
+	stageMeta, err := sqlite.Open(filepath.Join(stagingDir, filepath.Base(s.Lib.SQLitePath())))
 	if err != nil {
+		return nil, err
+	}
+	stageLex, err := bleve.Open(filepath.Join(stagingDir, filepath.Base(s.Lib.BlevePath())))
+	if err != nil {
+		_ = stageMeta.Close()
+		return nil, err
+	}
+	stageVec, err := hnsw.Open(filepath.Join(stagingDir, filepath.Base(s.Lib.HNSWPath())))
+	if err != nil {
+		_ = stageLex.Close()
+		_ = stageMeta.Close()
+		return nil, err
+	}
+	stageSvc := &Service{
+		Lib:      s.Lib,
+		Meta:     stageMeta,
+		Lexical:  stageLex,
+		Vector:   stageVec,
+		Parsers:  s.Parsers,
+		Provider: s.Provider,
+		Cache:    s.Cache,
+		Budget:   s.Budget,
+	}
+
+	var terms []string
+	for canonical, aliases := range s.Lib.Aliases.Aliases {
+		terms = append(terms, canonical)
+		terms = append(terms, aliases...)
+	}
+	if len(terms) > 0 {
+		stageSvc.Lexical.AddTerms(terms)
+	}
+
+	conceptMap, err := stageSvc.restoreConcepts(ctx)
+	if err != nil {
+		_ = stageSvc.Close()
 		return nil, err
 	}
 
 	var res ReindexResult
 	for _, doc := range latestByBook {
-		if err := s.Meta.UpsertDocument(ctx, doc); err != nil {
+		if err := stageSvc.Meta.UpsertDocument(ctx, doc); err != nil {
+			_ = stageSvc.Close()
 			return nil, fmt.Errorf("reindex sqlite %s: %w", doc.Book.BookID, err)
 		}
-		if err := s.Lexical.IndexDocument(ctx, doc, conceptMap); err != nil {
+		if err := stageSvc.Lexical.IndexDocument(ctx, doc, conceptMap); err != nil {
+			_ = stageSvc.Close()
 			return nil, fmt.Errorf("reindex bleve %s: %w", doc.Book.BookID, err)
 		}
 		res.BooksIndexed++
 		res.SectionsLoaded += len(doc.Sections)
 
-		anchorsLoaded, err := s.reloadAnchors(ctx, doc)
+		anchorsLoaded, err := stageSvc.reloadAnchors(ctx, doc)
 		if err != nil {
+			_ = stageSvc.Close()
 			return nil, err
 		}
 		res.AnchorsLoaded += anchorsLoaded
 	}
-	if err := s.reloadWikiLinks(ctx); err != nil {
+	if err := stageSvc.reloadWikiLinks(ctx); err != nil {
+		_ = stageSvc.Close()
 		return nil, fmt.Errorf("reindex wiki links: %w", err)
 	}
-	if err := s.rebuildVectors(ctx, latestByBook); err != nil {
+	if err := stageSvc.rebuildVectors(ctx, latestByBook); err != nil {
+		_ = stageSvc.Close()
 		return nil, err
 	}
+	if err := stageSvc.Close(); err != nil {
+		return nil, fmt.Errorf("close staging stores: %w", err)
+	}
+
+	if err := s.Close(); err != nil {
+		return nil, fmt.Errorf("close stores before reindex swap: %w", err)
+	}
+	_ = os.RemoveAll(oldDir)
+	hadOld := false
+	if _, statErr := os.Stat(ardeaDir); statErr == nil {
+		if err := os.Rename(ardeaDir, oldDir); err != nil {
+			return nil, fmt.Errorf("backup .ardea: %w", err)
+		}
+		hadOld = true
+	}
+	if err := os.Rename(stagingDir, ardeaDir); err != nil {
+		if hadOld {
+			_ = os.Rename(oldDir, ardeaDir)
+		}
+		return nil, fmt.Errorf("activate staged .ardea: %w", err)
+	}
+	cleanupStaging = false
+	_ = os.RemoveAll(oldDir)
+
+	meta, err := sqlite.Open(s.Lib.SQLitePath())
+	if err != nil {
+		return nil, err
+	}
+	lex, err := bleve.Open(s.Lib.BlevePath())
+	if err != nil {
+		_ = meta.Close()
+		return nil, err
+	}
+	vec, err := hnsw.Open(s.Lib.HNSWPath())
+	if err != nil {
+		_ = lex.Close()
+		_ = meta.Close()
+		return nil, err
+	}
+	if len(terms) > 0 {
+		lex.AddTerms(terms)
+	}
+	s.Meta = meta
+	s.Lexical = lex
+	s.Vector = vec
 
 	return &res, nil
 }
@@ -700,12 +922,33 @@ func (s *Service) reloadAnchors(ctx context.Context, doc *model.CanonicalDocumen
 	if !ok {
 		return s.reloadCardAnchors(ctx, doc)
 	}
-	if len(anchors) > 0 {
-		if err := s.Meta.SaveAnchors(ctx, anchors); err != nil {
+	validBlocks := make(map[string]bool, len(doc.Blocks)+len(doc.Footnotes))
+	for _, b := range doc.Blocks {
+		validBlocks[b.BlockID] = true
+	}
+	for _, f := range doc.Footnotes {
+		validBlocks[f.BlockID] = true
+	}
+	filtered := anchors[:0]
+	for _, a := range anchors {
+		if a.Status == model.AnchorOrphaned {
+			filtered = append(filtered, a)
+			continue
+		}
+		if a.RevisionID != "" && a.RevisionID != doc.Revision.RevisionID {
+			continue
+		}
+		if a.BlockID != "" && !validBlocks[a.BlockID] {
+			continue
+		}
+		filtered = append(filtered, a)
+	}
+	if len(filtered) > 0 {
+		if err := s.Meta.SaveAnchors(ctx, filtered); err != nil {
 			return 0, fmt.Errorf("restore anchors for %s: %w", doc.Book.BookID, err)
 		}
 	}
-	return len(anchors), nil
+	return len(filtered), nil
 }
 
 // loadAnchorRecords reads the optional build/anchors/<bookID>.jsonl truth file.
@@ -902,12 +1145,21 @@ func (s *Service) rebuildVectors(ctx context.Context, docs map[string]*model.Can
 				blockIDs = sec.BlockIDs
 			}
 			var blockTexts []string
+			firstBodyBlock := ""
 			for _, blk := range doc.Blocks {
 				if blk.SectionID == card.SectionID {
 					blockTexts = append(blockTexts, blk.RawText)
+					if firstBodyBlock == "" && blk.Kind != model.BlockHeading {
+						firstBodyBlock = blk.BlockID
+					}
 				}
 			}
-			input := fmt.Sprintf("[%s | %s]\n%s", doc.Book.Title, strings.Join(headingPath, " / "), card.Summary+"\n"+strings.Join(blockTexts, "\n"))
+			for _, fn := range doc.Footnotes {
+				if fn.SectionID == card.SectionID {
+					blockTexts = append(blockTexts, "注："+fn.RawText)
+				}
+			}
+			input := model.BuildSectionEmbedInput(doc.Book.Title, headingPath, card.Summary, card.Claims, strings.Join(blockTexts, "\n"))
 			meta := map[string]string{
 				"book_id":    card.BookID,
 				"book_title": doc.Book.Title,
@@ -915,7 +1167,9 @@ func (s *Service) rebuildVectors(ctx context.Context, docs map[string]*model.Can
 				"snippet":    card.Summary,
 				"page_label": pageLabel,
 			}
-			if len(blockIDs) > 0 {
+			if firstBodyBlock != "" {
+				meta["block_id"] = firstBodyBlock
+			} else if len(blockIDs) > 0 {
 				meta["block_id"] = blockIDs[0]
 			}
 			items = append(items, vectorItem{sectionID: card.SectionID, input: input, meta: meta})

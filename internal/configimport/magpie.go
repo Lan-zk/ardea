@@ -348,22 +348,33 @@ func SaveConfigAtomic(libRoot string, cfg model.LibraryConfig) error {
 	if err != nil {
 		return fmt.Errorf("marshal ardea.toml: %w", err)
 	}
+	cfgPath := filepath.Join(libRoot, "ardea.toml")
+	prevCfg, prevErr := os.ReadFile(cfgPath)
 	if err := writeFileAtomic(libRoot, "ardea.toml", data, 0o644); err != nil {
 		return err
 	}
 
 	credPath := filepath.Join(libRoot, credentialsFileName)
+	var credErr error
 	if creds.LLM.APIKey == "" && creds.Embedding.APIKey == "" {
 		if err := os.Remove(credPath); err != nil && !os.IsNotExist(err) {
-			return err
+			credErr = err
 		}
-		return nil
+	} else {
+		credData, err := toml.Marshal(creds)
+		if err != nil {
+			credErr = fmt.Errorf("marshal credentials: %w", err)
+		} else {
+			credErr = writeFileAtomic(libRoot, credentialsFileName, credData, 0o600)
+		}
 	}
-	credData, err := toml.Marshal(creds)
-	if err != nil {
-		return fmt.Errorf("marshal credentials: %w", err)
+	if credErr != nil {
+		if prevErr == nil {
+			_ = writeFileAtomic(libRoot, "ardea.toml", prevCfg, 0o644)
+		}
+		return credErr
 	}
-	return writeFileAtomic(libRoot, credentialsFileName, credData, 0o600)
+	return nil
 }
 
 func writeFileAtomic(dir, name string, data []byte, perm os.FileMode) error {

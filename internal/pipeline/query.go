@@ -16,6 +16,7 @@ import (
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/wiki"
+	"gopkg.in/yaml.v3"
 )
 
 type QueryOptions struct {
@@ -115,7 +116,11 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	if resp == nil || strings.TrimSpace(resp.Content) == "" {
 		return nil, errors.New("query: empty answer")
 	}
-	filled, _, err := anchor.BackfillMarkdown(e.sanitizeAnchors(ctx, resp.Content), func(id string) (*model.Anchor, *model.Book, error) {
+	sanitized, err := e.sanitizeAnchors(ctx, resp.Content)
+	if err != nil {
+		return nil, err
+	}
+	filled, _, err := anchor.BackfillMarkdown(sanitized, func(id string) (*model.Anchor, *model.Book, error) {
 		a, err := e.Meta.GetAnchor(ctx, id)
 		if err != nil {
 			return nil, nil, err
@@ -342,9 +347,9 @@ func (e *Engine) queryBlockIDs(ctx context.Context, question string) ([]string, 
 			}
 			h := hits[i]
 			id := h.BlockID
-			// Section hits can carry a heading ID for search ranking. Resolve the body only for attribution.
+			// Section hits can carry a heading ID for search ranking. Pick the best matching body block.
 			if (id == "" || h.Kind == "section") && h.SectionID != "" {
-				id = e.firstBlockID(ctx, h.SectionID)
+				id = e.bestBlockID(ctx, h.SectionID, question)
 			}
 			add(id)
 			if len(ids) >= 6 {
@@ -353,6 +358,86 @@ func (e *Engine) queryBlockIDs(ctx context.Context, question string) ([]string, 
 		}
 	}
 	return ids, nil
+}
+
+func (e *Engine) bestBlockID(ctx context.Context, sectionID, question string) string {
+	if e.Meta == nil {
+		return ""
+	}
+	blocks, err := e.Meta.ListSectionBlocks(ctx, sectionID)
+	if err != nil || len(blocks) == 0 {
+		return e.firstBlockID(ctx, sectionID)
+	}
+	terms := queryMatchTerms(question)
+	bestID := ""
+	bestScore := 0
+	for _, b := range blocks {
+		if b.Kind == model.BlockHeading {
+			continue
+		}
+		if bestID == "" {
+			bestID = b.BlockID
+		}
+		if len(terms) == 0 {
+			return bestID
+		}
+		lower := strings.ToLower(b.RawText)
+		score := 0
+		for _, term := range terms {
+			if strings.Contains(lower, term) {
+				score++
+			}
+		}
+		if score > bestScore {
+			bestScore = score
+			bestID = b.BlockID
+		}
+	}
+	if bestID != "" {
+		return bestID
+	}
+	return e.firstBlockID(ctx, sectionID)
+}
+
+func queryMatchTerms(q string) []string {
+	var terms []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			terms = append(terms, s)
+		}
+	}
+	var ascii []rune
+	var han []rune
+	flushASCII := func() {
+		if len(ascii) >= 2 {
+			add(strings.ToLower(string(ascii)))
+		}
+		ascii = ascii[:0]
+	}
+	flushHan := func() {
+		for i := 0; i+1 < len(han); i++ {
+			add(string(han[i : i+2]))
+		}
+		han = han[:0]
+	}
+	for _, r := range q {
+		switch {
+		case r <= 127 && ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')):
+			flushHan()
+			ascii = append(ascii, r)
+		case r >= 0x4E00 && r <= 0x9FFF:
+			flushASCII()
+			han = append(han, r)
+		default:
+			flushASCII()
+			flushHan()
+		}
+	}
+	flushASCII()
+	flushHan()
+	return terms
 }
 
 func (e *Engine) firstBlockID(ctx context.Context, sectionID string) string {
@@ -510,21 +595,43 @@ func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question,
 	if title == "" {
 		title = question
 	}
+	old, err := readPage(e.Lib, rel)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if old != nil && old.Frontmatter.Locked {
+		return fmt.Errorf("wiki page %q is locked", slug)
+	}
+	merged, human := wiki.MergePreservingHumanSections(old, body)
 	fm := model.WikiFrontmatter{
 		Title:     title,
 		Slug:      slug,
 		PageType:  pageType,
 		UpdatedAt: time.Now().UTC(),
 	}
-	raw, err := wiki.RenderPage(fm, body)
+	raw, err := wiki.RenderPage(fm, merged)
 	if err != nil {
-		return err
-	}
-	if err := writeAtomic(filepath.Join(e.Lib.WikiDir(), rel), []byte(raw)); err != nil {
 		return err
 	}
 	page, err := wiki.ParsePage(rel, raw)
 	if err != nil {
+		return err
+	}
+	if len(human) > 0 && old != nil {
+		for _, h := range human {
+			if prev, ok := old.Frontmatter.SectionHashes[h]; ok {
+				page.Frontmatter.SectionHashes[h] = prev
+			} else {
+				page.Frontmatter.SectionHashes[h] = "human"
+			}
+		}
+		header, err := yaml.Marshal(page.Frontmatter)
+		if err != nil {
+			return err
+		}
+		raw = "---\n" + string(header) + "---\n\n" + page.Body
+	}
+	if err := writeAtomic(filepath.Join(e.Lib.WikiDir(), rel), []byte(raw)); err != nil {
 		return err
 	}
 	if err := e.syncPage(ctx, page); err != nil {

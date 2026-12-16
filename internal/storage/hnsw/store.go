@@ -63,7 +63,11 @@ func Open(path string) (*Store, error) {
 			if s.meta == nil {
 				s.meta = make(map[string]map[string]string)
 			}
-		case !errors.Is(err, os.ErrNotExist):
+		case errors.Is(err, os.ErrNotExist):
+			if s.graph.Len() > 0 {
+				return nil, fmt.Errorf("hnsw: missing metadata for non-empty graph: %w", err)
+			}
+		case err != nil:
 			return nil, fmt.Errorf("hnsw: read metadata: %w", err)
 		}
 	case err != nil && !errors.Is(err, os.ErrNotExist):

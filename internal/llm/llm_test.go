@@ -557,3 +557,29 @@ func TestProviderBudgetHardStopAndCacheHitZeroCost(t *testing.T) {
 		t.Fatalf("budget-exceeded embed hit network: embedCalls = %d", mock.embedCalls)
 	}
 }
+
+func TestBudgetTrackerOutOfOrderReservations(t *testing.T) {
+	bt := NewBudgetTracker(10)
+	idA, err := bt.Reserve(8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idB, err := bt.Reserve(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// B completes first with actual cost 2; A (reserved 8) is still in flight.
+	if err := bt.RecordReservation(idB, 2); err != nil {
+		t.Fatal(err)
+	}
+	if rem := bt.Remaining(); rem != 0 {
+		t.Fatalf("expected 0 remaining while A(8) is in flight, got %v", rem)
+	}
+	if _, err := bt.Reserve(6); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected ErrBudgetExceeded, got %v", err)
+	}
+	bt.ReleaseReservation(idA)
+	if rem := bt.Remaining(); rem != 8 {
+		t.Fatalf("expected 8 remaining after releasing A, got %v", rem)
+	}
+}

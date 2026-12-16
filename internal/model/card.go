@@ -1,6 +1,10 @@
 package model
 
-import "time"
+import (
+	"fmt"
+	"strings"
+	"time"
+)
 
 // AuthorStance classifies how the book's author relates to a claim.
 type AuthorStance string
@@ -61,4 +65,26 @@ type SectionCard struct {
 	Model       string    `json:"model"`
 	PromptHash  string    `json:"prompt_hash"`
 	CreatedAt   time.Time `json:"created_at"`
+}
+
+// BuildSectionEmbedInput builds the canonical section embedding text shared by S1 and reindex.
+func BuildSectionEmbedInput(bookTitle string, headingPath []string, summary string, claims []Claim, sectionText string) string {
+	parts := make([]string, 0, len(claims)+2)
+	if summary != "" {
+		parts = append(parts, summary)
+	}
+	for _, cl := range claims {
+		if cl.Claim != "" {
+			parts = append(parts, cl.Claim)
+		}
+	}
+	if sectionText != "" {
+		parts = append(parts, sectionText)
+	}
+	full := fmt.Sprintf("[%s | %s]\n%s", bookTitle, strings.Join(headingPath, " / "), strings.Join(parts, "\n"))
+	r := []rune(full)
+	if len(r) > 4000 {
+		return string(r[:4000])
+	}
+	return full
 }

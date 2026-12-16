@@ -162,7 +162,7 @@ func TestPersistenceReload(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("graph file missing: %v", err)
 	}
-	if _, err := os.Stat(metaPath(path)); err != nil {
+	if _, err := os.Stat(path + ".meta.json"); err != nil {
 		t.Fatalf("metadata sidecar missing: %v", err)
 	}
 	if err := store.Close(); err != nil {
@@ -249,7 +249,7 @@ func TestDeleteLastNodeThenUpsertAndNestedSavePath(t *testing.T) {
 	if reloaded.Len() != 1 {
 		t.Fatalf("nested reload Len = %d, want 1", reloaded.Len())
 	}
-	if _, err := os.Stat(metaPath(path)); err != nil {
+	if _, err := os.Stat(path + ".meta.json"); err != nil {
 		t.Fatalf("original sidecar missing: %v", err)
 	}
 }

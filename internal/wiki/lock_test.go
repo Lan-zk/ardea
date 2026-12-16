@@ -39,3 +39,28 @@ func TestHumanSectionProtection(t *testing.T) {
 		t.Fatalf("untouched section should have updated:\n%s", merged)
 	}
 }
+
+func TestPreambleDuplicateH2AndFencedCodeProtection(t *testing.T) {
+	initial := "原始导言内容。\n\n## 讨论\n\n第一次讨论。\n\n```markdown\n## 代码块内标题\n```\n\n## 讨论\n\n第二次讨论。\n"
+	rendered, err := wiki.RenderPage(model.WikiFrontmatter{Title: "测试", Slug: "test", PageType: "topic"}, initial)
+	if err != nil {
+		t.Fatalf("RenderPage: %v", err)
+	}
+	edited := strings.Replace(rendered, "原始导言内容。", "人工精修导言。", 1)
+	edited = strings.Replace(edited, "第二次讨论。", "人工精修第二次讨论。", 1)
+	existing, err := wiki.ParsePage("topics/test.md", edited)
+	if err != nil {
+		t.Fatalf("ParsePage: %v", err)
+	}
+	if _, secs := wiki.SplitSections(existing.Body); len(secs) != 2 {
+		t.Fatalf("expected 2 sections (skipping fenced code), got %d", len(secs))
+	}
+	regen := "机器导言。\n\n## 讨论\n\n机器更新第一次讨论。\n\n## 讨论\n\n机器更新第二次讨论。\n"
+	merged, humanOwned := wiki.MergePreservingHumanSections(existing, regen)
+	if len(humanOwned) != 2 {
+		t.Fatalf("expected preamble + second duplicate H2 human-owned, got %v", humanOwned)
+	}
+	if !strings.Contains(merged, "人工精修导言。") || !strings.Contains(merged, "人工精修第二次讨论。") || !strings.Contains(merged, "机器更新第一次讨论。") {
+		t.Fatalf("unexpected merged body:\n%s", merged)
+	}
+}

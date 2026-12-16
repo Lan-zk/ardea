@@ -189,8 +189,7 @@ func (mc *migrateContext) findTier1(old model.Anchor, q string, qRunes, oldPrefi
 			}
 			bpos := from + i
 			startRune := utf8.RuneCountInString(nb.norm[:bpos])
-			cand := mc.newCandidate(bi, startRune, startRune+len(qRunes), 1, oldPrefix, oldSuffix, old.NormOffsetHint)
-			if betterCandidate(&cand, best) {
+			if cand, ok := mc.newCandidate(bi, startRune, startRune+len(qRunes), 1, oldPrefix, oldSuffix, old.NormOffsetHint); ok && betterCandidate(&cand, best) {
 				best = &cand
 			}
 			_, size := utf8.DecodeRuneInString(nb.norm[bpos:])
@@ -281,8 +280,7 @@ func (mc *migrateContext) findTier2(old model.Anchor, qRunes, oldPrefix, oldSuff
 			if sim+1e-12 < tier2MinSimilarity {
 				return
 			}
-			cand := mc.newCandidate(bi, st, en, sim, oldPrefix, oldSuffix, old.NormOffsetHint)
-			if betterCandidate(&cand, best) {
+			if cand, ok := mc.newCandidate(bi, st, en, sim, oldPrefix, oldSuffix, old.NormOffsetHint); ok && betterCandidate(&cand, best) {
 				best = &cand
 			}
 		}
@@ -328,8 +326,7 @@ func (mc *migrateContext) findTier3(old model.Anchor, qRunes, oldPrefix, oldSuff
 		if score+1e-12 < tier3MinJaccard {
 			return
 		}
-		cand := mc.newCandidate(bi, st, en, score, oldPrefix, oldSuffix, old.NormOffsetHint)
-		if betterCandidate(&cand, best) {
+		if cand, ok := mc.newCandidate(bi, st, en, score, oldPrefix, oldSuffix, old.NormOffsetHint); ok && betterCandidate(&cand, best) {
 			best = &cand
 			bestBlock, bestStart = bi, st
 		}
@@ -363,15 +360,20 @@ func (mc *migrateContext) findTier3(old model.Anchor, qRunes, oldPrefix, oldSuff
 		for st := lo; st <= hi; st++ {
 			score := jaccardSets(qSet, trigramSet(block[st:st+base]))
 			if score > best.score+1e-9 {
-				cand := mc.newCandidate(bestBlock, st, st+base, score, oldPrefix, oldSuffix, old.NormOffsetHint)
-				best = &cand
+				if cand, ok := mc.newCandidate(bestBlock, st, st+base, score, oldPrefix, oldSuffix, old.NormOffsetHint); ok {
+					best = &cand
+				}
 			}
 		}
 	}
 	return best
 }
 
-func (mc *migrateContext) newCandidate(bi, start, end int, score float64, oldPrefix, oldSuffix []rune, oldOffset int) reboundCandidate {
+func (mc *migrateContext) newCandidate(bi, start, end int, score float64, oldPrefix, oldSuffix []rune, oldOffset int) (reboundCandidate, bool) {
+	exact, ok := mc.rawForRange(bi, start, end)
+	if !ok {
+		return reboundCandidate{}, false
+	}
 	ctx := mc.contextFor(bi, start, end)
 	return reboundCandidate{
 		blockIdx:     bi,
@@ -380,7 +382,7 @@ func (mc *migrateContext) newCandidate(bi, start, end int, score float64, oldPre
 		score:        score,
 		contextScore: contextScore(oldPrefix, oldSuffix, ctx.prefix, ctx.suffix),
 		offsetDist:   absInt(ctx.offset - oldOffset),
-		exact:        mc.rawForRange(bi, start, end),
+		exact:        exact,
 		prefix:       ctx.prefix,
 		suffix:       ctx.suffix,
 		sectionID:    ctx.sectionID,
@@ -388,7 +390,7 @@ func (mc *migrateContext) newCandidate(bi, start, end int, score float64, oldPre
 		sectionPath:  ctx.sectionPath,
 		pageLabel:    ctx.pageLabel,
 		normOffset:   ctx.offset,
-	}
+	}, true
 }
 
 func betterCandidate(a, b *reboundCandidate) bool {
@@ -448,11 +450,11 @@ func (mc *migrateContext) contextFor(bi, startRune, endRune int) matchContext {
 	}
 }
 
-func (mc *migrateContext) rawForRange(bi, startRune, endRune int) string {
+func (mc *migrateContext) rawForRange(bi, startRune, endRune int) (string, bool) {
 	nb := &mc.blocks[bi]
 	window := string(nb.runes[startRune:endRune])
 	if len(nb.spans) == 0 {
-		return window
+		return window, true
 	}
 	start := runesBytes(nb.runes[:startRune])
 	end := runesBytes(nb.runes[:endRune])
@@ -469,13 +471,13 @@ func (mc *migrateContext) rawForRange(bi, startRune, endRune int) string {
 		}
 	}
 	if rawStart < 0 || rawEnd <= rawStart || rawEnd > len(nb.block.RawText) {
-		return window
+		return "", false
 	}
 	raw := nb.block.RawText[rawStart:rawEnd]
 	if normalized, _ := Normalize(raw); normalized == window {
-		return raw
+		return raw, true
 	}
-	return window
+	return "", false
 }
 
 func contextScore(oldPrefix, oldSuffix []rune, newPrefix, newSuffix string) float64 {

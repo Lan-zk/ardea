@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/wiki"
 	"gopkg.in/yaml.v3"
 )
@@ -53,6 +55,19 @@ func ListWikiPages(lib *library.Library) ([]model.WikiPage, error) {
 }
 
 func ReadWikiPage(lib *library.Library, slug string) (*model.WikiPage, error) {
+	if slug != "" && filepath.IsLocal(slug+".md") && !strings.ContainsAny(slug, `/\`) {
+		candidates := []string{slug + ".md"}
+		for _, pt := range lib.PageTypes {
+			if pt.Directory != "" {
+				candidates = append(candidates, filepath.Join(pt.Directory, slug+".md"))
+			}
+		}
+		for _, rel := range candidates {
+			if p, err := readPage(lib, rel); err == nil && p.Slug == slug {
+				return p, nil
+			}
+		}
+	}
 	pages, err := ListWikiPages(lib)
 	if err != nil {
 		return nil, err
@@ -164,13 +179,26 @@ func pageCards(cards []model.SectionCard, concepts []model.Concept) map[string][
 	}
 	for _, card := range cards {
 		groups[card.BookID] = append(groups[card.BookID], card)
-		seen := map[string]bool{}
-		for _, id := range cardConcepts(card, lookup) {
+		seenConcepts := map[string]bool{}
+		seenTopics := map[string]bool{}
+		addConcept := func(id string) {
+			if id == "" || seenConcepts[id] {
+				return
+			}
+			seenConcepts[id] = true
 			groups[id] = append(groups[id], card)
 			topic := topics[id]
-			if !seen[topic] {
+			if !seenTopics[topic] {
 				groups[topic] = append(groups[topic], card)
-				seen[topic] = true
+				seenTopics[topic] = true
+			}
+		}
+		for _, id := range cardConcepts(card, lookup) {
+			addConcept(id)
+		}
+		for _, c := range concepts {
+			if !seenConcepts[c.ConceptID] && conceptDirectEvidenceCount(c, []model.SectionCard{card}) > 0 {
+				addConcept(c.ConceptID)
 			}
 		}
 	}
@@ -401,10 +429,33 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	if p.concept != nil && (fm.PageType == "concept" || fm.PageType == "entity") {
 		inputs = scopeCardsForConcept(*p.concept, inputs)
 	}
+	type bookCoverage struct {
+		BookID          string `json:"book_id"`
+		Title           string `json:"title"`
+		SampledSections int    `json:"sampled_sections"`
+		TotalSections   int    `json:"total_sections"`
+	}
+	var coverage []bookCoverage
+	if books, bErr := b.Meta.ListBooks(ctx); bErr == nil {
+		sampled := map[string]int{}
+		for _, c := range inputs {
+			sampled[c.BookID]++
+		}
+		for _, bk := range books {
+			secs, _ := b.Meta.ListSections(ctx, bk.BookID, bk.ActiveRevID)
+			coverage = append(coverage, bookCoverage{
+				BookID:          bk.BookID,
+				Title:           bk.Title,
+				SampledSections: sampled[bk.BookID],
+				TotalSections:   len(secs),
+			})
+		}
+	}
 	payload, err := json.Marshal(map[string]any{
 		"title": fm.Title, "slug": fm.Slug, "page_type": fm.PageType,
 		"description": schema.Description, "sections": schema.Sections,
 		"existing_body": existing, "cards": inputs, "available_links": links,
+		"build_mode": b.opts.Mode, "book_coverage": coverage,
 		"language": b.Lib.Config.Library.OutputLanguage,
 	})
 	if err != nil {
@@ -417,6 +468,25 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	if strings.TrimSpace(body) == "" {
 		return errors.New("empty wiki completion")
 	}
+	allowedAnchors := map[string]bool{}
+	for _, card := range inputs {
+		for _, cl := range card.Claims {
+			if cl.AnchorID != "" {
+				allowedAnchors[cl.AnchorID] = true
+			}
+		}
+	}
+	for _, id := range wiki.ExtractAnchorIDs(existing) {
+		allowedAnchors[id] = true
+	}
+	if badIDs, err := b.findInvalidAnchors(ctx, body, allowedAnchors); err != nil {
+		return err
+	} else if len(badIDs) > 0 {
+		fixPrompt := fmt.Sprintf("上一版输出中引用了无效或不在本页证据集中的锚点 ID：%s。请修正正文：仅保留真实存在于所给 cards/existing_body 中的锚点；若某断言缺乏可用证据，请删除该断言或标为证据不足，严禁保留无证据的事实断言。\n\n原输出：\n%s", strings.Join(badIDs, ", "), body)
+		if retried, retryErr := b.chat(ctx, file, "修正无效引用后输出完整 Markdown 正文，严禁编造锚点 ID。", fixPrompt, nil); retryErr == nil && strings.TrimSpace(retried) != "" {
+			body = retried
+		}
+	}
 	// A model request can take minutes. Re-read ownership and locks before merging.
 	latest, err := readPage(b.Lib, rel)
 	if err != nil && !(old == nil && errors.Is(err, os.ErrNotExist)) {
@@ -426,7 +496,11 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 }
 
 func (e *Engine) activeAnchor(ctx context.Context, id string) (*model.Anchor, error) {
-	a, err := e.Meta.GetAnchor(ctx, id)
+	return activeAnchorFromMeta(ctx, e.Meta, id)
+}
+
+func activeAnchorFromMeta(ctx context.Context, meta storage.MetaStore, id string) (*model.Anchor, error) {
+	a, err := meta.GetAnchor(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("citation %s: %w", id, err)
 	}
@@ -436,36 +510,83 @@ func (e *Engine) activeAnchor(ctx context.Context, id string) (*model.Anchor, er
 	return a, nil
 }
 
-func (e *Engine) syncPage(ctx context.Context, page *model.WikiPage) error {
+// SyncWikiPage updates SQLite wikilinks and backlinks for a WikiPage.
+func SyncWikiPage(ctx context.Context, meta storage.MetaStore, page *model.WikiPage) error {
+	if meta == nil || page == nil {
+		return nil
+	}
 	var links []model.Link
 	for _, slug := range wiki.ExtractWikiLinks(page.Body) {
 		links = append(links, model.Link{SourceSlug: page.Slug, TargetSlug: slug, Kind: "wikilink", Weight: 1})
 	}
 	var backlinks []model.Backlink
 	for _, id := range wiki.ExtractAnchorIDs(page.Body) {
-		a, err := e.activeAnchor(ctx, id)
+		a, err := activeAnchorFromMeta(ctx, meta, id)
 		if err != nil {
 			return err
 		}
 		backlinks = append(backlinks, model.Backlink{AnchorID: id, BlockID: a.BlockID, BookID: a.BookID, WikiSlug: page.Slug, WikiTitle: page.Frontmatter.Title})
 	}
-	return e.Meta.ReplaceWikiLinks(ctx, page.Slug, links, backlinks)
+	return meta.ReplaceWikiLinks(ctx, page.Slug, links, backlinks)
+}
+
+func (e *Engine) syncPage(ctx context.Context, page *model.WikiPage) error {
+	return SyncWikiPage(ctx, e.Meta, page)
 }
 
 var reAnyAnchorTag = regexp.MustCompile(`\{\{quote:(a_[\w-]+)\}\}|\[\^(a_[\w-]+)\]`)
 
-func (e *Engine) sanitizeAnchors(ctx context.Context, md string) string {
-	return reAnyAnchorTag.ReplaceAllStringFunc(md, func(tok string) string {
+func isMissingOrInactiveAnchorErr(err error) bool {
+	return errors.Is(err, sql.ErrNoRows) || strings.Contains(err.Error(), "inactive citation")
+}
+
+func (e *Engine) findInvalidAnchors(ctx context.Context, md string, allowed map[string]bool) ([]string, error) {
+	var bad []string
+	seen := map[string]bool{}
+	for _, m := range reAnyAnchorTag.FindAllStringSubmatch(md, -1) {
+		id := m[1]
+		if id == "" {
+			id = m[2]
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		if len(allowed) > 0 && !allowed[id] {
+			bad = append(bad, id)
+			continue
+		}
+		if _, err := e.activeAnchor(ctx, id); err != nil {
+			if !isMissingOrInactiveAnchorErr(err) {
+				return nil, err
+			}
+			bad = append(bad, id)
+		}
+	}
+	return bad, nil
+}
+
+func (e *Engine) sanitizeAnchors(ctx context.Context, md string) (string, error) {
+	var dbErr error
+	out := reAnyAnchorTag.ReplaceAllStringFunc(md, func(tok string) string {
+		if dbErr != nil {
+			return tok
+		}
 		m := reAnyAnchorTag.FindStringSubmatch(tok)
 		id := m[1]
 		if id == "" {
 			id = m[2]
 		}
 		if _, err := e.activeAnchor(ctx, id); err != nil {
+			if !isMissingOrInactiveAnchorErr(err) {
+				dbErr = err
+				return tok
+			}
 			return ""
 		}
 		return tok
 	})
+	return out, dbErr
 }
 
 var reEscapedWikiLink = regexp.MustCompile(`\\\[+\[([^\n\]]+?)\\?\]\\?\]`)
@@ -481,7 +602,11 @@ func (b *build) savePage(ctx context.Context, rel string, old *model.WikiPage, f
 		b.result.HumanPreserved++
 		return b.syncPage(ctx, old)
 	}
-	body = b.sanitizeAnchors(ctx, unescapeWikiLinks(body))
+	var err error
+	body, err = b.sanitizeAnchors(ctx, unescapeWikiLinks(body))
+	if err != nil {
+		return err
+	}
 	lookup := func(id string) (*model.Anchor, *model.Book, error) {
 		a, err := b.activeAnchor(ctx, id)
 		if err != nil {

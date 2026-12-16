@@ -89,7 +89,9 @@ type BudgetTracker struct {
 	limitUSD    float64
 	spentUSD    float64
 	reservedUSD float64
-	pending     []float64 // FIFO reservations, released by Record
+	nextID      uint64
+	pending     map[uint64]float64
+	order       []uint64
 }
 
 // NewBudgetTracker creates a tracker with a hard USD limit. limitUSD <= 0 means unlimited.
@@ -97,39 +99,71 @@ func NewBudgetTracker(limitUSD float64) *BudgetTracker {
 	return &BudgetTracker{limitUSD: limitUSD}
 }
 
-// ReserveOrFail atomically reserves estimatedCostUSD against the remaining budget.
-// It returns ErrBudgetExceeded without mutating state when the reservation would exceed the limit.
-func (b *BudgetTracker) ReserveOrFail(estimatedCostUSD float64) error {
+// Reserve atomically reserves estimatedCostUSD and returns a unique reservation ID.
+func (b *BudgetTracker) Reserve(estimatedCostUSD float64) (uint64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if estimatedCostUSD < 0 {
 		estimatedCostUSD = 0
 	}
 	if b.limitUSD <= 0 {
-		return nil
+		return 0, nil
 	}
 	if b.spentUSD+b.reservedUSD+estimatedCostUSD > b.limitUSD+1e-12 {
-		return ErrBudgetExceeded
+		return 0, ErrBudgetExceeded
 	}
+	if b.pending == nil {
+		b.pending = make(map[uint64]float64)
+	}
+	b.nextID++
+	id := b.nextID
+	b.pending[id] = estimatedCostUSD
+	b.order = append(b.order, id)
 	b.reservedUSD += estimatedCostUSD
-	b.pending = append(b.pending, estimatedCostUSD)
-	return nil
+	return id, nil
 }
 
-// Record commits the actual cost of a completed call, releasing the oldest pending reservation.
-// It returns ErrBudgetExceeded when the recorded spend exceeds the configured limit.
-func (b *BudgetTracker) Record(costUSD float64) error {
+// ReserveOrFail atomically reserves estimatedCostUSD against the remaining budget.
+// It returns ErrBudgetExceeded without mutating state when the reservation would exceed the limit.
+func (b *BudgetTracker) ReserveOrFail(estimatedCostUSD float64) error {
+	_, err := b.Reserve(estimatedCostUSD)
+	return err
+}
+
+// RecordReservation commits actual costUSD and releases the specific reservation id.
+func (b *BudgetTracker) RecordReservation(id uint64, costUSD float64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if costUSD < 0 {
 		costUSD = 0
 	}
 	b.spentUSD += costUSD
-	if len(b.pending) > 0 {
-		b.reservedUSD -= b.pending[0]
-		b.pending = b.pending[1:]
-		if b.reservedUSD < 0 {
-			b.reservedUSD = 0
+	if id != 0 {
+		if est, ok := b.pending[id]; ok {
+			delete(b.pending, id)
+			b.reservedUSD -= est
+			if b.reservedUSD < 0 {
+				b.reservedUSD = 0
+			}
+			for i, oid := range b.order {
+				if oid == id {
+					b.order = append(b.order[:i], b.order[i+1:]...)
+					break
+				}
+			}
+		}
+	} else {
+		for len(b.order) > 0 {
+			oid := b.order[0]
+			b.order = b.order[1:]
+			if est, ok := b.pending[oid]; ok {
+				delete(b.pending, oid)
+				b.reservedUSD -= est
+				if b.reservedUSD < 0 {
+					b.reservedUSD = 0
+				}
+				break
+			}
 		}
 	}
 	if b.limitUSD > 0 && b.spentUSD > b.limitUSD+1e-12 {
@@ -138,16 +172,44 @@ func (b *BudgetTracker) Record(costUSD float64) error {
 	return nil
 }
 
-// release cancels a reservation that never reached Record (e.g. a failed HTTP call).
+// Record commits the actual cost of a completed call, releasing the oldest pending reservation.
+// It returns ErrBudgetExceeded when the recorded spend exceeds the configured limit.
+func (b *BudgetTracker) Record(costUSD float64) error {
+	return b.RecordReservation(0, costUSD)
+}
+
+// ReleaseReservation cancels a specific reservation that never reached RecordReservation.
+func (b *BudgetTracker) ReleaseReservation(id uint64) {
+	if id == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if est, ok := b.pending[id]; ok {
+		delete(b.pending, id)
+		b.reservedUSD -= est
+		if b.reservedUSD < 0 {
+			b.reservedUSD = 0
+		}
+		for i, oid := range b.order {
+			if oid == id {
+				b.order = append(b.order[:i], b.order[i+1:]...)
+				break
+			}
+		}
+	}
+}
+
 func (b *BudgetTracker) release(estimatedCostUSD float64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.limitUSD <= 0 {
 		return
 	}
-	for i, v := range b.pending {
-		if v == estimatedCostUSD {
-			b.pending = append(b.pending[:i], b.pending[i+1:]...)
+	for i, oid := range b.order {
+		if b.pending[oid] == estimatedCostUSD {
+			delete(b.pending, oid)
+			b.order = append(b.order[:i], b.order[i+1:]...)
 			break
 		}
 	}

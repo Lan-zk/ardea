@@ -107,3 +107,39 @@ func TestBackfillStripsOuterQuotes(t *testing.T) {
 		t.Fatalf("not idempotent:\n%q", again)
 	}
 }
+
+func TestVerifyAnchorAfterMigrationAndBookTitle(t *testing.T) {
+	raw := "恩典不是行为的结果。"
+	norm, spans := Normalize(raw)
+	doc := &model.CanonicalDocument{
+		Book:     model.Book{BookID: "b1", Title: "《诸神的面具》提姆·凯乐"},
+		Revision: model.Revision{RevisionID: "rev_new"},
+		Sections: []model.Section{{SectionID: "sec_new", HeadingPath: []string{"第一章"}}},
+		Blocks: []model.Block{{
+			BlockID:   "blk_new",
+			SectionID: "sec_new",
+			RawText:   raw,
+			NormText:  norm,
+			NormToRaw: spans,
+			PageLabel: "p. 10",
+		}},
+	}
+	a, err := MintAnchor(doc, "sec_new", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.AnchorID = "a_legacy01" // migrated anchor retains original ID
+	if !VerifyAnchor(doc, *a) {
+		t.Fatal("migrated anchor with retained ID should pass VerifyAnchor")
+	}
+	a.Exact = "篡改后的原文"
+	if VerifyAnchor(doc, *a) {
+		t.Fatal("altered quote must fail VerifyAnchor")
+	}
+	if got := FormatBookTitle("《诸神的面具》提姆·凯乐"); got != "《诸神的面具》提姆·凯乐" {
+		t.Fatalf("FormatBookTitle double-wrapped: %q", got)
+	}
+	if got := FormatBookTitle("传福音与神的主权"); got != "《传福音与神的主权》" {
+		t.Fatalf("FormatBookTitle missing marks: %q", got)
+	}
+}

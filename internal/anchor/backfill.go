@@ -29,6 +29,14 @@ func consumeOptionalSameRef(s, id string) int {
 	return 0
 }
 
+// FormatBookTitle wraps title in Chinese book title marks unless already present.
+func FormatBookTitle(title string) string {
+	if strings.Contains(title, "《") && strings.Contains(title, "》") {
+		return title
+	}
+	return "《" + title + "》"
+}
+
 func BackfillMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book, error)) (string, []string, error) {
 	body := definition.ReplaceAllString(md, "")
 	quotes := map[string]string{}
@@ -83,7 +91,7 @@ func BackfillMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book
 			if page != "" {
 				page = "(" + page + ")"
 			}
-			defs = append(defs, fmt.Sprintf(`[^%s]: 《%s》%s: "%s"`, id, b.Title, page, strings.ReplaceAll(a.Exact, "\n", "\n    ")))
+			defs = append(defs, fmt.Sprintf(`[^%s]: %s%s: "%s"`, id, FormatBookTitle(b.Title), page, strings.ReplaceAll(a.Exact, "\n", "\n    ")))
 		}
 		out.WriteString(gap)
 		if inline {

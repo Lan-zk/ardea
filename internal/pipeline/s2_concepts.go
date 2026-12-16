@@ -355,6 +355,9 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	if err := b.Meta.ReplaceConcepts(ctx, concepts); err != nil {
 		return nil, nil, err
 	}
+	if replacer, ok := b.Lexical.(interface{ ReplaceConceptAliases(map[string][]string) }); ok {
+		replacer.ReplaceConceptAliases(index)
+	}
 	b.Lexical.AddTerms(terms)
 	for _, doc := range docs {
 		if err = b.Lexical.IndexDocument(ctx, doc, index); err != nil {

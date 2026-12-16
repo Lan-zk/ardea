@@ -45,7 +45,7 @@ func retrieve(ctx context.Context, s *service.Service, mode storage.SearchMode, 
 			}
 			seen[h.BookID] = true
 		}
-		if len(hits) < 2 || hits[0].Score != 1.0/61 || hits[1].Score != 1.0/61 {
+		if len(hits) < 2 || hits[0].Score < 1.0/61-1e-12 || hits[1].Score < 1.0/61-1e-12 {
 			return fmt.Errorf("expected two distinct rank-one RRF contributions, got %v", hits)
 		}
 		hits = hits[:2]

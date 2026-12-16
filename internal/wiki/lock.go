@@ -67,6 +67,15 @@ func ParsePage(relPath, raw string) (*model.WikiPage, error) {
 	}, nil
 }
 
+const preambleHashKey = "__preamble__"
+
+func sectionHashKey(heading string, occurrence int) string {
+	if occurrence == 0 {
+		return heading
+	}
+	return fmt.Sprintf("%s#%d", heading, occurrence+1)
+}
+
 // RenderPage serializes a WikiPage with deterministic YAML frontmatter and updated section hashes.
 func RenderPage(fm model.WikiFrontmatter, body string) (string, error) {
 	if fm.SectionHashes == nil {
@@ -77,10 +86,16 @@ func RenderPage(fm model.WikiFrontmatter, body string) (string, error) {
 	}
 
 	// Recompute section hashes from the final body so untouched sections match on next run.
-	_, secs := SplitSections(body)
-	newHashes := make(map[string]string, len(secs))
+	pre, secs := SplitSections(body)
+	newHashes := make(map[string]string, len(secs)+1)
+	if pre != "" {
+		newHashes[preambleHashKey] = HashText(pre)
+	}
+	seen := make(map[string]int, len(secs))
 	for _, s := range secs {
-		newHashes[s.Heading] = HashText(s.Body)
+		occ := seen[s.Heading]
+		seen[s.Heading] = occ + 1
+		newHashes[sectionHashKey(s.Heading, occ)] = HashText(s.Body)
 	}
 	fm.SectionHashes = newHashes
 
@@ -99,6 +114,7 @@ func RenderPage(fm model.WikiFrontmatter, body string) (string, error) {
 }
 
 // SplitSections splits Markdown body into an optional preamble (before first ##) and H2 sections.
+// Fenced code blocks (``` or ~~~) are skipped so literal "## " lines inside code are not treated as headings.
 func SplitSections(body string) (preamble string, sections []SectionBlock) {
 	norm := strings.ReplaceAll(body, "\r\n", "\n")
 	lines := strings.Split(norm, "\n")
@@ -106,6 +122,8 @@ func SplitSections(body string) (preamble string, sections []SectionBlock) {
 	var preLines []string
 	var cur *SectionBlock
 	var curLines []string
+	var fence byte
+	fenceLen := 0
 
 	flush := func() {
 		if cur == nil {
@@ -118,7 +136,22 @@ func SplitSections(body string) (preamble string, sections []SectionBlock) {
 	}
 
 	for _, line := range lines {
-		if strings.HasPrefix(line, "## ") {
+		trimmed := strings.TrimLeft(line, " \t")
+		if len(trimmed) >= 3 && (trimmed[0] == '`' || trimmed[0] == '~') {
+			ch := trimmed[0]
+			n := 0
+			for n < len(trimmed) && trimmed[n] == ch {
+				n++
+			}
+			if n >= 3 {
+				if fence == 0 {
+					fence, fenceLen = ch, n
+				} else if fence == ch && n >= fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+					fence, fenceLen = 0, 0
+				}
+			}
+		}
+		if fence == 0 && strings.HasPrefix(line, "## ") {
 			flush()
 			heading := strings.TrimSpace(strings.TrimPrefix(line, "## "))
 			cur = &SectionBlock{Heading: heading}
@@ -146,24 +179,44 @@ func MergePreservingHumanSections(existing *model.WikiPage, generatedBody string
 		return existing.Body, []string{"* (page locked)"}
 	}
 
-	_, oldSecs := SplitSections(existing.Body)
-	oldByHeading := make(map[string]SectionBlock, len(oldSecs))
-	for _, s := range oldSecs {
-		oldByHeading[s.Heading] = s
+	oldPre, oldSecs := SplitSections(existing.Body)
+	oldByKey := make(map[string]SectionBlock, len(oldSecs))
+	oldSeen := make(map[string]int, len(oldSecs))
+	oldKeys := make([]string, len(oldSecs))
+	for i, s := range oldSecs {
+		occ := oldSeen[s.Heading]
+		oldSeen[s.Heading] = occ + 1
+		key := sectionHashKey(s.Heading, occ)
+		oldKeys[i] = key
+		oldByKey[key] = s
 	}
 
 	genPre, genSecs := SplitSections(generatedBody)
-	genByHeading := make(map[string]bool, len(genSecs))
+	outPre := genPre
+	if oldPre != "" {
+		storedPreHash := existing.Frontmatter.SectionHashes[preambleHashKey]
+		if (storedPreHash != "" && HashText(oldPre) != storedPreHash) || (storedPreHash == "" && genPre == "") {
+			outPre = oldPre
+			humanOwned = append(humanOwned, preambleHashKey)
+		}
+	}
 
+	genByKey := make(map[string]bool, len(genSecs))
+	genSeen := make(map[string]int, len(genSecs))
 	var outSecs []SectionBlock
 	for _, gs := range genSecs {
-		genByHeading[gs.Heading] = true
-		oldSec, existed := oldByHeading[gs.Heading]
-		if existed {
-			storedHash := existing.Frontmatter.SectionHashes[gs.Heading]
+		occ := genSeen[gs.Heading]
+		genSeen[gs.Heading] = occ + 1
+		key := sectionHashKey(gs.Heading, occ)
+		genByKey[key] = true
+		if oldSec, existed := oldByKey[key]; existed {
+			storedHash := existing.Frontmatter.SectionHashes[key]
+			if storedHash == "" && occ > 0 {
+				storedHash = existing.Frontmatter.SectionHashes[gs.Heading]
+			}
 			curHash := HashText(oldSec.Body)
 			if storedHash != "" && curHash != storedHash {
-				humanOwned = append(humanOwned, gs.Heading)
+				humanOwned = append(humanOwned, key)
 				outSecs = append(outSecs, oldSec)
 				continue
 			}
@@ -172,19 +225,20 @@ func MergePreservingHumanSections(existing *model.WikiPage, generatedBody string
 	}
 
 	// Preserve any human-added custom H2 sections that were not in the generated template.
-	for _, oldSec := range oldSecs {
-		if !genByHeading[oldSec.Heading] {
-			storedHash := existing.Frontmatter.SectionHashes[oldSec.Heading]
+	for i, oldSec := range oldSecs {
+		key := oldKeys[i]
+		if !genByKey[key] {
+			storedHash := existing.Frontmatter.SectionHashes[key]
 			if storedHash == "" || HashText(oldSec.Body) != storedHash {
-				humanOwned = append(humanOwned, oldSec.Heading)
+				humanOwned = append(humanOwned, key)
 				outSecs = append(outSecs, oldSec)
 			}
 		}
 	}
 
 	var b strings.Builder
-	if genPre != "" {
-		b.WriteString(genPre)
+	if outPre != "" {
+		b.WriteString(outPre)
 		b.WriteString("\n\n")
 	}
 	for i, s := range outSecs {

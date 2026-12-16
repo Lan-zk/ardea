@@ -266,7 +266,7 @@ func newReindexCmd(opts *cliOptions) *cobra.Command {
 		Short: "Destroy .ardea/ and rebuild all indexes from source and build files",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			svc, err := service.Open(opts.libraryDir)
+			svc, err := service.Open(opts.libraryDir, service.WithSkipAllIndexes())
 			if err != nil {
 				return err
 			}

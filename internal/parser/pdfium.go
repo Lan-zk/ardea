@@ -198,10 +198,12 @@ func pdfBlocks(d *model.CanonicalDocument, pages [][]string, heads map[int][]out
 		}
 		for j, line := range lines {
 			level := 0
-			if chapter.MatchString(line) {
-				level = 1
-			} else if pdfSection.MatchString(line) {
-				level = 2
+			if !isPDFTOCLine(line) {
+				if chapter.MatchString(line) {
+					level = 1
+				} else if pdfSection.MatchString(line) {
+					level = 2
+				}
 			}
 			if level > 0 {
 				flush()
@@ -229,4 +231,10 @@ func pdfBlocks(d *model.CanonicalDocument, pages [][]string, heads map[int][]out
 	if chars < 40*max(1, len(pages)) {
 		d.Warnings = append(d.Warnings, "Little text extracted; possibly scanned PDF. Try --parser docling.")
 	}
+}
+
+var pdfTOCLeader = regexp.MustCompile(`(?:\.{3,}|…{2,}|·{3,})\s*\d*$`)
+
+func isPDFTOCLine(line string) bool {
+	return pdfTOCLeader.MatchString(strings.TrimSpace(line))
 }

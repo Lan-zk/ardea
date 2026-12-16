@@ -139,10 +139,18 @@ func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]se
 		for _, block := range doc.Blocks {
 			texts[block.SectionID] = append(texts[block.SectionID], block.RawText)
 		}
+		for _, fn := range doc.Footnotes {
+			texts[fn.SectionID] = append(texts[fn.SectionID], "注："+fn.RawText)
+		}
+		promptHash := wiki.HashText(b.Lib.Prompts["s1_card.md"] + cardFormat)
+		fastModel := b.Lib.Config.LLM.FastModel
 		for _, sec := range selected(doc.Sections, b.opts.Mode) {
 			t := sectionTask{doc: doc, sec: sec, text: strings.Join(texts[sec.SectionID], "\n"), cards: cards}
-			_, exists := cards[sec.SectionID]
-			t.done = done[t.key()] && exists
+			existingCard, exists := cards[sec.SectionID]
+			nonEmpty := existingCard.Summary != "" || len(existingCard.Claims) > 0
+			modelMatch := existingCard.Model == "" || fastModel == "" || existingCard.Model == fastModel
+			promptMatch := existingCard.PromptHash == "" || existingCard.PromptHash == promptHash
+			t.done = done[t.key()] && exists && nonEmpty && modelMatch && promptMatch
 			tasks = append(tasks, t)
 		}
 	}
@@ -209,14 +217,18 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 			return err
 		}
 		meta := map[string]string{"book_id": c.BookID, "book_title": t.doc.Book.Title, "section_id": c.SectionID, "snippet": c.Summary, "page_label": t.sec.PageStart}
-		if len(t.sec.BlockIDs) > 0 {
+		if blkID := firstBodyBlockID(t.doc, c.SectionID); blkID != "" {
+			meta["block_id"] = blkID
+		} else if len(t.sec.BlockIDs) > 0 {
 			meta["block_id"] = t.sec.BlockIDs[0]
 		}
 		if err := b.Vector.Upsert(c.SectionID, v, meta); err != nil {
 			return err
 		}
-		if err := b.Vector.Save(); err != nil {
-			return err
+		if (b.result.CardsCreated+1)%25 == 0 {
+			if err := b.Vector.Save(); err != nil {
+				return err
+			}
 		}
 		t.cards[c.SectionID] = c
 		var data bytes.Buffer
@@ -257,7 +269,18 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 		})
 	}
 	wg.Wait()
-	return context.Cause(work)
+	if cause := context.Cause(work); cause != nil {
+		if b.result.CardsCreated > 0 {
+			_ = b.Vector.Save()
+		}
+		return cause
+	}
+	if b.result.CardsCreated > 0 {
+		if err := b.Vector.Save(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCard, []model.Anchor, []float32, error) {
@@ -298,14 +321,19 @@ func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCar
 		bad, _ := json.Marshal(rejected)
 		input += "\n仅修正以下无效 claims，使用本节逐字原文和合法 author_stance，无法核实则删除。\n" + string(bad)
 	}
-	parts := []string{c.Summary}
-	for _, claim := range c.Claims {
-		parts = append(parts, claim.Claim)
-	}
-	t.text = strings.Join(append(parts, t.text), "\n")
-	vectors, err := b.embed(ctx, []string{t.input()})
+	embedInput := model.BuildSectionEmbedInput(t.doc.Book.Title, t.sec.HeadingPath, c.Summary, c.Claims, t.text)
+	vectors, err := b.embed(ctx, []string{embedInput})
 	if err != nil {
 		return c, nil, nil, err
 	}
 	return c, anchors, vectors[0], nil
+}
+
+func firstBodyBlockID(doc *model.CanonicalDocument, sectionID string) string {
+	for _, blk := range doc.Blocks {
+		if blk.SectionID == sectionID && blk.Kind != model.BlockHeading {
+			return blk.BlockID
+		}
+	}
+	return ""
 }

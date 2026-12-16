@@ -220,3 +220,29 @@ func TestWikiQualityHelpers(t *testing.T) {
 		t.Fatalf("scoped = %+v", scoped)
 	}
 }
+
+func TestPageCardsDirectEvidenceRecallAndLockedQuerySave(t *testing.T) {
+	ctx := t.Context()
+	e, _, _ := m5Setup(t)
+	gospel := model.Concept{ConceptID: "c_gospel", Canonical: "福音", TopicID: "t_main"}
+	cardNoMention := model.SectionCard{
+		CardID: "card_nomention",
+		BookID: "b1",
+		Claims: []model.Claim{{Claim: "福音的信息就是基督并他钉十字架。", EvidenceQuote: "基督并他钉十字架的福音"}},
+	}
+	groups := pageCards([]model.SectionCard{cardNoMention}, []model.Concept{gospel})
+	if len(groups["c_gospel"]) != 1 || len(groups["t_main"]) != 1 {
+		t.Fatalf("expected direct-evidence recall into concept and topic groups, got %+v", groups)
+	}
+
+	// Save a query page, lock it, then verify saveQueryPage refuses overwrite.
+	var res QueryResult
+	check(t, e.saveQueryPage(ctx, QueryOptions{SaveSlug: "q_locked_test", PageType: "question"}, "测试问题", "## 回答\n\n初始回答。\n", &res))
+	p, err := ReadWikiPage(e.Lib, "q_locked_test")
+	check(t, err)
+	lockedRaw := strings.Replace(p.RawMarkdown, "locked: false", "locked: true", 1)
+	check(t, writeAtomic(filepath.Join(e.Lib.WikiDir(), p.RelPath), []byte(lockedRaw)))
+	if err := e.saveQueryPage(ctx, QueryOptions{SaveSlug: "q_locked_test", PageType: "question"}, "测试问题", "## 回答\n\n覆盖尝试。\n", &res); err == nil {
+		t.Fatal("expected saveQueryPage to refuse overwriting locked page")
+	}
+}

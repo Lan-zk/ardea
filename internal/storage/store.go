@@ -62,6 +62,7 @@ type MetaStore interface {
 
 	// Books & Revisions
 	UpsertDocument(ctx context.Context, doc *model.CanonicalDocument) error
+	DeleteBook(ctx context.Context, bookID string) error
 	GetBook(ctx context.Context, bookID string) (*model.Book, error)
 	FindBookBySHA256(ctx context.Context, sha256Hex string) (*model.Book, error)
 	ListBooks(ctx context.Context) ([]model.Book, error)
@@ -130,21 +131,35 @@ func RRFMerge(lists [][]SearchHit, k, limit, maxPerBook int) []SearchHit {
 	}
 	merged := make(map[string]*agg)
 	for _, list := range lists {
+		seenInList := make(map[string]bool, len(list))
 		for rank, h := range list {
 			key := h.SectionID
-			if h.BlockID != "" {
+			if key == "" {
 				key = h.BlockID
 			}
 			if key == "" {
 				key = h.DocID
 			}
+			if seenInList[key] {
+				if existing, ok := merged[key]; ok {
+					if h.Kind == "block" && h.BlockID != "" && existing.hit.Kind != "block" {
+						existing.hit.BlockID = h.BlockID
+						existing.hit.Kind = h.Kind
+					}
+				}
+				continue
+			}
+			seenInList[key] = true
 			contrib := 1.0 / float64(k+rank+1)
 			if existing, ok := merged[key]; ok {
 				existing.score += contrib
 				if existing.hit.Snippet == "" && h.Snippet != "" {
 					existing.hit.Snippet = h.Snippet
 				}
-				if existing.hit.BlockID == "" && h.BlockID != "" {
+				if h.Kind == "block" && h.BlockID != "" && existing.hit.Kind != "block" {
+					existing.hit.BlockID = h.BlockID
+					existing.hit.Kind = h.Kind
+				} else if existing.hit.BlockID == "" && h.BlockID != "" {
 					existing.hit.BlockID = h.BlockID
 				}
 			} else {

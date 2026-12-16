@@ -28,27 +28,34 @@ func MintAnchor(doc *model.CanonicalDocument, sectionID, evidenceQuote string) (
 			text.WriteString(b.NormText)
 		}
 	}
+	for _, fn := range doc.Footnotes {
+		if fn.SectionID == sectionID {
+			text.WriteString(fn.NormText)
+		}
+	}
 	offset := 0
-	for _, b := range doc.Blocks {
-		if b.SectionID != sectionID {
-			continue
+	for _, list := range [][]model.Block{doc.Blocks, doc.Footnotes} {
+		for _, b := range list {
+			if b.SectionID != sectionID {
+				continue
+			}
+			base := offset
+			offset += len(b.NormText)
+			pos, exact := projectQuote(b, q)
+			if pos < 0 {
+				continue
+			}
+			at := base + pos
+			before := []rune(text.String()[:at])
+			after := []rune(text.String()[at+len(q):])
+			hash := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d|%s", doc.Book.BookID, doc.Revision.RevisionID, sectionID, at, exact)))
+			return &model.Anchor{
+				AnchorID: fmt.Sprintf("a_%x", hash[:4]), BookID: doc.Book.BookID, RevisionID: doc.Revision.RevisionID,
+				SectionID: sectionID, BlockID: b.BlockID, SectionPath: slices.Clone(path), PageLabel: b.PageLabel,
+				Exact: exact, Prefix: string(before[max(0, len(before)-40):]), Suffix: string(after[:min(40, len(after))]),
+				NormOffsetHint: at, Status: model.AnchorActive, CreatedAt: time.Now().UTC(),
+			}, nil
 		}
-		base := offset
-		offset += len(b.NormText)
-		pos, exact := projectQuote(b, q)
-		if pos < 0 {
-			continue
-		}
-		at := base + pos
-		before := []rune(text.String()[:at])
-		after := []rune(text.String()[at+len(q):])
-		hash := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d|%s", doc.Book.BookID, doc.Revision.RevisionID, sectionID, at, exact)))
-		return &model.Anchor{
-			AnchorID: fmt.Sprintf("a_%x", hash[:4]), BookID: doc.Book.BookID, RevisionID: doc.Revision.RevisionID,
-			SectionID: sectionID, BlockID: b.BlockID, SectionPath: slices.Clone(path), PageLabel: b.PageLabel,
-			Exact: exact, Prefix: string(before[max(0, len(before)-40):]), Suffix: string(after[:min(40, len(after))]),
-			NormOffsetHint: at, Status: model.AnchorActive, CreatedAt: time.Now().UTC(),
-		}, nil
 	}
 	return nil, fmt.Errorf("quote not found in section %q", sectionID)
 }
@@ -92,8 +99,11 @@ func projectQuote(b model.Block, q string) (int, string) {
 }
 
 func VerifyAnchor(doc *model.CanonicalDocument, a model.Anchor) bool {
+	if a.AnchorID == "" || a.Status != model.AnchorActive {
+		return false
+	}
 	b, err := MintAnchor(doc, a.SectionID, a.Exact)
-	return err == nil && a.Status == model.AnchorActive && a.AnchorID == b.AnchorID &&
+	return err == nil &&
 		a.BookID == b.BookID && a.RevisionID == b.RevisionID && a.BlockID == b.BlockID &&
 		a.Exact == b.Exact && a.Prefix == b.Prefix && a.Suffix == b.Suffix &&
 		a.PageLabel == b.PageLabel && a.NormOffsetHint == b.NormOffsetHint && slices.Equal(a.SectionPath, b.SectionPath)

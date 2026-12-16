@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/pipeline"
@@ -54,7 +55,10 @@ func prepare(ctx context.Context, meta storage.MetaStore, body string) (string, 
 		if b == nil {
 			return "", nil, fmt.Errorf("unknown book %s", a.BookID)
 		}
-		source := fmt.Sprintf("%s《%s》", b.Author, b.Title)
+		source := fmt.Sprintf("%s%s", b.Author, anchor.FormatBookTitle(b.Title))
+		if a.Status == model.AnchorOrphaned {
+			source = "[已失效引用] " + source
+		}
 		if len(a.SectionPath) > 0 {
 			source += " " + strings.Join(a.SectionPath, " / ")
 		}

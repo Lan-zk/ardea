@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Lan-zk/ardea/internal/model"
 	"golang.org/x/net/html"
@@ -224,7 +225,8 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 		for n := range roots[file].Descendants() {
 			key := file + "#" + attr(n, "id")
 			// Numeric backlinks often point to the reference anchor itself.
-			if epubNote(n) || targets[key] && n.Data != "a" {
+			// Guard against chapter-level cross-references by rejecting large multi-paragraph containers.
+			if epubNote(n) || (targets[key] && n.Data != "a" && isShortEPUBNoteContainer(n)) {
 				note := addBlock(d, model.BlockFootnote, epubText(n), 0, "")
 				notes[key] = note.BlockID
 				skip[n] = true
@@ -264,6 +266,12 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 				kind = model.BlockQuote
 			case "p", "li", "pre":
 			default:
+				if (n.Data == "div" || n.Data == "td" || n.Data == "th") && hasOnlyInlineOrTextChildren(n) {
+					if raw := epubBodyText(n, skip); raw != "" {
+						addBlock(d, model.BlockParagraph, raw, 0, "")
+					}
+					return
+				}
 				for c := range n.ChildNodes() {
 					visit(c)
 				}
@@ -293,4 +301,38 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 		visit(root)
 	}
 	return finish(d, o), nil
+}
+
+func isShortEPUBNoteContainer(n *html.Node) bool {
+	pCount := 0
+	for c := range n.Descendants() {
+		if c.Type == html.ElementNode && (c.Data == "p" || c.Data == "div") {
+			pCount++
+			if pCount > 3 {
+				return false
+			}
+		}
+	}
+	return utf8.RuneCountInString(epubText(n)) <= 1500
+}
+
+func hasOnlyInlineOrTextChildren(n *html.Node) bool {
+	hasText := false
+	for c := range n.ChildNodes() {
+		if c.Type == html.TextNode && strings.TrimSpace(c.Data) != "" {
+			hasText = true
+			continue
+		}
+		if c.Type == html.ElementNode {
+			switch c.Data {
+			case "span", "a", "em", "i", "strong", "b", "u", "sup", "sub", "br", "code", "small":
+				if strings.TrimSpace(epubText(c)) != "" {
+					hasText = true
+				}
+			default:
+				return false
+			}
+		}
+	}
+	return hasText
 }

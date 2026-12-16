@@ -428,6 +428,25 @@ func (ix *Index) AddTerms(terms []string) {
 	}
 }
 
+// ReplaceConceptAliases resets and rebuilds the concept alias expansion table from conceptMap.
+func (ix *Index) ReplaceConceptAliases(conceptMap map[string][]string) {
+	entries := parseConceptMap(conceptMap)
+	ix.mu.Lock()
+	ix.aliasToIDs = make(map[string][]string)
+	for _, entry := range entries {
+		for _, id := range entry.ids {
+			ix.addAliasLocked(id, id)
+		}
+		for _, term := range entry.matchTerms {
+			for _, id := range entry.ids {
+				ix.addAliasLocked(term, id)
+			}
+		}
+	}
+	ix.saveAliasesLocked()
+	ix.mu.Unlock()
+}
+
 // IndexDocument indexes section documents plus block and footnote documents in one batch.
 func (ix *Index) IndexDocument(ctx context.Context, doc *model.CanonicalDocument, conceptMap map[string][]string) error {
 	if doc == nil {
@@ -557,10 +576,10 @@ func (ix *Index) IndexDocument(ctx context.Context, doc *model.CanonicalDocument
 }
 
 func blockText(block model.Block) string {
-	if strings.TrimSpace(block.NormText) != "" {
-		return block.NormText
+	if strings.TrimSpace(block.RawText) != "" {
+		return block.RawText
 	}
-	return block.RawText
+	return block.NormText
 }
 
 // DeleteBook removes every section, block, and footnote document belonging to bookID.

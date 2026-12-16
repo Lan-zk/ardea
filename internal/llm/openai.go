@@ -160,20 +160,27 @@ func (p *OpenAIProvider) WithBudget(budget *BudgetTracker) ModelProvider {
 }
 
 func (p *OpenAIProvider) ChatText(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
-	resp, err := p.chat(ctx, req, false)
+	resp, err := p.chat(ctx, req, false, false)
 	if err != nil && strings.Contains(err.Error(), "cut at its length") {
 		liveReq := req
 		liveReq.BypassCache = true
 		if liveReq.MaxTokens < 24576 {
 			liveReq.MaxTokens = 24576
 		}
-		return p.chat(ctx, liveReq, false)
+		return p.chat(ctx, liveReq, false, false)
 	}
 	return resp, err
 }
 
 func (p *OpenAIProvider) ChatJSON(ctx context.Context, req ChatRequest, target any) (*ChatResponse, error) {
-	resp, err := p.chat(ctx, req, true)
+	if req.Model == "" {
+		req.Model = p.chatModel
+	}
+	if req.Temperature == 0 && p.temperature != 0 {
+		req.Temperature = p.temperature
+	}
+	fingerprint := chatFingerprintWithEnv(req, p.baseURL, true, req.Temperature)
+	resp, err := p.chat(ctx, req, true, true)
 	if err != nil {
 		return nil, err
 	}
@@ -190,13 +197,25 @@ func (p *OpenAIProvider) ChatJSON(ctx context.Context, req ChatRequest, target a
 		msgs = append(msgs, Message{Role: "user", Content: "Return valid compact JSON only."})
 		liveReq.Messages = msgs
 
-		resp, err = p.chat(ctx, liveReq, true)
+		resp, err = p.chat(ctx, liveReq, true, true)
 		if err != nil {
 			return nil, err
 		}
 		cleaned = extractJSON(stripCodeFences(resp.Content))
 		if err := json.Unmarshal([]byte(cleaned), target); err != nil {
 			return nil, fmt.Errorf("llm: decode JSON response: %w", err)
+		}
+	}
+	if !req.BypassCache && !resp.CacheHit && p.cache != nil && strings.TrimSpace(cleaned) != "" {
+		if err := p.cache.Put(fingerprint, &CacheEntry{
+			Fingerprint:      fingerprint,
+			Kind:             "chat",
+			Model:            resp.Model,
+			Content:          cleaned,
+			PromptTokens:     resp.PromptTokens,
+			CompletionTokens: resp.CompletionTokens,
+		}); err != nil {
+			return nil, err
 		}
 	}
 	resp.Content = cleaned
@@ -250,7 +269,7 @@ func stripCodeFences(s string) string {
 	return strings.TrimSpace(s)
 }
 
-func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode bool) (*ChatResponse, error) {
+func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode, deferCache bool) (*ChatResponse, error) {
 	if req.Model == "" {
 		req.Model = p.chatModel
 	}
@@ -260,7 +279,7 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode boo
 	if req.Temperature == 0 && p.temperature != 0 {
 		req.Temperature = p.temperature
 	}
-	fingerprint := chatFingerprint(req, jsonMode, req.Temperature)
+	fingerprint := chatFingerprintWithEnv(req, p.baseURL, jsonMode, req.Temperature)
 
 	if !req.BypassCache && p.cache != nil {
 		if entry, ok := p.cache.Get(fingerprint); ok && entry.Kind == "chat" {
@@ -286,6 +305,9 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode boo
 	if err != nil {
 		return nil, err
 	}
+	totalPromptTokens := result.promptTokens
+	totalCompletionTokens := result.completionTokens
+	totalCost := result.cost
 	if result.finishReason == "length" {
 		if req.MaxTokens >= 32768 {
 			return nil, ErrOutputTruncated
@@ -297,6 +319,9 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode boo
 		if err != nil {
 			return nil, err
 		}
+		totalPromptTokens += result.promptTokens
+		totalCompletionTokens += result.completionTokens
+		totalCost += result.cost
 		if result.finishReason == "length" {
 			return nil, ErrOutputTruncated
 		}
@@ -306,12 +331,12 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode boo
 	resp := &ChatResponse{
 		Content:          result.content,
 		Model:            modelUsed,
-		PromptTokens:     result.promptTokens,
-		CompletionTokens: result.completionTokens,
-		CostUSD:          result.cost,
+		PromptTokens:     totalPromptTokens,
+		CompletionTokens: totalCompletionTokens,
+		CostUSD:          totalCost,
 	}
 
-	if !req.BypassCache && p.cache != nil && strings.TrimSpace(result.content) != "" {
+	if !deferCache && !req.BypassCache && p.cache != nil && strings.TrimSpace(result.content) != "" {
 		if err := p.cache.Put(fingerprint, &CacheEntry{
 			Fingerprint:      fingerprint,
 			Kind:             "chat",
@@ -343,13 +368,16 @@ func (p *OpenAIProvider) sendChat(ctx context.Context, req ChatRequest, jsonMode
 	estCost := p.EstimateCost(req.Model, promptEst, completionEst)
 
 	recorded := false
+	var resID uint64
 	if p.budget != nil {
-		if err := p.budget.ReserveOrFail(estCost); err != nil {
+		var err error
+		resID, err = p.budget.Reserve(estCost)
+		if err != nil {
 			return nil, err
 		}
 		defer func() {
 			if !recorded {
-				p.budget.release(estCost)
+				p.budget.ReleaseReservation(resID)
 			}
 		}()
 	}
@@ -391,7 +419,7 @@ func (p *OpenAIProvider) sendChat(ctx context.Context, req ChatRequest, jsonMode
 
 	if p.budget != nil {
 		recorded = true
-		if err := p.budget.Record(cost); err != nil {
+		if err := p.budget.RecordReservation(resID, cost); err != nil {
 			return nil, err
 		}
 	}
@@ -504,13 +532,16 @@ func (p *OpenAIProvider) embedBatch(ctx context.Context, model string, batch []s
 	estCost := EstimateCost(model, promptEst, 0)
 
 	recorded := false
+	var resID uint64
 	if p.budget != nil {
-		if err := p.budget.ReserveOrFail(estCost); err != nil {
+		var err error
+		resID, err = p.budget.Reserve(estCost)
+		if err != nil {
 			return nil, err
 		}
 		defer func() {
 			if !recorded {
-				p.budget.release(estCost)
+				p.budget.ReleaseReservation(resID)
 			}
 		}()
 	}
@@ -531,7 +562,7 @@ func (p *OpenAIProvider) embedBatch(ctx context.Context, model string, batch []s
 			tokens = promptEst
 		}
 		recorded = true
-		if err := p.budget.Record(EstimateCost(model, tokens, 0)); err != nil {
+		if err := p.budget.RecordReservation(resID, EstimateCost(model, tokens, 0)); err != nil {
 			return nil, err
 		}
 	}
