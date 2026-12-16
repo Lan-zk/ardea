@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"log"
+	"runtime"
 
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/pipeline"
@@ -11,6 +12,12 @@ import (
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/gfx"
 )
+
+func init() {
+	// Keep the main goroutine pinned to macOS Thread 0 (com.apple.main-thread)
+	// before any SQLite/Bleve/HTTP startup I/O can migrate it to a worker thread.
+	runtime.LockOSThread()
+}
 
 // defaultDevLibrary can be injected at build time (-ldflags "-X main.defaultDevLibrary=...")
 // so launching Ardea Dev.app directly opens the ready-to-test library.

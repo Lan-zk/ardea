@@ -34,3 +34,7 @@ The checkout used for this work lacked a Viva requirement. To reproduce validati
 ```
 
 The last command reproduces the Darwin failure. Cross-compiling checks linking only. Driver tests exercise the painter, input, layout and wake handling without opening a real window. They do not validate Metal presentation, system IME, high-DPI behavior or a live model provider.
+
+## macOS main-thread `LockOSThread` timing
+
+`app.RunCanvas` calls `runtime.LockOSThread()`, which is too late on macOS if the caller performs I/O (e.g., opening SQLite/Bleve stores or probing HTTP endpoints) in `main()` before `RunCanvas`. Once Go's scheduler migrates the `main` goroutine off Thread 0 (`com.apple.main-thread`), `viva_system_reduce_motion` (`dispatch_sync(dispatch_get_main_queue(), ...)`) deadlocks against the parked Thread 0. Calling `runtime.LockOSThread()` in `init()` (or inside `internal/platform/darwin`'s `init()`) prevents the deadlock.
