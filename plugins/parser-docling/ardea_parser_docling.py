@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import unicodedata
 from datetime import datetime, timezone
 
 __version__ = "0.1.0"
@@ -35,6 +36,15 @@ MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 CHAPTER_RE = re.compile(r"^(第[零〇一二三四五六七八九十百千万两0-9０-９ ]+章|chapter\s+\S+)", re.IGNORECASE)
 FOOTNOTE_DEF_RE = re.compile(r"^\[\^([^\]\s]+)\]:\s*(.*)$")
 FOOTNOTE_REF_RE = re.compile(r"\[\^([^\]\s]+)\]")
+
+DOCLING_MARKER = re.compile(r"\[\d+\]|\^\d+|[①-⑳]|[⁰¹²³⁴⁵⁶⁷⁸⁹]+")
+DOCLING_NOTE_NUMBER = re.compile(r"\d+")
+
+
+def _marker_number(match):
+    # NFKC turns circled and superscript numbers into ordinary digits.
+    return unicodedata.normalize("NFKC", match[0].strip("[]^"))
+
 
 HEADING_LABELS = {"title", "section_header"}
 FOOTNOTE_LABELS = {"footnote"}
@@ -258,7 +268,10 @@ def extract_docling(source_path, converter):
 
     body_blocks = []
     footnotes = []
-    for index, (item, _depth) in enumerate(items):
+    preceding = {}
+    markers = {}
+    pending = []
+    for item, _depth in items:
         label = _item_label(item)
         if label in SKIP_LABELS:
             continue
@@ -268,6 +281,8 @@ def extract_docling(source_path, converter):
         page = _item_page(item)
         if label in FOOTNOTE_LABELS:
             footnotes.append({"label": "docling-note-%d" % (len(footnotes) + 1), "text": text, "page": page})
+            if page:
+                pending.append((footnotes[-1], preceding.get(page)))
             continue
         if label in HEADING_LABELS:
             level = getattr(item, "level", None)
@@ -277,6 +292,20 @@ def extract_docling(source_path, converter):
             continue
         kind = KIND_BY_LABEL.get(label, "paragraph")
         body_blocks.append({"kind": kind, "text": text, "level": 0, "page": page, "ref_labels": []})
+        if page:
+            preceding[page] = body_blocks[-1]
+            for marker in DOCLING_MARKER.finditer(text):
+                markers[(page, _marker_number(marker))] = body_blocks[-1]
+
+    # Explicit markers can follow a note in Docling's reading order.
+    for note, fallback in pending:
+        marker = DOCLING_MARKER.match(note["text"]) or DOCLING_NOTE_NUMBER.match(note["text"])
+        target = fallback
+        if marker:
+            target = markers.get((note["page"], _marker_number(marker)), fallback)
+        if target is not None:
+            target["ref_labels"].append(note["label"])
+
     progress("extracted %d blocks and %d footnotes" % (len(body_blocks), len(footnotes)))
     return body_blocks, footnotes
 

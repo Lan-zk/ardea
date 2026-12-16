@@ -324,14 +324,50 @@ func ApplyMagpieSource(cfg *model.LibraryConfig, src MagpieSource, fastModel, st
 	}
 }
 
-// SaveConfigAtomic persists ardea.toml atomically with restricted 0o600 permissions when inline keys are present.
+const credentialsFileName = ".ardea.credentials.toml"
+
+type credentialsTOML struct {
+	LLM struct {
+		APIKey string `toml:"api_key,omitempty"`
+	} `toml:"llm"`
+	Embedding struct {
+		APIKey string `toml:"api_key,omitempty"`
+	} `toml:"embedding"`
+}
+
+// SaveConfigAtomic persists ardea.toml (0o644) without secrets and splits any
+// API keys into .ardea.credentials.toml (0o600).
 func SaveConfigAtomic(libRoot string, cfg model.LibraryConfig) error {
+	var creds credentialsTOML
+	creds.LLM.APIKey = cfg.LLM.APIKey
+	creds.Embedding.APIKey = cfg.Embedding.APIKey
+	cfg.LLM.APIKey = ""
+	cfg.Embedding.APIKey = ""
+
 	data, err := toml.Marshal(cfg)
 	if err != nil {
 		return fmt.Errorf("marshal ardea.toml: %w", err)
 	}
-	path := filepath.Join(libRoot, "ardea.toml")
-	f, err := os.CreateTemp(libRoot, ".ardea.toml.*")
+	if err := writeFileAtomic(libRoot, "ardea.toml", data, 0o644); err != nil {
+		return err
+	}
+
+	credPath := filepath.Join(libRoot, credentialsFileName)
+	if creds.LLM.APIKey == "" && creds.Embedding.APIKey == "" {
+		if err := os.Remove(credPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	credData, err := toml.Marshal(creds)
+	if err != nil {
+		return fmt.Errorf("marshal credentials: %w", err)
+	}
+	return writeFileAtomic(libRoot, credentialsFileName, credData, 0o600)
+}
+
+func writeFileAtomic(dir, name string, data []byte, perm os.FileMode) error {
+	f, err := os.CreateTemp(dir, "."+name+".*")
 	if err != nil {
 		return err
 	}
@@ -345,14 +381,10 @@ func SaveConfigAtomic(libRoot string, cfg model.LibraryConfig) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	perm := os.FileMode(0o644)
-	if cfg.LLM.APIKey != "" || cfg.Embedding.APIKey != "" {
-		perm = 0o600
-	}
 	if err := os.Chmod(tmp, perm); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	return os.Rename(tmp, filepath.Join(dir, name))
 }
 
 // RedactKey masks an API key for safe display in CLI/UI/API responses.

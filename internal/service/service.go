@@ -2,10 +2,13 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -23,6 +26,7 @@ import (
 	"github.com/Lan-zk/ardea/internal/storage/bleve"
 	"github.com/Lan-zk/ardea/internal/storage/hnsw"
 	"github.com/Lan-zk/ardea/internal/storage/sqlite"
+	"github.com/Lan-zk/ardea/internal/wiki"
 )
 
 // Service coordinates library files, parsers, storage engines, and LLM providers.
@@ -41,8 +45,9 @@ type Service struct {
 type Option func(*serviceOpts)
 
 type serviceOpts struct {
-	provider llm.ModelProvider
-	budget   float64
+	provider  llm.ModelProvider
+	budget    float64
+	skipBleve bool
 }
 
 // WithProvider injects a custom ModelProvider.
@@ -54,6 +59,17 @@ func WithProvider(p llm.ModelProvider) Option {
 func WithBudget(usd float64) Option {
 	return func(o *serviceOpts) { o.budget = usd }
 }
+
+// WithSkipBleve skips opening the Bleve index so read-only/non-lexical commands
+// do not block on another process holding the index lock.
+func WithSkipBleve() Option {
+	return func(o *serviceOpts) { o.skipBleve = true }
+}
+
+var (
+	errLexicalUnavailable = errors.New("lexical search unavailable: bleve index is not open (service opened with WithSkipBleve)")
+	errBleveRequired      = errors.New("bleve index is required for this operation (service opened with WithSkipBleve)")
+)
 
 // Open initializes all storage engines and parser registries for an Ardea library.
 func Open(libraryDir string, opts ...Option) (*Service, error) {
@@ -74,15 +90,21 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
 
-	lex, err := bleve.Open(lib.BlevePath())
-	if err != nil {
-		_ = meta.Close()
-		return nil, fmt.Errorf("open bleve: %w", err)
+	var lex storage.LexicalIndex
+	if !cfgOpts.skipBleve {
+		bleveIdx, bleveErr := bleve.Open(lib.BlevePath())
+		if bleveErr != nil {
+			_ = meta.Close()
+			return nil, fmt.Errorf("open bleve: %w", bleveErr)
+		}
+		lex = bleveIdx
 	}
 
 	vec, err := hnsw.Open(lib.HNSWPath())
 	if err != nil {
-		_ = lex.Close()
+		if lex != nil {
+			_ = lex.Close()
+		}
 		_ = meta.Close()
 		return nil, fmt.Errorf("open hnsw: %w", err)
 	}
@@ -97,7 +119,7 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 		terms = append(terms, canonical)
 		terms = append(terms, aliases...)
 	}
-	if len(terms) > 0 {
+	if lex != nil && len(terms) > 0 {
 		lex.AddTerms(terms)
 	}
 
@@ -107,7 +129,9 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 		cache, cacheErr = llm.NewFileCache(lib.LLMCacheDir())
 		if cacheErr != nil {
 			_ = vec.Close()
-			_ = lex.Close()
+			if lex != nil {
+				_ = lex.Close()
+			}
 			_ = meta.Close()
 			return nil, fmt.Errorf("open llm cache: %w", cacheErr)
 		}
@@ -247,6 +271,9 @@ type AddResult struct {
 
 // AddBook archives a source file in CAS, parses it into Canonical IR, and indexes it in SQLite + Bleve.
 func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) (*AddResult, error) {
+	if s.Lexical == nil {
+		return nil, errBleveRequired
+	}
 	shaHex, archivedPath, bookID, err := library.ArchiveSource(s.Lib, srcPath)
 	if err != nil {
 		return nil, err
@@ -345,6 +372,11 @@ func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) 
 	}
 
 	conceptMap := s.buildConceptMap(ctx)
+	if opts.Reparse {
+		if err := s.Lexical.DeleteBook(ctx, doc.Book.BookID); err != nil {
+			return nil, fmt.Errorf("delete old bleve docs: %w", err)
+		}
+	}
 	if err := s.Lexical.IndexDocument(ctx, doc, conceptMap); err != nil {
 		return nil, fmt.Errorf("index bleve: %w", err)
 	}
@@ -384,10 +416,16 @@ func (s *Service) Search(ctx context.Context, q storage.SearchQuery) ([]storage.
 
 	switch q.Mode {
 	case storage.SearchLexical:
+		if s.Lexical == nil {
+			return nil, errLexicalUnavailable
+		}
 		return s.Lexical.Search(ctx, q)
 	case storage.SearchSemantic:
 		return s.searchSemantic(ctx, q)
 	case storage.SearchHybrid:
+		if s.Lexical == nil {
+			return nil, errLexicalUnavailable
+		}
 		topK := max(q.Limit*2, 20)
 		lexQ := q
 		lexQ.Limit = topK
@@ -519,6 +557,9 @@ type ReindexResult struct {
 
 // Reindex destroys .ardea/ and rebuilds SQLite, Bleve, and HNSW cleanly from truth/build files.
 func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
+	if s.Lexical == nil {
+		return nil, errBleveRequired
+	}
 	if err := s.Close(); err != nil {
 		return nil, fmt.Errorf("close stores before reindex: %w", err)
 	}
@@ -585,8 +626,12 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 		}
 	}
 
+	conceptMap, err := s.restoreConcepts(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	var res ReindexResult
-	conceptMap := s.buildConceptMap(ctx)
 	for _, doc := range latestByBook {
 		if err := s.Meta.UpsertDocument(ctx, doc); err != nil {
 			return nil, fmt.Errorf("reindex sqlite %s: %w", doc.Book.BookID, err)
@@ -597,14 +642,114 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 		res.BooksIndexed++
 		res.SectionsLoaded += len(doc.Sections)
 
-		anchorsLoaded, err := s.reloadCardAnchors(ctx, doc)
+		anchorsLoaded, err := s.reloadAnchors(ctx, doc)
 		if err != nil {
 			return nil, err
 		}
 		res.AnchorsLoaded += anchorsLoaded
 	}
+	if err := s.reloadWikiLinks(ctx); err != nil {
+		return nil, fmt.Errorf("reindex wiki links: %w", err)
+	}
+	if err := s.rebuildVectors(ctx, latestByBook); err != nil {
+		return nil, err
+	}
 
 	return &res, nil
+}
+
+// restoreConcepts reloads concept nodes from build/map.json into SQLite and the lexical analyzer.
+func (s *Service) restoreConcepts(ctx context.Context) (map[string][]string, error) {
+	data, err := os.ReadFile(filepath.Join(s.Lib.Root, "build", "map.json"))
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("read map.json: %w", err)
+		}
+		return s.buildConceptMap(ctx), nil
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return s.buildConceptMap(ctx), nil
+	}
+	var tree struct {
+		Concepts []model.Concept `json:"concepts"`
+	}
+	if err := json.Unmarshal(data, &tree); err != nil {
+		return nil, fmt.Errorf("decode map.json: %w", err)
+	}
+	if len(tree.Concepts) > 0 {
+		if err := s.Meta.ReplaceConcepts(ctx, tree.Concepts); err != nil {
+			return nil, fmt.Errorf("restore concepts: %w", err)
+		}
+		var terms []string
+		for _, c := range tree.Concepts {
+			terms = append(terms, c.Canonical)
+			terms = append(terms, c.Aliases...)
+		}
+		if len(terms) > 0 {
+			s.Lexical.AddTerms(terms)
+		}
+	}
+	return s.buildConceptMap(ctx), nil
+}
+
+func (s *Service) reloadAnchors(ctx context.Context, doc *model.CanonicalDocument) (int, error) {
+	anchors, ok, err := s.loadAnchorRecords(doc.Book.BookID)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return s.reloadCardAnchors(ctx, doc)
+	}
+	if len(anchors) > 0 {
+		if err := s.Meta.SaveAnchors(ctx, anchors); err != nil {
+			return 0, fmt.Errorf("restore anchors for %s: %w", doc.Book.BookID, err)
+		}
+	}
+	return len(anchors), nil
+}
+
+// loadAnchorRecords reads the optional build/anchors/<bookID>.jsonl truth file.
+func (s *Service) loadAnchorRecords(bookID string) ([]model.Anchor, bool, error) {
+	path := filepath.Join(s.Lib.Root, "build", "anchors", bookID+".jsonl")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("read anchors %s: %w", path, err)
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, true, nil
+	}
+	if trimmed[0] == '[' {
+		var anchors []model.Anchor
+		if err := json.Unmarshal(trimmed, &anchors); err != nil {
+			return nil, true, fmt.Errorf("decode anchors %s: %w", path, err)
+		}
+		return anchors, true, nil
+	}
+	var anchors []model.Anchor
+	sc := bufio.NewScanner(bytes.NewReader(trimmed))
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var a model.Anchor
+		if err := json.Unmarshal([]byte(line), &a); err != nil {
+			return nil, true, fmt.Errorf("decode anchors %s: %w", path, err)
+		}
+		if a.AnchorID == "" {
+			continue
+		}
+		anchors = append(anchors, a)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, true, fmt.Errorf("read anchors %s: %w", path, err)
+	}
+	return anchors, true, nil
 }
 
 func (s *Service) reloadCardAnchors(ctx context.Context, doc *model.CanonicalDocument) (int, error) {
@@ -618,15 +763,7 @@ func (s *Service) reloadCardAnchors(ctx context.Context, doc *model.CanonicalDoc
 	}
 	defer f.Close()
 
-	secMap := make(map[string]model.Section, len(doc.Sections))
-	for _, sec := range doc.Sections {
-		secMap[sec.SectionID] = sec
-	}
-	blkBySec := make(map[string][]model.Block)
-	for _, blk := range doc.Blocks {
-		blkBySec[blk.SectionID] = append(blkBySec[blk.SectionID], blk)
-	}
-
+	seen := make(map[string]struct{})
 	var anchors []model.Anchor
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
@@ -639,32 +776,29 @@ func (s *Service) reloadCardAnchors(ctx context.Context, doc *model.CanonicalDoc
 		if err := json.Unmarshal([]byte(line), &card); err != nil {
 			continue
 		}
-		sec, ok := secMap[card.SectionID]
-		if !ok {
+		if card.RevisionID != "" && card.RevisionID != doc.Revision.RevisionID {
 			continue
 		}
-		blocks := blkBySec[card.SectionID]
 		for _, cl := range card.Claims {
 			if cl.AnchorID == "" || cl.EvidenceQuote == "" {
 				continue
 			}
-			for _, blk := range blocks {
-				if strings.Contains(blk.RawText, cl.EvidenceQuote) || strings.Contains(blk.NormText, cl.EvidenceQuote) {
-					anchors = append(anchors, model.Anchor{
-						AnchorID:    cl.AnchorID,
-						BookID:      doc.Book.BookID,
-						RevisionID:  doc.Revision.RevisionID,
-						SectionID:   sec.SectionID,
-						BlockID:     blk.BlockID,
-						SectionPath: sec.HeadingPath,
-						PageLabel:   blk.PageLabel,
-						Exact:       cl.EvidenceQuote,
-						Status:      model.AnchorActive,
-						CreatedAt:   card.CreatedAt,
-					})
-					break
-				}
+			if _, ok := seen[cl.AnchorID]; ok {
+				continue
 			}
+			if normalized, _ := anchor.Normalize(cl.EvidenceQuote); normalized == "" {
+				continue
+			}
+			a, err := anchor.MintAnchor(doc, card.SectionID, cl.EvidenceQuote)
+			if err != nil {
+				continue
+			}
+			a.AnchorID = cl.AnchorID
+			if !card.CreatedAt.IsZero() {
+				a.CreatedAt = card.CreatedAt
+			}
+			seen[a.AnchorID] = struct{}{}
+			anchors = append(anchors, *a)
 		}
 	}
 	if len(anchors) > 0 {
@@ -673,6 +807,172 @@ func (s *Service) reloadCardAnchors(ctx context.Context, doc *model.CanonicalDoc
 		}
 	}
 	return len(anchors), sc.Err()
+}
+
+// reloadWikiLinks rebuilds links and backlinks from wiki/**/*.md truth files.
+func (s *Service) reloadWikiLinks(ctx context.Context) error {
+	root := s.Lib.WikiDir()
+	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if d.IsDir() || filepath.Ext(path) != ".md" {
+			return nil
+		}
+		switch filepath.Base(path) {
+		case "index.md", "log.md":
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		page, err := wiki.ParsePage(rel, string(data))
+		if err != nil {
+			return err
+		}
+		links := make([]model.Link, 0, len(page.WikiLinks))
+		for _, slug := range page.WikiLinks {
+			links = append(links, model.Link{SourceSlug: page.Slug, TargetSlug: slug, Kind: "wikilink", Weight: 1})
+		}
+		backlinks := make([]model.Backlink, 0, len(page.AnchorIDs))
+		for _, id := range page.AnchorIDs {
+			a, err := s.Meta.GetAnchor(ctx, id)
+			if err != nil || a == nil {
+				continue
+			}
+			backlinks = append(backlinks, model.Backlink{
+				AnchorID:  id,
+				BlockID:   a.BlockID,
+				BookID:    a.BookID,
+				WikiSlug:  page.Slug,
+				WikiTitle: page.Frontmatter.Title,
+			})
+		}
+		return s.Meta.ReplaceWikiLinks(ctx, page.Slug, links, backlinks)
+	})
+}
+
+// rebuildVectors regenerates vectors.hnsw from build/cards/*.jsonl using the active provider.
+func (s *Service) rebuildVectors(ctx context.Context, docs map[string]*model.CanonicalDocument) error {
+	if s.Provider == nil || s.Vector == nil {
+		return nil
+	}
+	cardsDir := filepath.Join(s.Lib.Root, "build", "cards")
+	entries, err := os.ReadDir(cardsDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read cards dir: %w", err)
+	}
+	type vectorItem struct {
+		sectionID string
+		input     string
+		meta      map[string]string
+	}
+	var items []vectorItem
+	for _, entry := range entries {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".jsonl" {
+			continue
+		}
+		cards, err := readCardsFile(filepath.Join(cardsDir, entry.Name()))
+		if err != nil {
+			return err
+		}
+		for _, card := range cards {
+			doc := docs[card.BookID]
+			if doc == nil || (card.RevisionID != "" && card.RevisionID != doc.Revision.RevisionID) {
+				continue
+			}
+			sec, ok := findSection(doc, card.SectionID)
+			headingPath := card.HeadingPath
+			pageLabel := ""
+			var blockIDs []string
+			if ok {
+				headingPath = sec.HeadingPath
+				pageLabel = sec.PageStart
+				blockIDs = sec.BlockIDs
+			}
+			var blockTexts []string
+			for _, blk := range doc.Blocks {
+				if blk.SectionID == card.SectionID {
+					blockTexts = append(blockTexts, blk.RawText)
+				}
+			}
+			input := fmt.Sprintf("[%s | %s]\n%s", doc.Book.Title, strings.Join(headingPath, " / "), card.Summary+"\n"+strings.Join(blockTexts, "\n"))
+			meta := map[string]string{
+				"book_id":    card.BookID,
+				"book_title": doc.Book.Title,
+				"section_id": card.SectionID,
+				"snippet":    card.Summary,
+				"page_label": pageLabel,
+			}
+			if len(blockIDs) > 0 {
+				meta["block_id"] = blockIDs[0]
+			}
+			items = append(items, vectorItem{sectionID: card.SectionID, input: input, meta: meta})
+		}
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	texts := make([]string, len(items))
+	for i := range items {
+		texts[i] = items[i].input
+	}
+	vecs, err := s.Provider.Embed(ctx, texts)
+	if err != nil {
+		return fmt.Errorf("reindex embeddings: %w", err)
+	}
+	if len(vecs) != len(items) {
+		return fmt.Errorf("reindex embeddings: got %d vectors for %d inputs", len(vecs), len(items))
+	}
+	for i := range items {
+		if err := s.Vector.Upsert(items[i].sectionID, vecs[i], items[i].meta); err != nil {
+			return fmt.Errorf("reindex vector %s: %w", items[i].sectionID, err)
+		}
+	}
+	if err := s.Vector.Save(); err != nil {
+		return fmt.Errorf("save vectors: %w", err)
+	}
+	return nil
+}
+
+func readCardsFile(path string) ([]model.SectionCard, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	var cards []model.SectionCard
+	for {
+		var card model.SectionCard
+		if err := dec.Decode(&card); err != nil {
+			if errors.Is(err, io.EOF) {
+				return cards, nil
+			}
+			return nil, fmt.Errorf("decode cards %s: %w", path, err)
+		}
+		cards = append(cards, card)
+	}
+}
+
+func findSection(doc *model.CanonicalDocument, sectionID string) (model.Section, bool) {
+	for _, sec := range doc.Sections {
+		if sec.SectionID == sectionID {
+			return sec, true
+		}
+	}
+	return model.Section{}, false
 }
 
 func (s *Service) buildConceptMap(ctx context.Context) map[string][]string {

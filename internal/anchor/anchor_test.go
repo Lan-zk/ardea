@@ -49,7 +49,7 @@ func TestVerbatimRoundTrip(t *testing.T) {
 		}
 		anchors[a.AnchorID] = a
 		fmt.Fprintf(&md, "{{quote:%s}} [^%s]\n", a.AnchorID, a.AnchorID)
-		fmt.Fprintf(&want, "“%s”[^%s] [^%s]\n", sentences[i], a.AnchorID, a.AnchorID)
+		fmt.Fprintf(&want, "“%s”[^%s]\n", sentences[i], a.AnchorID)
 	}
 	lookup := func(id string) (*model.Anchor, *model.Book, error) { return anchors[id], &d.Book, nil }
 	got, ids, err := BackfillMarkdown(md.String(), lookup)
@@ -78,5 +78,16 @@ func TestMultilineBackfill(t *testing.T) {
 	again, _, err := BackfillMarkdown(got, lookup)
 	if err != nil || got != again {
 		t.Fatal(again, err)
+	}
+}
+
+func TestBackfillAdjacentReference(t *testing.T) {
+	lookup := func(id string) (*model.Anchor, *model.Book, error) {
+		return &model.Anchor{Exact: "原文"}, &model.Book{Title: "书"}, nil
+	}
+	got, _, err := BackfillMarkdown("{{quote:a_1}}[^a_1] {{quote:a_1}} \t[^a_1] {{quote:a_1}}[^a_2]\n[^a_1]", lookup)
+	want := "“原文”[^a_1] “原文”[^a_1] “原文”[^a_1][^a_2]\n[^a_1]\n\n[^a_1]: 《书》: \"原文\"\n[^a_2]: 《书》: \"原文\"\n"
+	if err != nil || got != want {
+		t.Fatal(got, err)
 	}
 }

@@ -14,6 +14,10 @@ import (
 	"time"
 )
 
+// ErrOutputTruncated is returned when a chat completion still hits max_tokens
+// (finish_reason=length) after the automatic retry with a larger budget.
+var ErrOutputTruncated = errors.New("llm: output truncated (finish_reason=length)")
+
 // OpenAIConfig configures an OpenAI-compatible chat and embedding provider.
 type OpenAIConfig struct {
 	BaseURL        string
@@ -114,6 +118,7 @@ type chatCompletionResponse struct {
 			Role    string `json:"role"`
 			Content string `json:"content"`
 		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage struct {
 		PromptTokens     int `json:"prompt_tokens"`
@@ -142,6 +147,16 @@ type embeddingResponse struct {
 // EstimateCost implements ModelProvider using the built-in pricing table.
 func (p *OpenAIProvider) EstimateCost(model string, promptTokens, completionTokens int) float64 {
 	return EstimateCost(model, promptTokens, completionTokens)
+}
+
+// WithBudget returns a shallow copy bound to a fresh budget tracker.
+func (p *OpenAIProvider) WithBudget(budget *BudgetTracker) ModelProvider {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.budget = budget
+	return &cp
 }
 
 func (p *OpenAIProvider) ChatText(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
@@ -257,6 +272,61 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode boo
 			promptEst += EstimateTokens(string(b))
 		}
 	}
+
+	result, err := p.sendChat(ctx, req, jsonMode, promptEst)
+	if err != nil {
+		return nil, err
+	}
+	if result.finishReason == "length" {
+		if req.MaxTokens >= 16384 {
+			return nil, ErrOutputTruncated
+		}
+		retryReq := req
+		retryReq.BypassCache = true
+		retryReq.MaxTokens = 16384
+		result, err = p.sendChat(ctx, retryReq, jsonMode, promptEst)
+		if err != nil {
+			return nil, err
+		}
+		if result.finishReason == "length" {
+			return nil, ErrOutputTruncated
+		}
+	}
+	modelUsed := result.model
+
+	resp := &ChatResponse{
+		Content:          result.content,
+		Model:            modelUsed,
+		PromptTokens:     result.promptTokens,
+		CompletionTokens: result.completionTokens,
+		CostUSD:          result.cost,
+	}
+
+	if !req.BypassCache && p.cache != nil && strings.TrimSpace(result.content) != "" {
+		if err := p.cache.Put(fingerprint, &CacheEntry{
+			Fingerprint:      fingerprint,
+			Kind:             "chat",
+			Model:            modelUsed,
+			Content:          result.content,
+			PromptTokens:     result.promptTokens,
+			CompletionTokens: result.completionTokens,
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return resp, nil
+}
+
+type chatAttempt struct {
+	content          string
+	model            string
+	promptTokens     int
+	completionTokens int
+	cost             float64
+	finishReason     string
+}
+
+func (p *OpenAIProvider) sendChat(ctx context.Context, req ChatRequest, jsonMode bool, promptEst int) (*chatAttempt, error) {
 	completionEst := req.MaxTokens
 	if completionEst <= 0 {
 		completionEst = 512
@@ -317,27 +387,14 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode boo
 		}
 	}
 
-	resp := &ChatResponse{
-		Content:          content,
-		Model:            modelUsed,
-		PromptTokens:     promptTokens,
-		CompletionTokens: completionTokens,
-		CostUSD:          cost,
-	}
-
-	if !req.BypassCache && p.cache != nil && strings.TrimSpace(content) != "" {
-		if err := p.cache.Put(fingerprint, &CacheEntry{
-			Fingerprint:      fingerprint,
-			Kind:             "chat",
-			Model:            modelUsed,
-			Content:          content,
-			PromptTokens:     promptTokens,
-			CompletionTokens: completionTokens,
-		}); err != nil {
-			return nil, err
-		}
-	}
-	return resp, nil
+	return &chatAttempt{
+		content:          content,
+		model:            modelUsed,
+		promptTokens:     promptTokens,
+		completionTokens: completionTokens,
+		cost:             cost,
+		finishReason:     out.Choices[0].FinishReason,
+	}, nil
 }
 
 func responseFormatFor(req ChatRequest) any {

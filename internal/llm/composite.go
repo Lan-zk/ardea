@@ -39,6 +39,26 @@ func (p *CompositeProvider) EstimateCost(model string, promptTokens, completionT
 	return p.Chat.EstimateCost(model, promptTokens, completionTokens)
 }
 
+// WithBudget returns a shallow copy whose chat and embedding providers are bound
+// to a fresh budget tracker when they support rebinding.
+func (p *CompositeProvider) WithBudget(budget *BudgetTracker) ModelProvider {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if rebind, ok := p.Chat.(interface {
+		WithBudget(*BudgetTracker) ModelProvider
+	}); ok {
+		cp.Chat = rebind.WithBudget(budget)
+	}
+	if rebind, ok := p.Embedder.(interface {
+		WithBudget(*BudgetTracker) ModelProvider
+	}); ok {
+		cp.Embedder = rebind.WithBudget(budget)
+	}
+	return &cp
+}
+
 // ProbeConnection sends a minimal uncached chat check to verify live connectivity and credentials.
 func ProbeConnection(ctx context.Context, provider ModelProvider, modelName string) (time.Duration, string, error) {
 	start := time.Now()

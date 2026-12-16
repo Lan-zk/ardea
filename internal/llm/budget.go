@@ -34,6 +34,11 @@ const (
 
 // EstimateCost returns the projected USD cost for the given model and token counts.
 func EstimateCost(model string, promptTokens, completionTokens int) float64 {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	switch lower {
+	case "local", "none", "ardea-local-hash-v1":
+		return 0
+	}
 	if promptTokens < 0 {
 		promptTokens = 0
 	}
@@ -41,7 +46,6 @@ func EstimateCost(model string, promptTokens, completionTokens int) float64 {
 		completionTokens = 0
 	}
 	input, output := defaultInputPerM, defaultOutputPerM
-	lower := strings.ToLower(model)
 	for _, p := range modelPrices {
 		if strings.Contains(lower, p.name) {
 			input, output = p.inputPerM, p.outputPerM
@@ -158,6 +162,16 @@ func (b *BudgetTracker) Spent() float64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.spentUSD
+}
+
+// LimitUSD returns the configured limit, or 0 when unlimited.
+func (b *BudgetTracker) LimitUSD() float64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.limitUSD
 }
 
 // Remaining returns the USD budget still available (excluding pending reservations).

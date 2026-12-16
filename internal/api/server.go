@@ -46,9 +46,22 @@ func NewServer(svc *service.Service) *Server {
 	return &Server{svc: svc, ctx: ctx, cancel: cancel}
 }
 
+type budgetedProvider interface {
+	WithBudget(*llm.BudgetTracker) llm.ModelProvider
+}
+
 func (s *Server) engine() *pipeline.Engine {
 	v := s.svc
-	return pipeline.NewEngine(v.Lib, v.Meta, v.Lexical, v.Vector, v.Provider, v.Budget)
+	limit := v.Lib.Config.Build.DefaultBudget
+	if v.Budget != nil {
+		limit = v.Budget.LimitUSD()
+	}
+	budget := llm.NewBudgetTracker(limit)
+	provider := v.Provider
+	if p, ok := provider.(budgetedProvider); ok {
+		provider = p.WithBudget(budget)
+	}
+	return pipeline.NewEngine(v.Lib, v.Meta, v.Lexical, v.Vector, provider, budget)
 }
 
 func (s *Server) ListenAndServe(ctx context.Context, addr, unixSock string) error {
@@ -115,6 +128,22 @@ func decode[T any](r *http.Request, v *T) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&v); err != nil {
+		return invalid(err.Error())
+	}
+	if v == nil || dec.Decode(new(any)) != io.EOF {
+		return invalid("expected one JSON object")
+	}
+	return nil
+}
+
+// decodeOptional accepts an empty request body and leaves v at its zero value.
+func decodeOptional[T any](r *http.Request, v *T) error {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 		return invalid(err.Error())
 	}
 	if v == nil || dec.Decode(new(any)) != io.EOF {
@@ -271,7 +300,7 @@ func (s *Server) Handler() http.Handler {
 	route(buildRoute, s.startBuild)
 	route("POST /api/v1/lint", func(r *http.Request) (any, error) {
 		var opts pipeline.LintOptions
-		if err := decode(r, &opts); err != nil {
+		if err := decodeOptional(r, &opts); err != nil {
 			return nil, err
 		}
 		return s.engine().Lint(r.Context(), opts)
@@ -409,7 +438,30 @@ func (s *Server) updateConfig(r *http.Request) (any, error) {
 	if err = toml.Unmarshal(data, &cfg); err != nil {
 		return nil, err
 	}
+	credPath := filepath.Join(lib.Root, ".ardea.credentials.toml")
+	var stored struct {
+		LLM struct {
+			APIKey string `toml:"api_key"`
+		} `toml:"llm"`
+		Embedding struct {
+			APIKey string `toml:"api_key"`
+		} `toml:"embedding"`
+	}
+	if credData, credErr := os.ReadFile(credPath); credErr == nil {
+		if err = toml.Unmarshal(credData, &stored); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(credErr, os.ErrNotExist) {
+		return nil, credErr
+	}
 	llmKey, embedKey := cfg.LLM.APIKey, cfg.Embedding.APIKey
+	if stored.LLM.APIKey != "" {
+		llmKey = stored.LLM.APIKey
+	}
+	if stored.Embedding.APIKey != "" {
+		embedKey = stored.Embedding.APIKey
+	}
+	cfg.LLM.APIKey, cfg.Embedding.APIKey = llmKey, embedKey
 	if err = decode(r, &cfg); err != nil {
 		return nil, err
 	}
@@ -419,11 +471,7 @@ func (s *Server) updateConfig(r *http.Request) (any, error) {
 	if cfg.Embedding.APIKey == "" {
 		cfg.Embedding.APIKey = embedKey
 	}
-	data, err = toml.Marshal(cfg)
-	if err != nil {
-		return nil, err
-	}
-	if err = replace(lib.Root, "ardea.toml", data); err != nil {
+	if err = configimport.SaveConfigAtomic(lib.Root, cfg); err != nil {
 		return nil, err
 	}
 	if err = s.svc.ReloadConfig(); err != nil {
@@ -549,7 +597,7 @@ func (s *Server) startBuild(r *http.Request) (any, error) {
 		Books  []string `json:"book_ids"`
 		Force  *bool    `json:"force_rebuild"`
 	}
-	if err := decode(r, &in); err != nil {
+	if err := decodeOptional(r, &in); err != nil {
 		return nil, err
 	}
 	opts := in.BuildOptions
@@ -586,6 +634,7 @@ func (s *Server) startBuild(r *http.Request) (any, error) {
 }
 
 func (s *Server) runBuild(b *stream, job model.Job, opts pipeline.BuildOptions) {
+	defer s.writer.Unlock()
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	var saveErr error
@@ -616,7 +665,6 @@ func (s *Server) runBuild(b *stream, job model.Job, opts pipeline.BuildOptions) 
 		job.Status = model.JobFailed
 		job.ErrorMsg = err.Error()
 	}
-	s.writer.Unlock()
 	b.publish("done", struct {
 		model.Job
 		Result *pipeline.BuildResult `json:"result,omitempty"`

@@ -60,7 +60,15 @@ func TestMarkdown(t *testing.T) {
 	}
 }
 func TestEPUB(t *testing.T) {
-	for _, nav := range []bool{true, false} {
+	for i, body := range []string{
+		`<p>Text<a epub:type="noteref" href="#fn1">1</a></p><aside epub:type="footnote" id="fn1"><p>A note.</p></aside>`,
+		`<p>Text<sup><a href="#fn1">①</a></sup></p><ol><li id="fn1">A note.</li></ol>`,
+		`<p>Text<a class="duokan-footnote" href="#x">注</a></p><li id="x">A note.</li>`,
+		`<p>Text<sup><a href="#x">注</a></sup></p><dd id="x">A note.</dd>`,
+		`<p>Text<a href="#x">①</a></p><div id="x">A note.</div>`,
+		`<p>Text<a role="doc-noteref" href="#x">注</a></p><aside role="doc-footnote" id="x">A note.</aside>`,
+	} {
+		nav := i%2 == 0
 		var buf bytes.Buffer
 		z := zip.NewWriter(&buf)
 		write := func(name, content string) {
@@ -81,13 +89,13 @@ func TestEPUB(t *testing.T) {
 			write("OPS/toc.ncx", `<ncx><navMap><navPoint><navLabel><text>Intro</text></navLabel><content src="c.xhtml"/></navPoint></navMap></ncx>`)
 		}
 		write("OPS/book.opf", `<package><metadata><dc:title>Sample</dc:title></metadata><manifest>`+item+`<item id="c" href="c.xhtml"/></manifest><spine><itemref idref="c"/></spine></package>`)
-		write("OPS/c.xhtml", `<body><p>Text<a epub:type="noteref" href="#fn1">1</a></p><aside epub:type="footnote" id="fn1"><p>A note.</p></aside></body>`)
+		write("OPS/c.xhtml", "<body>"+body+"</body>")
 		if err := z.Close(); err != nil {
 			t.Fatal(err)
 		}
 		d := parseFixture(t, "epub", buf.Bytes())
 		checkNote(t, d)
-		if d.Book.Title != "Sample" || d.Sections[0].Title != "Intro" || len(d.Blocks) != 2 {
+		if d.Book.Title != "Sample" || d.Sections[0].Title != "Intro" || len(d.Blocks) != 2 || d.Blocks[1].RawText != "Text" || d.Footnotes[0].SectionID != d.Blocks[1].SectionID {
 			t.Fatal(d)
 		}
 	}
@@ -180,5 +188,44 @@ func TestUnreferencedFootnote(t *testing.T) {
 	d := parseFixture(t, "md", []byte("Body\n\n[^7]: Unused.\n"))
 	if len(d.Footnotes) != 1 || d.Footnotes[0].RawText != "Unused." || d.Footnotes[0].RefByBlockID != "" {
 		t.Fatal(d.Footnotes)
+	}
+}
+
+func TestPDFParagraphs(t *testing.T) {
+	d := document(ParseOptions{}, "pdfium")
+	pdfBlocks(d, [][]string{
+		{"第一章 开始", "这是一个很长的中文句子，", "中间包含英文PDF", "以及中文。", "“完。”", "下一段。"},
+		{"Chapter Two", "This line wraps into", "another long sentence.", "The story goes on", "here.", "Next paragraph.", "(1) First", "- Another"},
+	}, nil)
+	want := []string{"第一章 开始", "这是一个很长的中文句子，中间包含英文PDF以及中文。“完。”", "下一段。", "Chapter Two", "This line wraps into another long sentence. The story goes on here.", "Next paragraph.", "(1) First", "- Another"}
+	if len(d.Blocks) != len(want) {
+		t.Fatal(d.Blocks)
+	}
+	for i, w := range want {
+		if d.Blocks[i].RawText != w {
+			t.Errorf("block %d: got %q, want %q", i, d.Blocks[i].RawText, w)
+		}
+	}
+}
+
+func TestPDFAlternatingMargins(t *testing.T) {
+	d := document(ParseOptions{}, "pdfium")
+	var pages [][]string
+	for i := 1; i <= 8; i++ {
+		if i <= 2 {
+			pages = append(pages, []string{fmt.Sprintf("Body %d.", i)})
+			continue
+		}
+		side := []string{"Book", "Chapter 1"}[i%2]
+		pages = append(pages, []string{fmt.Sprintf("%s  %d", side, i), fmt.Sprintf("Body %d.", i), fmt.Sprintf("%d %s", i, side)})
+	}
+	pdfBlocks(d, pages, nil)
+	if len(d.Blocks) != len(pages) {
+		t.Fatal(d.Blocks)
+	}
+	for i, b := range d.Blocks {
+		if b.RawText != fmt.Sprintf("Body %d.", i+1) {
+			t.Fatal(b.RawText)
+		}
 	}
 }

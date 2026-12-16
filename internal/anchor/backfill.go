@@ -17,6 +17,7 @@ func BackfillMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book
 	var ids, defs []string
 	var out strings.Builder
 	last := 0
+	previousQuote := ""
 	for _, m := range citation.FindAllStringSubmatchIndex(body, -1) {
 		inline := m[2] >= 0
 		group := 4
@@ -24,6 +25,13 @@ func BackfillMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book
 			group = 2
 		}
 		id := body[m[group]:m[group+1]]
+		gap := body[last:m[0]]
+		if !inline && previousQuote == id && strings.Trim(gap, " \t") == "" {
+			last = m[1]
+			previousQuote = ""
+			continue
+		}
+		previousQuote = ""
 		if _, ok := quotes[id]; !ok {
 			a, b, err := lookup(id)
 			if err != nil {
@@ -34,10 +42,15 @@ func BackfillMarkdown(md string, lookup func(string) (*model.Anchor, *model.Book
 			}
 			quotes[id] = a.Exact
 			ids = append(ids, id)
-			defs = append(defs, fmt.Sprintf(`[^%s]: 《%s》(%s): "%s"`, id, b.Title, a.PageLabel, strings.ReplaceAll(a.Exact, "\n", "\n    ")))
+			page := a.PageLabel
+			if page != "" {
+				page = "(" + page + ")"
+			}
+			defs = append(defs, fmt.Sprintf(`[^%s]: 《%s》%s: "%s"`, id, b.Title, page, strings.ReplaceAll(a.Exact, "\n", "\n    ")))
 		}
-		out.WriteString(body[last:m[0]])
+		out.WriteString(gap)
 		if inline {
+			previousQuote = id
 			fmt.Fprintf(&out, "“%s”", quotes[id])
 		}
 		fmt.Fprintf(&out, "[^%s]", id)

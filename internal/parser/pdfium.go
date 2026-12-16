@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -96,51 +98,133 @@ func (p PDFiumParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonic
 	return finish(d, o), nil
 }
 
+var pdfDigits = regexp.MustCompile(`\p{Nd}+`)
+var pdfSection = regexp.MustCompile(`^第[零〇一二三四五六七八九十百千万两0-9０-９ ]+节`)
+var pdfItem = regexp.MustCompile(`^(?:[0-9]+\.|\([0-9]+\)|（[一二三四五六七八九十百0-9]+）|[-•]\s)`)
+
+func pdfTerminal(text string) bool {
+	r, n := utf8.DecodeLastRuneInString(text)
+	if strings.ContainsRune("”’」』\"", r) {
+		r, _ = utf8.DecodeLastRuneInString(text[:len(text)-n])
+	}
+	return strings.ContainsRune(".!?。！？；：…", r)
+}
+
+func pdfCJK(r rune) bool {
+	return unicode.Is(unicode.Han, r) || strings.ContainsRune("，。、；：！？（）《》「」『』“”’‘—…·", r)
+}
+
+func appendPDFLine(para []rune, line string) []rune {
+	if len(para) > 0 {
+		last := para[len(para)-1]
+		first, _ := utf8.DecodeRuneInString(line)
+		if last == '-' {
+			para = para[:len(para)-1]
+		} else if !pdfCJK(last) && !pdfCJK(first) {
+			para = append(para, ' ')
+		}
+	}
+	return append(para, []rune(line)...)
+}
+
 func pdfBlocks(d *model.CanonicalDocument, pages [][]string, heads map[int][]outline) {
-	top, bottom := map[string]int{}, map[string]int{}
-	for _, lines := range pages {
+	type margins struct {
+		top, bottom map[string]int
+		count       int
+	}
+	sides := [2]margins{}
+	for i := range sides {
+		sides[i] = margins{top: map[string]int{}, bottom: map[string]int{}}
+	}
+	// Short documents may have only one example of each parity.
+	side := func(i int) *margins {
+		if len(pages) < 4 {
+			return &sides[0]
+		}
+		return &sides[i%2]
+	}
+	key := func(s string) string { return pdfDigits.ReplaceAllString(s, "#") }
+	for i, lines := range pages {
+		m := side(i)
+		m.count++
 		if len(lines) > 1 {
-			top[lines[0]]++
-			bottom[lines[len(lines)-1]]++
+			m.top[key(lines[0])]++
+			m.bottom[key(lines[len(lines)-1])]++
 		}
 	}
 	chars := 0
-	threshold := max(2, (len(pages)+1)/2)
 	for i, lines := range pages {
 		label := fmt.Sprintf("p. %d", i+1)
 		for _, h := range heads[i] {
 			addBlock(d, model.BlockHeading, h.title, h.level, label)
 		}
 		if len(lines) > 1 {
+			m := side(i)
+			threshold := max(2, (m.count+1)/2)
 			last := lines[len(lines)-1]
-			if top[lines[0]] >= threshold {
+			if m.top[key(lines[0])] >= threshold {
 				lines = lines[1:]
 			}
-			if bottom[last] >= threshold || last == fmt.Sprint(i+1) {
+			if m.bottom[key(last)] >= threshold || last == fmt.Sprint(i+1) {
 				lines = lines[:len(lines)-1]
 			}
 		}
+		if len(lines) == 0 {
+			continue
+		}
+		lengths := make([]int, len(lines))
 		for j, line := range lines {
-			chars += utf8.RuneCountInString(line)
-			if j == 0 && len(d.Blocks) > 0 {
+			lengths[j] = utf8.RuneCountInString(line)
+			chars += lengths[j]
+		}
+		slices.Sort(lengths)
+		median := float64(lengths[(len(lines)-1)/2]+lengths[len(lines)/2]) / 2
+
+		var para []rune
+		continued := false
+		flush := func() {
+			if len(para) == 0 {
+				return
+			}
+			if continued {
 				prev := &d.Blocks[len(d.Blocks)-1]
-				r, _ := utf8.DecodeLastRuneInString(prev.RawText)
-				if prev.Kind == model.BlockParagraph && !strings.ContainsRune(".!?。！？；：:…」”", r) {
-					sep := " "
-					if unicode.Is(unicode.Han, r) {
-						sep = ""
-					}
-					if r == '-' {
-						prev.RawText = strings.TrimSuffix(prev.RawText, "-")
-						sep = ""
-					}
-					prev.RawText += sep + line
-					prev.NormText, prev.NormToRaw = anchor.Normalize(prev.RawText)
-					continue
+				prev.RawText = string(para)
+				prev.NormText, prev.NormToRaw = anchor.Normalize(prev.RawText)
+				continued = false
+			} else {
+				addBlock(d, model.BlockParagraph, string(para), 0, label)
+			}
+			para = para[:0]
+		}
+		for j, line := range lines {
+			level := 0
+			if chapter.MatchString(line) {
+				level = 1
+			} else if pdfSection.MatchString(line) {
+				level = 2
+			}
+			if level > 0 {
+				flush()
+				if j != 0 || len(heads[i]) == 0 || heads[i][len(heads[i])-1].title != line {
+					addBlock(d, model.BlockHeading, line, level, label)
+				}
+				continue
+			}
+			if pdfItem.MatchString(line) {
+				flush()
+			} else if j == 0 && len(d.Blocks) > 0 {
+				prev := &d.Blocks[len(d.Blocks)-1]
+				if prev.Kind == model.BlockParagraph && !pdfTerminal(prev.RawText) && !strings.HasSuffix(prev.RawText, ":") {
+					para = []rune(prev.RawText)
+					continued = true
 				}
 			}
-			addBlock(d, model.BlockParagraph, line, 0, label)
+			para = appendPDFLine(para, line)
+			if pdfTerminal(line) && (len(para) >= 800 || float64(utf8.RuneCountInString(line)) < 0.78*median) {
+				flush()
+			}
 		}
+		flush()
 	}
 	if chars < 40*max(1, len(pages)) {
 		d.Warnings = append(d.Warnings, "Little text extracted; possibly scanned PDF. Try --parser docling.")

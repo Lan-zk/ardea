@@ -92,7 +92,11 @@ func exactQuote(ctx context.Context, s *service.Service, id, bookID, title, want
 	if err != nil {
 		return err
 	}
-	expected := fmt.Sprintf("“%s”[^%s]\n\n[^%s]: 《%s》(%s): \"%s\"\n", want, id, id, title, a.PageLabel, want)
+	loc := ""
+	if a.PageLabel != "" {
+		loc = "(" + a.PageLabel + ")"
+	}
+	expected := fmt.Sprintf("“%s”[^%s]\n\n[^%s]: 《%s》%s: \"%s\"\n", want, id, id, title, loc, want)
 	if got != expected || !slices.Equal(ids, []string{id}) {
 		return fmt.Errorf("want %q, got %q (%v)", expected, got, ids)
 	}

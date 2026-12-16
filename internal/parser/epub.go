@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/url"
 	"path"
+	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/Lan-zk/ardea/internal/model"
@@ -56,14 +58,36 @@ func attr(n *html.Node, key string) string {
 	}
 	return ""
 }
+
+var epubMarker = regexp.MustCompile(`^(?:\[[0-9]+\]|\([0-9]+\)|[①-⑳]|[0-9]{1,3})$`)
+
 func noteLink(n *html.Node) bool {
-	if n.Data != "a" {
+	if n.Type != html.ElementNode || n.Data != "a" {
 		return false
 	}
-	_, frag, _ := strings.Cut(attr(n, "href"), "#")
-	return strings.Contains(attr(n, "epub:type"), "noteref") || strings.HasPrefix(frag, "fn") || strings.HasPrefix(frag, "note")
+	if strings.Contains(attr(n, "epub:type"), "noteref") ||
+		strings.Contains(attr(n, "role"), "doc-noteref") ||
+		strings.Contains(strings.ToLower(attr(n, "class")), "note") {
+		return true
+	}
+	_, frag, ok := strings.Cut(attr(n, "href"), "#")
+	if !ok || frag == "" {
+		return false
+	}
+	return strings.HasPrefix(frag, "fn") || strings.HasPrefix(frag, "note") ||
+		n.Parent != nil && n.Parent.Data == "sup" || epubMarker.MatchString(epubText(n))
 }
+
+func epubNote(n *html.Node) bool {
+	types := strings.Fields(attr(n, "epub:type"))
+	return slices.Contains(types, "footnote") || n.Data == "aside" && (slices.Contains(types, "endnote") || slices.Contains(types, "note") || strings.Contains(attr(n, "role"), "doc-footnote"))
+}
+
 func epubText(n *html.Node) string {
+	return epubBodyText(n, nil)
+}
+
+func epubBodyText(n *html.Node, skip map[*html.Node]bool) string {
 	var s strings.Builder
 	var walk func(*html.Node)
 	walk = func(node *html.Node) {
@@ -71,7 +95,7 @@ func epubText(n *html.Node) string {
 			s.WriteString(node.Data)
 			return
 		}
-		if node != n && (noteLink(node) || attr(node, "epub:type") == "footnote") {
+		if node != n && (skip[node] || noteLink(node) || epubNote(node)) {
 			return
 		}
 		if node.Data == "br" || node.Data == "p" && s.Len() > 0 {
@@ -199,7 +223,8 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 	for _, file := range order {
 		for n := range roots[file].Descendants() {
 			key := file + "#" + attr(n, "id")
-			if attr(n, "epub:type") == "footnote" || targets[key] {
+			// Numeric backlinks often point to the reference anchor itself.
+			if epubNote(n) || targets[key] && n.Data != "a" {
 				note := addBlock(d, model.BlockFootnote, epubText(n), 0, "")
 				notes[key] = note.BlockID
 				skip[n] = true
@@ -244,7 +269,7 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 				}
 				return
 			}
-			raw := epubText(n)
+			raw := epubBodyText(n, skip)
 			if raw == "" {
 				return
 			}

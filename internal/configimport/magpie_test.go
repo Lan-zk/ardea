@@ -92,6 +92,29 @@ func TestDiscoverAndApplyMagpie(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	rawToml, err := os.ReadFile(filepath.Join(libDir, "ardea.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawToml), "sk-gw-secret-1234") {
+		t.Fatalf("ardea.toml leaked API key:\n%s", rawToml)
+	}
+	credPath := filepath.Join(libDir, ".ardea.credentials.toml")
+	credInfo, err := os.Stat(credPath)
+	if err != nil {
+		t.Fatalf("missing credentials file: %v", err)
+	}
+	if credInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("credentials file mode = %o, want 0600", credInfo.Mode().Perm())
+	}
+	rawCreds, err := os.ReadFile(credPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rawCreds), "sk-gw-secret-1234") {
+		t.Fatalf("credentials file missing API key:\n%s", rawCreds)
+	}
+
 	reopened, err := library.Open(libDir)
 	if err != nil {
 		t.Fatal(err)

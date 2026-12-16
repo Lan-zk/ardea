@@ -269,6 +269,50 @@ func TestSanitizeQuery(t *testing.T) {
 	}
 }
 
+func TestSanitizeQueryPreservesMidWordParticles(t *testing.T) {
+	cases := map[string]string{
+		"吗啡":    "吗啡",
+		"吗啡吗":   "吗啡",
+		"恩典吗？":  "恩典",
+		"恩典吗啡呢": "恩典吗啡",
+	}
+	for input, want := range cases {
+		if got := sanitizeQuery(input); got != want {
+			t.Errorf("sanitizeQuery(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestContainsTermNormRejectsSingleCJKSubstring(t *testing.T) {
+	if containsTermNorm("精神", "神") {
+		t.Fatal(`containsTermNorm("精神", "神") = true, want false`)
+	}
+	if containsTermNorm("神经", "神") {
+		t.Fatal(`containsTermNorm("神经", "神") = true, want false`)
+	}
+	if !containsTermNorm("精神", "精神") {
+		t.Fatal(`containsTermNorm("精神", "精神") = false, want true`)
+	}
+	if !containsTermNorm("grace", "grace") || containsTermNorm("graceful", "grace") {
+		t.Fatal("ASCII term boundary matching regressed")
+	}
+}
+
+func TestSegTokenizerPositionsAdvanceMonotonically(t *testing.T) {
+	input := strings.Repeat("恩典与自由", 200)
+	tokens := segTokenizer{}.Tokenize([]byte(input))
+	if len(tokens) == 0 {
+		t.Fatal("expected tokens")
+	}
+	lastStart := -1
+	for i, tok := range tokens {
+		if tok.Start < lastStart || tok.End <= tok.Start || tok.Start < 0 || tok.End > len(input) {
+			t.Fatalf("token %d has invalid/non-monotonic range: %+v (previous start %d)", i, tok, lastStart)
+		}
+		lastStart = tok.Start
+	}
+}
+
 func TestSearchBookAndGenreFilters(t *testing.T) {
 	idx, _ := openTestIndex(t)
 	mustIndex(t, idx, simpleDocument("b1", "神学卷一", "theology", "s1", "blk1", "恩典与主权是神学核心。"), nil)

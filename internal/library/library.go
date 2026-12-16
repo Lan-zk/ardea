@@ -166,7 +166,19 @@ func (l *Library) Reload() error {
 	return nil
 }
 
-// LoadConfig reads ardea.toml and resolves API keys from environment variables when omitted.
+const credentialsFileName = ".ardea.credentials.toml"
+
+type credentialsConfig struct {
+	LLM struct {
+		APIKey string `toml:"api_key"`
+	} `toml:"llm"`
+	Embedding struct {
+		APIKey string `toml:"api_key"`
+	} `toml:"embedding"`
+}
+
+// LoadConfig reads ardea.toml, overlays .ardea.credentials.toml when present,
+// and resolves API keys from environment variables when omitted.
 func LoadConfig(path string) (model.LibraryConfig, error) {
 	var cfg model.LibraryConfig
 	data, err := os.ReadFile(path)
@@ -175,6 +187,21 @@ func LoadConfig(path string) (model.LibraryConfig, error) {
 	}
 	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse config %s: %w", path, err)
+	}
+	credPath := filepath.Join(filepath.Dir(path), credentialsFileName)
+	if credData, err := os.ReadFile(credPath); err == nil {
+		var creds credentialsConfig
+		if err := toml.Unmarshal(credData, &creds); err != nil {
+			return cfg, fmt.Errorf("parse credentials %s: %w", credPath, err)
+		}
+		if creds.LLM.APIKey != "" {
+			cfg.LLM.APIKey = creds.LLM.APIKey
+		}
+		if creds.Embedding.APIKey != "" {
+			cfg.Embedding.APIKey = creds.Embedding.APIKey
+		}
+	} else if !os.IsNotExist(err) {
+		return cfg, fmt.Errorf("read credentials %s: %w", credPath, err)
 	}
 	if cfg.LLM.APIKey == "" && cfg.LLM.APIKeyEnv != "" {
 		cfg.LLM.APIKey = os.Getenv(cfg.LLM.APIKeyEnv)

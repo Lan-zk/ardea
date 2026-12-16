@@ -46,8 +46,9 @@ const (
 	kindSection = "section"
 	kindBlock   = "block"
 
-	sourceLexical = "lexical"
-	aliasFileName = "ardea_concept_aliases.json"
+	sourceLexical   = "lexical"
+	aliasFileName   = "ardea_concept_aliases.json"
+	boltLockTimeout = "3s"
 )
 
 var searchFields = []string{
@@ -249,16 +250,12 @@ func (segTokenizer) Tokenize(input []byte) analysis.TokenStream {
 				if w == "" || !containsWordRune(w) {
 					continue
 				}
-				idx := -1
-				if rel := strings.Index(run[cursor:], w); rel >= 0 {
-					idx = cursor + rel
-					cursor = idx + len(w)
-				} else if rel := strings.Index(run, w); rel >= 0 {
-					idx = rel
-				}
-				if idx < 0 {
+				rel := strings.Index(run[cursor:], w)
+				if rel < 0 {
 					continue
 				}
+				idx := cursor + rel
+				cursor = idx + len(w)
 				add(w, runStart+idx, runStart+idx+len(w), analysis.Ideographic)
 			}
 			continue
@@ -371,7 +368,7 @@ func Open(indexPath string) (*Index, error) {
 		return nil, fmt.Errorf("bleve: load gse dictionary: %w", err)
 	}
 
-	idx, err := blevev2.Open(indexPath)
+	idx, err := blevev2.OpenUsing(indexPath, map[string]interface{}{"bolt_timeout": boltLockTimeout})
 	if err != nil {
 		if errors.Is(err, blevev2.ErrorIndexPathDoesNotExist) || errors.Is(err, blevev2.ErrorIndexMetaMissing) {
 			if mkErr := os.MkdirAll(indexPath, 0o755); mkErr != nil {
@@ -381,9 +378,12 @@ func Open(indexPath string) (*Index, error) {
 			if mErr != nil {
 				return nil, fmt.Errorf("bleve: build mapping: %w", mErr)
 			}
-			idx, err = blevev2.New(indexPath, im)
+			idx, err = blevev2.NewUsing(indexPath, im, blevev2.Config.DefaultIndexType, blevev2.Config.DefaultKVStore, map[string]interface{}{"bolt_timeout": boltLockTimeout})
 		}
 		if err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "timeout") {
+				return nil, fmt.Errorf("bleve: index %s is locked by another process (lock timeout %s): %w", indexPath, boltLockTimeout, err)
+			}
 			return nil, fmt.Errorf("bleve: open %s: %w", indexPath, err)
 		}
 	}
@@ -842,7 +842,7 @@ func (ix *Index) resolveQueryConceptIDs(clean string, provided []string) []strin
 	return sortedSet(ids)
 }
 
-var queryParticles = []string{"为什么", "如何", "什么", "请问", "吗", "呢"}
+var queryParticles = []string{"为什么", "如何", "什么", "请问"}
 
 // sanitizeQuery strips question particles, punctuation, and Bleve query-syntax characters.
 // Structured Bleve queries never parse query-string syntax; stripping these characters is
@@ -851,6 +851,22 @@ func sanitizeQuery(raw string) string {
 	cleaned := raw
 	for _, particle := range queryParticles {
 		cleaned = strings.ReplaceAll(cleaned, particle, " ")
+	}
+	trimEnd := func(s string) string {
+		return strings.TrimRightFunc(s, func(r rune) bool {
+			return unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r)
+		})
+	}
+	cleaned = trimEnd(cleaned)
+	// 吗/呢 are stripped only at question endings; mid-word (e.g. 吗啡) stays intact.
+	for {
+		trimmed := strings.TrimSuffix(cleaned, "吗")
+		trimmed = strings.TrimSuffix(trimmed, "呢")
+		trimmed = trimEnd(trimmed)
+		if trimmed == cleaned {
+			break
+		}
+		cleaned = trimmed
 	}
 	var b strings.Builder
 	space := false
@@ -1047,6 +1063,9 @@ func containsTermNorm(normalizedText, normalizedTerm string) bool {
 		return false
 	}
 	if !isASCIIOnly(normalizedTerm) {
+		if utf8.RuneCountInString(normalizedTerm) < 2 {
+			return false
+		}
 		return strings.Contains(normalizedText, normalizedTerm)
 	}
 	cursor := 0
