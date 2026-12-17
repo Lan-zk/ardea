@@ -1,205 +1,198 @@
 package views
 
 import (
-	"slices"
+	"fmt"
+	"strings"
 
-	"github.com/Lan-zk/ardea/internal/model"
-	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
 
-var tint = gfx.RGB24(0xeff6f4)
-var ink = gfx.RGB24(0x126556)
-
-func panel(c v.C) v.Box {
-	return v.Scroll(c).FillHeight().MinHeight(0).Pad(14).Gap(8).Radius(12).Background(tint)
+// MapNode represents one concept/entity node on the 2D knowledge map canvas.
+type MapNode struct {
+	Slug        string
+	Title       string
+	PageType    string
+	X           float32
+	Y           float32
+	Radius      float32
+	Degree      int
+	Active      bool
+	Locked      bool
+	Preview     bool
+	AnchorRatio float64
 }
 
-func heading(c v.C, s string) { v.Text(c, s).FontSize(17).Bold().Color(ink) }
-
-func title(p *model.WikiPage) string {
-	if p.Frontmatter.Title != "" {
-		return p.Frontmatter.Title
-	}
-	return p.Slug
+// MapEdge connects two related MapNodes.
+type MapEdge struct {
+	From   string
+	To     string
+	Weight float32
 }
 
-func truncateLabel(s string, maxUnits int) string {
-	units := 0
-	for i, r := range s {
-		w := 1
-		if r > 0x7f {
-			w = 2
-		}
-		if units+w > maxUnits-1 {
-			return s[:i] + "…"
-		}
-		units += w
-	}
-	return s
+// MapViewState holds the 2D vector canvas state and inline merges.yaml curation inputs.
+type MapViewState struct {
+	Nodes        []MapNode
+	Edges        []MapEdge
+	SelectedSlug string
+	HoveredSlug  string
+	Query        string
+	TypeFilter   string
+	Zoom         float32
+	PanX         float32
+	PanY         float32
+	MergeAlias   string
+	StatusNote   string
 }
 
-func choice(c v.C, label string, selected bool) bool {
-	b := v.Button(c, truncateLabel(label, 24)).FillWidth()
-	if !selected {
-		b.Ghost()
-	}
-	return b.Clicked()
+// MapActions wires Knowledge Map interactions to the app controller.
+type MapActions struct {
+	OnSelectNode  func(slug string)
+	OnOpenWiki    func(slug string)
+	OnCompileNode func(slug string)
+	OnAddMerge    func(canonicalSlug, alias string)
+	OnResetView   func()
 }
 
-type entry struct {
-	id, label string
-	depth     int
-}
+// RenderMap renders the 2D vector Knowledge Map with inline merges.yaml curation.
+func RenderMap(c v.C, tok Tokens, st *MapViewState, act MapActions) {
+	if st.Zoom <= 0 {
+		st.Zoom = 1
+	}
+	if st.TypeFilter == "" {
+		st.TypeFilter = "all"
+	}
 
-type Graph struct {
-	Tree     *pipeline.MapTree
-	rows     []entry
-	names    map[string]string
-	pages    map[string]bool
-	adjacent map[string][]string
-	focus    string
-	offset   int
-	edges    func(*v.DrawContext)
-	count    int
-}
-
-func (g *Graph) Load(tree *pipeline.MapTree, pages []model.WikiPage) {
-	if tree == nil {
-		tree = &pipeline.MapTree{}
-	}
-	old := g.focus
-	*g = Graph{Tree: tree, names: map[string]string{}, pages: map[string]bool{}, adjacent: map[string][]string{}}
-	g.edges = g.drawEdges
-	for _, p := range pages {
-		g.names[p.Slug] = title(&p)
-		g.pages[p.Slug] = true
-	}
-	for _, x := range tree.Concepts {
-		g.names[x.ConceptID] = x.Canonical
-	}
-	for _, t := range tree.Topics {
-		g.names[t.TopicID] = t.Title
-	}
-	link := func(x, y string) {
-		if x == y || g.names[x] == "" || g.names[y] == "" || slices.Contains(g.adjacent[x], y) {
-			return
-		}
-		g.adjacent[x] = append(g.adjacent[x], y)
-		g.adjacent[y] = append(g.adjacent[y], x)
-	}
-	seen := map[string]bool{}
-	add := func(id string, depth int) {
-		if seen[id] {
-			return
-		}
-		seen[id] = true
-		if g.names[id] == "" {
-			g.names[id] = id
-		}
-		g.rows = append(g.rows, entry{id, g.names[id], depth})
-	}
-	for _, t := range tree.Topics {
-		add(t.TopicID, 0)
-		for _, sub := range t.Subtopics {
-			g.rows = append(g.rows, entry{"", sub.Title, 1})
-			for _, id := range sub.ConceptIDs {
-				add(id, 2)
-				link(t.TopicID, id)
+	v.Column(c).Gap(tok.Gap).Pad(14).Grow(1).Children(func() {
+		v.Row(c).Gap(8).Items(v.Center).Children(func() {
+			v.Text(c, "知识地图").FontSize(16).Bold().Color(tok.Text)
+			v.TextField(c, &st.Query, "", "高亮节点...").Width(180)
+			if v.Button(c, "放大").Small().Ghost().Clicked() && st.Zoom < 2.4 {
+				st.Zoom *= 1.18
 			}
-		}
-		for _, id := range t.ConceptIDs {
-			add(id, 2)
-			link(t.TopicID, id)
-		}
-	}
-	for _, x := range tree.Concepts {
-		add(x.ConceptID, 0)
-	}
-	for _, e := range tree.Edges {
-		link(e.SourceSlug, e.TargetSlug)
-	}
-	for _, p := range pages {
-		add(p.Slug, 0)
-		for _, id := range p.WikiLinks {
-			link(p.Slug, id)
-		}
-		for _, id := range p.Frontmatter.Concepts {
-			link(p.Slug, id)
-		}
-	}
-	if len(g.rows) > 0 {
-		g.focus = g.rows[0].id
-	}
-	if seen[old] {
-		g.focus = old
-	}
-}
-
-func (g *Graph) Draw(c v.C, open func(string)) {
-	panel(c).Width(260).Children(func() {
-		heading(c, "Topics & pages")
-		for _, r := range g.rows {
-			if r.id == "" {
-				v.Text(c, r.label).Muted().PadX(12)
-				continue
+			if v.Button(c, "缩小").Small().Ghost().Clicked() && st.Zoom > 0.45 {
+				st.Zoom /= 1.18
 			}
-			v.Row(c.Key(r.id)).FillWidth().PadX(float32(r.depth) * 9).Children(func() {
-				if choice(c, r.label, r.id == g.focus) {
-					g.focus = r.id
-					g.offset = 0
+			if v.Button(c, "重置视角").Small().Ghost().Clicked() {
+				st.Zoom = 1
+				st.PanX = 0
+				st.PanY = 0
+				if act.OnResetView != nil {
+					act.OnResetView()
+				}
+			}
+			v.Spacer(c)
+			Pill(c, fmt.Sprintf("%d 节点 · %d 连线", len(st.Nodes), len(st.Edges)), tok.CardAlt, tok.TextMuted)
+		})
+
+		graphBox := v.Stack(c).Background(tok.Surface).Border(1, tok.BorderSub).Radius(tok.Radius).Clip().Grow(1)
+		graphBox.Draw(func(dc *v.DrawContext) {
+			szW, szH := dc.Rect.Width, dc.Rect.Height
+			dc.Canvas.Fill(dc.Rect, tok.Surface)
+
+			posBySlug := make(map[string]gfx.Point, len(st.Nodes))
+			for _, n := range st.Nodes {
+				px := szW/2 + (n.X+st.PanX)*st.Zoom
+				py := szH/2 + (n.Y+st.PanY)*st.Zoom
+				posBySlug[n.Slug] = gfx.Point{X: px, Y: py}
+			}
+
+			for _, e := range st.Edges {
+				p1, ok1 := posBySlug[e.From]
+				p2, ok2 := posBySlug[e.To]
+				if !ok1 || !ok2 {
+					continue
+				}
+				col := tok.Border
+				w := float32(1.2)
+				if e.From == st.SelectedSlug || e.To == st.SelectedSlug {
+					col = tok.Accent
+					w = 2.0
+				}
+				var pb gfx.PathBuilder
+				pb.MoveTo(p1.X, p1.Y)
+				pb.LineTo(p2.X, p2.Y)
+				dc.Canvas.DrawPath(pb.Path(szW, szH), dc.Rect, gfx.PathStyle{
+					Stroke:      col,
+					StrokeWidth: w,
+				})
+			}
+		}).Children(func() {
+			rect := graphBox.Rect()
+			w, h := rect.Width, rect.Height
+			if w <= 0 {
+				w = 780
+			}
+			if h <= 0 {
+				h = 460
+			}
+			q := strings.ToLower(strings.TrimSpace(st.Query))
+			for i, n := range st.Nodes {
+				node := n
+				px := w/2 + (node.X+st.PanX)*st.Zoom - 48
+				py := h/2 + (node.Y+st.PanY)*st.Zoom - 16
+				if px < 8 || py < 8 || px > w-110 || py > h-40 {
+					continue
+				}
+				bg, bd := tok.Card, tok.Border
+				if !node.Active {
+					bg = tok.CardAlt
+				}
+				if node.Preview {
+					bd = tok.Amber
+				}
+				if q != "" && (strings.Contains(strings.ToLower(node.Title), q) || strings.Contains(strings.ToLower(node.Slug), q)) {
+					bg, bd = tok.BlueSoft, tok.Blue
+				}
+				if node.Slug == st.SelectedSlug {
+					bg, bd = tok.AccentSoft, tok.Accent
+				}
+				chipCtx := c.KeyInt(i)
+				chip := v.Row(chipCtx).At(px, py).Background(bg).Border(1, bd).Radius(999).PadX(10).PadY(5).Hit(v.ID(chipCtx), node.Slug).Children(func() {
+					v.Text(c, TruncateLabel(orDefault(node.Title, node.Slug), 12)).FontSize(11).Bold().Color(tok.Text)
+				})
+				if chip.Clicked() {
+					st.SelectedSlug = node.Slug
+					if act.OnSelectNode != nil {
+						act.OnSelectNode(node.Slug)
+					}
+				}
+			}
+		})
+
+		if sel := findMapNode(st.Nodes, st.SelectedSlug); sel != nil {
+			statusText := fmt.Sprintf("关联度 %d · 原典锚定 %.0f%%", sel.Degree, sel.AnchorRatio*100)
+			if !sel.Active {
+				statusText += " · 尚未生成 Wiki 页面"
+			}
+			v.Row(c).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(12).PadY(10).Gap(8).Items(v.Center).Children(func() {
+				v.Column(c).Gap(3).Grow(1).Children(func() {
+					v.Row(c).Gap(8).Items(v.Center).Children(func() {
+						Pill(c, WikiTypeLabel(sel.PageType), tok.AccentSoft, tok.AccentText)
+						v.Text(c, TruncateLabel(orDefault(sel.Title, sel.Slug), 28)).FontSize(14).Bold().Color(tok.Text)
+					})
+					v.Text(c, statusText).FontSize(11).Color(tok.TextMuted)
+				})
+				v.TextField(c, &st.MergeAlias, "", "输入同义词并入 merges.yaml...").Width(210)
+				if v.Button(c, "合并别名").Small().Secondary().Clicked() && act.OnAddMerge != nil && strings.TrimSpace(st.MergeAlias) != "" {
+					act.OnAddMerge(sel.Slug, st.MergeAlias)
+				}
+				if v.Button(c, "按需编译").Small().Ghost().Clicked() && act.OnCompileNode != nil {
+					act.OnCompileNode(sel.Slug)
+				}
+				if v.Button(c, "打开 Wiki").Small().Clicked() && act.OnOpenWiki != nil {
+					act.OnOpenWiki(sel.Slug)
 				}
 			})
 		}
 	})
-	v.Column(c).Fill().Center().Gap(18).Children(func() {
-		if g.focus == "" {
-			heading(c, "No map yet")
-			v.Text(c, "Run a preview build in Settings to generate topics.").Muted()
-			return
-		}
-		id := g.focus
-		all := g.adjacent[id]
-		nodes := all[g.offset:min(g.offset+6, len(all))]
-		width := min(float32(740), max(300, c.Bounds().Width-320))
-		nodeWidth := width * .3
-		// Node buttons and path endpoints share the same local coordinate system.
-		g.count = len(nodes)
-		v.Row(c).Size(width, 356).Draw(g.edges).Children(func() {
-			v.Button(c.Key("center"), g.names[id]).Absolute().Left((width-nodeWidth)/2).Top(160).Size(nodeWidth, 36)
-			for i, n := range nodes {
-				if v.Button(c.Key(n), g.names[n]).Outline().Absolute().Left(nodeX(i, width)).Top(nodeY(i, len(nodes))).Size(nodeWidth, 36).Clicked() {
-					g.focus = n
-					g.offset = 0
-				}
-			}
-		})
-		if len(all) > 6 && v.Button(c, "More neighbors").Ghost().Clicked() {
-			g.offset += 6
-			if g.offset >= len(all) {
-				g.offset = 0
-			}
-		}
-		if v.Button(c, "Open Wiki").Disabled(!g.pages[id]).Clicked() {
-			open(id)
-		}
-	})
 }
 
-func nodeX(i int, width float32) float32 { return float32(i%2) * width * .7 }
-
-func nodeY(i, count int) float32 { return 160 + 106*float32(i/2) - 53*float32((count-1)/2) }
-
-func (g *Graph) drawEdges(d *v.DrawContext) {
-	if g.count == 0 {
-		return
+func findMapNode(nodes []MapNode, slug string) *MapNode {
+	for i := range nodes {
+		if nodes[i].Slug == slug {
+			return &nodes[i]
+		}
 	}
-	width := d.Rect.Width
-	path := d.Canvas.PathBuilder()
-	for i := range g.count {
-		path.MoveTo(width/2, 178)
-		path.LineTo(nodeX(i, width)+width*.15, nodeY(i, g.count)+18)
-	}
-	d.Canvas.DrawPath(path.Path(width, 356), d.Rect, gfx.PathStyle{Stroke: gfx.RGB24(0x85afa5), StrokeWidth: 2})
+	return nil
 }

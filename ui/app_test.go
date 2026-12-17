@@ -1,194 +1,294 @@
 package ui
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/service"
-	"github.com/Lan-zk/ardea/internal/wiki"
+	"github.com/Lan-zk/ardea/ui/views"
 	"github.com/vivaui/viva/app"
+	"github.com/vivaui/viva/gfx"
 	"github.com/vivaui/viva/headless"
 	v "github.com/vivaui/viva/ui"
 )
 
-func must(t testing.TB, err error) {
+func setupTestDesktopApp(t *testing.T) (*App, string) {
 	t.Helper()
+	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
+	t.Setenv("OPENAI_API_KEY", "sk-secret-must-not-leak")
+
+	root := t.TempDir()
+	libDir := filepath.Join(root, "lib")
+	if _, err := library.Init(libDir); err != nil {
+		t.Fatalf("library.Init: %v", err)
+	}
+
+	// Write a sample book and import it.
+	bookPath := filepath.Join(root, "sample.md")
+	bookBody := "# 第一章 知识与溯源\n\n知识处理引擎必须保证原典溯源可靠。\n\n# 第二章 跨书综合\n\n不同学者对同一概念常有分歧。\n"
+	if err := os.WriteFile(bookPath, []byte(bookBody), 0o644); err != nil {
+		t.Fatalf("write sample book: %v", err)
+	}
+
+	svc, err := service.Open(libDir)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("service.Open: %v", err)
 	}
+	ctx := context.Background()
+	addRes, err := svc.AddBook(ctx, bookPath, service.AddOptions{})
+	if err != nil {
+		t.Fatalf("AddBook: %v", err)
+	}
+
+	// Seed an anchor and a Wiki page referencing it.
+	secs, _ := svc.Meta.ListSections(ctx, addRes.BookID, addRes.RevisionID)
+	if len(secs) > 0 {
+		blks, _ := svc.Meta.ListSectionBlocks(ctx, secs[0].SectionID)
+		if len(blks) > 0 {
+			_ = svc.Meta.SaveAnchor(ctx, &model.Anchor{
+				AnchorID:   "anc-demo-1",
+				BookID:     addRes.BookID,
+				RevisionID: addRes.RevisionID,
+				SectionID:  secs[0].SectionID,
+				BlockID:    blks[0].BlockID,
+				Exact:      "知识处理引擎必须保证原典溯源可靠。",
+				Status:     model.AnchorActive,
+				CreatedAt:  time.Now(),
+			})
+		}
+	}
+
+	wikiDir := svc.Lib.WikiDir()
+	_ = os.MkdirAll(filepath.Join(wikiDir, "concepts"), 0o755)
+	wikiMD := "---\ntitle: 原典溯源\nslug: concepts/provenance\npage_type: concept\nlocked: false\n---\n\n## 共识\n\n知识处理引擎必须保证原典溯源可靠 [^anc-demo-1]。\n"
+	if err := os.WriteFile(filepath.Join(wikiDir, "concepts", "provenance.md"), []byte(wikiMD), 0o644); err != nil {
+		t.Fatalf("write wiki page: %v", err)
+	}
+
+	// Seed workspace threads and outputs (MD, PPT, Outline).
+	ws := views.WorkspaceData{
+		Threads: []views.Thread{
+			{
+				ID:        "th-1",
+				Title:     "原典溯源机制",
+				UpdatedAt: "2026-12-17 10:00",
+				Messages: []views.ThreadMessage{
+					{ID: "m1", Role: "user", Text: "什么是原典溯源？", CreatedAt: "10:00"},
+					{ID: "m2", Role: "assistant", Text: "原典溯源确保每条结论都有逐字依据。", Cites: []string{"anc-demo-1"}, OutputID: "out-ppt", CreatedAt: "10:01"},
+				},
+			},
+		},
+		Outputs: []views.OutputDoc{
+			{
+				ID:        "out-ppt",
+				Kind:      "ppt",
+				Title:     "原典溯源汇报",
+				Summary:   "3 页幻灯片",
+				Cites:     []string{"anc-demo-1"},
+				UpdatedAt: "2026-12-17 10:01",
+				Slides: []views.OutputSlide{
+					{Title: "第一页：核心原则", Bullets: []string{"效果优先", "逐字溯源"}, Notes: "开场说明", Cites: []string{"anc-demo-1"}},
+					{Title: "第二页：工程架构", Bullets: []string{"纯 Go 核心", "Viva 桌面端"}, Notes: "架构拆解"},
+				},
+			},
+			{
+				ID:        "out-md",
+				Kind:      "md",
+				Title:     "跨书综合综述",
+				Summary:   "Markdown 综述",
+				Markdown:  "# 综述\n\n原典溯源是个人知识库的基石 [^anc-demo-1]。",
+				Cites:     []string{"anc-demo-1"},
+				UpdatedAt: "2026-12-17 10:02",
+			},
+		},
+	}
+	if err := views.SaveWorkspaceData(libDir, ws); err != nil {
+		t.Fatalf("SaveWorkspaceData: %v", err)
+	}
+
+	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, svc.Budget)
+	a := NewApp(svc, eng)
+	a.m.statePath = filepath.Join(root, "desktop.json")
+	t.Cleanup(func() { _ = a.Close() })
+	return a, libDir
 }
 
-func fixture(t testing.TB) (*App, *app.Driver) {
+func checkLayoutZero(t *testing.T, d *app.Driver, label string) {
 	t.Helper()
-	dir := t.TempDir()
-	_, err := library.Init(dir)
-	must(t, err)
-	s, err := service.Open(dir)
-	must(t, err)
-	t.Cleanup(func() { s.Close() })
-	path := filepath.Join(t.TempDir(), "birds.md")
-	must(t, os.WriteFile(path, []byte("# Habitat\n\n苍鹭生活在湿地。[^1]\n\n[^1]: Field notes.\n"), 0600))
-	ctx := t.Context()
-	book, err := s.AddBook(ctx, path, service.AddOptions{})
-	must(t, err)
-	secs, err := s.Meta.ListSections(ctx, book.BookID, book.RevisionID)
-	must(t, err)
-	blocks, err := s.Meta.ListSectionBlocks(ctx, secs[0].SectionID)
-	must(t, err)
-	a := model.Anchor{AnchorID: "a_12345678", BookID: book.BookID, RevisionID: book.RevisionID, SectionID: secs[0].SectionID, Exact: "苍鹭生活在湿地。", PageLabel: "12", Status: model.AnchorActive}
-	for _, b := range blocks {
-		if strings.Contains(b.RawText, "苍鹭") {
-			a.BlockID = b.BlockID
-		}
+	snap := d.Snapshot()
+	issues := headless.CheckLayout(snap)
+	if len(issues) > 0 {
+		t.Fatalf("%s: expected 0 layout issues, got %d: %+v", label, len(issues), issues)
 	}
-	if a.BlockID == "" {
-		t.Fatal("missing passage")
-	}
-	must(t, s.Meta.SaveAnchor(ctx, &a))
-	fm := model.WikiFrontmatter{Title: "苍鹭", Slug: "marsh", PageType: "concept"}
-	raw, err := wiki.RenderPage(fm, "## 原文明示\n苍鹭 [^a_12345678]\n\n## 跨书归纳\n\n## 库中空白")
-	must(t, err)
-	must(t, os.WriteFile(filepath.Join(s.Lib.WikiDir(), "marsh.md"), []byte(raw), 0600))
-	must(t, s.Meta.ReplaceWikiLinks(ctx, fm.Slug, nil, []model.Backlink{{WikiTitle: fm.Title, WikiSlug: fm.Slug, BookID: book.BookID, BlockID: a.BlockID, AnchorID: a.AnchorID}}))
-	must(t, os.MkdirAll(filepath.Join(dir, "build"), 0700))
-	must(t, os.WriteFile(filepath.Join(dir, "build", "map.json"), []byte(`{"topics":[{"topic_id":"birds","title":"Birds","subtopics":[{"title":"Water birds","concept_ids":["marsh"]}]}],"concepts":[{"concept_id":"marsh","canonical":"苍鹭"}]}`), 0600))
-	m := NewApp(s, pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Vector, s.Provider, s.Budget))
-	t.Cleanup(m.Close)
-	d, err := app.NewDriver(m.Config(), nil)
-	must(t, err)
-	t.Cleanup(d.Close)
-	return m, d
 }
 
-func click(t testing.TB, d *app.Driver, label string) {
-	t.Helper()
-	var labels []string
-	for _, hit := range d.Snapshot().Hits {
-		labels = append(labels, hit.Label)
-		if hit.Label == label {
-			b := hit.Bounds
-			must(t, d.Click(b.X+b.Width/2, b.Y+b.Height/2))
-			return
-		}
+func TestDesktopAllViewsAndInteractions(t *testing.T) {
+	a, libDir := setupTestDesktopApp(t)
+	d, err := app.NewDriver(a.Config(), &gfx.Canvas{})
+	if err != nil {
+		t.Fatalf("app.NewDriver: %v", err)
 	}
-	t.Fatalf("missing %q in %q", label, labels)
-}
+	defer d.Close()
 
-func TestDesktop(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "test-only-secret")
-	m, d := fixture(t)
-	check := func(view string) {
-		t.Helper()
-		if m.active != view {
-			t.Fatalf("want %s, got %s (%s)", view, m.active, m.status)
-		}
-		for range 3 {
-			m.wake.Invalidate()
-			must(t, d.Pump())
-		}
-		if issues := headless.CheckLayout(d.Snapshot()); len(issues) > 0 {
-			t.Errorf("%s: %+v", view, issues)
-		}
+	// 1. Library shelf & list modes
+	a.m.active = "library"
+	d.Frame()
+	checkLayoutZero(t, d, "library-shelf")
+
+	a.m.library.ViewMode = "list"
+	d.Frame()
+	checkLayoutZero(t, d, "library-list")
+
+	// 2. Wiki + Right Companion Inspector (source mode)
+	a.m.active = "wiki"
+	d.Frame()
+	checkLayoutZero(t, d, "wiki")
+
+	a.inspectAnchor("anc-demo-1")
+	d.Frame()
+	checkLayoutZero(t, d, "wiki-with-inspector")
+	if !a.m.inspector.Open || a.m.inspector.AnchorID != "anc-demo-1" {
+		t.Fatalf("expected inspector open on anc-demo-1, got %+v", a.m.inspector)
 	}
-	check("map")
-	click(t, d, "苍鹭")
-	click(t, d, "Open Wiki")
-	check("wiki")
-	click(t, d, "Knowledge Map")
-	click(t, d, "Wiki")
-	check("wiki")
-	click(t, d, "苍鹭")
-	click(t, d, "[^a_12345678]")
-	check("wiki")
-	if m.wiki.Preview == nil || m.wiki.Preview.Anchor.Exact != "苍鹭生活在湿地。" {
-		t.Fatal("missing quote")
+	a.m.inspector.Open = false
+
+	// 3. Knowledge Map + merges.yaml curation
+	a.m.mapState.Nodes = []views.MapNode{
+		{Slug: "concepts/provenance", Title: "原典溯源", PageType: "concept", X: -120, Y: 0, Radius: 14, Degree: 2, Active: true, AnchorRatio: 1.0},
+		{Slug: "concepts/synthesis", Title: "跨书综合", PageType: "topic", X: 140, Y: 40, Radius: 14, Degree: 1, Active: false, AnchorRatio: 0.8},
 	}
-	click(t, d, "Jump to Book Reader")
-	check("reader")
-	if m.reader.Window.Anchor.AnchorID != "a_12345678" {
-		t.Fatal("wrong passage")
-	}
-	click(t, d, "苍鹭")
-	check("wiki")
-	click(t, d, "Edit")
-	check("wiki")
-	click(t, d, "Page body")
-	must(t, d.Type("Notes"))
-	click(t, d, "Save")
-	if m.status != "Page saved" || !strings.Contains(m.wiki.Page.Body, "Notes") {
-		t.Fatal(m.status)
-	}
-	click(t, d, "Settings")
-	check("settings")
-	click(t, d, "Save & Apply")
-	if !strings.HasPrefix(m.status, "Saved") {
-		t.Fatal(m.status)
-	}
-	data, err := os.ReadFile(filepath.Join(m.svc.Lib.Root, "ardea.toml"))
-	must(t, err)
-	if strings.Contains(string(data), "test-only-secret") {
-		t.Fatal("environment secret persisted")
-	}
-	click(t, d, "Run Lint")
-	m.workers.Wait()
-	must(t, d.Pump())
-	if m.busy || !strings.HasPrefix(m.status, "Lint") {
-		t.Fatal(m.status)
-	}
-	handled, err := d.ShortcutChord(v.Primary, 'k')
-	must(t, err)
-	if !handled || !m.palette.Open {
-		t.Fatal("palette did not open")
-	}
-	must(t, d.Type("苍鹭"))
-	check("settings")
-	if len(m.palette.Results) == 0 {
-		t.Fatalf("no passage results for %+v", m.palette)
-	}
-	click(t, d, "苍鹭")
-	check("wiki")
-	click(t, d, "Settings")
-	click(t, d, "Search   ⌘ K")
-	click(t, d, m.palette.Results[0].Snippet)
-	check("reader")
-	if !strings.Contains(m.reader.Window.Target.RawText, "苍鹭") {
-		t.Fatal("incorrect lexical hit")
+	a.m.mapState.Edges = []views.MapEdge{{From: "concepts/provenance", To: "concepts/synthesis", Weight: 1}}
+	a.m.mapState.SelectedSlug = "concepts/provenance"
+	a.m.active = "map"
+	d.Frame()
+	checkLayoutZero(t, d, "map")
+
+	a.addMergeRule("concepts/provenance", "出处校验")
+	mergesRaw, err := os.ReadFile(filepath.Join(libDir, "curation", "merges.yaml"))
+	if err != nil || !strings.Contains(string(mergesRaw), "出处校验: concepts/provenance") {
+		t.Fatalf("expected merges.yaml to record alias, got err=%v raw=%q", err, string(mergesRaw))
 	}
 
-	// Test native file picker book import
-	extraBook := filepath.Join(t.TempDir(), "extra.md")
-	must(t, os.WriteFile(extraBook, []byte("# 第二书\n\n这是通过界面导入的补充书目。\n"), 0o644))
-	must(t, d.QueueOpenFiles([]string{extraBook}, nil))
-	click(t, d, "Import Books")
-	m.workers.Wait()
-	must(t, d.Pump())
-	if !strings.HasPrefix(m.status, "Imported") || len(m.books) != 2 {
-		t.Fatalf("unexpected import result: status=%q books=%d", m.status, len(m.books))
+	// 4. Outputs Studio (PPT + MD + Export)
+	a.m.active = "outputs"
+	a.m.outputs.SelectedID = "out-ppt"
+	d.Frame()
+	checkLayoutZero(t, d, "outputs-ppt")
+	a.exportOutputDoc(a.m.outputs.Items[0])
+	if _, err := os.Stat(filepath.Join(libDir, "export", "outputs", "out-ppt.md")); err != nil {
+		t.Fatalf("expected exported output file: %v", err)
+	}
+	a.m.outputs.SelectedID = "out-md"
+	d.Frame()
+	checkLayoutZero(t, d, "outputs-md")
+
+	// 5. Health Diagnostics
+	a.m.active = "health"
+	d.Frame()
+	checkLayoutZero(t, d, "health")
+
+	// 6. Reader + Inspector (backlinks / annotations)
+	a.m.active = "reader"
+	a.m.inspector.Open = true
+	a.m.inspector.Tab = "annotations"
+	d.Frame()
+	checkLayoutZero(t, d, "reader-with-inspector")
+	a.m.inspector.Open = false
+	if a.m.reader.Window != 2 {
+		t.Fatalf("expected reader window 2, got %d", a.m.reader.Window)
 	}
 
-	// Test native directory picker library switch (auto-initializes empty dir)
-	newLib := filepath.Join(t.TempDir(), "switched-lib")
-	must(t, os.MkdirAll(newLib, 0o755))
-	must(t, d.QueueOpenDirectory(newLib, nil))
-	click(t, d, "Switch Library")
-	check("reader")
-	if len(m.books) != 0 || m.svc.Lib.Root != newLib {
-		t.Fatalf("expected switched empty library %s, got %s (%d books)", newLib, m.svc.Lib.Root, len(m.books))
+	// 7. Thread Q&A
+	a.m.active = "thread"
+	d.Frame()
+	checkLayoutZero(t, d, "thread")
+
+	// 8. Onboarding (Steps 1, 2, 3)
+	a.m.active = "onboarding"
+	for step := 1; step <= 3; step++ {
+		a.m.onboarding.Step = step
+		d.Frame()
+		checkLayoutZero(t, d, "onboarding")
+	}
+
+	// 9. Settings (all 7 categories + dark mode + prefs persistence + no key leak)
+	a.m.active = "settings"
+	for _, cat := range []string{"general", "models", "build", "schema", "plugins", "outputs", "api"} {
+		a.m.settings.Category = cat
+		d.Frame()
+		checkLayoutZero(t, d, "settings-"+cat)
+	}
+	a.m.settings.DarkMode = true
+	a.m.settings.Density = "compact"
+	a.m.settings.FontSize.Value = 14
+	a.refreshTheme()
+	a.persistPrefs()
+	ds, err := library.LoadDesktopState(a.m.statePath)
+	if err != nil || !ds.DarkMode || ds.Density != "compact" || ds.FontSize != 14 {
+		t.Fatalf("expected persisted desktop prefs, got err=%v ds=%+v", err, ds)
+	}
+	a.m.settings.ChatProvider = "openai"
+	a.m.settings.ChatModel = "gpt-4o"
+	a.m.settings.EmbedProvider = "openai"
+	a.m.settings.EmbedModel = "text-embedding-3-small"
+	a.saveSettingsConfig()
+	tomlBytes, err := os.ReadFile(filepath.Join(libDir, "ardea.toml"))
+	if err != nil {
+		t.Fatalf("read ardea.toml: %v", err)
+	}
+	if strings.Contains(string(tomlBytes), "sk-secret-must-not-leak") {
+		t.Fatalf("ardea.toml must not contain API key")
+	}
+
+	// 10. Command Palette via ShortcutChord
+	a.m.toasts = v.Toaster{}
+	_, _ = d.ShortcutChord(v.Primary, 'k')
+	d.Frame()
+	if !a.m.palette.Open {
+		t.Fatalf("expected palette to open on Primary+K")
+	}
+	checkLayoutZero(t, d, "palette-open")
+	_ = d.Key(gfx.KeyEscape, 0)
+	d.Frame()
+	if a.m.palette.Open {
+		t.Fatalf("expected palette to close on Escape")
 	}
 }
 
 func BenchmarkWarmMap(b *testing.B) {
-	m, d := fixture(b)
-	b.ReportAllocs()
-	for b.Loop() {
-		m.wake.Invalidate()
-		if err := d.Pump(); err != nil {
-			b.Fatal(err)
-		}
+	b.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
+	dir := b.TempDir()
+	_, _ = library.Init(dir)
+	svc, err := service.Open(dir)
+	if err != nil {
+		b.Fatalf("service.Open: %v", err)
+	}
+	defer svc.Close()
+	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, svc.Budget)
+	a := NewApp(svc, eng)
+	a.m.active = "map"
+	a.m.mapState.Nodes = []views.MapNode{
+		{Slug: "n1", Title: "概念一", X: -100, Y: -40, Radius: 14, Degree: 2, Active: true},
+		{Slug: "n2", Title: "概念二", X: 110, Y: 50, Radius: 14, Degree: 1, Active: true},
+	}
+	a.m.mapState.Edges = []views.MapEdge{{From: "n1", To: "n2", Weight: 1}}
+
+	d, err := app.NewDriver(a.Config(), &gfx.Canvas{})
+	if err != nil {
+		b.Fatalf("app.NewDriver: %v", err)
+	}
+	defer d.Close()
+	d.Frame()
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		d.Frame()
 	}
 }

@@ -7,10 +7,14 @@ import (
 	"strings"
 )
 
-// DesktopState remembers the last opened library across Ardea Desktop launches.
+// DesktopState remembers the last opened library and UI preferences across Ardea Desktop launches.
 type DesktopState struct {
 	LastLibrary     string   `json:"last_library"`
 	RecentLibraries []string `json:"recent_libraries,omitempty"`
+	DarkMode        bool     `json:"dark_mode,omitempty"`
+	Density         string   `json:"density,omitempty"`
+	FontSize        float32  `json:"font_size,omitempty"`
+	LibraryViewMode string   `json:"library_view_mode,omitempty"`
 }
 
 // DefaultDesktopStatePath returns ~/.config/ardea/desktop.json.
@@ -48,15 +52,10 @@ func LoadDesktopState(path string) (DesktopState, error) {
 
 // SaveDesktopState records dir as the active library and persists desktop.json atomically.
 func SaveDesktopState(path, activeLibDir string) error {
-	if strings.TrimSpace(path) == "" {
-		p, err := DefaultDesktopStatePath()
-		if err != nil {
-			return err
+	return SaveDesktopPrefs(path, func(st *DesktopState) {
+		if activeLibDir == "" {
+			return
 		}
-		path = p
-	}
-	st, _ := LoadDesktopState(path)
-	if activeLibDir != "" {
 		if abs, err := filepath.Abs(activeLibDir); err == nil {
 			activeLibDir = abs
 		}
@@ -71,6 +70,21 @@ func SaveDesktopState(path, activeLibDir string) error {
 			}
 		}
 		st.RecentLibraries = next
+	})
+}
+
+// SaveDesktopPrefs loads desktop.json, applies update, and writes it atomically.
+func SaveDesktopPrefs(path string, update func(*DesktopState)) error {
+	if strings.TrimSpace(path) == "" {
+		p, err := DefaultDesktopStatePath()
+		if err != nil {
+			return err
+		}
+		path = p
+	}
+	st, _ := LoadDesktopState(path)
+	if update != nil {
+		update(&st)
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err

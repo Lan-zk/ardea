@@ -1,0 +1,3338 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Ardea Desktop UI · ELI5 与三套 Viva v0.6.0 完整交互方案</title>
+<style>
+  :root {
+    --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --studio-bg: #f3f1ec;
+    --studio-bar: #fcfaf5;
+    --studio-border: #dcd6ca;
+    --studio-ink: #1e2528;
+    --studio-muted: #667075;
+    --studio-accent: #395d6d;
+    --studio-amber: #c28135;
+    --studio-sage: #4b7a70;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    font-family: var(--sans);
+    background: var(--studio-bg);
+    color: var(--studio-ink);
+    font-size: 14px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  button, input, textarea, select {
+    font-family: inherit;
+    font-size: inherit;
+    color: inherit;
+  }
+  button { cursor: pointer; }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .tnum { font-variant-numeric: tabular-nums; }
+
+  /* Studio Switcher Bar */
+  .studio-bar {
+    position: sticky;
+    top: 0;
+    z-index: 900;
+    height: 52px;
+    background: var(--studio-bar);
+    border-bottom: 1px solid var(--studio-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 18px;
+    gap: 12px;
+  }
+  .studio-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 600;
+    font-size: 14px;
+    white-space: nowrap;
+  }
+  .studio-nav {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    background: #ebe6dc;
+    padding: 3px;
+    border-radius: 8px;
+    border: 1px solid var(--studio-border);
+  }
+  .studio-nav button {
+    border: none;
+    background: transparent;
+    padding: 5px 12px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--studio-muted);
+    transition: background 150ms ease, color 150ms ease;
+    white-space: nowrap;
+  }
+  .studio-nav button:hover { color: var(--studio-ink); }
+  .studio-nav button.active {
+    background: #ffffff;
+    color: var(--studio-ink);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.06);
+  }
+  .studio-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    white-space: nowrap;
+  }
+  .studio-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--studio-border);
+    background: #fff;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--studio-ink);
+  }
+  .studio-toggle.on {
+    background: #e7f0ee;
+    border-color: #6f978e;
+    color: #244640;
+  }
+  .kbd-pill {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--studio-border);
+    background: #f5f2eb;
+    color: var(--studio-muted);
+  }
+
+  /* Viva X-Ray Overlay */
+  body.xray-on [data-viva] {
+    outline: 1px dashed #d4944b !important;
+    outline-offset: -2px;
+    position: relative;
+  }
+  body.xray-on [data-viva]::after {
+    content: attr(data-viva);
+    position: absolute;
+    top: 3px;
+    right: 4px;
+    z-index: 40;
+    font-family: var(--mono);
+    font-size: 10px;
+    line-height: 1;
+    padding: 2px 5px;
+    border-radius: 4px;
+    background: #d4944b;
+    color: #fff;
+    pointer-events: none;
+    letter-spacing: 0.01em;
+  }
+
+  /* ELI5 View */
+  .eli5-wrap {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 28px 24px 64px;
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+  }
+  .eli5-hero {
+    background: #fcfaf5;
+    border: 1px solid var(--studio-border);
+    border-radius: 14px;
+    padding: 28px 30px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 24px;
+  }
+  .eli5-hero h1 {
+    margin: 0 0 8px;
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+  }
+  .eli5-hero p {
+    margin: 0;
+    font-size: 15px;
+    color: var(--studio-muted);
+    max-width: 66ch;
+  }
+  .eli5-section {
+    background: #fcfaf5;
+    border: 1px solid var(--studio-border);
+    border-radius: 14px;
+    padding: 24px 26px;
+  }
+  .eli5-section h2 {
+    margin: 0 0 6px;
+    font-size: 18px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .eli5-sub {
+    margin: 0 0 18px;
+    color: var(--studio-muted);
+    font-size: 13.5px;
+  }
+  .eli5-grid-7 {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+    gap: 12px;
+  }
+  .eli5-mod {
+    border: 1px solid var(--studio-border);
+    background: #fff;
+    border-radius: 10px;
+    padding: 14px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .eli5-mod-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 14px;
+  }
+  .eli5-mod p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--studio-muted);
+  }
+  .tag-core {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: #e6f0ed;
+    color: #245247;
+    font-weight: 500;
+  }
+  .tag-ext {
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: #f9eedc;
+    color: #8b5414;
+    font-weight: 500;
+  }
+  .eli5-compare {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 16px;
+  }
+  .scheme-card {
+    border: 1px solid var(--studio-border);
+    background: #fff;
+    border-radius: 12px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .scheme-card h3 {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+  }
+  .scheme-card ul {
+    margin: 0;
+    padding-left: 18px;
+    font-size: 13px;
+    color: var(--studio-muted);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .scheme-cta {
+    margin-top: auto;
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid #395d6d;
+    background: #395d6d;
+    color: #fff;
+    font-weight: 600;
+    font-size: 13px;
+    text-align: center;
+  }
+  .scheme-cta:hover { background: #2c4a58; }
+  .viva-matrix {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  .viva-col {
+    border-radius: 10px;
+    padding: 16px;
+    border: 1px solid var(--studio-border);
+    background: #fff;
+  }
+  .viva-col.ok { border-color: #b7d2ca; background: #f6fbf9; }
+  .viva-col.no { border-color: #e4c0bc; background: #fdf7f6; }
+  .viva-col h4 { margin: 0 0 10px; font-size: 14px; font-weight: 700; }
+  .viva-col ul { margin: 0; padding-left: 18px; font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
+
+  /* Desktop Window Frame */
+  .desktop-stage {
+    padding: 14px 16px 20px;
+    display: flex;
+    justify-content: center;
+  }
+  .viva-window {
+    width: 100%;
+    max-width: 1460px;
+    height: calc(100vh - 86px);
+    min-height: 680px;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid var(--w-border);
+    background: var(--w-bg);
+    color: var(--w-ink);
+    display: flex;
+    flex-direction: column;
+    position: relative;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.10);
+  }
+
+  /* Theme Tokens per Scheme (1:1 Viva gfx.Theme mapping) */
+  .theme-a {
+    --w-bg: #f6f2e9;
+    --w-surface: #fcfaf5;
+    --w-chrome: #ede7da;
+    --w-elevated: #e5decb;
+    --w-border: #d8cfbd;
+    --w-ink: #1f2629;
+    --w-muted: #5f696e;
+    --w-primary: #395d6d;
+    --w-primary-fg: #f8fafb;
+    --w-accent-soft: #e2ece9;
+    --w-sage: #4b7a70;
+    --w-sage-bg: #e7f1ee;
+    --w-slate-bg: #e4ebf0;
+    --w-amber: #b37024;
+    --w-amber-bg: #f9eedc;
+    --w-danger: #b44340;
+    --w-danger-bg: #fbe9e8;
+    --w-scrim: rgba(25, 30, 32, 0.42);
+    --w-radius: 8px;
+  }
+  .theme-b-light {
+    --w-bg: #ffffff;
+    --w-surface: #f6f8fa;
+    --w-chrome: #f0f3f6;
+    --w-elevated: #e8edf2;
+    --w-border: #dce2e8;
+    --w-ink: #161a1e;
+    --w-muted: #5b6571;
+    --w-primary: #1d5f68;
+    --w-primary-fg: #ffffff;
+    --w-accent-soft: #e4f0f1;
+    --w-sage: #257a65;
+    --w-sage-bg: #e6f4f0;
+    --w-slate-bg: #e9eef7;
+    --w-amber: #b26b14;
+    --w-amber-bg: #fef3dc;
+    --w-danger: #c63939;
+    --w-danger-bg: #fdecec;
+    --w-scrim: rgba(15, 20, 26, 0.38);
+    --w-radius: 6px;
+  }
+  .theme-b-dark {
+    --w-bg: #111418;
+    --w-surface: #171b21;
+    --w-chrome: #1b2028;
+    --w-elevated: #232a34;
+    --w-border: #2c3440;
+    --w-ink: #e7ecf2;
+    --w-muted: #8c96a4;
+    --w-primary: #4caea3;
+    --w-primary-fg: #0b1817;
+    --w-accent-soft: #1b3433;
+    --w-sage: #58b89b;
+    --w-sage-bg: #172e28;
+    --w-slate-bg: #1d2738;
+    --w-amber: #e2a24a;
+    --w-amber-bg: #322616;
+    --w-danger: #e46b68;
+    --w-danger-bg: #361d1e;
+    --w-scrim: rgba(0, 0, 0, 0.58);
+    --w-radius: 6px;
+  }
+  .theme-c-dark {
+    --w-bg: #111719;
+    --w-surface: #172023;
+    --w-chrome: #151d20;
+    --w-elevated: #1e2a2e;
+    --w-border: #29383e;
+    --w-ink: #e5ecea;
+    --w-muted: #8aa0a5;
+    --w-primary: #6eb3a6;
+    --w-primary-fg: #0e1918;
+    --w-accent-soft: #1e3330;
+    --w-sage: #75bba8;
+    --w-sage-bg: #182b27;
+    --w-slate-bg: #1c2832;
+    --w-amber: #dfa159;
+    --w-amber-bg: #312617;
+    --w-danger: #de716c;
+    --w-danger-bg: #351f20;
+    --w-scrim: rgba(6, 10, 12, 0.62);
+    --w-radius: 9px;
+  }
+  .theme-c-light {
+    --w-bg: #faf8f3;
+    --w-surface: #ffffff;
+    --w-chrome: #f1ede4;
+    --w-elevated: #e8e2d5;
+    --w-border: #dcd5c7;
+    --w-ink: #1e2527;
+    --w-muted: #616b6e;
+    --w-primary: #395d6d;
+    --w-primary-fg: #ffffff;
+    --w-accent-soft: #e3eeeb;
+    --w-sage: #44776c;
+    --w-sage-bg: #e7f2ef;
+    --w-slate-bg: #e6edf3;
+    --w-amber: #b37024;
+    --w-amber-bg: #f9eedc;
+    --w-danger: #b44340;
+    --w-danger-bg: #fbe9e8;
+    --w-scrim: rgba(20, 25, 27, 0.40);
+    --w-radius: 9px;
+  }
+
+  /* Custom Titlebar (MovesWindow) */
+  .win-titlebar {
+    height: 44px;
+    flex-shrink: 0;
+    background: var(--w-chrome);
+    border-bottom: 1px solid var(--w-border);
+    display: flex;
+    align-items: center;
+    padding: 0 12px;
+    gap: 10px;
+    user-select: none;
+  }
+  .traffic-lights {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-right: 4px;
+  }
+  .tl { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+  .tl-r { background: #e86a5e; }
+  .tl-y { background: #f2bd4e; }
+  .tl-g { background: #61c454; }
+
+  /* Shared Viva-faithful Controls */
+  .v-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: var(--w-radius);
+    border: 1px solid var(--w-primary);
+    background: var(--w-primary);
+    color: var(--w-primary-fg);
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: background 150ms ease, border-color 150ms ease, opacity 150ms ease;
+  }
+  .v-btn:hover:not(:disabled) { filter: brightness(1.06); }
+  .v-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .v-btn.outline {
+    background: var(--w-surface);
+    color: var(--w-ink);
+    border-color: var(--w-border);
+  }
+  .v-btn.outline:hover:not(:disabled) { background: var(--w-elevated); }
+  .v-btn.ghost {
+    background: transparent;
+    color: var(--w-muted);
+    border-color: transparent;
+  }
+  .v-btn.ghost:hover:not(:disabled) { background: var(--w-elevated); color: var(--w-ink); }
+  .v-btn.ghost.active { background: var(--w-accent-soft); color: var(--w-primary); font-weight: 600; }
+  .v-btn.sm { height: 26px; padding: 0 9px; font-size: 12px; }
+  .v-btn.icon-only { width: 30px; padding: 0; }
+  .v-btn.danger { background: var(--w-danger); border-color: var(--w-danger); color: #fff; }
+
+  .v-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 500;
+    background: var(--w-elevated);
+    color: var(--w-ink);
+    border: 1px solid var(--w-border);
+    white-space: nowrap;
+  }
+  .v-badge.sage { background: var(--w-sage-bg); color: var(--w-sage); border-color: transparent; }
+  .v-badge.amber { background: var(--w-amber-bg); color: var(--w-amber); border-color: transparent; }
+  .v-badge.danger { background: var(--w-danger-bg); color: var(--w-danger); border-color: transparent; }
+  .v-badge.slate { background: var(--w-slate-bg); color: var(--w-ink); border-color: transparent; }
+
+  .v-input, .v-select, .v-textarea {
+    width: 100%;
+    border: 1px solid var(--w-border);
+    background: var(--w-surface);
+    color: var(--w-ink);
+    border-radius: var(--w-radius);
+    padding: 6px 10px;
+    font-size: 13px;
+    outline: none;
+    transition: border-color 150ms ease;
+  }
+  .v-input:focus, .v-select:focus, .v-textarea:focus { border-color: var(--w-primary); }
+  .v-textarea { font-family: var(--mono); font-size: 12.5px; line-height: 1.6; resize: vertical; }
+
+  .v-seg {
+    display: inline-flex;
+    background: var(--w-chrome);
+    border: 1px solid var(--w-border);
+    border-radius: var(--w-radius);
+    padding: 2px;
+    gap: 2px;
+  }
+  .v-seg button {
+    border: none;
+    background: transparent;
+    color: var(--w-muted);
+    padding: 4px 10px;
+    border-radius: calc(var(--w-radius) - 2px);
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .v-seg button.active {
+    background: var(--w-surface);
+    color: var(--w-ink);
+    font-weight: 600;
+  }
+
+  .v-progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--w-elevated);
+    overflow: hidden;
+  }
+  .v-progress-fill {
+    height: 100%;
+    background: var(--w-primary);
+    border-radius: 999px;
+    transition: width 180ms ease;
+  }
+
+  /* Window Body Layouts */
+  .win-body {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    overflow: hidden;
+    position: relative;
+  }
+  .scroll-y { overflow-y: auto; min-height: 0; }
+
+  /* Scheme A: Splitter */
+  .a-sidebar {
+    width: 244px;
+    flex-shrink: 0;
+    background: var(--w-surface);
+    border-right: 1px solid var(--w-border);
+    display: flex;
+    flex-direction: column;
+    padding: 12px;
+    gap: 10px;
+  }
+  .a-main {
+    flex: 1;
+    min-width: 340px;
+    padding: 20px 26px;
+    background: var(--w-bg);
+  }
+  .v-splitter {
+    width: 6px;
+    flex-shrink: 0;
+    background: var(--w-chrome);
+    border-left: 1px solid var(--w-border);
+    border-right: 1px solid var(--w-border);
+    cursor: col-resize;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .v-splitter:hover { background: var(--w-accent-soft); }
+  .v-splitter::before {
+    content: "";
+    width: 2px;
+    height: 28px;
+    border-radius: 2px;
+    background: var(--w-muted);
+    opacity: 0.45;
+  }
+  .a-evidence {
+    flex-shrink: 0;
+    background: var(--w-surface);
+    display: flex;
+    flex-direction: column;
+    padding: 16px 18px;
+    gap: 12px;
+  }
+
+  /* Scheme B: Tri-pane IDE */
+  .b-rail {
+    width: 52px;
+    flex-shrink: 0;
+    background: var(--w-chrome);
+    border-right: 1px solid var(--w-border);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 10px 0;
+    gap: 6px;
+  }
+  .b-rail-btn {
+    width: 36px;
+    height: 36px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--w-muted);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+  }
+  .b-rail-btn:hover { background: var(--w-elevated); color: var(--w-ink); }
+  .b-rail-btn.active {
+    background: var(--w-accent-soft);
+    color: var(--w-primary);
+    border-color: var(--w-border);
+  }
+  .b-rail-dot {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--w-amber);
+  }
+  .b-explorer {
+    width: 242px;
+    flex-shrink: 0;
+    background: var(--w-surface);
+    border-right: 1px solid var(--w-border);
+    display: flex;
+    flex-direction: column;
+    padding: 10px;
+    gap: 8px;
+  }
+  .b-center {
+    flex: 1;
+    min-width: 320px;
+    display: flex;
+    flex-direction: column;
+    background: var(--w-bg);
+    min-height: 0;
+  }
+  .b-tabs {
+    height: 36px;
+    background: var(--w-chrome);
+    border-bottom: 1px solid var(--w-border);
+    display: flex;
+    align-items: stretch;
+    overflow-x: auto;
+    flex-shrink: 0;
+  }
+  .b-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 0 12px;
+    font-size: 12px;
+    border-right: 1px solid var(--w-border);
+    background: transparent;
+    border-top: none;
+    border-left: none;
+    border-bottom: 2px solid transparent;
+    color: var(--w-muted);
+    white-space: nowrap;
+  }
+  .b-tab.active {
+    background: var(--w-bg);
+    color: var(--w-ink);
+    font-weight: 600;
+    border-bottom-color: var(--w-primary);
+  }
+  .b-tab-close {
+    opacity: 0.55;
+    padding: 1px 3px;
+    border-radius: 3px;
+  }
+  .b-tab-close:hover { opacity: 1; background: var(--w-elevated); }
+  .b-breadcrumb {
+    height: 28px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--w-border);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--w-muted);
+    flex-shrink: 0;
+  }
+  .b-inspector {
+    width: 318px;
+    flex-shrink: 0;
+    background: var(--w-surface);
+    border-left: 1px solid var(--w-border);
+    display: flex;
+    flex-direction: column;
+    padding: 12px;
+    gap: 10px;
+  }
+  .b-statusbar {
+    height: 26px;
+    flex-shrink: 0;
+    background: var(--w-chrome);
+    border-top: 1px solid var(--w-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    font-size: 11.5px;
+    color: var(--w-muted);
+  }
+
+  /* Scheme C: Nocturnal Single-Track + Drawers */
+  .c-stage {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: var(--w-bg);
+    position: relative;
+  }
+  .c-lane {
+    max-width: 760px;
+    width: 100%;
+    margin: 0 auto;
+    padding: 28px 24px 64px;
+  }
+  .c-drawer-scrim {
+    position: absolute;
+    inset: 0;
+    background: var(--w-scrim);
+    z-index: 30;
+    display: flex;
+  }
+  .c-drawer {
+    background: var(--w-surface);
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    padding: 16px 18px;
+    gap: 12px;
+    overflow-y: auto;
+  }
+  .c-drawer.left { width: 320px; border-right: 1px solid var(--w-border); }
+  .c-drawer.right { width: 450px; border-left: 1px solid var(--w-border); margin-left: auto; }
+
+  /* Semantic MarkdownView Blocks */
+  .md-doc { display: flex; flex-direction: column; gap: 14px; max-width: 72ch; }
+  .md-h2 { font-size: 16.5px; font-weight: 700; margin: 10px 0 2px; display: flex; align-items: center; gap: 8px; }
+  .md-block {
+    padding: 12px 14px;
+    border-radius: var(--w-radius);
+    border: 1px solid var(--w-border);
+    background: var(--w-surface);
+    line-height: 1.65;
+  }
+  .md-block.direct { background: var(--w-sage-bg); border-color: transparent; }
+  .md-block.synth { background: var(--w-slate-bg); border-color: transparent; }
+  .md-block.gap { background: var(--w-amber-bg); border-color: transparent; }
+  .md-block.human { background: var(--w-surface); border: 1px solid var(--w-primary); }
+  .md-block-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    margin-bottom: 5px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .cite-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 0 6px;
+    margin: 0 2px;
+    border-radius: 5px;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    border: 1px solid var(--w-border);
+    background: var(--w-surface);
+    color: var(--w-primary);
+    vertical-align: baseline;
+  }
+  .cite-chip:hover { background: var(--w-accent-soft); border-color: var(--w-primary); }
+  .cite-chip.needs-review { background: var(--w-amber-bg); color: var(--w-amber); border-color: var(--w-amber); }
+  .cite-chip.orphaned { background: var(--w-danger-bg); color: var(--w-danger); border-color: var(--w-danger); }
+
+  .quarantine-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    border-radius: 5px;
+    background: var(--w-danger-bg);
+    color: var(--w-danger);
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  /* Tables & Lists */
+  .v-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    border: 1px solid var(--w-border);
+    border-radius: var(--w-radius);
+    overflow: hidden;
+  }
+  .v-table th, .v-table td {
+    padding: 8px 10px;
+    text-align: left;
+    border-bottom: 1px solid var(--w-border);
+    vertical-align: top;
+  }
+  .v-table th {
+    background: var(--w-chrome);
+    font-weight: 600;
+    color: var(--w-muted);
+    font-size: 11.5px;
+  }
+  .v-table tr:last-child td { border-bottom: none; }
+
+  .nav-item {
+    width: 100%;
+    text-align: left;
+    border: 1px solid transparent;
+    background: transparent;
+    padding: 6px 9px;
+    border-radius: var(--w-radius);
+    font-size: 12.5px;
+    color: var(--w-ink);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .nav-item:hover { background: var(--w-elevated); }
+  .nav-item.active { background: var(--w-accent-soft); color: var(--w-primary); font-weight: 600; }
+
+  /* Map Canvas (gfx.Canvas PathBuilder + Absolute Buttons) */
+  .map-canvas-box {
+    position: relative;
+    width: 100%;
+    height: 390px;
+    border: 1px solid var(--w-border);
+    border-radius: var(--w-radius);
+    background: var(--w-surface);
+    overflow: hidden;
+  }
+  .map-node-btn {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    padding: 7px 12px;
+    border-radius: var(--w-radius);
+    border: 1px solid var(--w-border);
+    background: var(--w-bg);
+    color: var(--w-ink);
+    font-size: 12.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+  }
+  .map-node-btn:hover { border-color: var(--w-primary); background: var(--w-accent-soft); }
+  .map-node-btn.center {
+    background: var(--w-primary);
+    color: var(--w-primary-fg);
+    border-color: var(--w-primary);
+    font-weight: 600;
+  }
+  .map-node-btn.uncompiled {
+    border-style: dashed;
+    border-color: var(--w-amber);
+    color: var(--w-amber);
+  }
+
+  /* Reader Passages */
+  .passage-row {
+    padding: 12px 14px;
+    border-radius: var(--w-radius);
+    border: 1px solid transparent;
+    cursor: pointer;
+    line-height: 1.7;
+    transition: background 150ms ease;
+  }
+  .passage-row:hover { background: var(--w-elevated); }
+  .passage-row.active {
+    background: var(--w-accent-soft);
+    border-color: var(--w-primary);
+  }
+
+  /* FileDrop Zone */
+  .dropzone {
+    border: 1px dashed var(--w-border);
+    border-radius: var(--w-radius);
+    background: var(--w-surface);
+    padding: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    transition: border-color 150ms ease, background 150ms ease;
+  }
+  .dropzone.dragover {
+    border-color: var(--w-primary);
+    background: var(--w-accent-soft);
+  }
+
+  /* Dialog / Command Palette & Popover */
+  .v-dialog-scrim {
+    position: absolute;
+    inset: 0;
+    background: var(--w-scrim);
+    z-index: 80;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding-top: 72px;
+  }
+  .v-dialog {
+    width: 600px;
+    max-width: calc(100% - 32px);
+    background: var(--w-surface);
+    border: 1px solid var(--w-border);
+    border-radius: calc(var(--w-radius) + 3px);
+    box-shadow: 0 14px 36px rgba(0,0,0,0.22);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .v-popover {
+    position: absolute;
+    top: 40px;
+    left: 12px;
+    z-index: 70;
+    width: 270px;
+    background: var(--w-surface);
+    border: 1px solid var(--w-border);
+    border-radius: var(--w-radius);
+    box-shadow: 0 8px 22px rgba(0,0,0,0.16);
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  /* Toasts */
+  .toast-stack {
+    position: absolute;
+    right: 16px;
+    bottom: 34px;
+    z-index: 95;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    pointer-events: none;
+  }
+  .v-toast {
+    pointer-events: auto;
+    min-width: 240px;
+    max-width: 380px;
+    background: var(--w-surface);
+    color: var(--w-ink);
+    border: 1px solid var(--w-border);
+    border-radius: var(--w-radius);
+    padding: 10px 13px;
+    box-shadow: 0 6px 18px rgba(0,0,0,0.16);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12.5px;
+    font-weight: 500;
+  }
+
+  /* CodeDiff */
+  .diff-box {
+    border: 1px solid var(--w-border);
+    border-radius: var(--w-radius);
+    overflow: hidden;
+    font-family: var(--mono);
+    font-size: 11.5px;
+  }
+  .diff-del { background: var(--w-danger-bg); color: var(--w-danger); padding: 6px 10px; }
+  .diff-add { background: var(--w-sage-bg); color: var(--w-sage); padding: 6px 10px; border-top: 1px solid var(--w-border); }
+
+  .card {
+    border: 1px solid var(--w-border);
+    background: var(--w-surface);
+    border-radius: var(--w-radius);
+    padding: 14px;
+  }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .col { display: flex; flex-direction: column; gap: 10px; }
+  .grow { flex: 1; min-width: 0; }
+  .muted { color: var(--w-muted); }
+  .fs-xs { font-size: 11.5px; }
+  .fs-sm { font-size: 12.5px; }
+  .fw-600 { font-weight: 600; }
+  .fw-700 { font-weight: 700; }
+
+  @media (max-width: 1060px) {
+    .eli5-compare, .viva-matrix { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<header class="studio-bar">
+  <div class="studio-brand">
+    <svg width="24" height="24" viewBox="0 0 1095 1095" aria-hidden="true">
+      <rect width="1095" height="1095" rx="220" fill="#f6f2e9" stroke="#d8cfbd" stroke-width="28"/>
+      <path d="M578 875.73C542.68 874.66 514.83 869.41 488.87 857.59C395.48 815.04 347.98 709.81 376.82 611.43C383.62 588.23 394.63 566.05 409.11 546.67C434.74 512.37 470.53 490.76 504.58 466.02C528.55 448.6 553.83 427.51 558.77 396.44C566.43 348.28 524.18 305.05 475.48 314.87C451.63 324.09 421.22 355.7 418.06 377.5C416.86 390.13 417.04 403.88 416.2 407.24L332.82 376.72C332.44 359.48 338.3 339.28 344.86 323.36C367.44 268.52 418.47 230.58 476.63 221.3C525 218.5 645 218.97 699.18 219.5C697.55 250.95 668.47 270 639.5 272.84C627.11 274.06 610.73 270.84 599.14 273.5C634.16 326.35 647.48 419.86 603.93 493.42C552.95 536.26 492.14 605.92 485.28 634.66C467.23 710.25 512.34 780.74 566.53 828.99C589.19 847.27 617.21 864.11 622.13 869.5C607.46 873.14 593.07 874.82 578 875.73Z" fill="#395d6d"/>
+      <path d="M876.01 872.5C832.74 876.69 791.5 874.07 791.5 874.07C709.95 866.34 619.15 829.32 566.94 763.61C534.93 723.31 508.63 663.15 543.59 616.13C578.25 569.51 643.54 584.33 687.64 606.86C768.22 648.02 824.27 732.7 856.69 814.77Z" fill="#6f978e"/>
+      <path d="M332.82 376.72L416.2 407.24L220.5 550.82C214.97 528.79 221.85 504.66 235.11 486.66C260 454 307.45 406.59 332.82 376.72Z" fill="#d4944b"/>
+    </svg>
+    <span>Ardea Desktop UI · 交互方案工作台</span>
+  </div>
+
+  <nav class="studio-nav" id="studio-nav">
+    <button data-studio="eli5" class="active">ELI5 一图看懂</button>
+    <button data-studio="A">方案 A · 苍鹭书房</button>
+    <button data-studio="B">方案 B · 知识工坊</button>
+    <button data-studio="C">方案 C · 深林夜读</button>
+  </nav>
+
+  <div class="studio-actions">
+    <button class="studio-toggle" id="btn-xray" title="显示每个区域对应的 Viva v0.6.0 原生组件名">
+      <span>Viva 映射透视</span>
+    </button>
+    <button class="studio-toggle" id="btn-global-cmd">
+      <span>全局搜索</span>
+      <span class="kbd-pill">⌘K</span>
+    </button>
+  </div>
+</header>
+
+<main id="app-root"></main>
+
+<script>
+(function () {
+  "use strict";
+
+  // ---------------------------------------------------------------------------
+  // 1. Crisp 1.5px SVG Icons (no emoji standing in for UI icons)
+  // ---------------------------------------------------------------------------
+  const ICONS = {
+    book: '<path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>',
+    map: '<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.2 7.2 10.6 15.8M15.8 7.2 13.4 15.8M8.5 6h7"/>',
+    wiki: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/>',
+    reader: '<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>',
+    ask: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+    health: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/>',
+    settings: '<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.79 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
+    search: '<circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+    lock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+    unlock: '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>',
+    edit: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
+    refresh: '<polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>',
+    panelRight: '<rect x="3" y="3" width="18" height="18" rx="2"/><line x1="15" y1="3" x2="15" y2="21"/>',
+    menu: '<line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/>',
+    sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>',
+    moon: '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>',
+    upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/>',
+    check: '<polyline points="20 6 9 17 4 12"/>',
+    alert: '<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+    chevRight: '<polyline points="9 18 15 12 9 6"/>',
+    chevDown: '<polyline points="6 9 12 15 18 9"/>',
+    bookmark: '<path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/>',
+    sparkles: '<path d="m12 3 1.8 4.6L18.5 9l-4.7 1.4L12 15l-1.8-4.6L5.5 9l4.7-1.4Z"/><path d="m19 15 .9 2.1L22 18l-2.1.9L19 21l-.9-2.1L16 18l2.1-.9Z"/>',
+    folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
+    cpu: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/>'
+  };
+
+  function icon(name, size) {
+    const s = size || 14;
+    return `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
+  }
+
+  function esc(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  // ---------------------------------------------------------------------------
+  // 2. Shared Reactive Product State & Authentic Public-Domain Knowledge Data
+  // ---------------------------------------------------------------------------
+  const state = {
+    studioView: 'eli5', // 'eli5' | 'A' | 'B' | 'C'
+    xray: false,
+
+    libraries: [
+      { id: 'classics', name: '人文与思想经典库', path: '~/Libraries/humanities-classics', budget: 5.00, spent: 0.42 },
+      { id: 'notes', name: '哲学研读笔记库', path: '~/Libraries/philosophy-notes', budget: 2.00, spent: 0.11 }
+    ],
+    activeLibId: 'classics',
+
+    books: [
+      {
+        id: 'mill-liberty',
+        title: '论自由',
+        author: '约翰·斯图亚特·密尔',
+        format: 'EPUB',
+        status: 'compiled',
+        coverage: 100,
+        sectionsCount: 5,
+        cardsCount: 18,
+        anchorsCount: 42,
+        sections: [
+          {
+            id: 'mill-ch1',
+            title: '第一章 · 引论：公民自由的限度',
+            blocks: [
+              { id: 'b-mill-1', text: '本文所要探讨的，乃是公民自由或社会自由的性质和限度，也就是社会所能合法施用于个人的权力的性质和限度。' },
+              { id: 'b-mill-2', text: '人类之所以有理有权可以个别地或者集体地对其中任何分子的行动自由进行干涉，唯一的目的只是自我防卫。这就是说，对于文明群体中的任一成员，所以能够施用一种权力以反其意志而不失为正当，唯一的目的只是要防止对他人的危害。', anchorId: 'a-mill-01' },
+              { id: 'b-mill-3', text: '若仅仅为了他自己的好处，不论是物质上的还是精神上的，那都不足以成为正当的理由。在只涉及其自身的部分，他的独立性在权利上则是绝对的。对于他自己，对于他自己的身和心，个人乃是最高主权者。' }
+            ],
+            footnotes: ['原书注 1：此处“伤害原则”（Harm Principle）是密尔区分“涉己行为”与“涉他行为”的基石。']
+          },
+          {
+            id: 'mill-ch2',
+            title: '第二章 · 论思想自由和讨论自由',
+            blocks: [
+              { id: 'b-mill-4', text: '如果全人类除一人之外都持有一种意见，而只有那一个人持有相反的意见，人类也没有理由去压制那一个人的意见，正如那个人假如掌握了权力，也没有理由去压制全人类一样。', anchorId: 'a-mill-02' },
+              { id: 'b-mill-5', text: '压制一种意见的特殊罪恶在于，它是对全人类的掠夺——不仅是对持异议者的掠夺，更是对现存世代和后代子孙的掠夺。' }
+            ],
+            footnotes: ['原书注 2：密尔认为即便真理本身，若不经自由争辩的挑战，也会退化为僵死的教条。']
+          }
+        ]
+      },
+      {
+        id: 'augustine-city',
+        title: '上帝之城',
+        author: '奥古斯丁',
+        format: 'PDF (Docling)',
+        status: 'compiled',
+        coverage: 83,
+        sectionsCount: 6,
+        cardsCount: 14,
+        anchorsCount: 31,
+        sections: [
+          {
+            id: 'aug-bk14',
+            title: '卷十四 · 意志、爱与两种城邦',
+            blocks: [
+              { id: 'b-aug-1', text: '两种爱造就了两座城：爱自己以至于轻视上帝，造就了地上之城；爱上帝以至于轻视自己，造就了上帝之城。' },
+              { id: 'b-aug-2', text: '人的意志若没有白白的恩典扶持，虽保有形式上的选择能力，却难以摆脱自爱与骄傲的引力；真正的自由不是随心所欲，而是被爱更新后不再犯罪的自由。', anchorId: 'a-aug-04' }
+            ],
+            footnotes: ['校注 4：见拉丁本 De Civitate Dei XIV.28；中译本第二版重排了断行。']
+          }
+        ]
+      },
+      {
+        id: 'aristotle-ethics',
+        title: '尼各马可伦理学',
+        author: '亚里士多德',
+        format: 'EPUB',
+        status: 'compiled',
+        coverage: 100,
+        sectionsCount: 10,
+        cardsCount: 21,
+        anchorsCount: 48,
+        sections: [
+          {
+            id: 'ari-bk1',
+            title: '卷一 · 幸福（Eudaimonia）与至善',
+            blocks: [
+              { id: 'b-ari-1', text: '每种技艺与研究，同样地，人的每种实践与选择，都以某种善为目的。因此，人们把所有事物都向往的那个东西称为善。' },
+              { id: 'b-ari-2', text: '人的善就是灵魂合乎德性的现实活动；如果有多种德性，则合乎其中最完善、最完满的那种德性，而且是在完整的一生之中。', anchorId: 'a-ari-01' }
+            ],
+            footnotes: ['译注 1：Eudaimonia 常译为“幸福”或“兴盛”，指一种持续的灵魂活动而非瞬时情绪。']
+          },
+          {
+            id: 'ari-bk2',
+            title: '卷二 · 伦理德性与习惯养成',
+            blocks: [
+              { id: 'b-ari-3', text: '我们做公正的事才能成为公正的人，做节制的事才能成为节制的人。立法者通过使公民养成好习惯来使他们变好。', anchorId: 'a-ari-02' }
+            ],
+            footnotes: ['译注 2：此处体现古典政治哲学将“法律”与“品格培育”紧密相连的立场。']
+          }
+        ]
+      },
+      {
+        id: 'hayek-serfdom',
+        title: '通往奴役之路',
+        author: '弗里德里希·哈耶克',
+        format: 'PDF',
+        status: 'preview',
+        coverage: 40,
+        sectionsCount: 15,
+        cardsCount: 8,
+        anchorsCount: 19,
+        sections: [
+          {
+            id: 'hay-ch6',
+            title: '第六章 · 计划与法治',
+            blocks: [
+              { id: 'b-hay-1', text: '没有什么比“法治”和“政府在一切行动中都受事先规定并宣布的规则的约束”更能区分自由国家与专断政体。', anchorId: 'a-hay-01' },
+              { id: 'b-hay-2', text: '当国家不再满足于制定一般性的路标，而是决定每个公民应当去往何处、从事何种职业时，强制就不再是例外，而成为日常秩序。', anchorId: 'a-hay-09' }
+            ],
+            footnotes: ['原书注 6：哈耶克将“抽象普遍规则（Nomos）”视为个人自由的制度前提。']
+          }
+        ]
+      },
+      {
+        id: 'sayers-trivium',
+        title: '失落的学艺：古典三艺',
+        author: '多萝西·塞耶斯',
+        format: 'Markdown',
+        status: 'indexed',
+        coverage: 0,
+        sectionsCount: 3,
+        cardsCount: 0,
+        anchorsCount: 0,
+        sections: [
+          {
+            id: 'say-s1',
+            title: '第一节 · 语法、逻辑与修辞的失落',
+            blocks: [
+              { id: 'b-say-1', text: '现代教育把大量碎片化的“科目”塞给学生，却忘了先教他们学习的工具：用语法掌握材料，用逻辑辨析论证，用修辞精准表达。', anchorId: 'a-say-01' }
+            ],
+            footnotes: ['编注：本章尚未运行知识编译，仅完成零 Token 全文检索入库。']
+          }
+        ]
+      }
+    ],
+
+    anchors: {
+      'a-mill-01': {
+        id: 'a-mill-01', bookId: 'mill-liberty', sectionId: 'mill-ch1', blockId: 'b-mill-2',
+        pageLabel: 'p. 14', status: 'active',
+        exact: '人类之所以有理有权可以个别地或者集体地对其中任何分子的行动自由进行干涉，唯一的目的只是自我防卫……唯一的目的只是要防止对他人的危害。'
+      },
+      'a-mill-02': {
+        id: 'a-mill-02', bookId: 'mill-liberty', sectionId: 'mill-ch2', blockId: 'b-mill-4',
+        pageLabel: 'p. 29', status: 'active',
+        exact: '如果全人类除一人之外都持有一种意见，而只有那一个人持有相反的意见，人类也没有理由去压制那一个人的意见。'
+      },
+      'a-hay-01': {
+        id: 'a-hay-01', bookId: 'hayek-serfdom', sectionId: 'hay-ch6', blockId: 'b-hay-1',
+        pageLabel: 'p. 81', status: 'active',
+        exact: '没有什么比“法治”和“政府在一切行动中都受事先规定并宣布的规则的约束”更能区分自由国家与专断政体。'
+      },
+      'a-ari-01': {
+        id: 'a-ari-01', bookId: 'aristotle-ethics', sectionId: 'ari-bk1', blockId: 'b-ari-2',
+        pageLabel: '1098a16', status: 'active',
+        exact: '人的善就是灵魂合乎德性的现实活动；如果有多种德性，则合乎其中最完善、最完满的那种德性。'
+      },
+      'a-ari-02': {
+        id: 'a-ari-02', bookId: 'aristotle-ethics', sectionId: 'ari-bk2', blockId: 'b-ari-3',
+        pageLabel: '1103b3', status: 'active',
+        exact: '立法者通过使公民养成好习惯来使他们变好。'
+      },
+      'a-aug-04': {
+        id: 'a-aug-04', bookId: 'augustine-city', sectionId: 'aug-bk14', blockId: 'b-aug-2',
+        pageLabel: 'XIV.28 · p. 412', status: 'needs_review',
+        exact: '人的意志若没有白白的恩典扶持，虽保有形式上的选择能力，却难以摆脱自爱与骄傲的引力。',
+        candidateExact: '人的意志若没有白白的恩典扶持，虽保有选择能力，却难以摆脱自爱与骄傲的引力；真正的自由是更新后的自由。',
+        migrationNote: 'PDF 第二版重排：断行合并导致字符偏移 3 处，原文核心语义一致，需人工确认迁移。'
+      },
+      'a-hay-09': {
+        id: 'a-hay-09', bookId: 'hayek-serfdom', sectionId: 'hay-ch6', blockId: 'b-hay-2',
+        pageLabel: 'p. 84', status: 'orphaned',
+        exact: '当国家不再满足于制定一般性的路标，而是决定每个公民应当去往何处时，强制便成为日常。',
+        migrationNote: '原定锚定段落未能通过精确逐字回投校验，请打开章节手动重绑或核销。'
+      },
+      'a-say-01': {
+        id: 'a-say-01', bookId: 'sayers-trivium', sectionId: 'say-s1', blockId: 'b-say-1',
+        pageLabel: '§1', status: 'active',
+        exact: '现代教育把大量碎片化的“科目”塞给学生，却忘了先教他们学习的工具：用语法掌握材料，用逻辑辨析论证，用修辞精准表达。'
+      }
+    },
+
+    pages: [
+      {
+        slug: 'liberty-and-coercion',
+        title: '自由、强制与自治边界',
+        pageType: 'Hub',
+        ownership: 'Generated + 人工节保护',
+        locked: false,
+        introEdited: false,
+        subpages: ['伤害原则与言论边界', '法治与计划的边界'],
+        intro: '本概念总览页综合《论自由》《通往奴役之路》《尼各马可伦理学》与《上帝之城》，比较“免于强制的消极自由”“法治边界”与“合乎德性/恩典的内在自由”三种进路。',
+        blocks: [
+          {
+            kind: 'direct',
+            title: '原文明示 · 干涉的唯一正当边界',
+            text: '密尔提出“伤害原则”，主张群体或国家干涉个人行动的唯一正当理由是防止对他人的危害',
+            cites: [{ num: 1, anchorId: 'a-mill-01' }]
+          },
+          {
+            kind: 'direct',
+            title: '原文明示 · 抽象规则与专断强制',
+            text: '哈耶克在制度层面强调，区分自由国家与专断政体的关键，在于政府权力的行使是否受事先宣布的普遍法治规则约束',
+            cites: [{ num: 2, anchorId: 'a-hay-01' }, { num: 3, anchorId: 'a-mill-02' }]
+          },
+          {
+            kind: 'synth',
+            title: '跨书归纳 · 自由的“外部边界”与“内在目的”分歧',
+            text: '四部经典对“自由是否仅意味着不被干涉”存在鲜明张力：密尔与哈耶克聚焦于政治与法律上的外部免于强制；而亚里士多德强调城邦立法承担着培育公民德性的使命，奥古斯丁则进一步指出若无恩典扶持，形式上的选择能力仍易滑向自爱',
+            cites: [{ num: 4, anchorId: 'a-aug-04' }, { num: 5, anchorId: 'a-ari-02' }],
+            quarantined: '部分二手评注认为“休谟亦持完全相同的契约论立场”【待核实：原引用无效】'
+          },
+          {
+            kind: 'gap',
+            title: '库中空白 · 当前语料覆盖边界',
+            text: '《通往奴役之路》当前仅在 Preview 模式下抽取了 40% 章节（6/15 章），《失落的学艺：古典三艺》尚未进行知识编译，因此“教育自由与心智训练”维度暂未展开。'
+          },
+          {
+            kind: 'human',
+            title: '我的读书札记（Human-Owned H2 · 自动重编时受保护）',
+            text: '把“消极自由”和“古典德性”放在一起读，会发现两者并非简单的非此即彼：密尔守住的是国家强力的底线，而亚里士多德与奥古斯丁追问的是自由之后人将走向何处。'
+          }
+        ],
+        stances: [
+          { author: '密尔 · 《论自由》', stance: '主张', claim: '伤害原则是社会干涉个人行动的唯一正当边界', anchorId: 'a-mill-01' },
+          { author: '哈耶克 · 《通往奴役之路》', stance: '主张', claim: '事先宣布的普遍法治规则对抗任意行政强制', anchorId: 'a-hay-01' },
+          { author: '亚里士多德 · 《尼各马可伦理学》', stance: '限定', claim: '城邦立法不仅划定边界，也须引导公民养成德性习惯', anchorId: 'a-ari-02' },
+          { author: '奥古斯丁 · 《上帝之城》', stance: '反驳', claim: '无恩典扶持的自由意志仍困于自爱，非真正整全的自由', anchorId: 'a-aug-04' }
+        ]
+      },
+      {
+        slug: 'grace-and-merit',
+        title: '恩典、功德与白白的礼物',
+        pageType: 'Concept',
+        ownership: 'Human-Owned · Locked',
+        locked: true,
+        introEdited: true,
+        subpages: [],
+        intro: '本页由人工锁定（Locked）：探讨奥古斯丁对“白白赐予的恩典”与“人类自恃功德”的区分，并与亚里士多德“德性实践”形成对照。',
+        blocks: [
+          {
+            kind: 'direct',
+            title: '原文明示 · 意志更新先于功德回报',
+            text: '奥古斯丁指出，人的意志必须先被白白的恩典扶持与更新，才能脱离以自我为中心的骄傲引力',
+            cites: [{ num: 1, anchorId: 'a-aug-04' }]
+          },
+          {
+            kind: 'synth',
+            title: '跨书归纳 · 习惯养成 vs 恩典更新',
+            text: '亚里士多德强调通过重复实践公正之事来形成公正品格，这是一种由外而内的“德性习得”；而神学传统追问行动背后的爱之秩序本身如何被翻转',
+            cites: [{ num: 2, anchorId: 'a-ari-01' }, { num: 3, anchorId: 'a-ari-02' }]
+          }
+        ],
+        stances: []
+      },
+      {
+        slug: 'eudaimonia-virtue',
+        title: '幸福（Eudaimonia）与德性实践',
+        pageType: 'Concept',
+        ownership: 'Generated',
+        locked: false,
+        introEdited: false,
+        subpages: [],
+        intro: '围绕亚里士多德《尼各马可伦理学》的核心概念“Eudaimonia”（人的兴盛与幸福），梳理其与城邦生活、习惯养成的关系。',
+        blocks: [
+          {
+            kind: 'direct',
+            title: '原文明示 · 灵魂合乎德性的现实活动',
+            text: '幸福不是被动的感官满足，而是人在完整一生中合乎最完善德性的持续现实活动',
+            cites: [{ num: 1, anchorId: 'a-ari-01' }]
+          },
+          {
+            kind: 'direct',
+            title: '原文明示 · 习惯与立法',
+            text: '德性并非天生，而是通过反复实践与良法引导养成稳定品格',
+            cites: [{ num: 2, anchorId: 'a-ari-02' }]
+          }
+        ],
+        stances: []
+      },
+      {
+        slug: 'source-mill-liberty',
+        title: '单书图谱：《论自由》',
+        pageType: 'Source',
+        ownership: 'Generated',
+        locked: false,
+        introEdited: false,
+        subpages: [],
+        intro: '本书共 5 章，已 100% 抽取 18 张节卡片与 42 个精确原文锚点。主要贡献概念为“伤害原则”“言论与思想自由”。',
+        blocks: [
+          {
+            kind: 'direct',
+            title: '核心章节摘录 · 第一章与第二章',
+            text: '全书围绕“社会权力的正当界限”与“异议意见的公共价值”展开严密论证',
+            cites: [{ num: 1, anchorId: 'a-mill-01' }, { num: 2, anchorId: 'a-mill-02' }]
+          }
+        ],
+        stances: []
+      }
+    ],
+
+    map: {
+      topics: [
+        {
+          id: 't-pol', title: '政治哲学与制度',
+          subtopics: [
+            { title: '自由与边界', concepts: ['liberty-and-coercion'] },
+            { title: '单书基础', concepts: ['source-mill-liberty'] }
+          ]
+        },
+        {
+          id: 't-eth', title: '古典伦理与神学',
+          subtopics: [
+            { title: '德性与幸福', concepts: ['eudaimonia-virtue'] },
+            { title: '意志与恩典', concepts: ['grace-and-merit'] }
+          ]
+        },
+        {
+          id: 't-edu', title: '古典教育（待编译）',
+          subtopics: [
+            { title: '语言与思维工具', concepts: ['trivium-grammar'] }
+          ]
+        }
+      ],
+      nodes: [
+        { id: 'liberty-and-coercion', label: '自由、强制与自治边界', x: 50, y: 48, compiled: true, topic: '政治哲学与制度', summary: '跨 4 部经典比较外部免于强制、法治规则与内在德性自由。' },
+        { id: 'source-mill-liberty', label: '《论自由》单书图谱', x: 18, y: 24, compiled: true, topic: '政治哲学与制度', summary: '伤害原则与言论自由的原始论证结构。' },
+        { id: 'eudaimonia-virtue', label: '幸福与德性实践', x: 82, y: 26, compiled: true, topic: '古典伦理与神学', summary: '亚里士多德合乎德性的灵魂现实活动。' },
+        { id: 'grace-and-merit', label: '恩典与白白的礼物', x: 80, y: 74, compiled: true, topic: '古典伦理与神学', summary: '奥古斯丁对自爱意志与白白恩典的探讨。' },
+        { id: 'trivium-grammar', label: '古典三艺与语法阶段', x: 20, y: 74, compiled: false, topic: '古典教育', summary: '来自《失落的学艺》待编译概念（点击按需编译生成 Wiki）。' }
+      ],
+      edges: [
+        { from: 'liberty-and-coercion', to: 'source-mill-liberty', label: '核心支撑' },
+        { from: 'liberty-and-coercion', to: 'eudaimonia-virtue', label: '立场张力' },
+        { from: 'liberty-and-coercion', to: 'grace-and-merit', label: '意志对比' },
+        { from: 'eudaimonia-virtue', to: 'grace-and-merit', label: '跨书对话' },
+        { from: 'liberty-and-coercion', to: 'trivium-grammar', label: '待延伸' }
+      ],
+      curations: [
+        { id: 'cur-merge', kind: '合并建议', title: '“伤害原则” + “Harm Principle”', desc: '检测到中英文同义概念，合并后将共享 14 个原文锚点。', done: false },
+        { id: 'cur-disamb', kind: '同名异义拆分', title: '“自由” → 政治自由 / 自由意志', desc: '在密尔/哈耶克与奥古斯丁语境下语义不同，建议写入 merges.yaml 拆分。', done: false }
+      ]
+    },
+
+    lint: [
+      { id: 'lint-nr', level: 'warning', kind: 'needs_review', title: '1 处引文存在版次重排漂移（a-aug-04）', desc: '《上帝之城》PDF 第二版断行合并导致字符偏移 3 处，请对比新旧原文后确认迁移。', anchorId: 'a-aug-04', resolved: false },
+      { id: 'lint-or', level: 'error', kind: 'orphaned', title: '1 处引文已孤立（a-hay-09）', desc: '《通往奴役之路》第六章原引文未能在当前块中逐字回投，需跳转章节重绑。', anchorId: 'a-hay-09', resolved: false },
+      { id: 'lint-qu', level: 'warning', kind: 'quarantined_claim', title: '1 条断言被隔离（【待核实：原引用无效】）', desc: '位于《自由、强制与自治边界》的跨书归纳段落，因缺少有效锚点已自动隔离。', pageSlug: 'liberty-and-coercion', resolved: false },
+      { id: 'lint-cf', level: 'info', kind: 'counterfactual', title: '反事实立场核验通过（12/12）', desc: '对高风险 refutation / report 断言的原文窗口校验均未发现立场反转幻觉。', resolved: true }
+    ],
+    vectorMismatch: false,
+
+    annotations: [
+      { id: 'ann-1', blockId: 'b-mill-2', bookId: 'mill-liberty', note: '注意密尔“自我防卫”边界与后文言论自由例外的呼应。', time: '今天 10:24' }
+    ],
+
+    ask: {
+      scopeBookId: 'all',
+      input: '',
+      messages: [
+        {
+          role: 'user',
+          text: '密尔和奥古斯丁对「自由」的分歧在哪里？'
+        },
+        {
+          role: 'assistant',
+          coverage: '已检索 61/75 节（覆盖率 81%）· 三通道预算：Wiki 3,200 / 卡片 2,840 / 原典归因 4,100 chars',
+          text: '两者的分歧本质上在于关注“免于外部干涉的政治边界”还是“意志内在的爱之秩序”：密尔将自由界定为只要不伤害他人，个人便拥有绝对的独立主权；而奥古斯丁认为，若缺乏白白恩典的扶持，即使拥有形式上的选择能力，人的意志依然会被自爱与骄傲所辖制。',
+          cites: [
+            { num: 1, anchorId: 'a-mill-01', label: '密尔《论自由》p.14' },
+            { num: 2, anchorId: 'a-aug-04', label: '奥古斯丁《上帝之城》XIV.28' }
+          ],
+          suggestedSlug: 'mill-vs-augustine-liberty',
+          suggestedTitle: '密尔与奥古斯丁的自由观分歧'
+        }
+      ]
+    },
+
+    build: {
+      running: false,
+      mode: 'preview',
+      stage: '',
+      progress: 0,
+      dryRunText: ''
+    },
+
+    settings: {
+      magpieDetected: false,
+      magpieSources: [
+        { id: 'gateway', name: 'Magpie Gateway', status: 'online', url: 'http://127.0.0.1:3425/v1', fast: 'auto/deepseek-flash', strong: 'auto/deepseek-v4-pro' },
+        { id: 'deepseek', name: 'DeepSeek Direct', status: 'configured', url: 'https://api.deepseek.com/v1', fast: 'deepseek-chat', strong: 'deepseek-reasoner' }
+      ],
+      selectedSourceId: 'gateway',
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      apiKeyHint: 'saved (sk-••••••9f2a) — 留空保持不变',
+      fastModel: 'auto/deepseek-flash',
+      strongModel: 'auto/deepseek-v4-pro',
+      embedMode: 'openai-compatible',
+      embedModel: 'text-embedding-3-small',
+      maxAutoPages: 24,
+      testResult: '',
+      schemaPreviewOpen: false,
+      mcpRunning: true,
+      apiAddr: '127.0.0.1:7331'
+    },
+
+    // Per-scheme UI state
+    schemeA: {
+      tab: 'wiki', // 'library' | 'map' | 'wiki' | 'ask' | 'health' | 'reader' | 'settings'
+      splitOpen: true,
+      splitWidth: 400,
+      evidenceAnchorId: 'a-mill-01',
+      selectedWikiSlug: 'liberty-and-coercion',
+      selectedMapNodeId: 'liberty-and-coercion',
+      readerBookId: 'mill-liberty',
+      readerSectionId: 'mill-ch1',
+      readerBlockId: 'b-mill-2',
+      editing: false,
+      draftBody: '',
+      libPopoverOpen: false,
+      noteInput: ''
+    },
+    schemeB: {
+      theme: 'light', // 'light' | 'dark'
+      rail: 'wiki', // 'library' | 'map' | 'wiki' | 'reader' | 'ask' | 'health' | 'settings'
+      treeFilter: '',
+      collapsed: { hub: false, concept: false, source: false, books: false },
+      tabs: [
+        { id: 't-wiki-1', kind: 'wiki', targetId: 'liberty-and-coercion', title: 'Wiki: 自由、强制与自治边界' },
+        { id: 't-reader-1', kind: 'reader', targetId: 'mill-liberty', title: '原典: 《论自由》' },
+        { id: 't-map-1', kind: 'map', targetId: 'root', title: '地图: 全库概念' }
+      ],
+      activeTabId: 't-wiki-1',
+      inspectorTab: 'source', // 'source' | 'backlinks' | 'stance' | 'tasks'
+      evidenceAnchorId: 'a-aug-04',
+      selectedMapNodeId: 'liberty-and-coercion',
+      readerBookId: 'mill-liberty',
+      readerSectionId: 'mill-ch1',
+      readerBlockId: 'b-mill-2',
+      editingSlug: null,
+      draftBody: '',
+      libPopoverOpen: false,
+      noteInput: ''
+    },
+    schemeC: {
+      theme: 'dark', // 'dark' | 'light'
+      mode: 'wiki', // 'reader' | 'wiki' | 'map' | 'ask'
+      leftDrawerOpen: false,
+      rightDrawer: null, // null | 'evidence' | 'backlinks' | 'concept' | 'health' | 'settings'
+      evidenceAnchorId: 'a-mill-01',
+      selectedWikiSlug: 'liberty-and-coercion',
+      selectedMapNodeId: 'liberty-and-coercion',
+      readerBookId: 'mill-liberty',
+      readerSectionId: 'mill-ch1',
+      readerBlockId: 'b-mill-2',
+      editing: false,
+      draftBody: '',
+      noteInput: ''
+    },
+
+    palette: { open: false, query: '' },
+    toasts: []
+  };
+
+  let toastSeq = 1;
+  function pushToast(text, kind) {
+    const id = toastSeq++;
+    state.toasts.push({ id, text, kind: kind || 'info' });
+    render();
+    setTimeout(() => {
+      state.toasts = state.toasts.filter(t => t.id !== id);
+      render();
+    }, 3200);
+  }
+
+  // ---------------------------------------------------------------------------
+  // 3. Domain Helpers & State Mutations
+  // ---------------------------------------------------------------------------
+  function getBook(id) { return state.books.find(b => b.id === id) || state.books[0]; }
+  function getPage(slug) { return state.pages.find(p => p.slug === slug) || state.pages[0]; }
+  function getAnchor(id) { return state.anchors[id] || null; }
+  function activeLib() { return state.libraries.find(l => l.id === state.activeLibId) || state.libraries[0]; }
+  function unresolvedLintCount() { return state.lint.filter(l => !l.resolved).length + (state.vectorMismatch ? 1 : 0); }
+
+  function openCitation(anchorId, scheme) {
+    const a = getAnchor(anchorId);
+    if (!a) return;
+    if (scheme === 'A') {
+      state.schemeA.evidenceAnchorId = anchorId;
+      state.schemeA.splitOpen = true;
+      state.schemeA.readerBookId = a.bookId;
+      state.schemeA.readerSectionId = a.sectionId;
+      state.schemeA.readerBlockId = a.blockId;
+    } else if (scheme === 'B') {
+      state.schemeB.evidenceAnchorId = anchorId;
+      state.schemeB.inspectorTab = 'source';
+      state.schemeB.readerBookId = a.bookId;
+      state.schemeB.readerSectionId = a.sectionId;
+      state.schemeB.readerBlockId = a.blockId;
+    } else if (scheme === 'C') {
+      state.schemeC.evidenceAnchorId = anchorId;
+      state.schemeC.rightDrawer = 'evidence';
+      state.schemeC.readerBookId = a.bookId;
+      state.schemeC.readerSectionId = a.sectionId;
+      state.schemeC.readerBlockId = a.blockId;
+    }
+    render();
+  }
+
+  function jumpToReader(anchorId, scheme) {
+    const a = getAnchor(anchorId);
+    if (!a) return;
+    if (scheme === 'A') {
+      state.schemeA.readerBookId = a.bookId;
+      state.schemeA.readerSectionId = a.sectionId;
+      state.schemeA.readerBlockId = a.blockId;
+      state.schemeA.tab = 'reader';
+    } else if (scheme === 'B') {
+      state.schemeB.readerBookId = a.bookId;
+      state.schemeB.readerSectionId = a.sectionId;
+      state.schemeB.readerBlockId = a.blockId;
+      openTabB('reader', a.bookId, '原典: 《' + getBook(a.bookId).title + '》');
+    } else if (scheme === 'C') {
+      state.schemeC.readerBookId = a.bookId;
+      state.schemeC.readerSectionId = a.sectionId;
+      state.schemeC.readerBlockId = a.blockId;
+      state.schemeC.mode = 'reader';
+      state.schemeC.rightDrawer = null;
+    }
+    render();
+  }
+
+  function openWikiPage(slug, scheme) {
+    const p = getPage(slug);
+    if (!p) return;
+    if (scheme === 'A') {
+      state.schemeA.selectedWikiSlug = p.slug;
+      state.schemeA.tab = 'wiki';
+      state.schemeA.editing = false;
+    } else if (scheme === 'B') {
+      openTabB('wiki', p.slug, 'Wiki: ' + p.title);
+    } else if (scheme === 'C') {
+      state.schemeC.selectedWikiSlug = p.slug;
+      state.schemeC.mode = 'wiki';
+      state.schemeC.leftDrawerOpen = false;
+      state.schemeC.rightDrawer = null;
+      state.schemeC.editing = false;
+    }
+    render();
+  }
+
+  function openTabB(kind, targetId, title) {
+    const existing = state.schemeB.tabs.find(t => t.kind === kind && t.targetId === targetId);
+    if (existing) {
+      state.schemeB.activeTabId = existing.id;
+    } else {
+      const id = 'tab-' + Date.now() + '-' + Math.floor(Math.random() * 1000);
+      state.schemeB.tabs.push({ id, kind, targetId, title });
+      state.schemeB.activeTabId = id;
+    }
+    state.schemeB.rail = kind === 'ask' ? 'ask' : kind === 'health' ? 'health' : kind === 'settings' ? 'settings' : kind;
+  }
+
+  function confirmMigrateAnchor(anchorId) {
+    const a = getAnchor(anchorId);
+    if (!a || a.status !== 'needs_review') return;
+    a.status = 'active';
+    if (a.candidateExact) a.exact = a.candidateExact;
+    a.migrationNote = '已由人工核对确认为 active（Tier 1 校验通过）。';
+    const lintItem = state.lint.find(l => l.anchorId === anchorId);
+    if (lintItem) lintItem.resolved = true;
+    pushToast('锚点 ' + anchorId + ' 已确认为 active，Wiki 与 Lint 状态已同步更新', 'sage');
+    render();
+  }
+
+  function resolveQuarantine() {
+    const p = getPage('liberty-and-coercion');
+    const b = p.blocks.find(x => x.quarantined);
+    if (b) delete b.quarantined;
+    const l = state.lint.find(x => x.kind === 'quarantined_claim');
+    if (l) l.resolved = true;
+    pushToast('已清理隔离断言并更新 Lint 体检状态', 'sage');
+    render();
+  }
+
+  function compileOnDemandTrivium() {
+    const node = state.map.nodes.find(n => n.id === 'trivium-grammar');
+    if (node) node.compiled = true;
+    const book = getBook('sayers-trivium');
+    book.status = 'compiled';
+    book.coverage = 100;
+    book.cardsCount = 6;
+    book.anchorsCount = 9;
+    if (!state.pages.some(p => p.slug === 'trivium-grammar')) {
+      state.pages.push({
+        slug: 'trivium-grammar',
+        title: '古典三艺与语法阶段',
+        pageType: 'Concept',
+        ownership: 'Generated',
+        locked: false,
+        introEdited: false,
+        subpages: [],
+        intro: '按需绕过自动上限生成的概念页：梳理多萝西·塞耶斯《失落的学艺》中“语法、逻辑、修辞”三阶段训练模型。',
+        blocks: [
+          { kind: 'direct', title: '原文明示 · 学习的工具而非碎片学科', text: '塞耶斯指出现代教育缺乏先教给学生掌握材料、辨析论证与精准表达的基础工具', cites: [{ num: 1, anchorId: 'a-say-01' }] }
+        ],
+        stances: []
+      });
+    }
+    pushToast('已按需编译《古典三艺与语法阶段》并生成 Wiki 页面', 'sage');
+    render();
+  }
+
+  function runBuildSimulation(mode) {
+    if (state.build.running) return;
+    state.build.running = true;
+    state.build.mode = mode || 'preview';
+    const stages = [
+      { p: 20, s: 'S1 章节抽卡 · 抽取未编译书籍《失落的学艺》…' },
+      { p: 48, s: 'S2 概念聚类 · 对齐 5 书概念与别名图谱…' },
+      { p: 76, s: 'S3 知识地图 · 生成主题层级与跨书边…' },
+      { p: 100, s: 'S4 编译 Wiki · 回填确定性原文锚点…' }
+    ];
+    let idx = 0;
+    state.build.progress = 8;
+    state.build.stage = stages[0].s;
+    render();
+
+    const timer = setInterval(() => {
+      if (idx >= stages.length) {
+        clearInterval(timer);
+        state.build.running = false;
+        state.build.stage = '构建完成 · 写入 2 页 · 花费 $0.084';
+        activeLib().spent = Number((activeLib().spent + 0.084).toFixed(3));
+        compileOnDemandTrivium();
+        return;
+      }
+      state.build.progress = stages[idx].p;
+      state.build.stage = stages[idx].s;
+      idx++;
+      render();
+    }, 420);
+  }
+
+  function importDemoBook() {
+    if (state.books.some(b => b.id === 'plato-republic')) {
+      pushToast('《理想国》已在当前书库中（SHA-256 去重跳过）', 'info');
+      return;
+    }
+    state.books.push({
+      id: 'plato-republic',
+      title: '理想国',
+      author: '柏拉图',
+      format: 'EPUB',
+      status: 'indexed',
+      coverage: 0,
+      sectionsCount: 10,
+      cardsCount: 0,
+      anchorsCount: 0,
+      sections: [
+        {
+          id: 'rep-bk1',
+          title: '第一卷 · 正义的追问',
+          blocks: [
+            { id: 'b-rep-1', text: '色拉叙马霍斯主张正义就是强者的利益，苏格拉底则通过技艺的类比逐层反驳这一定义。', anchorId: 'a-rep-01' }
+          ],
+          footnotes: ['译注：刚导入完成，零 Token 毫秒级全文索引已就绪。']
+        }
+      ]
+    });
+    state.anchors['a-rep-01'] = {
+      id: 'a-rep-01', bookId: 'plato-republic', sectionId: 'rep-bk1', blockId: 'b-rep-1',
+      pageLabel: '338c', status: 'active',
+      exact: '色拉叙马霍斯主张正义就是强者的利益，苏格拉底则通过技艺的类比逐层反驳这一定义。'
+    };
+    pushToast('零 Token 导入成功：《理想国》（EPUB）已加入书库并建立全文索引', 'sage');
+    render();
+  }
+
+  function submitAskQuery(text, scheme) {
+    const q = (text || '').trim();
+    if (!q) return;
+    state.ask.messages.push({ role: 'user', text: q });
+    const scopeBook = state.ask.scopeBookId === 'all' ? '全书库（61/75 节 · 覆盖率 81%）' : '限定书目：《' + getBook(state.ask.scopeBookId).title + '》';
+    let reply = '基于当前已抽取的节卡片与原典归因窗口，核心论点可归结为：个人自由的外部边界需由普遍法治保障，而内在品格与德性实践则依赖于共同体习惯或恩典秩序的塑造。';
+    let cites = [
+      { num: 1, anchorId: 'a-hay-01', label: '哈耶克《通往奴役之路》p.81' },
+      { num: 2, anchorId: 'a-ari-01', label: '亚里士多德《尼各马可伦理学》1098a16' }
+    ];
+    if (q.includes('亚里士多德') || q.includes('德性') || q.includes('幸福')) {
+      reply = '亚里士多德在《尼各马可伦理学》中将“幸福（Eudaimonia）”定义为灵魂合乎最完善德性的现实活动，并指出伦理德性需通过重复实践与城邦立法习惯逐步养成。';
+      cites = [
+        { num: 1, anchorId: 'a-ari-01', label: '《尼各马可伦理学》1098a16' },
+        { num: 2, anchorId: 'a-ari-02', label: '《尼各马可伦理学》1103b3' }
+      ];
+    } else if (q.includes('哈耶克') || q.includes('计划')) {
+      reply = '哈耶克反对以全面指令取代市场与一般规则的中央计划，因为当政府决定每个人的具体目标时，法治让位于专断强制，个体选择空间随之萎缩。';
+      cites = [
+        { num: 1, anchorId: 'a-hay-01', label: '《通往奴役之路》p.81' }
+      ];
+    }
+    const slug = 'qa-' + (state.pages.length + 1);
+    state.ask.messages.push({
+      role: 'assistant',
+      coverage: scopeBook + ' · 仅引用已验证原典锚点',
+      text: reply,
+      cites,
+      suggestedSlug: slug,
+      suggestedTitle: q.length > 18 ? q.slice(0, 18) + '…' : q
+    });
+    state.ask.input = '';
+    render();
+  }
+
+  function saveAskAsWiki(msgIndex, scheme) {
+    const m = state.ask.messages[msgIndex];
+    if (!m || m.role !== 'assistant') return;
+    const slug = m.suggestedSlug || ('qa-' + Date.now());
+    if (!state.pages.some(p => p.slug === slug)) {
+      state.pages.push({
+        slug,
+        title: m.suggestedTitle || '溯源问答沉淀',
+        pageType: 'Concept',
+        ownership: 'Human-Owned',
+        locked: false,
+        introEdited: false,
+        subpages: [],
+        intro: '由「溯源问答」一键沉淀的专题 Wiki 页面，所有引文均已绑定原典锚点。',
+        blocks: [
+          {
+            kind: 'synth',
+            title: '问答综合结论',
+            text: m.text,
+            cites: m.cites.map((c, idx) => ({ num: idx + 1, anchorId: c.anchorId }))
+          }
+        ],
+        stances: []
+      });
+    }
+    pushToast('已沉淀为 Wiki 页面：《' + (m.suggestedTitle || slug) + '》', 'sage');
+    openWikiPage(slug, scheme);
+  }
+
+  function addAnnotation(blockId, bookId, text) {
+    const val = (text || '').trim();
+    if (!val) return;
+    state.annotations.unshift({ id: 'ann-' + Date.now(), blockId, bookId, note: val, time: '刚刚' });
+    pushToast('已保存人工批注到原典段落', 'sage');
+    render();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. Shared Viva-Faithful Feature Renderers
+  // ---------------------------------------------------------------------------
+  function renderCiteChips(cites, scheme) {
+    if (!cites || !cites.length) return '';
+    return cites.map(c => {
+      const a = getAnchor(c.anchorId);
+      const cls = a && a.status === 'needs_review' ? 'needs-review' : (a && a.status === 'orphaned' ? 'orphaned' : '');
+      const tag = a && a.status === 'needs_review' ? ' · 待复核' : (a && a.status === 'orphaned' ? ' · 已孤立' : '');
+      return `<button class="cite-chip ${cls}" data-action="open-cite" data-anchor="${c.anchorId}" data-scheme="${scheme}" title="点击溯源原典">${esc('[^' + c.num + ']' + tag)}</button>`;
+    }).join('');
+  }
+
+  function renderEvidencePanelContent(anchorId, scheme) {
+    const a = getAnchor(anchorId);
+    if (!a) return '<div class="muted fs-sm">点击任意 [^n] 引文，在此实时核对原书上下文。</div>';
+    const b = getBook(a.bookId);
+    const sec = b.sections.find(s => s.id === a.sectionId) || b.sections[0];
+    const blockAnns = state.annotations.filter(x => x.blockId === a.blockId);
+    const backlinks = state.pages.filter(p => JSON.stringify(p).includes(a.id));
+
+    const statusBadge = a.status === 'active'
+      ? '<span class="v-badge sage">' + icon('check', 12) + ' active · 逐字回投有效</span>'
+      : a.status === 'needs_review'
+        ? '<span class="v-badge amber">' + icon('alert', 12) + ' needs_review · 候选偏移待复核</span>'
+        : '<span class="v-badge danger">' + icon('alert', 12) + ' orphaned · 原段失锚</span>';
+
+    return `
+      <div class="col" style="gap:10px;">
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap;">
+          ${statusBadge}
+          <span class="mono fs-xs muted">${esc(a.id)}</span>
+        </div>
+
+        <div class="card" style="padding:12px;">
+          <div class="fs-xs muted fw-600" style="margin-bottom:6px;">${esc(b.title)} · ${esc(sec.title)} · ${esc(a.pageLabel)}</div>
+          <div style="font-size:13.5px;line-height:1.7;font-weight:500;">“${esc(a.exact)}”</div>
+        </div>
+
+        ${a.status === 'needs_review' ? `
+          <div class="col" style="gap:6px;">
+            <div class="fs-xs fw-600" style="color:var(--w-amber);">候选迁移对比（components.CodeDiff）</div>
+            <div class="diff-box">
+              <div class="diff-del">- 旧版：${esc(a.exact)}</div>
+              <div class="diff-add">+ 新版：${esc(a.candidateExact)}</div>
+            </div>
+            <div class="fs-xs muted">${esc(a.migrationNote)}</div>
+            <button class="v-btn sm" data-action="confirm-migrate" data-anchor="${a.id}">${icon('check', 13)} 确认迁移为 active</button>
+          </div>
+        ` : ''}
+
+        ${a.status === 'orphaned' ? `
+          <div class="card" style="background:var(--w-danger-bg);border-color:transparent;">
+            <div class="fs-xs fw-600" style="color:var(--w-danger);margin-bottom:4px;">失锚告警</div>
+            <div class="fs-xs">${esc(a.migrationNote)}</div>
+          </div>
+        ` : ''}
+
+        <div class="col" style="gap:4px;">
+          <div class="fs-xs muted fw-600">原书脚注</div>
+          ${(sec.footnotes || []).map(fn => `<div class="fs-xs" style="padding:6px 8px;background:var(--w-chrome);border-radius:6px;">${esc(fn)}</div>`).join('')}
+        </div>
+
+        <div class="col" style="gap:4px;">
+          <div class="fs-xs muted fw-600">引用此句的 Wiki 页面（反链）</div>
+          <div class="row" style="flex-wrap:wrap;">
+            ${backlinks.map(p => `<button class="v-btn outline sm" data-action="open-wiki" data-slug="${p.slug}" data-scheme="${scheme}">${icon('wiki', 12)} ${esc(p.title)}</button>`).join('') || '<span class="fs-xs muted">暂无反链</span>'}
+          </div>
+        </div>
+
+        <div class="col" style="gap:6px;border-top:1px solid var(--w-border);padding-top:10px;">
+          <div class="fs-xs muted fw-600">人工批注（${blockAnns.length}）</div>
+          ${blockAnns.map(an => `<div class="fs-xs" style="padding:6px 8px;border:1px solid var(--w-border);border-radius:6px;"><div>${esc(an.note)}</div><div class="muted" style="margin-top:2px;">${esc(an.time)}</div></div>`).join('')}
+          <div class="row">
+            <input class="v-input" data-note-input="${scheme}" placeholder="为该原典段落添加人工批注…" />
+            <button class="v-btn outline sm" data-action="save-note" data-block="${a.blockId}" data-book="${a.bookId}" data-scheme="${scheme}">保存</button>
+          </div>
+        </div>
+
+        <button class="v-btn outline" data-action="jump-reader" data-anchor="${a.id}" data-scheme="${scheme}">${icon('reader', 14)} 在原典精读器中打开整章</button>
+      </div>
+    `;
+  }
+
+  function renderWikiContent(page, scheme, editing, draftBody) {
+    if (!page) return '<div class="muted">暂无 Wiki 页面</div>';
+    const ownerBadge = page.locked
+      ? `<span class="v-badge amber">${icon('lock', 12)} ${esc(page.ownership)}</span>`
+      : page.ownership.includes('Human')
+        ? `<span class="v-badge sage">${icon('edit', 12)} ${esc(page.ownership)}</span>`
+        : `<span class="v-badge">${esc(page.ownership)}</span>`;
+
+    return `
+      <div class="col" style="gap:14px;">
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:10px;">
+          <div class="col" style="gap:4px;">
+            <div class="row" style="flex-wrap:wrap;">
+              <span class="v-badge slate">${esc(page.pageType)}</span>
+              ${ownerBadge}
+            </div>
+            <h2 style="margin:2px 0 0;font-size:20px;font-weight:700;">${esc(page.title)}</h2>
+          </div>
+          <div class="row">
+            ${editing ? `
+              <button class="v-btn ghost" data-action="wiki-cancel" data-scheme="${scheme}">取消</button>
+              <button class="v-btn" data-action="wiki-save" data-slug="${page.slug}" data-scheme="${scheme}">${icon('check', 14)} 保存更改</button>
+            ` : `
+              ${page.locked
+                ? `<button class="v-btn outline" data-action="wiki-unlock" data-slug="${page.slug}" title="当前页面已锁定，点击解锁以允许自动重编">${icon('unlock', 14)} 解除锁定</button>`
+                : `<button class="v-btn outline" data-action="wiki-edit" data-slug="${page.slug}" data-scheme="${scheme}">${icon('edit', 14)} 编辑</button>`}
+              <button class="v-btn" ${page.locked ? 'disabled title="Human-Owned · Locked 页面受保护，不可自动覆盖"' : ''} data-action="wiki-rebuild" data-slug="${page.slug}">${icon('refresh', 14)} 单页重编</button>
+            `}
+          </div>
+        </div>
+
+        ${editing ? `
+          <div class="card" style="background:var(--w-amber-bg);border-color:transparent;">
+            <div class="fs-xs fw-600" style="color:var(--w-amber);">人工编辑主权契约：修改导言将自动设置 locked: true，保护整页不被后续自动重编覆盖；仅修改 H2 段落则保留段落级哈希保护。</div>
+          </div>
+          <textarea class="v-textarea" rows="13" data-wiki-draft="${scheme}">${esc(draftBody)}</textarea>
+        ` : `
+          ${page.subpages && page.subpages.length ? `
+            <div class="row" style="flex-wrap:wrap;">
+              <span class="fs-xs muted">Hub 子维度：</span>
+              ${page.subpages.map(sp => `<span class="v-badge">${esc(sp)}</span>`).join('')}
+            </div>
+          ` : ''}
+
+          <div class="md-doc" data-viva="components.MarkdownView">
+            <div class="md-block">
+              <div class="md-block-label"><span>导言摘要</span><span class="muted mono fs-xs">${esc(page.slug)}.md</span></div>
+              <div>${esc(page.intro)}</div>
+            </div>
+
+            ${page.blocks.map(b => {
+              const labelMap = { direct: '原文明示（Direct Evidence）', synth: '跨书归纳（Synthesis）', gap: '库中空白（Corpus Gap）', human: '人工接管段落（Human-Owned H2）' };
+              return `
+                <div class="md-block ${b.kind}">
+                  <div class="md-block-label">
+                    <span>${b.kind === 'human' ? icon('lock', 12) + ' ' : ''}${labelMap[b.kind] || b.kind}</span>
+                  </div>
+                  <div>${esc(b.text)}${renderCiteChips(b.cites, scheme)}</div>
+                  ${b.quarantined ? `
+                    <div style="margin-top:8px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                      <span class="quarantine-pill">${icon('alert', 12)} ${esc(b.quarantined)}</span>
+                      <button class="v-btn outline sm" data-action="resolve-quarantine">核销此隔离标记</button>
+                    </div>
+                  ` : ''}
+                </div>
+              `;
+            }).join('')}
+
+            ${page.stances && page.stances.length ? `
+              <div class="col" style="gap:6px;margin-top:4px;">
+                <div class="md-h2">跨书立场冲突矩阵</div>
+                <table class="v-table" data-viva="ui.Table">
+                  <thead><tr><th>作者与原典</th><th>立场</th><th>核心命题</th><th>溯源</th></tr></thead>
+                  <tbody>
+                    ${page.stances.map(st => `
+                      <tr>
+                        <td class="fw-600">${esc(st.author)}</td>
+                        <td><span class="v-badge ${st.stance === '反驳' ? 'amber' : st.stance === '限定' ? 'slate' : 'sage'}">${esc(st.stance)}</span></td>
+                        <td>${esc(st.claim)}</td>
+                        <td><button class="cite-chip ${getAnchor(st.anchorId)?.status === 'needs_review' ? 'needs-review' : ''}" data-action="open-cite" data-anchor="${st.anchorId}" data-scheme="${scheme}">核对原文</button></td>
+                      </tr>
+                    `).join('')}
+                  </tbody>
+                </table>
+              </div>
+            ` : ''}
+          </div>
+        `}
+      </div>
+    `;
+  }
+
+  function renderMapViewContent(selectedNodeId, scheme) {
+    const m = state.map;
+    const node = m.nodes.find(n => n.id === selectedNodeId) || m.nodes[0];
+    const nodeMap = Object.fromEntries(m.nodes.map(n => [n.id, n]));
+
+    const linesSvg = m.edges.map(e => {
+      const a = nodeMap[e.from], b = nodeMap[e.to];
+      if (!a || !b) return '';
+      const active = a.id === node.id || b.id === node.id;
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      return `
+        <line x1="${a.x}%" y1="${a.y}%" x2="${b.x}%" y2="${b.y}%" stroke="${active ? 'var(--w-primary)' : 'var(--w-border)'}" stroke-width="${active ? 2.2 : 1.4}" stroke-dasharray="${!a.compiled || !b.compiled ? '5 4' : ''}"/>
+        <text x="${mx}%" y="${my}%" fill="var(--w-muted)" font-size="11" text-anchor="middle" dy="-4">${esc(e.label)}</text>
+      `;
+    }).join('');
+
+    return `
+      <div class="col" style="gap:14px;">
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap;">
+          <div>
+            <div style="font-size:17px;font-weight:700;">知识地图与概念消歧</div>
+            <div class="fs-xs muted">点击节点切换焦点；虚线节点为“索引已就绪但未达自动编译上限”的概念，可按需一键编译。</div>
+          </div>
+          <span class="v-badge">${m.nodes.filter(n => n.compiled).length}/${m.nodes.length} 已编译概念</span>
+        </div>
+
+        <div class="map-canvas-box" data-viva="gfx.Canvas PathBuilder + Absolute">
+          <svg width="100%" height="100%" style="position:absolute;inset:0;pointer-events:none;">${linesSvg}</svg>
+          ${m.nodes.map(n => `
+            <button class="map-node-btn ${n.id === node.id ? 'center' : ''} ${!n.compiled ? 'uncompiled' : ''}"
+              style="left:${n.x}%;top:${n.y}%;"
+              data-action="select-map-node" data-node="${n.id}" data-scheme="${scheme}">
+              ${n.compiled ? icon('wiki', 13) : icon('sparkles', 13)}
+              <span>${esc(n.label)}</span>
+            </button>
+          `).join('')}
+        </div>
+
+        <div class="card row" style="justify-content:space-between;flex-wrap:wrap;gap:12px;">
+          <div class="col" style="gap:4px;max-width:520px;">
+            <div class="row">
+              <span class="v-badge slate">${esc(node.topic)}</span>
+              <span class="fw-700">${esc(node.label)}</span>
+            </div>
+            <div class="fs-sm muted">${esc(node.summary)}</div>
+          </div>
+          <div class="row">
+            ${node.compiled
+              ? `<button class="v-btn" data-action="open-wiki" data-slug="${node.id}" data-scheme="${scheme}">${icon('wiki', 14)} 打开 Wiki 页面</button>`
+              : `<button class="v-btn" data-action="compile-trivium">${icon('sparkles', 14)} 按需编译此页</button>`}
+          </div>
+        </div>
+
+        <div class="col" style="gap:8px;">
+          <div class="fw-600 fs-sm">概念合并与同名异义消歧建议（curation/merges.yaml）</div>
+          ${m.curations.map(c => `
+            <div class="card row" style="justify-content:space-between;gap:12px;">
+              <div class="col" style="gap:2px;">
+                <div class="row">
+                  <span class="v-badge ${c.done ? 'sage' : 'amber'}">${esc(c.kind)}</span>
+                  <span class="fw-600 fs-sm">${esc(c.title)}</span>
+                </div>
+                <div class="fs-xs muted">${esc(c.desc)}</div>
+              </div>
+              <button class="v-btn ${c.done ? 'outline' : ''} sm" ${c.done ? 'disabled' : ''} data-action="apply-curation" data-cur="${c.id}">
+                ${c.done ? '已应用' : '应用此规则'}
+              </button>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderReaderContent(bookId, sectionId, blockId, scheme) {
+    const book = getBook(bookId);
+    const sec = book.sections.find(s => s.id === sectionId) || book.sections[0];
+    return `
+      <div class="col" style="gap:12px;">
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap;">
+          <div>
+            <div class="fs-xs muted">${esc(book.author)} · ${esc(book.format)}</div>
+            <div style="font-size:18px;font-weight:700;">《${esc(book.title)}》 · ${esc(sec.title)}</div>
+          </div>
+          <div class="row">
+            ${book.sections.map(s => `<button class="v-btn ${s.id === sec.id ? '' : 'outline'} sm" data-action="select-section" data-book="${book.id}" data-section="${s.id}" data-scheme="${scheme}">${esc(s.title.split('·')[0].trim())}</button>`).join('')}
+          </div>
+        </div>
+
+        <div class="col" style="gap:6px;" data-viva="ui.List (virtualized)">
+          ${sec.blocks.map(b => {
+            const active = b.id === blockId;
+            const anns = state.annotations.filter(x => x.blockId === b.id);
+            return `
+              <div class="passage-row ${active ? 'active' : ''}" data-action="select-block" data-book="${book.id}" data-section="${sec.id}" data-block="${b.id}" data-anchor="${b.anchorId || ''}" data-scheme="${scheme}">
+                <div style="font-size:14.5px;">${esc(b.text)}</div>
+                <div class="row" style="margin-top:6px;justify-content:space-between;">
+                  <div class="row">
+                    ${b.anchorId ? `<span class="v-badge sage mono">${esc(b.anchorId)}</span>` : ''}
+                    ${anns.length ? `<span class="v-badge">${icon('bookmark', 11)} ${anns.length} 条批注</span>` : ''}
+                  </div>
+                  <span class="fs-xs muted">点击定位与查看反链</span>
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderLibraryContent(scheme) {
+    return `
+      <div class="col" style="gap:14px;">
+        <div class="dropzone" id="dropzone-${scheme}" data-viva="app.Config.OnFileDrop">
+          <div class="row" style="gap:12px;">
+            <div style="width:36px;height:36px;border-radius:8px;background:var(--w-accent-soft);color:var(--w-primary);display:flex;align-items:center;justify-content:center;">${icon('upload', 18)}</div>
+            <div class="col" style="gap:2px;">
+              <div class="fw-600">拖入书籍（EPUB / PDF / Markdown / TXT）零 Token 秒级入库</div>
+              <div class="fs-xs muted">支持本地文档解析与 SHA-256 去重；可点击右侧按钮模拟导入《理想国》。</div>
+            </div>
+          </div>
+          <button class="v-btn" data-action="import-demo">${icon('upload', 14)} 模拟导入《理想国》</button>
+        </div>
+
+        <table class="v-table" data-viva="ui.Table">
+          <thead><tr><th>书名 / 作者</th><th>格式</th><th>编译状态</th><th>章节覆盖率</th><th>卡片 / 锚点</th><th>操作</th></tr></thead>
+          <tbody>
+            ${state.books.map(b => `
+              <tr>
+                <td><div class="fw-600">《${esc(b.title)}》</div><div class="fs-xs muted">${esc(b.author)}</div></td>
+                <td><span class="mono fs-xs">${esc(b.format)}</span></td>
+                <td><span class="v-badge ${b.status === 'compiled' ? 'sage' : b.status === 'preview' ? 'amber' : ''}">${esc(b.status)}</span></td>
+                <td style="min-width:130px;">
+                  <div class="row" style="gap:6px;">
+                    <div class="v-progress-track"><div class="v-progress-fill" style="width:${b.coverage}%;"></div></div>
+                    <span class="mono fs-xs">${b.coverage}%</span>
+                  </div>
+                </td>
+                <td class="mono fs-xs">${b.cardsCount} / ${b.anchorsCount}</td>
+                <td><button class="v-btn outline sm" data-action="open-book-reader" data-book="${b.id}" data-scheme="${scheme}">${icon('reader', 12)} 阅读</button></td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderAskContent(scheme) {
+    const presets = [
+      '密尔和奥古斯丁对「自由」的分歧在哪里？',
+      '亚里士多德如何定义德性与幸福？',
+      '哈耶克为什么反对中央计划？'
+    ];
+    return `
+      <div class="col" style="gap:14px;">
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap;">
+          <div>
+            <div style="font-size:17px;font-weight:700;">溯源问答与知识沉淀</div>
+            <div class="fs-xs muted">按书目或全库发起问答，每句均附带可核对的原典锚点，并可一键写回为新 Wiki 页面。</div>
+          </div>
+          <select class="v-select" style="width:200px;" data-action="ask-scope">
+            <option value="all" ${state.ask.scopeBookId === 'all' ? 'selected' : ''}>范围：全书库（61/75 节）</option>
+            ${state.books.map(b => `<option value="${b.id}" ${state.ask.scopeBookId === b.id ? 'selected' : ''}>仅限：《${esc(b.title)}》</option>`).join('')}
+          </select>
+        </div>
+
+        <div class="row" style="flex-wrap:wrap;">
+          ${presets.map(pr => `<button class="v-btn outline sm" data-action="ask-preset" data-q="${esc(pr)}" data-scheme="${scheme}">${esc(pr)}</button>`).join('')}
+        </div>
+
+        <div class="col" style="gap:10px;" data-viva="components.MessageScroller">
+          ${state.ask.messages.map((m, idx) => m.role === 'user' ? `
+            <div class="card" style="align-self:flex-end;background:var(--w-primary);color:var(--w-primary-fg);border-color:transparent;max-width:80%;">
+              <div class="fs-sm fw-600">${esc(m.text)}</div>
+            </div>
+          ` : `
+            <div class="card col" style="gap:8px;">
+              <div class="fs-xs muted mono">${esc(m.coverage)}</div>
+              <div style="line-height:1.7;">${esc(m.text)} ${renderCiteChips(m.cites, scheme)}</div>
+              <div class="row" style="justify-content:space-between;flex-wrap:wrap;border-top:1px solid var(--w-border);padding-top:8px;">
+                <div class="row" style="flex-wrap:wrap;">
+                  ${m.cites.map(c => `<button class="v-btn ghost sm" data-action="open-cite" data-anchor="${c.anchorId}" data-scheme="${scheme}">[${c.num}] ${esc(c.label)}</button>`).join('')}
+                </div>
+                <button class="v-btn outline sm" data-action="save-ask-wiki" data-idx="${idx}" data-scheme="${scheme}">${icon('wiki', 12)} 一键沉淀为 Wiki 页面</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+
+        <div class="row" style="gap:8px;">
+          <input class="v-input" data-ask-input="${scheme}" value="${esc(state.ask.input)}" placeholder="输入你的研究问题（Enter 提交）…" />
+          <button class="v-btn" data-action="ask-submit" data-scheme="${scheme}">发送提问</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderHealthBuildContent(scheme) {
+    const lib = activeLib();
+    return `
+      <div class="col" style="gap:14px;">
+        <div class="card col" style="gap:10px;">
+          <div class="row" style="justify-content:space-between;flex-wrap:wrap;">
+            <div>
+              <div class="fw-700">知识编译流水线（S1 → S4）</div>
+              <div class="fs-xs muted">当前书库预算：$${lib.spent.toFixed(3)} / $${lib.budget.toFixed(2)}</div>
+            </div>
+            <div class="row">
+              <button class="v-btn outline sm" data-action="build-dryrun">Dry-run 预算估算</button>
+              <button class="v-btn sm" ${state.build.running ? 'disabled' : ''} data-action="run-build" data-mode="preview">运行 Preview 构建</button>
+              <button class="v-btn sm" ${state.build.running ? 'disabled' : ''} data-action="run-build" data-mode="full">运行 Full 构建</button>
+            </div>
+          </div>
+          ${state.build.dryRunText ? `<div class="fs-xs" style="padding:8px 10px;background:var(--w-accent-soft);border-radius:6px;">${esc(state.build.dryRunText)}</div>` : ''}
+          ${state.build.stage ? `
+            <div class="col" style="gap:6px;">
+              <div class="row" style="justify-content:space-between;"><span class="fs-xs fw-600">${esc(state.build.stage)}</span><span class="mono fs-xs">${state.build.progress}%</span></div>
+              <div class="v-progress-track"><div class="v-progress-fill" style="width:${state.build.progress}%;"></div></div>
+            </div>
+          ` : ''}
+        </div>
+
+        <div class="card col" style="gap:8px;">
+          <div class="row" style="justify-content:space-between;">
+            <div class="fw-700">向量空间血缘校验（VectorSpaceMeta）</div>
+            <button class="v-btn outline sm" data-action="toggle-vector-mismatch">${state.vectorMismatch ? '模拟状态：已失配' : '模拟切换 Embedding 模型'}</button>
+          </div>
+          ${state.vectorMismatch ? `
+            <div class="row" style="justify-content:space-between;padding:8px 10px;background:var(--w-danger-bg);border-radius:6px;gap:10px;">
+              <div class="fs-xs" style="color:var(--w-danger);"><strong>VectorSpaceMismatch：</strong>当前配置（bge-m3）与索引空间（${esc(state.settings.embedModel)}）不一致，语义检索已安全拦截。</div>
+              <button class="v-btn danger sm" data-action="fix-reindex">执行 Reindex</button>
+            </div>
+          ` : `<div class="fs-xs muted">当前索引血缘：<span class="mono">${esc(state.settings.embedMode)} / ${esc(state.settings.embedModel)} (v2)</span> · 状态正常</div>`}
+        </div>
+
+        <div class="col" style="gap:8px;">
+          <div class="fw-700 fs-sm">健康体检告警（Lint）</div>
+          ${state.lint.map(l => `
+            <div class="card row" style="justify-content:space-between;gap:10px;">
+              <div class="col" style="gap:2px;">
+                <div class="row">
+                  <span class="v-badge ${l.resolved ? 'sage' : l.level === 'error' ? 'danger' : 'amber'}">${l.resolved ? '已处理' : l.kind}</span>
+                  <span class="fw-600 fs-sm">${esc(l.title)}</span>
+                </div>
+                <div class="fs-xs muted">${esc(l.desc)}</div>
+              </div>
+              ${!l.resolved ? (
+                l.anchorId ? `<button class="v-btn outline sm" data-action="open-cite" data-anchor="${l.anchorId}" data-scheme="${scheme}">核对锚点</button>` :
+                l.pageSlug ? `<button class="v-btn outline sm" data-action="open-wiki" data-slug="${l.pageSlug}" data-scheme="${scheme}">定位页面</button>` : ''
+              ) : ''}
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSettingsContent(scheme) {
+    const s = state.settings;
+    return `
+      <div class="col" style="gap:14px;">
+        <div class="card col" style="gap:10px;">
+          <div class="row" style="justify-content:space-between;">
+            <div class="fw-700">Magpie 快捷导入（~/.config/magpie）</div>
+            <button class="v-btn outline sm" data-action="detect-magpie">一键检测 Magpie</button>
+          </div>
+          ${s.magpieDetected ? `
+            <div class="row" style="flex-wrap:wrap;">
+              ${s.magpieSources.map(src => `
+                <button class="v-btn ${s.selectedSourceId === src.id ? '' : 'outline'} sm" data-action="select-magpie" data-id="${src.id}">${esc(src.name)} · ${esc(src.status)}</button>
+              `).join('')}
+              <button class="v-btn sm" data-action="apply-magpie">应用所选配置</button>
+            </div>
+          ` : '<div class="fs-xs muted">点击检测可自动发现本地 Magpie 网关与已配置的模型端点。</div>'}
+        </div>
+
+        <div class="card col" style="gap:10px;">
+          <div class="fw-700">模型与构建契约配置（ardea.toml · 无明文密钥）</div>
+          <div class="row"><span class="fs-xs muted" style="width:140px;">llm.base_url</span><input class="v-input" value="${esc(s.baseUrl)}" readonly/></div>
+          <div class="row"><span class="fs-xs muted" style="width:140px;">llm.api_key</span><input class="v-input" placeholder="${esc(s.apiKeyHint)}"/></div>
+          <div class="row"><span class="fs-xs muted" style="width:140px;">llm.fast / strong</span><input class="v-input" value="${esc(s.fastModel)}  |  ${esc(s.strongModel)}" readonly/></div>
+          <div class="row"><span class="fs-xs muted" style="width:140px;">max_auto_concept</span><input class="v-input" value="${s.maxAutoPages}" readonly style="width:90px;"/><span class="fs-xs muted">超出上限的概念保持索引状态，可从地图按需编译</span></div>
+          <div class="row">
+            <button class="v-btn outline sm" data-action="test-conn">测试模型连接</button>
+            <button class="v-btn outline sm" data-action="toggle-schema">${s.schemaPreviewOpen ? '收起' : '预览'} Schema / Prompt 模板</button>
+            ${s.testResult ? `<span class="v-badge sage">${esc(s.testResult)}</span>` : ''}
+          </div>
+          ${s.schemaPreviewOpen ? `
+            <pre class="mono fs-xs" style="margin:0;padding:10px;background:var(--w-chrome);border-radius:6px;overflow:auto;">[wiki]
+page_types = ["Hub", "Concept", "Source"]
+protect_human_sections = true
+citation_policy = "strict_verbatim_anchor"</pre>
+          ` : ''}
+        </div>
+
+        <div class="card row" style="justify-content:space-between;flex-wrap:wrap;gap:10px;">
+          <div class="col" style="gap:4px;">
+            <div class="fw-700">导出中心 & 本地 API / MCP 服务</div>
+            <div class="fs-xs muted">HTTP API: <span class="mono">${esc(s.apiAddr)}</span> · MCP Server: <span class="mono">${s.mcpRunning ? 'running' : 'stopped'}</span></div>
+          </div>
+          <div class="row">
+            <button class="v-btn outline sm" data-action="toggle-mcp">${s.mcpRunning ? '停止 MCP' : '启动 MCP'}</button>
+            <button class="v-btn outline sm" data-action="export-obsidian">${icon('download', 12)} 导出 Obsidian</button>
+            <button class="v-btn outline sm" data-action="export-html">${icon('download', 12)} 导出静态站</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 5. Three Distinct Desktop Scheme Shells
+  // ---------------------------------------------------------------------------
+  function renderLibraryPopover(scheme) {
+    return `
+      <div class="v-popover" data-viva="ui.Popover">
+        <div class="fs-xs muted fw-600" style="padding:4px 6px;">切换或新建 Ardea 书库</div>
+        ${state.libraries.map(l => `
+          <button class="nav-item ${l.id === state.activeLibId ? 'active' : ''}" data-action="switch-lib" data-lib="${l.id}" data-scheme="${scheme}">
+            <span>${esc(l.name)}</span>
+            <span class="mono fs-xs muted">${l.id === state.activeLibId ? '当前' : '打开'}</span>
+          </button>
+        `).join('')}
+      </div>
+    `;
+  }
+
+  function renderSchemeA() {
+    const sa = state.schemeA;
+    const lib = activeLib();
+    const page = getPage(sa.selectedWikiSlug);
+    let mainHtml = '';
+    if (sa.tab === 'library') mainHtml = renderLibraryContent('A');
+    else if (sa.tab === 'map') mainHtml = renderMapViewContent(sa.selectedMapNodeId, 'A');
+    else if (sa.tab === 'wiki') mainHtml = renderWikiContent(page, 'A', sa.editing, sa.draftBody);
+    else if (sa.tab === 'reader') mainHtml = renderReaderContent(sa.readerBookId, sa.readerSectionId, sa.readerBlockId, 'A');
+    else if (sa.tab === 'ask') mainHtml = renderAskContent('A');
+    else if (sa.tab === 'health') mainHtml = renderHealthBuildContent('A');
+    else if (sa.tab === 'settings') mainHtml = renderSettingsContent('A');
+
+    const sidebarList = sa.tab === 'reader'
+      ? state.books.map(b => `<button class="nav-item ${sa.readerBookId === b.id ? 'active' : ''}" data-action="open-book-reader" data-book="${b.id}" data-scheme="A"><span>《${esc(b.title)}》</span><span class="mono fs-xs">${b.coverage}%</span></button>`).join('')
+      : state.pages.map(p => `<button class="nav-item ${sa.selectedWikiSlug === p.slug && sa.tab === 'wiki' ? 'active' : ''}" data-action="open-wiki" data-slug="${p.slug}" data-scheme="A"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.title)}</span><span class="fs-xs muted">${esc(p.pageType)}</span></button>`).join('');
+
+    return `
+      <div class="desktop-stage">
+        <div class="viva-window theme-a" id="desktop-win">
+          <div class="win-titlebar" data-viva="MovesWindow">
+            <div class="traffic-lights"><span class="tl tl-r"></span><span class="tl tl-y"></span><span class="tl tl-g"></span></div>
+            <button class="v-btn ghost sm" data-action="toggle-lib-pop" data-scheme="A">${icon('folder', 13)} <strong>${esc(lib.name)}</strong> ${icon('chevDown', 12)}</button>
+            ${sa.libPopoverOpen ? renderLibraryPopover('A') : ''}
+            <div style="width:1px;height:16px;background:var(--w-border);"></div>
+            <div class="row" data-viva="ui.Tabs">
+              ${[['library', '书库'], ['map', '知识地图'], ['wiki', 'Wiki 考据'], ['reader', '精读器'], ['ask', '问答'], ['health', '构建/体检']].map(([id, label]) => `
+                <button class="v-btn ghost sm ${sa.tab === id ? 'active' : ''}" data-action="a-tab" data-tab="${id}">
+                  ${label}${id === 'health' && unresolvedLintCount() ? ` <span class="v-badge amber">${unresolvedLintCount()}</span>` : ''}
+                </button>
+              `).join('')}
+            </div>
+            <div class="grow"></div>
+            <button class="v-btn outline sm" data-action="open-palette">${icon('search', 13)} 搜索 <span class="mono fs-xs">⌘K</span></button>
+            <button class="v-btn ${sa.splitOpen ? '' : 'outline'} sm" data-action="a-toggle-split">${icon('panelRight', 13)} 对照原典</button>
+            <button class="v-btn outline sm icon-only" data-action="a-tab" data-tab="settings" title="设置与导出">${icon('settings', 14)}</button>
+          </div>
+
+          <div class="win-body">
+            <aside class="a-sidebar scroll-y" data-viva="ui.Scroll">
+              <div class="fs-xs muted fw-600">${sa.tab === 'reader' ? '书架目录' : 'Wiki 页面索引'}</div>
+              ${sidebarList}
+            </aside>
+
+            <section class="a-main scroll-y">${mainHtml}</section>
+
+            ${sa.splitOpen ? `
+              <div class="v-splitter" id="a-splitter" title="左右拖动调整原典对照栏宽度" data-viva="ui.Splitter"></div>
+              <aside class="a-evidence scroll-y" id="a-evidence-pane" style="width:${sa.splitWidth}px;" data-viva="ui.Scroll + MarkdownAnchor">
+                <div class="row" style="justify-content:space-between;">
+                  <span class="fw-700 fs-sm">原典同步溯源栏</span>
+                  <button class="v-btn ghost sm icon-only" data-action="a-toggle-split" title="收起对照栏">${icon('x', 14)}</button>
+                </div>
+                ${renderEvidencePanelContent(sa.evidenceAnchorId, 'A')}
+              </aside>
+            ` : ''}
+          </div>
+          ${renderOverlays('A')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSchemeB() {
+    const sb = state.schemeB;
+    const lib = activeLib();
+    const activeTab = sb.tabs.find(t => t.id === sb.activeTabId) || sb.tabs[0];
+    const themeCls = sb.theme === 'dark' ? 'theme-b-dark' : 'theme-b-light';
+
+    let centerHtml = '';
+    if (activeTab) {
+      if (activeTab.kind === 'wiki') {
+        const p = getPage(activeTab.targetId);
+        centerHtml = renderWikiContent(p, 'B', sb.editingSlug === p.slug, sb.draftBody);
+      } else if (activeTab.kind === 'reader') {
+        centerHtml = renderReaderContent(activeTab.targetId, sb.readerSectionId, sb.readerBlockId, 'B');
+      } else if (activeTab.kind === 'map') {
+        centerHtml = renderMapViewContent(sb.selectedMapNodeId, 'B');
+      } else if (activeTab.kind === 'library') {
+        centerHtml = renderLibraryContent('B');
+      } else if (activeTab.kind === 'ask') {
+        centerHtml = renderAskContent('B');
+      } else if (activeTab.kind === 'health') {
+        centerHtml = renderHealthBuildContent('B');
+      } else if (activeTab.kind === 'settings') {
+        centerHtml = renderSettingsContent('B');
+      }
+    }
+
+    const q = sb.treeFilter.toLowerCase();
+    const filteredPages = state.pages.filter(p => !q || p.title.toLowerCase().includes(q));
+    const filteredBooks = state.books.filter(b => !q || b.title.toLowerCase().includes(q));
+
+    let inspectorHtml = '';
+    if (sb.inspectorTab === 'source') {
+      inspectorHtml = renderEvidencePanelContent(sb.evidenceAnchorId, 'B');
+    } else if (sb.inspectorTab === 'backlinks') {
+      const targetWiki = activeTab && activeTab.kind === 'wiki' ? getPage(activeTab.targetId) : getPage('liberty-and-coercion');
+      inspectorHtml = `
+        <div class="col" style="gap:8px;">
+          <div class="fs-xs muted fw-600">当前文档：${esc(targetWiki.title)}</div>
+          <div class="card fs-xs">包含 ${targetWiki.blocks.length} 个语义段落 · ${state.annotations.length} 条全库读书批注。</div>
+          ${state.annotations.map(an => `<div class="card fs-xs"><div class="fw-600">《${esc(getBook(an.bookId).title)}》</div><div>${esc(an.note)}</div></div>`).join('')}
+        </div>
+      `;
+    } else if (sb.inspectorTab === 'stance') {
+      const p = getPage('liberty-and-coercion');
+      inspectorHtml = `
+        <div class="col" style="gap:8px;">
+          <div class="fs-xs muted fw-600">跨书立场快速对照</div>
+          ${p.stances.map(st => `
+            <div class="card col" style="gap:4px;padding:10px;">
+              <div class="row" style="justify-content:space-between;"><span class="fs-xs fw-600">${esc(st.author)}</span><span class="v-badge ${st.stance === '反驳' ? 'amber' : 'sage'}">${esc(st.stance)}</span></div>
+              <div class="fs-xs">${esc(st.claim)}</div>
+              <button class="v-btn ghost sm" style="align-self:flex-start;" data-action="open-cite" data-anchor="${st.anchorId}" data-scheme="B">核对原文</button>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    } else if (sb.inspectorTab === 'tasks') {
+      inspectorHtml = `
+        <div class="col" style="gap:8px;">
+          <div class="row" style="justify-content:space-between;">
+            <span class="fs-xs muted fw-600">任务与体检队列</span>
+            <button class="v-btn sm" ${state.build.running ? 'disabled' : ''} data-action="run-build" data-mode="preview">Preview 构建</button>
+          </div>
+          ${state.build.stage ? `<div class="card fs-xs">${esc(state.build.stage)} (${state.build.progress}%)</div>` : ''}
+          ${state.lint.filter(l => !l.resolved).map(l => `
+            <div class="card col" style="gap:4px;padding:10px;">
+              <span class="v-badge amber">${esc(l.kind)}</span>
+              <div class="fs-xs fw-600">${esc(l.title)}</div>
+              ${l.anchorId ? `<button class="v-btn outline sm" data-action="open-cite" data-anchor="${l.anchorId}" data-scheme="B">检查锚点</button>` : ''}
+            </div>
+          `).join('') || '<div class="v-badge sage">全部体检项已通过</div>'}
+        </div>
+      `;
+    }
+
+    return `
+      <div class="desktop-stage">
+        <div class="viva-window ${themeCls}" id="desktop-win">
+          <div class="win-titlebar" data-viva="MovesWindow">
+            <div class="traffic-lights"><span class="tl tl-r"></span><span class="tl tl-y"></span><span class="tl tl-g"></span></div>
+            <button class="v-btn ghost sm" data-action="toggle-lib-pop" data-scheme="B">${icon('folder', 13)} <strong>${esc(lib.name)}</strong> ${icon('chevDown', 12)}</button>
+            ${sb.libPopoverOpen ? renderLibraryPopover('B') : ''}
+            <div class="grow"></div>
+            <button class="v-btn outline sm" style="width:280px;justify-content:space-between;" data-action="open-palette">
+              <span class="row">${icon('search', 13)} <span class="muted">搜索书库或输入 > 命令…</span></span>
+              <span class="mono fs-xs muted">⌘K</span>
+            </button>
+            <div class="grow"></div>
+            <button class="v-btn outline sm icon-only" data-action="b-toggle-theme" title="切换明暗主题">${sb.theme === 'dark' ? icon('sun', 14) : icon('moon', 14)}</button>
+          </div>
+
+          <div class="win-body">
+            <nav class="b-rail" data-viva="Activity Rail">
+              ${[['library', 'book', '书库'], ['map', 'map', '知识地图'], ['wiki', 'wiki', 'Wiki'], ['reader', 'reader', '原典阅读'], ['ask', 'ask', '溯源问答'], ['health', 'health', '构建与体检']].map(([id, ic, tip]) => `
+                <button class="b-rail-btn ${sb.rail === id ? 'active' : ''}" data-action="b-rail" data-rail="${id}" title="${tip}">
+                  ${icon(ic, 17)}
+                  ${id === 'health' && unresolvedLintCount() ? '<span class="b-rail-dot"></span>' : ''}
+                </button>
+              `).join('')}
+              <div class="grow"></div>
+              <button class="b-rail-btn ${sb.rail === 'settings' ? 'active' : ''}" data-action="b-rail" data-rail="settings" title="设置 / 导出 / MCP">${icon('settings', 17)}</button>
+            </nav>
+
+            <aside class="b-explorer scroll-y" data-viva="ui.Tree">
+              <input class="v-input" placeholder="过滤页面与书目…" value="${esc(sb.treeFilter)}" data-b-filter />
+              <button class="nav-item fw-600" data-action="b-folder" data-folder="hub"><span>${sb.collapsed.hub ? icon('chevRight', 12) : icon('chevDown', 12)} Wiki 知识页面</span><span class="mono fs-xs muted">${filteredPages.length}</span></button>
+              ${!sb.collapsed.hub ? filteredPages.map(p => `
+                <button class="nav-item ${activeTab && activeTab.kind === 'wiki' && activeTab.targetId === p.slug ? 'active' : ''}" style="padding-left:20px;" data-action="open-wiki" data-slug="${p.slug}" data-scheme="B">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(p.title)}</span>
+                </button>
+              `).join('') : ''}
+
+              <button class="nav-item fw-600" data-action="b-folder" data-folder="books"><span>${sb.collapsed.books ? icon('chevRight', 12) : icon('chevDown', 12)} 个人藏书</span><span class="mono fs-xs muted">${filteredBooks.length}</span></button>
+              ${!sb.collapsed.books ? filteredBooks.map(b => `
+                <button class="nav-item ${activeTab && activeTab.kind === 'reader' && activeTab.targetId === b.id ? 'active' : ''}" style="padding-left:20px;" data-action="open-book-reader" data-book="${b.id}" data-scheme="B">
+                  <span>《${esc(b.title)}》</span><span class="mono fs-xs muted">${b.coverage}%</span>
+                </button>
+              `).join('') : ''}
+            </aside>
+
+            <section class="b-center">
+              <div class="b-tabs" data-viva="ui.Tabs">
+                ${sb.tabs.map(t => `
+                  <button class="b-tab ${t.id === sb.activeTabId ? 'active' : ''}" data-action="b-select-tab" data-tab="${t.id}">
+                    <span>${esc(t.title)}</span>
+                    ${sb.tabs.length > 1 ? `<span class="b-tab-close" data-action="b-close-tab" data-tab="${t.id}">${icon('x', 11)}</span>` : ''}
+                  </button>
+                `).join('')}
+              </div>
+              <div class="b-breadcrumb" data-viva="components.Breadcrumb">
+                <span>${esc(lib.name)}</span><span>/</span><span>${activeTab ? esc(activeTab.title) : ''}</span>
+              </div>
+              <div class="scroll-y grow" style="padding:18px 22px;">
+                ${centerHtml}
+              </div>
+            </section>
+
+            <aside class="b-inspector scroll-y" data-viva="SegmentedControl + Inspector">
+              <div class="v-seg" style="width:100%;">
+                ${[['source', '溯源'], ['backlinks', '反链'], ['stance', '立场'], ['tasks', '任务']].map(([id, lbl]) => `
+                  <button class="${sb.inspectorTab === id ? 'active' : ''}" style="flex:1;" data-action="b-insp" data-insp="${id}">${lbl}</button>
+                `).join('')}
+              </div>
+              ${inspectorHtml}
+            </aside>
+          </div>
+
+          <footer class="b-statusbar">
+            <div class="row" style="gap:14px;">
+              <span class="mono">${state.books.length} books · ${state.pages.length} pages · $${lib.spent.toFixed(2)}/$${lib.budget.toFixed(2)}</span>
+              <span class="mono" style="color:${state.vectorMismatch ? 'var(--w-danger)' : 'var(--w-sage)'};">${state.vectorMismatch ? '● VectorSpaceMismatch' : '● VectorSpace OK'}</span>
+            </div>
+            <div class="row" style="gap:12px;">
+              <span>${state.build.running ? esc(state.build.stage) : '就绪'}</span>
+              <span class="mono">MCP :7331 ${state.settings.mcpRunning ? 'ON' : 'OFF'}</span>
+            </div>
+          </footer>
+          ${renderOverlays('B')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSchemeC() {
+    const sc = state.schemeC;
+    const lib = activeLib();
+    const themeCls = sc.theme === 'light' ? 'theme-c-light' : 'theme-c-dark';
+    const page = getPage(sc.selectedWikiSlug);
+
+    let stageHtml = '';
+    if (sc.mode === 'wiki') {
+      stageHtml = `<div class="c-lane">${renderWikiContent(page, 'C', sc.editing, sc.draftBody)}</div>`;
+    } else if (sc.mode === 'reader') {
+      stageHtml = `<div class="c-lane">${renderReaderContent(sc.readerBookId, sc.readerSectionId, sc.readerBlockId, 'C')}</div>`;
+    } else if (sc.mode === 'map') {
+      stageHtml = `<div style="max-width:1180px;width:100%;margin:0 auto;padding:22px 26px;">${renderMapViewContent(sc.selectedMapNodeId, 'C')}</div>`;
+    } else if (sc.mode === 'ask') {
+      stageHtml = `<div class="c-lane">${renderAskContent('C')}</div>`;
+    }
+
+    let rightDrawerHtml = '';
+    if (sc.rightDrawer === 'evidence') {
+      rightDrawerHtml = `<div class="row" style="justify-content:space-between;"><span class="fw-700">原典核对抽屉</span><button class="v-btn ghost sm icon-only" data-action="c-close-drawers">${icon('x', 15)}</button></div>` + renderEvidencePanelContent(sc.evidenceAnchorId, 'C');
+    } else if (sc.rightDrawer === 'health') {
+      rightDrawerHtml = `<div class="row" style="justify-content:space-between;"><span class="fw-700">构建流水线与体检</span><button class="v-btn ghost sm icon-only" data-action="c-close-drawers">${icon('x', 15)}</button></div>` + renderHealthBuildContent('C');
+    } else if (sc.rightDrawer === 'settings') {
+      rightDrawerHtml = `<div class="row" style="justify-content:space-between;"><span class="fw-700">书库配置、导出与 MCP</span><button class="v-btn ghost sm icon-only" data-action="c-close-drawers">${icon('x', 15)}</button></div>` + renderSettingsContent('C');
+    }
+
+    return `
+      <div class="desktop-stage">
+        <div class="viva-window ${themeCls}" id="desktop-win">
+          <div class="win-titlebar" data-viva="MovesWindow">
+            <div class="traffic-lights"><span class="tl tl-r"></span><span class="tl tl-y"></span><span class="tl tl-g"></span></div>
+            <button class="v-btn outline sm" data-action="c-toggle-left">${icon('menu', 13)} 书库与目录</button>
+            <div class="grow"></div>
+            <div class="v-seg" data-viva="components.SegmentedControl">
+              ${[['reader', '读原典'], ['wiki', '读 Wiki'], ['map', '看地图'], ['ask', '问书库']].map(([id, lbl]) => `
+                <button class="${sc.mode === id ? 'active' : ''}" data-action="c-mode" data-mode="${id}">${lbl}</button>
+              `).join('')}
+            </div>
+            <div class="grow"></div>
+            <button class="v-btn outline sm" data-action="c-open-right" data-drawer="health">
+              ${icon('health', 13)} 体检${unresolvedLintCount() ? ` <span class="v-badge amber">${unresolvedLintCount()}</span>` : ''}
+            </button>
+            <button class="v-btn outline sm icon-only" data-action="open-palette" title="⌘K 全局搜索">${icon('search', 14)}</button>
+            <button class="v-btn outline sm icon-only" data-action="c-toggle-theme" title="切换夜读/暖白">${sc.theme === 'dark' ? icon('sun', 14) : icon('moon', 14)}</button>
+            <button class="v-btn outline sm icon-only" data-action="c-open-right" data-drawer="settings" title="设置与导出">${icon('settings', 14)}</button>
+          </div>
+
+          <div class="win-body">
+            <div class="c-stage scroll-y">${stageHtml}</div>
+
+            ${sc.leftDrawerOpen ? `
+              <div class="c-drawer-scrim" data-action="c-scrim-close">
+                <aside class="c-drawer left" onclick="event.stopPropagation()" data-viva="ui.Drawer (Left)">
+                  <div class="row" style="justify-content:space-between;">
+                    <span class="fw-700">${esc(lib.name)}</span>
+                    <button class="v-btn ghost sm icon-only" data-action="c-close-drawers">${icon('x', 15)}</button>
+                  </div>
+                  <div class="row">
+                    ${state.libraries.map(l => `<button class="v-btn ${l.id === state.activeLibId ? '' : 'outline'} sm" style="flex:1;" data-action="switch-lib" data-lib="${l.id}" data-scheme="C">${esc(l.name.slice(0, 5))}</button>`).join('')}
+                  </div>
+                  <button class="v-btn outline sm" data-action="import-demo">${icon('upload', 13)} 导入示例新书《理想国》</button>
+                  <div class="fs-xs muted fw-600" style="margin-top:4px;">Wiki 页面</div>
+                  ${state.pages.map(p => `<button class="nav-item ${sc.selectedWikiSlug === p.slug && sc.mode === 'wiki' ? 'active' : ''}" data-action="open-wiki" data-slug="${p.slug}" data-scheme="C"><span>${esc(p.title)}</span><span class="fs-xs muted">${esc(p.pageType)}</span></button>`).join('')}
+                  <div class="fs-xs muted fw-600" style="margin-top:6px;">藏书目录</div>
+                  ${state.books.map(b => `<button class="nav-item ${sc.readerBookId === b.id && sc.mode === 'reader' ? 'active' : ''}" data-action="open-book-reader" data-book="${b.id}" data-scheme="C"><span>《${esc(b.title)}》</span><span class="mono fs-xs">${b.coverage}%</span></button>`).join('')}
+                </aside>
+              </div>
+            ` : ''}
+
+            ${sc.rightDrawer ? `
+              <div class="c-drawer-scrim" data-action="c-scrim-close">
+                <aside class="c-drawer right" onclick="event.stopPropagation()" data-viva="ui.Drawer (Right)">
+                  ${rightDrawerHtml}
+                </aside>
+              </div>
+            ` : ''}
+          </div>
+          ${renderOverlays('C')}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderOverlays(scheme) {
+    const q = state.palette.query.trim().toLowerCase();
+    const pageHits = state.pages.filter(p => !q || p.title.toLowerCase().includes(q) || p.intro.toLowerCase().includes(q));
+    const bookHits = state.books.filter(b => !q || b.title.toLowerCase().includes(q) || b.author.toLowerCase().includes(q));
+    const cmdHits = [
+      { id: 'cmd-build', label: '> 运行 Preview 知识构建（S1→S4）', action: 'run-build' },
+      { id: 'cmd-theme', label: '> 切换当前窗口明暗主题', action: 'toggle-theme-any' },
+      { id: 'cmd-import', label: '> 零 Token 导入示例新书《理想国》', action: 'import-demo' }
+    ].filter(c => !q || c.label.toLowerCase().includes(q));
+
+    const paletteHtml = state.palette.open ? `
+      <div class="v-dialog-scrim" data-action="close-palette">
+        <div class="v-dialog" onclick="event.stopPropagation()" data-viva="ui.Dialog + components.Command">
+          <div style="padding:12px 14px;border-bottom:1px solid var(--w-border);display:flex;align-items:center;gap:8px;">
+            ${icon('search', 16)}
+            <input class="v-input" id="palette-input" style="border:none;padding:2px 4px;background:transparent;" placeholder="搜索 Wiki 页面、原书、概念，或输入 > 执行命令…" value="${esc(state.palette.query)}" />
+            <button class="v-btn ghost sm" data-action="close-palette">Esc</button>
+          </div>
+          <div class="scroll-y" style="max-height:340px;padding:10px;display:flex;flex-direction:column;gap:4px;">
+            <div class="fs-xs muted fw-600" style="padding:2px 6px;">Wiki 页面（${pageHits.length}）</div>
+            ${pageHits.map(p => `<button class="nav-item" data-action="pal-open-wiki" data-slug="${p.slug}" data-scheme="${scheme}"><span>${icon('wiki', 13)} ${esc(p.title)}</span><span class="fs-xs muted">${esc(p.pageType)}</span></button>`).join('')}
+            <div class="fs-xs muted fw-600" style="padding:6px 6px 2px;">藏书与原典（${bookHits.length}）</div>
+            ${bookHits.map(b => `<button class="nav-item" data-action="pal-open-book" data-book="${b.id}" data-scheme="${scheme}"><span>${icon('book', 13)} 《${esc(b.title)}》 · ${esc(b.author)}</span><span class="mono fs-xs muted">${b.coverage}%</span></button>`).join('')}
+            ${scheme === 'B' || q.startsWith('>') ? `
+              <div class="fs-xs muted fw-600" style="padding:6px 6px 2px;">可执行命令</div>
+              ${cmdHits.map(c => `<button class="nav-item" data-action="pal-cmd" data-cmd="${c.action}" data-scheme="${scheme}"><span>${esc(c.label)}</span></button>`).join('')}
+            ` : ''}
+          </div>
+        </div>
+      </div>
+    ` : '';
+
+    const toastsHtml = state.toasts.length ? `
+      <div class="toast-stack" data-viva="ui.Toasts">
+        ${state.toasts.map(t => `<div class="v-toast">${t.kind === 'sage' ? icon('check', 15) : icon('sparkles', 15)} <span>${esc(t.text)}</span></div>`).join('')}
+      </div>
+    ` : '';
+
+    return paletteHtml + toastsHtml;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. ELI5 Visual Explainer View
+  // ---------------------------------------------------------------------------
+  function renderELI5() {
+    return `
+      <div class="eli5-wrap">
+        <section class="eli5-hero">
+          <div>
+            <h1>Ardea 桌面端：把个人书架变成“句句有出处”的知识大脑</h1>
+            <p>不靠猜、不瞎编。你只需要把电子书拖进来，Ardea 会帮你切分章节、长出知识地图和主题 Wiki；点开任意一句引文 <strong>[^1]</strong>，一秒跳回原书那一页那一句话核对。</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-shrink:0;">
+            <button class="scheme-cta" data-action="goto-scheme" data-target="A">直接试玩 3 套交互方案 →</button>
+          </div>
+        </section>
+
+        <section class="eli5-section">
+          <h2>大图 1：4 步看懂桌面端怎么运转</h2>
+          <p class="eli5-sub">从把书拖进窗口，到随时翻回原书核对，全流程闭环。</p>
+          <svg viewBox="0 0 1080 180" width="100%" style="display:block;max-width:1080px;">
+            <defs>
+              <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 0 1 L 10 5 L 0 9 z" fill="#395d6d"/>
+              </marker>
+            </defs>
+            <g transform="translate(10,16)">
+              <rect width="230" height="146" rx="12" fill="#fff" stroke="#d8cfbd" stroke-width="1.5"/>
+              <text x="18" y="34" font-size="14" font-weight="700" fill="#395d6d">1. 拖进电子书</text>
+              <text x="18" y="58" font-size="12.5" fill="#5f696e">PDF / EPUB / Markdown</text>
+              <text x="18" y="80" font-size="12.5" fill="#5f696e">零 Token 秒级建好全文索引</text>
+              <rect x="18" y="102" width="120" height="26" rx="6" fill="#e7f1ee"/>
+              <text x="28" y="119" font-size="11.5" font-weight="600" fill="#245247">OnFileDrop 拖入</text>
+            </g>
+            <line x1="246" y1="88" x2="278" y2="88" stroke="#395d6d" stroke-width="2" marker-end="url(#arr)"/>
+            <g transform="translate(284,16)">
+              <rect width="230" height="146" rx="12" fill="#fff" stroke="#d8cfbd" stroke-width="1.5"/>
+              <text x="18" y="34" font-size="14" font-weight="700" fill="#395d6d">2. 切段建卡片</text>
+              <text x="18" y="58" font-size="12.5" fill="#5f696e">按章节浓缩成结构化卡片</text>
+              <text x="18" y="80" font-size="12.5" fill="#5f696e">每条观点绑定原句坐标锚点</text>
+              <rect x="18" y="102" width="142" height="26" rx="6" fill="#e4ebf0"/>
+              <text x="28" y="119" font-size="11.5" font-weight="600" fill="#1f2629">S1 抽卡 · 抗漂移锚点</text>
+            </g>
+            <line x1="520" y1="88" x2="552" y2="88" stroke="#395d6d" stroke-width="2" marker-end="url(#arr)"/>
+            <g transform="translate(558,16)">
+              <rect width="230" height="146" rx="12" fill="#fff" stroke="#d8cfbd" stroke-width="1.5"/>
+              <text x="18" y="34" font-size="14" font-weight="700" fill="#395d6d">3. 长出地图与 Wiki</text>
+              <text x="18" y="58" font-size="12.5" fill="#5f696e">自动区分：原文明示 / 跨书归纳</text>
+              <text x="18" y="80" font-size="12.5" fill="#5f696e">透明标注“库中空白”与作者立场</text>
+              <rect x="18" y="102" width="146" height="26" rx="6" fill="#f9eedc"/>
+              <text x="28" y="119" font-size="11.5" font-weight="600" fill="#8b5414">人工段落锁定保护</text>
+            </g>
+            <line x1="794" y1="88" x2="826" y2="88" stroke="#395d6d" stroke-width="2" marker-end="url(#arr)"/>
+            <g transform="translate(832,16)">
+              <rect width="236" height="146" rx="12" fill="#fff" stroke="#d8cfbd" stroke-width="1.5"/>
+              <text x="18" y="34" font-size="14" font-weight="700" fill="#395d6d">4. 点 [^1] 秒回原书</text>
+              <text x="18" y="58" font-size="12.5" fill="#5f696e">随时核对原句、脚注与反链</text>
+              <text x="18" y="80" font-size="12.5" fill="#5f696e">也能提问书库并一键存为 Wiki</text>
+              <rect x="18" y="102" width="136" height="26" rx="6" fill="#e7f1ee"/>
+              <text x="28" y="119" font-size="11.5" font-weight="600" fill="#245247">三态校验 · 绝不胡编</text>
+            </g>
+          </svg>
+        </section>
+
+        <section class="eli5-section">
+          <h2>大图 2：完整桌面端该有的 7 大模块</h2>
+          <p class="eli5-sub">从真实用户视角出发，把内核已有能力和产品级扩展体验一次配齐：</p>
+          <div class="eli5-grid-7">
+            <div class="eli5-mod"><div class="eli5-mod-head"><span>1. 书库与拖入架</span><span class="tag-core">内核已有+扩展</span></div><p>直接把书拖进窗口入库，查看每本书的章节覆盖率、卡片数与待处理锚点。</p></div>
+            <div class="eli5-mod"><div class="eli5-mod-head"><span>2. 知识地图</span><span class="tag-core">内核已有+扩展</span></div><p>主题树 + 2D 关系画布；对未编译的虚线概念一键“按需编译”，支持同名消歧与合并。</p></div>
+            <div class="eli5-mod"><div class="eli5-mod-head"><span>3. LLM-Wiki 考据台</span><span class="tag-core">内核已有+扩展</span></div><p>分色标注原文明示/跨书归纳/库中空白；提供跨书立场冲突矩阵与段落级锁定保护。</p></div>
+            <div class="eli5-mod"><div class="eli5-mod-head"><span>4. 原典精读器</span><span class="tag-core">内核已有+扩展</span></div><p>按章精读原书、自动高亮定位段落、查看原书脚注与反链，并支持添加人工批注。</p></div>
+            <div class="eli5-mod"><div class="eli5-mod-head"><span>5. 溯源问答与沉淀</span><span class="tag-core">内核已有</span></div><p>按单书或全库提问，透明显示覆盖率，每条回答带可点锚点，一键存为新 Wiki 页。</p></div>
+            <div class="eli5-mod"><div class="eli5-mod-head"><span>6. 构建与健康体检</span><span class="tag-core">内核已有</span></div><p>Dry-run 估算费用、分阶段构建进度、修复待复核/孤立/隔离告警及向量空间失配。</p></div>
+            <div class="eli5-mod"><div class="eli5-mod-head"><span>7. 配置、导出与 MCP</span><span class="tag-ext">产品扩展整合</span></div><p>Magpie 一键导入、Schema 预览、Obsidian/HTML 导出、本地 API 与 MCP 状态开关。</p></div>
+          </div>
+        </section>
+
+        <section class="eli5-section">
+          <h2>大图 3：3 套交互方案一图对比（点击即可真机试玩）</h2>
+          <p class="eli5-sub">3 套方案共享同一套完整功能和真实数据，但空间布局和操作心智完全不同：</p>
+          <div class="eli5-compare">
+            <div class="scheme-card">
+              <h3>方案 A · 苍鹭书房</h3>
+              <svg viewBox="0 0 280 120" width="100%">
+                <rect width="280" height="120" rx="8" fill="#f6f2e9" stroke="#d8cfbd"/>
+                <rect x="6" y="6" width="268" height="18" rx="4" fill="#ede7da"/>
+                <rect x="6" y="28" width="54" height="86" rx="4" fill="#fcfaf5" stroke="#d8cfbd"/>
+                <rect x="64" y="28" width="122" height="86" rx="4" fill="#fcfaf5" stroke="#d8cfbd"/>
+                <line x1="189" y1="30" x2="189" y2="112" stroke="#395d6d" stroke-width="2"/>
+                <rect x="193" y="28" width="81" height="86" rx="4" fill="#e7f1ee" stroke="#4b7a70"/>
+              </svg>
+              <ul>
+                <li><strong>怎么交互</strong>：中间读 Wiki，右侧常驻可拖拽宽度的原典对照栏，点 [^1] 不切页面直接核对。</li>
+                <li><strong>适合谁</strong>：深度读书人、论文/文献考据、重度逐句对照场景。</li>
+                <li><strong>视觉气质</strong>：品牌暖纸色（#f6f2e9）+ 苍鹭青（#395d6d），久读不刺眼。</li>
+              </ul>
+              <button class="scheme-cta" data-action="goto-scheme" data-target="A">试玩方案 A · 苍鹭书房</button>
+            </div>
+
+            <div class="scheme-card">
+              <h3>方案 B · 知识工坊</h3>
+              <svg viewBox="0 0 280 120" width="100%">
+                <rect width="280" height="120" rx="8" fill="#f6f8fa" stroke="#dce2e8"/>
+                <rect x="6" y="6" width="18" height="108" rx="4" fill="#e8edf2"/>
+                <rect x="28" y="6" width="54" height="108" rx="4" fill="#ffffff" stroke="#dce2e8"/>
+                <rect x="86" y="6" width="118" height="18" rx="4" fill="#e8edf2"/>
+                <rect x="86" y="28" width="118" height="72" rx="4" fill="#ffffff" stroke="#dce2e8"/>
+                <rect x="208" y="6" width="66" height="108" rx="4" fill="#ffffff" stroke="#dce2e8"/>
+                <rect x="86" y="103" width="118" height="11" rx="3" fill="#e8edf2"/>
+              </svg>
+              <ul>
+                <li><strong>怎么交互</strong>：左侧图标栏+文件树、中间多标签并行（Wiki/原书/地图同开）、右侧四合一检查器。</li>
+                <li><strong>适合谁</strong>：高频整理知识库、喜欢 IDE 多标签与 ⌘K 命令流的用户。</li>
+                <li><strong>视觉气质</strong>：克制高对比工具风，内置一键浅色/深色切换。</li>
+              </ul>
+              <button class="scheme-cta" data-action="goto-scheme" data-target="B">试玩方案 B · 知识工坊</button>
+            </div>
+
+            <div class="scheme-card">
+              <h3>方案 C · 深林夜读</h3>
+              <svg viewBox="0 0 280 120" width="100%">
+                <rect width="280" height="120" rx="8" fill="#111719" stroke="#29383e"/>
+                <rect x="6" y="6" width="268" height="18" rx="4" fill="#172023"/>
+                <rect x="58" y="30" width="164" height="82" rx="6" fill="#172023" stroke="#29383e"/>
+                <rect x="204" y="26" width="70" height="88" rx="4" fill="#1e2a2e" stroke="#6eb3a6" stroke-dasharray="3 2"/>
+              </svg>
+              <ul>
+                <li><strong>怎么交互</strong>：平时主画面只留一条居中阅读轨道；需要目录、原典核对或体检时，抽屉滑出、用完即收。</li>
+                <li><strong>适合谁</strong>：夜间沉浸阅读、讨厌满屏分栏压迫感、喜欢干净大留白的读者。</li>
+                <li><strong>视觉气质</strong>：默认深墨青护眼暗色，也支持切回暖白日间模式。</li>
+              </ul>
+              <button class="scheme-cta" data-action="goto-scheme" data-target="C">试玩方案 C · 深林夜读</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="eli5-section">
+          <h2>大图 4：Viva v0.6.0 能力边界守则（所见即所得，不画实现不了的饼）</h2>
+          <p class="eli5-sub">你可以点击顶部右侧的「Viva 映射透视」开关，在 3 套原型上实时查看每个区域对应的真实 Go/Viva 原语。</p>
+          <div class="viva-matrix">
+            <div class="viva-col ok">
+              <h4>✅ Viva v0.6.0 原生支持（本原型全部采用）</h4>
+              <ul>
+                <li><strong>布局与分栏</strong>：<code>ui.Row/Column/Scroll</code> + 可拖拽 <code>ui.Splitter</code> + 自定义无边框可拖动标题栏 <code>MovesWindow</code>。</li>
+                <li><strong>浮层与抽屉</strong>：<code>ui.Drawer</code>（左右滑出抽屉）、<code>ui.Dialog</code>（⌘K 命令面板）、<code>ui.Popover</code>、<code>ui.Toasts</code>。</li>
+                <li><strong>内容与图形</strong>：<code>components.MarkdownView</code> + <code>MarkdownAnchor</code>、<code>ui.Tree</code>、<code>ui.Table</code>、<code>ui.List</code>、<code>gfx.Canvas.PathBuilder</code> 2D 关系图、<code>OnFileDrop</code> 文件拖入。</li>
+              </ul>
+            </div>
+            <div class="viva-col no">
+              <h4>🚫 HTML 独有但 Viva 难复刻（本原型严格禁用）</h4>
+              <ul>
+                <li><strong>毛玻璃与霓虹光晕</strong>：绝不使用 <code>backdrop-filter: blur()</code>、多层弥散发光阴影。</li>
+                <li><strong>多字体混排</strong>：不在界面里混用衬线体/艺术体，严格遵循单套系统界面字体 + 等宽数据字体。</li>
+                <li><strong>重型网页特效</strong>：不使用 CSS 3D 变换、复杂入场编排动画或物理引擎力导向图。</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+      </div>
+    `;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 7. Render Loop & Delegated Event Wiring
+  // ---------------------------------------------------------------------------
+  function render() {
+    document.body.classList.toggle('xray-on', state.xray);
+    document.getElementById('btn-xray').classList.toggle('on', state.xray);
+    document.querySelectorAll('#studio-nav button').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.studio === state.studioView);
+    });
+
+    const root = document.getElementById('app-root');
+    if (state.studioView === 'eli5') root.innerHTML = renderELI5();
+    else if (state.studioView === 'A') root.innerHTML = renderSchemeA();
+    else if (state.studioView === 'B') root.innerHTML = renderSchemeB();
+    else if (state.studioView === 'C') root.innerHTML = renderSchemeC();
+
+    if (state.palette.open) {
+      const inp = document.getElementById('palette-input');
+      if (inp) {
+        inp.focus();
+        inp.setSelectionRange(inp.value.length, inp.value.length);
+      }
+    }
+  }
+
+  // Studio bar buttons
+  document.getElementById('studio-nav').addEventListener('click', e => {
+    const btn = e.target.closest('button[data-studio]');
+    if (!btn) return;
+    state.studioView = btn.dataset.studio;
+    state.palette.open = false;
+    render();
+  });
+
+  document.getElementById('btn-xray').addEventListener('click', () => {
+    state.xray = !state.xray;
+    if (state.studioView === 'eli5' && state.xray) state.studioView = 'A';
+    render();
+  });
+
+  document.getElementById('btn-global-cmd').addEventListener('click', () => {
+    if (state.studioView === 'eli5') state.studioView = 'A';
+    state.palette.open = true;
+    state.palette.query = '';
+    render();
+  });
+
+  // Global keyboard shortcuts (Cmd/Ctrl+K and Esc)
+  document.addEventListener('keydown', e => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (state.studioView === 'eli5') state.studioView = 'A';
+      state.palette.open = !state.palette.open;
+      state.palette.query = '';
+      render();
+    } else if (e.key === 'Escape') {
+      if (state.palette.open) {
+        state.palette.open = false;
+        render();
+      } else if (state.studioView === 'C' && (state.schemeC.leftDrawerOpen || state.schemeC.rightDrawer)) {
+        state.schemeC.leftDrawerOpen = false;
+        state.schemeC.rightDrawer = null;
+        render();
+      } else if (state.schemeA.libPopoverOpen || state.schemeB.libPopoverOpen) {
+        state.schemeA.libPopoverOpen = false;
+        state.schemeB.libPopoverOpen = false;
+        render();
+      }
+    }
+  });
+
+  // Delegated click handler inside #app-root
+  document.getElementById('app-root').addEventListener('click', e => {
+    const el = e.target.closest('[data-action]');
+    if (!el) return;
+    const act = el.dataset.action;
+    const scheme = el.dataset.scheme || state.studioView;
+
+    switch (act) {
+      case 'goto-scheme':
+        state.studioView = el.dataset.target;
+        render();
+        break;
+      case 'open-palette':
+        state.palette.open = true;
+        state.palette.query = '';
+        render();
+        break;
+      case 'close-palette':
+        state.palette.open = false;
+        render();
+        break;
+      case 'toggle-lib-pop':
+        if (scheme === 'A') state.schemeA.libPopoverOpen = !state.schemeA.libPopoverOpen;
+        if (scheme === 'B') state.schemeB.libPopoverOpen = !state.schemeB.libPopoverOpen;
+        render();
+        break;
+      case 'switch-lib':
+        state.activeLibId = el.dataset.lib;
+        state.schemeA.libPopoverOpen = false;
+        state.schemeB.libPopoverOpen = false;
+        state.schemeC.leftDrawerOpen = false;
+        pushToast('已切换书库：' + activeLib().name, 'sage');
+        break;
+
+      // Scheme A
+      case 'a-tab':
+        state.schemeA.tab = el.dataset.tab;
+        render();
+        break;
+      case 'a-toggle-split':
+        state.schemeA.splitOpen = !state.schemeA.splitOpen;
+        render();
+        break;
+
+      // Scheme B
+      case 'b-toggle-theme':
+        state.schemeB.theme = state.schemeB.theme === 'dark' ? 'light' : 'dark';
+        render();
+        break;
+      case 'b-rail': {
+        const r = el.dataset.rail;
+        state.schemeB.rail = r;
+        const mapTitles = { library: '书库管理', map: '地图: 全库概念', ask: '溯源问答', health: '构建与体检', settings: '设置与导出' };
+        if (r === 'wiki') openWikiPage(getPage('liberty-and-coercion').slug, 'B');
+        else if (r === 'reader') openTabB('reader', state.schemeB.readerBookId, '原典: 《' + getBook(state.schemeB.readerBookId).title + '》');
+        else openTabB(r, r === 'map' ? 'root' : r, mapTitles[r] || r);
+        render();
+        break;
+      }
+      case 'b-folder':
+        state.schemeB.collapsed[el.dataset.folder] = !state.schemeB.collapsed[el.dataset.folder];
+        render();
+        break;
+      case 'b-select-tab':
+        state.schemeB.activeTabId = el.dataset.tab;
+        render();
+        break;
+      case 'b-close-tab':
+        e.stopPropagation();
+        state.schemeB.tabs = state.schemeB.tabs.filter(t => t.id !== el.dataset.tab);
+        if (state.schemeB.activeTabId === el.dataset.tab && state.schemeB.tabs.length) {
+          state.schemeB.activeTabId = state.schemeB.tabs[state.schemeB.tabs.length - 1].id;
+        }
+        render();
+        break;
+      case 'b-insp':
+        state.schemeB.inspectorTab = el.dataset.insp;
+        render();
+        break;
+
+      // Scheme C
+      case 'c-toggle-theme':
+        state.schemeC.theme = state.schemeC.theme === 'dark' ? 'light' : 'dark';
+        render();
+        break;
+      case 'c-mode':
+        state.schemeC.mode = el.dataset.mode;
+        state.schemeC.leftDrawerOpen = false;
+        state.schemeC.rightDrawer = null;
+        render();
+        break;
+      case 'c-toggle-left':
+        state.schemeC.leftDrawerOpen = !state.schemeC.leftDrawerOpen;
+        state.schemeC.rightDrawer = null;
+        render();
+        break;
+      case 'c-open-right':
+        state.schemeC.rightDrawer = el.dataset.drawer;
+        state.schemeC.leftDrawerOpen = false;
+        render();
+        break;
+      case 'c-close-drawers':
+      case 'c-scrim-close':
+        state.schemeC.leftDrawerOpen = false;
+        state.schemeC.rightDrawer = null;
+        render();
+        break;
+
+      // Shared Actions
+      case 'open-cite':
+        openCitation(el.dataset.anchor, scheme);
+        break;
+      case 'jump-reader':
+        jumpToReader(el.dataset.anchor, scheme);
+        break;
+      case 'open-wiki':
+        openWikiPage(el.dataset.slug, scheme);
+        break;
+      case 'open-book-reader': {
+        const b = getBook(el.dataset.book);
+        const secId = b.sections[0].id;
+        if (scheme === 'A') {
+          state.schemeA.readerBookId = b.id; state.schemeA.readerSectionId = secId; state.schemeA.tab = 'reader';
+        } else if (scheme === 'B') {
+          state.schemeB.readerBookId = b.id; state.schemeB.readerSectionId = secId;
+          openTabB('reader', b.id, '原典: 《' + b.title + '》');
+        } else if (scheme === 'C') {
+          state.schemeC.readerBookId = b.id; state.schemeC.readerSectionId = secId; state.schemeC.mode = 'reader'; state.schemeC.leftDrawerOpen = false;
+        }
+        render();
+        break;
+      }
+      case 'select-section':
+        if (scheme === 'A') { state.schemeA.readerSectionId = el.dataset.section; }
+        else if (scheme === 'B') { state.schemeB.readerSectionId = el.dataset.section; }
+        else if (scheme === 'C') { state.schemeC.readerSectionId = el.dataset.section; }
+        render();
+        break;
+      case 'select-block':
+        if (scheme === 'A') {
+          state.schemeA.readerBlockId = el.dataset.block;
+          if (el.dataset.anchor) { state.schemeA.evidenceAnchorId = el.dataset.anchor; state.schemeA.splitOpen = true; }
+        } else if (scheme === 'B') {
+          state.schemeB.readerBlockId = el.dataset.block;
+          if (el.dataset.anchor) { state.schemeB.evidenceAnchorId = el.dataset.anchor; state.schemeB.inspectorTab = 'source'; }
+        } else if (scheme === 'C') {
+          state.schemeC.readerBlockId = el.dataset.block;
+          if (el.dataset.anchor) { state.schemeC.evidenceAnchorId = el.dataset.anchor; state.schemeC.rightDrawer = 'evidence'; }
+        }
+        render();
+        break;
+      case 'select-map-node':
+        if (scheme === 'A') state.schemeA.selectedMapNodeId = el.dataset.node;
+        else if (scheme === 'B') state.schemeB.selectedMapNodeId = el.dataset.node;
+        else if (scheme === 'C') state.schemeC.selectedMapNodeId = el.dataset.node;
+        render();
+        break;
+      case 'confirm-migrate':
+        confirmMigrateAnchor(el.dataset.anchor);
+        break;
+      case 'resolve-quarantine':
+        resolveQuarantine();
+        break;
+      case 'compile-trivium':
+        compileOnDemandTrivium();
+        break;
+      case 'apply-curation': {
+        const cur = state.map.curations.find(c => c.id === el.dataset.cur);
+        if (cur) cur.done = true;
+        pushToast('已写入 curation/merges.yaml 并更新知识图谱', 'sage');
+        break;
+      }
+      case 'wiki-edit': {
+        const p = getPage(el.dataset.slug);
+        const draft = p.intro + '\n\n' + p.blocks.map(b => '## ' + b.title + '\n' + b.text).join('\n\n');
+        if (scheme === 'A') { state.schemeA.editing = true; state.schemeA.draftBody = draft; }
+        else if (scheme === 'B') { state.schemeB.editingSlug = p.slug; state.schemeB.draftBody = draft; }
+        else if (scheme === 'C') { state.schemeC.editing = true; state.schemeC.draftBody = draft; }
+        render();
+        break;
+      }
+      case 'wiki-cancel':
+        if (scheme === 'A') state.schemeA.editing = false;
+        else if (scheme === 'B') state.schemeB.editingSlug = null;
+        else if (scheme === 'C') state.schemeC.editing = false;
+        render();
+        break;
+      case 'wiki-save': {
+        const p = getPage(el.dataset.slug);
+        const ta = document.querySelector(`[data-wiki-draft="${scheme}"]`);
+        if (ta) {
+          const firstPara = ta.value.split('\n\n')[0].trim();
+          if (firstPara && firstPara !== p.intro) {
+            p.intro = firstPara;
+            p.locked = true;
+            p.ownership = 'Human-Owned · Locked';
+          } else {
+            p.ownership = 'Human-Owned';
+          }
+        }
+        if (scheme === 'A') state.schemeA.editing = false;
+        else if (scheme === 'B') state.schemeB.editingSlug = null;
+        else if (scheme === 'C') state.schemeC.editing = false;
+        pushToast('Wiki 页面已保存（' + p.ownership + '）', 'sage');
+        break;
+      }
+      case 'wiki-unlock': {
+        const p = getPage(el.dataset.slug);
+        p.locked = false;
+        p.ownership = 'Human-Owned';
+        pushToast('已解除整页锁定，保留段落级哈希保护', 'info');
+        break;
+      }
+      case 'wiki-rebuild':
+        pushToast('已重编页面《' + getPage(el.dataset.slug).title + '》并刷新锚点', 'sage');
+        break;
+      case 'import-demo':
+        importDemoBook();
+        break;
+      case 'save-note': {
+        const inp = document.querySelector(`[data-note-input="${scheme}"]`);
+        if (inp) addAnnotation(el.dataset.block, el.dataset.book, inp.value);
+        break;
+      }
+      case 'ask-preset':
+        submitAskQuery(el.dataset.q, scheme);
+        break;
+      case 'ask-submit': {
+        const inp = document.querySelector(`[data-ask-input="${scheme}"]`);
+        submitAskQuery(inp ? inp.value : '', scheme);
+        break;
+      }
+      case 'save-ask-wiki':
+        saveAskAsWiki(Number(el.dataset.idx), scheme);
+        break;
+      case 'build-dryrun':
+        state.build.dryRunText = 'Dry-run 预估：待抽取 1 个未编译书目（3 节），预计消耗 ~4,200 tokens（约 $0.06），远低于预算上限。';
+        render();
+        break;
+      case 'run-build':
+        runBuildSimulation(el.dataset.mode);
+        break;
+      case 'toggle-vector-mismatch':
+        state.vectorMismatch = !state.vectorMismatch;
+        render();
+        break;
+      case 'fix-reindex':
+        state.vectorMismatch = false;
+        pushToast('Reindex 完成：已重建 HNSW 向量空间索引并校验所有 active 锚点', 'sage');
+        break;
+      case 'detect-magpie':
+        state.settings.magpieDetected = true;
+        pushToast('已发现 2 个 Magpie 可用端点（Gateway · online）', 'sage');
+        break;
+      case 'select-magpie': {
+        state.settings.selectedSourceId = el.dataset.id;
+        render();
+        break;
+      }
+      case 'apply-magpie': {
+        const src = state.settings.magpieSources.find(s => s.id === state.settings.selectedSourceId);
+        if (src) {
+          state.settings.baseUrl = src.url;
+          state.settings.fastModel = src.fast;
+          state.settings.strongModel = src.strong;
+        }
+        pushToast('已导入并应用 ' + (src ? src.name : '') + ' 配置', 'sage');
+        break;
+      }
+      case 'test-conn':
+        state.settings.testResult = 'Connected · ' + state.settings.fastModel + ' · 284ms';
+        render();
+        break;
+      case 'toggle-schema':
+        state.settings.schemaPreviewOpen = !state.settings.schemaPreviewOpen;
+        render();
+        break;
+      case 'toggle-mcp':
+        state.settings.mcpRunning = !state.settings.mcpRunning;
+        pushToast('MCP 服务已' + (state.settings.mcpRunning ? '启动' : '停止'), 'info');
+        break;
+      case 'export-obsidian':
+        pushToast('已导出 Obsidian Vault（含双链与原典锚点脚注）', 'sage');
+        break;
+      case 'export-html':
+        pushToast('已导出离线静态 HTML 知识站', 'sage');
+        break;
+      case 'pal-open-wiki':
+        state.palette.open = false;
+        openWikiPage(el.dataset.slug, scheme);
+        break;
+      case 'pal-open-book': {
+        state.palette.open = false;
+        const b = getBook(el.dataset.book);
+        if (scheme === 'A') { state.schemeA.readerBookId = b.id; state.schemeA.readerSectionId = b.sections[0].id; state.schemeA.tab = 'reader'; }
+        else if (scheme === 'B') { state.schemeB.readerBookId = b.id; state.schemeB.readerSectionId = b.sections[0].id; openTabB('reader', b.id, '原典: 《' + b.title + '》'); }
+        else if (scheme === 'C') { state.schemeC.readerBookId = b.id; state.schemeC.readerSectionId = b.sections[0].id; state.schemeC.mode = 'reader'; }
+        render();
+        break;
+      }
+      case 'pal-cmd':
+        state.palette.open = false;
+        if (el.dataset.cmd === 'run-build') runBuildSimulation('preview');
+        else if (el.dataset.cmd === 'import-demo') importDemoBook();
+        else if (el.dataset.cmd === 'toggle-theme-any') {
+          if (scheme === 'B') state.schemeB.theme = state.schemeB.theme === 'dark' ? 'light' : 'dark';
+          if (scheme === 'C') state.schemeC.theme = state.schemeC.theme === 'dark' ? 'light' : 'dark';
+          render();
+        }
+        break;
+    }
+  });
+
+  // Input & Change handlers
+  document.getElementById('app-root').addEventListener('input', e => {
+    if (e.target.id === 'palette-input') {
+      state.palette.query = e.target.value;
+      render();
+    } else if (e.target.hasAttribute('data-b-filter')) {
+      state.schemeB.treeFilter = e.target.value;
+      render();
+    } else if (e.target.hasAttribute('data-ask-input')) {
+      state.ask.input = e.target.value;
+    }
+  });
+
+  document.getElementById('app-root').addEventListener('keydown', e => {
+    if (e.key === 'Enter' && e.target.hasAttribute('data-ask-input')) {
+      submitAskQuery(e.target.value, e.target.getAttribute('data-ask-input'));
+    }
+  });
+
+  document.getElementById('app-root').addEventListener('change', e => {
+    if (e.target.dataset.action === 'ask-scope') {
+      state.ask.scopeBookId = e.target.value;
+      render();
+    }
+  });
+
+  // Scheme A draggable ui.Splitter
+  let draggingSplit = false;
+  document.addEventListener('mousedown', e => {
+    if (e.target && e.target.id === 'a-splitter') {
+      draggingSplit = true;
+      e.preventDefault();
+    }
+  });
+  document.addEventListener('mousemove', e => {
+    if (!draggingSplit) return;
+    const win = document.getElementById('desktop-win');
+    if (!win) return;
+    const rect = win.getBoundingClientRect();
+    const nextW = Math.max(300, Math.min(580, rect.right - e.clientX));
+    state.schemeA.splitWidth = Math.round(nextW);
+    const pane = document.getElementById('a-evidence-pane');
+    if (pane) pane.style.width = state.schemeA.splitWidth + 'px';
+  });
+  document.addEventListener('mouseup', () => { draggingSplit = false; });
+
+  // FileDrop simulation
+  document.getElementById('app-root').addEventListener('dragover', e => {
+    const dz = e.target.closest('.dropzone');
+    if (dz) { e.preventDefault(); dz.classList.add('dragover'); }
+  });
+  document.getElementById('app-root').addEventListener('dragleave', e => {
+    const dz = e.target.closest('.dropzone');
+    if (dz) dz.classList.remove('dragover');
+  });
+  document.getElementById('app-root').addEventListener('drop', e => {
+    const dz = e.target.closest('.dropzone');
+    if (dz) { e.preventDefault(); dz.classList.remove('dragover'); importDemoBook(); }
+  });
+
+  const initialHash = (location.hash || '').replace('#', '');
+  if (['eli5', 'A', 'B', 'C'].includes(initialHash)) {
+    state.studioView = initialHash;
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>

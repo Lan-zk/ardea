@@ -1,342 +1,255 @@
 package views
 
 import (
-	"errors"
 	"fmt"
-	"math"
-	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/Lan-zk/ardea/internal/configimport"
 	"github.com/Lan-zk/ardea/internal/model"
-	"github.com/Lan-zk/ardea/internal/service"
-	"github.com/pelletier/go-toml/v2"
-	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
 
-type Settings struct {
-	baseURL       string
-	apiKey        string
-	hasSavedKey   bool
-	savedKeyHint  string
-	fastModel     string
-	strongModel   string
-	embedLocal    bool
-	embedBaseURL  string
-	embedModel    string
-	buildMode     string
-	budgetText    string
-	magpieDir     string
-	magpie        *configimport.MagpieSnapshot
-	magpieErr     string
-	selectedSrcID string
+// SettingsViewState holds all editable configuration fields for the 7-category Settings Center.
+type SettingsViewState struct {
+	Category string // "general" | "models" | "build" | "schema" | "plugins" | "outputs" | "api"
+
+	LibraryDir string
+	DarkMode   bool
+	Density    string // "comfortable" | "compact"
+	FontSize   v.SliderState
+
+	ChatProvider  string
+	ChatBaseURL   string
+	ChatModel     string
+	ChatAPIKey    string
+	EmbedProvider string
+	EmbedBaseURL  string
+	EmbedModel    string
+	EmbedAPIKey   string
+	DefaultMode   string // "preview" | "full"
+	MaxPageTokens string
+	BudgetUSD     string
+
+	PageTypes      []model.PageTypeSchema
+	MagpieSources  []configimport.MagpieSource
+	SelectedMagpie int
+	ExportDir      string
+	ExportStatus   string
+	SaveStatus     string
 }
 
-func (f *Settings) Load(cfg model.LibraryConfig) {
-	f.baseURL = cfg.LLM.BaseURL
-	f.apiKey = ""
-	f.hasSavedKey = cfg.LLM.APIKey != ""
-	f.savedKeyHint = configimport.RedactKey(cfg.LLM.APIKey)
-	f.fastModel = cfg.LLM.FastModel
-	f.strongModel = cfg.LLM.StrongModel
-	embProv := strings.ToLower(strings.TrimSpace(cfg.Embedding.Provider))
-	f.embedLocal = embProv == "local" || embProv == "none"
-	f.embedBaseURL = cfg.Embedding.BaseURL
-	f.embedModel = cfg.Embedding.Model
-	if cfg.Build.DefaultMode == "full" {
-		f.buildMode = "full"
-	} else {
-		f.buildMode = "preview"
-	}
-	f.budgetText = strconv.FormatFloat(cfg.Build.DefaultBudget, 'f', -1, 64)
+// SettingsActions wires Settings Center controls to the app controller.
+type SettingsActions struct {
+	OnThemeOrLayoutChanged func()
+	OnSwitchLibrary        func()
+	OnApplyMagpie          func(idx int)
+	OnSaveConfig           func()
+	OnExportObsidian       func()
+	OnExportHTML           func()
+	OnOpenHealth           func()
 }
 
-// DetectMagpie scans ~/.config/magpie (or custom dir) for usable gateway & provider endpoints.
-func (f *Settings) DetectMagpie() {
-	snap, err := configimport.DiscoverMagpie(f.magpieDir)
-	if err != nil {
-		f.magpie = nil
-		f.magpieErr = err.Error()
-		return
-	}
-	f.magpie = snap
-	f.magpieErr = ""
-	if f.selectedSrcID == "" && len(snap.Sources) > 0 {
-		if src, err := snap.FindSource(""); err == nil {
-			f.selectedSrcID = src.ID
-		}
-	}
+var settingsCategories = []struct {
+	Key   string
+	Label string
+}{
+	{"general", "通用与外观"},
+	{"models", "模型与凭据"},
+	{"build", "编译与检索"},
+	{"schema", "知识结构 Schema"},
+	{"plugins", "插件与扩展"},
+	{"outputs", "导出与产出"},
+	{"api", "CLI 与本地服务"},
 }
 
-func (f *Settings) Draw(c v.C, s *service.Service, disabled bool, start func(string)) (reloaded bool, msg string) {
-	v.Row(c).Fill().MinHeight(0).Gap(16).Children(func() {
-		// Left column: Magpie one-click import + Library maintenance
-		panel(c).Width(470).Children(func() {
-			heading(c, "Magpie Quick Import (~/.config/magpie)")
-			v.Row(c).FillWidth().Gap(10).Items(v.Center).Children(func() {
-				if v.Button(c, "Detect Magpie").Outline().Disabled(disabled).Clicked() {
-					f.DetectMagpie()
-					if f.magpie != nil {
-						msg = fmt.Sprintf("Detected %d Magpie source(s)", len(f.magpie.Sources))
-					} else {
-						msg = f.magpieErr
+// RenderSettings renders the 7-category Settings Center.
+func RenderSettings(c v.C, tok Tokens, st *SettingsViewState, act SettingsActions) {
+	if st.Category == "" {
+		st.Category = "general"
+	}
+	if st.Density == "" {
+		st.Density = "comfortable"
+	}
+	if st.FontSize.Value < 11 || st.FontSize.Value > 18 {
+		st.FontSize.Value = 13
+	}
+
+	v.Row(c).Gap(12).Pad(14).Grow(1).Children(func() {
+		v.Column(c).Width(196).Background(tok.Surface).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(10).PadY(12).Gap(8).FillHeight().Children(func() {
+			v.Text(c, "设置中心").FontSize(15).Bold().Color(tok.Text)
+			v.Divider(c)
+			v.Column(c).Gap(4).Children(func() {
+				for _, cat := range settingsCategories {
+					item := cat
+					if modeBtn(c, item.Label, st.Category == item.Key) {
+						st.Category = item.Key
 					}
-				}
-				if f.magpie != nil && len(f.magpie.Sources) > 0 {
-					v.Text(c, fmt.Sprintf("%d source(s) found", len(f.magpie.Sources))).Muted()
-				} else if f.magpieErr != "" {
-					v.Text(c, "Magpie not detected").Muted()
 				}
 			})
+		})
 
-			if f.magpie != nil && len(f.magpie.Sources) > 0 {
-				v.Row(c).FillWidth().Gap(6).Children(func() {
-					maxShow := len(f.magpie.Sources)
-					if maxShow > 4 {
-						maxShow = 4
-					}
-					for i := 0; i < maxShow; i++ {
-						src := f.magpie.Sources[i]
-						label := src.ID
-						if src.ID == "gateway" {
-							label = "Gateway"
+		v.Column(c).Background(tok.Surface).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(22).PadY(18).Grow(1).FillHeight().Children(func() {
+			v.Scroll(c).Grow(1).Children(func() {
+				v.Column(c).Gap(10).Children(func() {
+					switch st.Category {
+					case "models":
+						v.Text(c, "模型与凭据配置").FontSize(16).Bold().Color(tok.Text)
+						v.Wrap(c, "API Key 仅写入 .ardea.credentials.toml（权限 0600），ardea.toml 保持零明文密钥。").FontSize(12).Color(tok.TextMuted)
+						if len(st.MagpieSources) > 0 {
+							v.Column(c).Background(tok.AccentSoft).Radius(tok.Radius).PadX(12).PadY(10).Gap(6).Children(func() {
+								v.Text(c, "发现本地 Magpie 配置（自动脱敏导入）").FontSize(12).Bold().Color(tok.Text)
+								v.Flow(c).Gap(6).Children(func() {
+									for i, src := range st.MagpieSources {
+										idx := i
+										if v.Button(c.KeyInt(i), "导入 "+TruncateLabel(src.Name, 16)).Small().Secondary().Clicked() && act.OnApplyMagpie != nil {
+											act.OnApplyMagpie(idx)
+										}
+									}
+								})
+							})
+						} else {
+							v.Text(c, "未检测到本地 Magpie 配置文件，可直接在下方填写模型端点与 API Key。").FontSize(12).Color(tok.TextMuted)
 						}
-						b := v.Button(c.Key("src-"+src.ID), truncateLabel(label, 12))
-						if f.selectedSrcID != src.ID {
-							b.Ghost()
+
+						v.Column(c).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(14).PadY(12).Gap(8).Children(func() {
+							v.Text(c, "推理大模型 (Chat / Reasoning)").FontSize(13).Bold().Color(tok.Text)
+							v.Row(c).Gap(8).Children(func() {
+								v.TextField(c, &st.ChatProvider, "", "Provider (openai / anthropic)").Width(180)
+								v.TextField(c, &st.ChatModel, "", "模型名称 (如 gpt-4o)").Grow(1)
+							})
+							v.TextField(c, &st.ChatBaseURL, "", "Base URL (如 https://api.openai.com/v1)")
+							v.TextField(c, &st.ChatAPIKey, "", "API Key (留空则保持现有凭据)")
+						})
+
+						v.Column(c).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(14).PadY(12).Gap(8).Children(func() {
+							v.Text(c, "语义向量模型 (Embedding)").FontSize(13).Bold().Color(tok.Text)
+							v.Row(c).Gap(8).Children(func() {
+								v.TextField(c, &st.EmbedProvider, "", "Provider").Width(180)
+								v.TextField(c, &st.EmbedModel, "", "模型名称 (如 text-embedding-3-small)").Grow(1)
+							})
+							v.TextField(c, &st.EmbedBaseURL, "", "Base URL")
+							v.TextField(c, &st.EmbedAPIKey, "", "Embedding API Key (可选，留空复用 Chat Key)")
+						})
+
+						v.Row(c).Gap(10).Items(v.Center).Children(func() {
+							if v.Button(c, "保存模型与凭据").Clicked() && act.OnSaveConfig != nil {
+								act.OnSaveConfig()
+							}
+							v.Text(c, st.SaveStatus).FontSize(12).Color(tok.Green)
+						})
+
+					case "build":
+						v.Text(c, "编译与检索策略").FontSize(16).Bold().Color(tok.Text)
+						v.Column(c).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(16).PadY(14).Gap(8).Children(func() {
+							v.Text(c, "默认编译模式").FontSize(13).Bold().Color(tok.Text)
+							v.Choice(c, &st.DefaultMode, []string{"preview", "full"}, func(m string) string {
+								if m == "full" {
+									return "全量编译 (Full)"
+								}
+								return "快速预览 (Preview)"
+							})
+							v.Row(c).Gap(8).Children(func() {
+								v.TextField(c, &st.MaxPageTokens, "", "单页容量上限 Tokens (默认 2400)").Grow(1)
+								v.TextField(c, &st.BudgetUSD, "", "单次编译预算上限 USD").Grow(1)
+							})
+						})
+						v.Row(c).Gap(8).Children(func() {
+							if v.Button(c, "保存编译配置").Clicked() && act.OnSaveConfig != nil {
+								act.OnSaveConfig()
+							}
+							if v.Button(c, "前往体检与编译台").Secondary().Clicked() && act.OnOpenHealth != nil {
+								act.OnOpenHealth()
+							}
+						})
+
+					case "schema":
+						v.Text(c, "知识结构 Schema（Wiki 类型定义）").FontSize(16).Bold().Color(tok.Text)
+						if len(st.PageTypes) == 0 {
+							v.Wrap(c, "使用内置默认类型：概念 (concept)、主题 (topic)、人物 (person)、事件 (event)、命题 (claim)。可在书库 schema/wiki.yaml 中扩展。").FontSize(12).Color(tok.TextMuted)
+						} else {
+							for i, pt := range st.PageTypes {
+								p := pt
+								tBg, tFg := WikiTypeBadgeColors(tok, p.Type)
+								v.Column(c.KeyInt(i)).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(12).PadY(10).Gap(4).Children(func() {
+									v.Row(c).Gap(8).Items(v.Center).Children(func() {
+										Pill(c, WikiTypeLabel(p.Type), tBg, tFg)
+										v.Text(c, p.Type).FontSize(12).Bold().Color(tok.Text)
+									})
+									v.Wrap(c, orDefault(p.Description, "自定义知识条目类型")).FontSize(12).Color(tok.TextMuted)
+								})
+							}
 						}
-						if b.Clicked() {
-							f.selectedSrcID = src.ID
-						}
+
+					case "plugins":
+						v.Text(c, "插件与扩展").FontSize(16).Bold().Color(tok.Text)
+						v.Column(c).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(16).PadY(14).Gap(6).Children(func() {
+							v.Text(c, "纯 Go 核心 + 外部扩展槽位").FontSize(13).Bold().Color(tok.Text)
+							v.Wrap(c, "当前已启用：Obsidian Vault 导出器、静态 HTML 导出器、Marp PPT Markdown 生成器。更多格式解析与自动化钩子可通过 ardea.toml 配置。").FontSize(12).Color(tok.TextMuted)
+						})
+
+					case "outputs":
+						v.Text(c, "导出与知识库分发").FontSize(16).Bold().Color(tok.Text)
+						v.Column(c).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(16).PadY(14).Gap(10).Children(func() {
+							v.Text(c, "导出目标目录").FontSize(13).Bold().Color(tok.Text)
+							v.TextField(c, &st.ExportDir, "", "输出目录路径（默认 <书库>/export）")
+							v.Row(c).Gap(8).Children(func() {
+								if v.Button(c, "导出 Obsidian Vault").Clicked() && act.OnExportObsidian != nil {
+									act.OnExportObsidian()
+								}
+								if v.Button(c, "导出静态 HTML 站").Secondary().Clicked() && act.OnExportHTML != nil {
+									act.OnExportHTML()
+								}
+							})
+							if strings.TrimSpace(st.ExportStatus) != "" {
+								v.Text(c, strings.TrimSpace(st.ExportStatus)).FontSize(12).Color(tok.Green)
+							}
+						})
+
+					case "api":
+						v.Text(c, "CLI 与本地接口").FontSize(16).Bold().Color(tok.Text)
+						v.Column(c).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(16).PadY(14).Gap(6).Children(func() {
+							v.Text(c, "常用等价 CLI 命令（与桌面端共享同一书库状态）").FontSize(13).Bold().Color(tok.Text)
+							v.Wrap(c, "• ardea build --mode preview\n• ardea query \"跨书核心概念对比\"\n• ardea lint\n• ardea export obsidian ./vault").FontSize(12).Color(tok.TextMuted)
+						})
+
+					default: // "general"
+						v.Text(c, "通用与外观设置").FontSize(16).Bold().Color(tok.Text)
+						v.Column(c).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(16).PadY(14).Gap(10).Children(func() {
+							v.Text(c, "界面主题与排版").FontSize(13).Bold().Color(tok.Text)
+							if v.Switch(c, &st.DarkMode, "深色 Charcoal Ink 主题").Changed() && act.OnThemeOrLayoutChanged != nil {
+								act.OnThemeOrLayoutChanged()
+							}
+							if v.Choice(c, &st.Density, []string{"comfortable", "compact"}, func(d string) string {
+								if d == "compact" {
+									return "紧凑密度 (Compact)"
+								}
+								return "舒适密度 (Comfortable)"
+							}).Changed() && act.OnThemeOrLayoutChanged != nil {
+								act.OnThemeOrLayoutChanged()
+							}
+							v.Row(c).Gap(10).Items(v.Center).Children(func() {
+								v.Text(c, fmt.Sprintf("正文字号：%.0f px", st.FontSize.Value)).FontSize(12).Color(tok.TextMuted).Width(120)
+								if v.Slider(c, &st.FontSize).Range(11, 16).Step(1).Grow(1).Changed() && act.OnThemeOrLayoutChanged != nil {
+									act.OnThemeOrLayoutChanged()
+								}
+							})
+							if v.Button(c, "应用外观设置").Small().Secondary().Clicked() && act.OnThemeOrLayoutChanged != nil {
+								act.OnThemeOrLayoutChanged()
+							}
+						})
+
+						v.Row(c).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(16).PadY(14).Items(v.Center).Children(func() {
+							v.Column(c).Gap(4).Grow(1).Children(func() {
+								v.Text(c, "当前书库位置").FontSize(13).Bold().Color(tok.Text)
+								v.Text(c, TruncateLabel(st.LibraryDir, 56)).FontSize(12).Color(tok.TextMuted)
+							})
+							if v.Button(c, "切换书库目录").Small().Secondary().Clicked() && act.OnSwitchLibrary != nil {
+								act.OnSwitchLibrary()
+							}
+						})
 					}
 				})
-
-				if src, err := f.magpie.FindSource(f.selectedSrcID); err == nil {
-					v.Column(c).FillWidth().Pad(10).Gap(8).Radius(10).Background(gfx.RGB24(0xffffff)).Children(func() {
-						status := "configured"
-						if src.Kind == "gateway" {
-							if src.Available {
-								status = "online"
-							} else {
-								status = "offline"
-							}
-						}
-						v.Text(c, fmt.Sprintf("%s · %s", src.Name, status)).Bold().Ellipsis()
-						v.Text(c, src.BaseURL).Muted().Ellipsis()
-
-						if len(src.Models) > 0 {
-							v.Text(c, "Fast model:").Muted()
-							v.Row(c).FillWidth().Gap(6).Children(func() {
-								limit := len(src.Models)
-								if limit > 3 {
-									limit = 3
-								}
-								for i := 0; i < limit; i++ {
-									m := src.Models[i]
-									b := v.Button(c.Key("fast-"+m), truncateLabel(m, 14))
-									if f.fastModel != m {
-										b.Outline()
-									}
-									if b.Clicked() {
-										f.fastModel = m
-									}
-								}
-							})
-							v.Text(c, "Strong model:").Muted()
-							v.Row(c).FillWidth().Gap(6).Children(func() {
-								limit := len(src.Models)
-								if limit > 3 {
-									limit = 3
-								}
-								for i := 0; i < limit; i++ {
-									m := src.Models[i]
-									b := v.Button(c.Key("strong-"+m), truncateLabel(m, 14))
-									if f.strongModel != m {
-										b.Outline()
-									}
-									if b.Clicked() {
-										f.strongModel = m
-									}
-								}
-							})
-						}
-
-						if v.Button(c, "Import & Apply").Disabled(disabled).Clicked() {
-							if err := f.importMagpieSource(s, src); err != nil {
-								msg = err.Error()
-							} else {
-								reloaded = true
-								msg = "Imported " + src.ID + " · ready to test"
-							}
-						}
-					})
-				}
-			}
-
-			heading(c, "Library Maintenance")
-			v.Text(c, "Preview builds sample chapters; local embeddings need no key.").Muted()
-			v.Row(c).Gap(10).Children(func() {
-				for _, label := range [...]string{"Run Lint", "Run Build (Preview)"} {
-					if v.Button(c, label).Outline().Disabled(disabled).Clicked() {
-						start(label)
-					}
-				}
-			})
-		})
-
-		// Right column: Editable Provider & Model Settings
-		v.Scroll(c).FillHeight().Grow(1).MinHeight(0).Pad(16).Gap(12).Children(func() {
-			heading(c, "Provider & Model Settings")
-			drawField(c, "llm.base_url", &f.baseURL, "http://127.0.0.1:3425/v1")
-			keyPlaceholder := "sk-... (enter to set or replace)"
-			if f.hasSavedKey {
-				keyPlaceholder = "saved (" + f.savedKeyHint + ") — leave blank to keep"
-			}
-			drawField(c, "llm.api_key", &f.apiKey, keyPlaceholder)
-			drawField(c, "llm.fast_model", &f.fastModel, "auto/deepseek-flash")
-			drawField(c, "llm.strong_model", &f.strongModel, "auto/deepseek-v4-pro")
-
-			v.Row(c).FillWidth().Items(v.Center).Gap(14).Children(func() {
-				v.Text(c, "embedding.provider").Width(190)
-				bLocal := v.Button(c, "Local (No API Key)")
-				if !f.embedLocal {
-					bLocal.Outline()
-				}
-				if bLocal.Clicked() {
-					f.embedLocal = true
-				}
-				bRemote := v.Button(c, "OpenAI-Compatible")
-				if f.embedLocal {
-					bRemote.Outline()
-				}
-				if bRemote.Clicked() {
-					f.embedLocal = false
-				}
-			})
-			if !f.embedLocal {
-				drawField(c, "embedding.base_url", &f.embedBaseURL, "https://api.openai.com/v1")
-				drawField(c, "embedding.model", &f.embedModel, "text-embedding-3-small")
-			}
-
-			v.Row(c).FillWidth().Items(v.Center).Gap(14).Children(func() {
-				v.Text(c, "build.default_mode").Width(190)
-				for _, m := range [...]string{"preview", "full"} {
-					b := v.Button(c.Key("mode-"+m), m)
-					if f.buildMode != m {
-						b.Outline()
-					}
-					if b.Clicked() {
-						f.buildMode = m
-					}
-				}
-			})
-			drawField(c, "build.default_budget_usd", &f.budgetText, "5.0")
-
-			v.Row(c).Gap(10).Children(func() {
-				if v.Button(c, "Save & Apply").Disabled(disabled).Clicked() {
-					if err := f.save(s); err != nil {
-						msg = err.Error()
-					} else {
-						reloaded = true
-						msg = "Saved & applied live provider"
-					}
-				}
-				if v.Button(c, "Test Connection").Outline().Disabled(disabled).Clicked() {
-					start("Test Connection")
-				}
 			})
 		})
 	})
-	return reloaded, msg
-}
-
-func drawField(c v.C, label string, val *string, placeholder string) {
-	v.Row(c.Key(label)).FillWidth().Items(v.Center).Gap(12).Children(func() {
-		v.Text(c, label).Width(190)
-		v.TextField(c, val, label, placeholder).Grow(1).MaxWidth(480)
-	})
-}
-
-func (f *Settings) importMagpieSource(s *service.Service, src configimport.MagpieSource) error {
-	cfg := s.Lib.Config
-	fast := f.fastModel
-	strong := f.strongModel
-	if fast == "" || fast == "gpt-4o-mini" {
-		fast = src.DefaultFast
-	}
-	if strong == "" || strong == "gpt-4o" {
-		strong = src.DefaultStrong
-	}
-	configimport.ApplyMagpieSource(&cfg, src, fast, strong)
-	if err := configimport.SaveConfigAtomic(s.Lib.Root, cfg); err != nil {
-		return err
-	}
-	if err := s.ReloadConfig(); err != nil {
-		return err
-	}
-	f.Load(s.Lib.Config)
-	return nil
-}
-
-func (f *Settings) save(s *service.Service) error {
-	budget, err := strconv.ParseFloat(strings.TrimSpace(f.budgetText), 64)
-	if err != nil || budget < 0 || math.IsNaN(budget) || math.IsInf(budget, 0) {
-		return errors.New("enter a finite, nonnegative budget")
-	}
-	if f.buildMode != "preview" && f.buildMode != "full" {
-		return errors.New("mode must be preview or full")
-	}
-	var cfg model.LibraryConfig
-	if raw, readErr := os.ReadFile(filepath.Join(s.Lib.Root, "ardea.toml")); readErr == nil {
-		_ = toml.Unmarshal(raw, &cfg)
-	} else {
-		cfg = s.Lib.Config
-	}
-	cfg.LLM.BaseURL = strings.TrimSpace(f.baseURL)
-	if strings.TrimSpace(f.apiKey) != "" {
-		cfg.LLM.APIKey = strings.TrimSpace(f.apiKey)
-		cfg.LLM.APIKeyEnv = ""
-	}
-	cfg.LLM.FastModel = strings.TrimSpace(f.fastModel)
-	cfg.LLM.StrongModel = strings.TrimSpace(f.strongModel)
-	if f.embedLocal {
-		cfg.Embedding.Provider = "local"
-		cfg.Embedding.Model = "ardea-local-hash-v1"
-		cfg.Embedding.Dimension = 256
-	} else {
-		cfg.Embedding.Provider = "openai-compatible"
-		cfg.Embedding.BaseURL = strings.TrimSpace(f.embedBaseURL)
-		cfg.Embedding.Model = strings.TrimSpace(f.embedModel)
-	}
-	cfg.Build.DefaultMode = f.buildMode
-	cfg.Build.DefaultBudget = budget
-
-	if err := configimport.SaveConfigAtomic(s.Lib.Root, cfg); err != nil {
-		return err
-	}
-	if err := s.ReloadConfig(); err != nil {
-		return err
-	}
-	f.Load(s.Lib.Config)
-	return nil
-}
-
-func replace(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".ardea-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(data)
-	closeErr := f.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(f.Name(), path)
 }

@@ -1,108 +1,107 @@
 package views
 
 import (
-	"context"
-	"errors"
 	"strings"
 
-	"github.com/Lan-zk/ardea/internal/model"
-	"github.com/Lan-zk/ardea/internal/service"
-	"github.com/Lan-zk/ardea/internal/storage"
 	v "github.com/vivaui/viva/ui"
 )
 
-type Palette struct {
-	Dialog               v.DialogSpec
-	Open                 bool
-	Query, last, message string
-	Results              []storage.SearchHit
-	matches              []int
+// PaletteItem represents a quick-jump command, view, book, Wiki page, or output in ⌘K.
+type PaletteItem struct {
+	Kind     string // "view" | "book" | "wiki" | "output" | "action"
+	ID       string
+	Title    string
+	Subtitle string
 }
 
-func (p *Palette) Refresh() { p.last = ""; p.matches = nil; p.Results = nil }
+// PaletteState holds Command Palette state.
+type PaletteState struct {
+	Open     bool
+	Query    string
+	Results  []PaletteItem
+	Selected int
+}
 
-func (p *Palette) Draw(c v.C, ctx context.Context, s *service.Service, pages []model.WikiPage, open, jump func(string)) {
-	d := v.Dialog(c, p.Dialog)
-	d.Body(func() {
-		v.Column(c).FillWidth().Gap(8).Children(func() {
-			v.TextField(c, &p.Query, "Search", "Wiki titles and book text").FillWidth().AutoFocus()
-			q := strings.TrimSpace(p.Query)
-			if p.last != q {
-				p.search(ctx, s, pages, q)
-			}
-			v.Scroll(c).FillWidth().Height(310).Gap(6).Children(func() {
-				if p.message != "" {
-					v.Wrap(c, p.message)
-				}
-				for _, i := range p.matches {
-					if i < len(pages) && v.Button(c.Key(pages[i].RelPath), title(&pages[i])).FillWidth().Outline().Clicked() {
-						p.Open = false
-						open(pages[i].Slug)
+// RenderPalette renders the modal-like Command Palette overlay when Open is true.
+func RenderPalette(c v.C, tok Tokens, st *PaletteState, onPick func(PaletteItem), onClose func()) {
+	filtered := FilterPalette(st.Results, st.Query)
+	if st.Selected >= len(filtered) {
+		st.Selected = 0
+	}
+
+	v.Column(c).Background(tok.Bg.WithAlpha(0.72)).Grow(1).Fill().Children(func() {
+		v.Spacer(c).Height(64)
+		v.Row(c).Children(func() {
+			v.Spacer(c)
+			v.Column(c).Width(560).Background(tok.Surface).Border(1, tok.Border).Radius(tok.Radius).PadX(16).PadY(14).Gap(8).Children(func() {
+				v.Row(c).Items(v.Center).Children(func() {
+					v.Text(c, "命令面板 (⌘K)").FontSize(13).Bold().Color(tok.Text).Grow(1)
+					if v.Button(c, "Esc 关闭").Small().Ghost().Clicked() && onClose != nil {
+						onClose()
 					}
-				}
-				for _, h := range p.Results {
-					if v.Button(c.Key(h.DocID), h.Snippet).FillWidth().Ghost().Clicked() {
-						ref, err := p.passage(ctx, s, h)
-						if err != nil {
-							p.message = err.Error()
-							return
+				})
+				v.TextField(c, &st.Query, "", "搜索视图、书目、Wiki 条目、产出或操作...")
+				v.Column(c).Gap(4).Children(func() {
+					maxShow := len(filtered)
+					if maxShow > 10 {
+						maxShow = 10
+					}
+					if maxShow == 0 {
+						v.Text(c, "没有匹配的命令、书籍、Wiki 或产出。").FontSize(12).Color(tok.TextMuted)
+						return
+					}
+					for i := 0; i < maxShow; i++ {
+						item := filtered[i]
+						bg, bd := tok.Card, tok.BorderSub
+						if i == st.Selected {
+							bg, bd = tok.AccentSoft, tok.Accent
 						}
-						p.Open = false
-						jump(ref)
+						rowCtx := c.KeyInt(i)
+						row := v.Row(rowCtx).Background(bg).Border(1, bd).Radius(6).PadX(10).PadY(8).Gap(8).Items(v.Center).Hit(v.ID(rowCtx), item.ID).Children(func() {
+							Pill(c, paletteKindLabel(item.Kind), tok.CardAlt, tok.TextMuted)
+							v.Text(c, TruncateLabel(item.Title, 32)).FontSize(13).Bold().Color(tok.Text).Grow(1)
+							v.Text(c, TruncateLabel(item.Subtitle, 20)).FontSize(11).Color(tok.TextFaint)
+						})
+						if row.Clicked() && onPick != nil {
+							onPick(item)
+						}
 					}
-				}
+				})
 			})
+			v.Spacer(c)
 		})
+		v.Spacer(c)
 	})
-	if d.Dismissed() {
-		p.Open = false
-	}
 }
 
-func (p *Palette) search(ctx context.Context, s *service.Service, pages []model.WikiPage, q string) {
-	p.Refresh()
-	p.last = q
-	p.message = ""
+// FilterPalette filters PaletteItems by query string.
+func FilterPalette(items []PaletteItem, q string) []PaletteItem {
+	q = strings.ToLower(strings.TrimSpace(q))
 	if q == "" {
-		return
+		return items
 	}
-	lower := strings.ToLower(q)
-	for i := range pages {
-		if strings.Contains(strings.ToLower(title(&pages[i])), lower) {
-			p.matches = append(p.matches, i)
+	var out []PaletteItem
+	for _, it := range items {
+		if strings.Contains(strings.ToLower(it.Title), q) ||
+			strings.Contains(strings.ToLower(it.Subtitle), q) ||
+			strings.Contains(strings.ToLower(it.Kind), q) {
+			out = append(out, it)
 		}
 	}
-	hits, err := s.Search(ctx, storage.SearchQuery{Query: q, Mode: storage.SearchLexical, Limit: 20})
-	if err != nil {
-		p.message = err.Error()
-		return
-	}
-	p.Results = hits
-	if len(hits)+len(p.matches) == 0 {
-		p.message = "No matches"
-	}
+	return out
 }
 
-// Section-level hits have no block ID. Resolve just the selected result.
-func (p *Palette) passage(ctx context.Context, s *service.Service, h storage.SearchHit) (string, error) {
-	if h.AnchorID != "" {
-		return h.AnchorID, nil
+func paletteKindLabel(kind string) string {
+	switch kind {
+	case "book":
+		return "书籍"
+	case "wiki":
+		return "Wiki"
+	case "output":
+		return "产出"
+	case "action":
+		return "操作"
+	default:
+		return "视图"
 	}
-	if h.BlockID != "" {
-		return h.BlockID, nil
-	}
-	blocks, err := s.Meta.ListSectionBlocks(ctx, h.SectionID)
-	if err != nil {
-		return "", err
-	}
-	if len(blocks) == 0 {
-		return "", errors.New("no readable passage in section")
-	}
-	lower := strings.ToLower(p.last)
-	for _, block := range blocks {
-		if strings.Contains(strings.ToLower(block.RawText), lower) {
-			return block.BlockID, nil
-		}
-	}
-	return blocks[0].BlockID, nil
 }

@@ -1,121 +1,114 @@
 package views
 
 import (
-	"context"
+	"fmt"
+	"strings"
 
-	"github.com/Lan-zk/ardea/internal/model"
-	"github.com/Lan-zk/ardea/internal/service"
-	"github.com/Lan-zk/ardea/internal/storage"
 	v "github.com/vivaui/viva/ui"
 )
 
-type Reader struct {
-	Window   *storage.AttributionWindow
-	sections []model.Section
-	blocks   []model.Block
-	book     string
-	stream   v.ListState
+// ReaderChapter represents one chapter/section entry in the Reader left sidebar.
+type ReaderChapter struct {
+	SectionID string
+	Title     string
+	Order     int
 }
 
-func (r *Reader) Read(ctx context.Context, s *service.Service, ref string) error {
-	w, err := s.Read(ctx, ref, 0)
-	if err != nil {
-		return err
-	}
-	sections, err := s.Meta.ListSections(ctx, w.Book.BookID, w.Target.RevisionID)
-	if err != nil {
-		return err
-	}
-	blocks, err := s.Meta.ListSectionBlocks(ctx, w.Section.SectionID)
-	if err != nil {
-		return err
-	}
-	*r = Reader{Window: w, sections: sections, blocks: blocks, book: w.Book.BookID}
-	for i, b := range blocks {
-		if b.BlockID == w.Target.BlockID {
-			r.stream.ScrollTo(i, v.ListCenter)
-			break
-		}
-	}
-	return nil
+// ReaderViewState holds state for the clean 2-column Original Source Reader.
+type ReaderViewState struct {
+	BookID       string
+	BookTitle    string
+	SectionID    string
+	SectionTitle string
+	Window       int
+	Highlight    string
+	Chapters     []ReaderChapter
+	Passages     []string
+	ListState    v.ListState
 }
 
-func (r *Reader) Draw(c v.C, ctx context.Context, s *service.Service, books []model.Book, open func(string)) (err error) {
-	panel(c).Width(224).Children(func() {
-		heading(c, "Library")
-		for _, b := range books {
-			if choice(c.Key(b.BookID), b.Title, r.book == b.BookID) {
-				var sections []model.Section
-				sections, err = s.Meta.ListSections(ctx, b.BookID, b.ActiveRevID)
-				if err == nil {
-					*r = Reader{book: b.BookID, sections: sections}
-				}
-			}
-		}
-		heading(c, "Sections")
-		for _, sec := range r.sections {
-			label := sec.Title
-			if label == "" {
-				label = sec.SectionID
-			}
-			if choice(c.Key(sec.SectionID), label, r.Window != nil && sec.SectionID == r.Window.Section.SectionID) {
-				var blocks []model.Block
-				blocks, err = s.Meta.ListSectionBlocks(ctx, sec.SectionID)
-				if err == nil && len(blocks) > 0 {
-					err = r.Read(ctx, s, blocks[0].BlockID)
-				}
-			}
-		}
-	})
-	w := r.Window
-	if w == nil {
-		v.Text(c, "Choose a book and section to read.").Muted()
-		return
+// ReaderActions wires Reader interactions to the app controller.
+type ReaderActions struct {
+	OnSelectChapter   func(sectionID string)
+	OnWindowChange    func(delta int)
+	OnBackToLibrary   func()
+	OnToggleInspector func()
+}
+
+// RenderReader renders the clean chapter sidebar + passage stream.
+func RenderReader(c v.C, tok Tokens, st *ReaderViewState, act ReaderActions) {
+	if st.Window <= 0 {
+		st.Window = 2
 	}
-	v.Column(c).Fill().Gap(12).Children(func() {
-		heading(c, w.Section.Title)
-		if w.Anchor != nil {
-			v.Wrap(c, w.Anchor.Exact).Bold().Color(ink)
-		}
-		v.List(c.Key(w.Section.SectionID), &r.stream, len(r.blocks), func(row v.ListRow) {
-			b := r.blocks[row.Index]
-			selected := b.BlockID == w.Target.BlockID
-			if selected {
-				row.Element.Background(tint).Radius(9)
-			}
-			row.Element.Pad(12).Children(func() {
-				text := v.Wrap(row.C, b.RawText).FillWidth()
-				if selected {
-					text.Bold().Color(ink)
+
+	v.Row(c).Gap(12).Pad(14).Grow(1).Children(func() {
+		v.Column(c).Width(220).Background(tok.Surface).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(10).PadY(12).Gap(6).FillHeight().Children(func() {
+			v.Row(c).Items(v.Center).Children(func() {
+				v.Text(c, "目录").FontSize(13).Bold().Color(tok.Text).Grow(1)
+				if v.Button(c, "书架").Small().Ghost().Clicked() && act.OnBackToLibrary != nil {
+					act.OnBackToLibrary()
 				}
 			})
-		}).Label("Book passages").Fill()
-		if i := r.stream.Selected(); r.stream.Changed() && i >= 0 {
-			next, readErr := s.Read(ctx, r.blocks[i].BlockID, 0)
-			if readErr != nil {
-				err = readErr
-			} else {
-				r.Window = next
+			v.Text(c, TruncateLabel(orDefault(st.BookTitle, "未选择书籍"), 24)).FontSize(12).Bold().Color(tok.TextMuted)
+			v.Divider(c)
+			v.Scroll(c).Grow(1).Children(func() {
+				v.Column(c).Gap(4).Children(func() {
+					if len(st.Chapters) == 0 {
+						v.Text(c, "暂无章节目录").FontSize(12).Color(tok.TextMuted)
+						return
+					}
+					for i, ch := range st.Chapters {
+						item := ch
+						btn := v.Button(c.KeyInt(i), TruncateLabel(orDefault(item.Title, item.SectionID), 22)).Small()
+						if item.SectionID == st.SectionID {
+							btn = btn.Secondary()
+						} else {
+							btn = btn.Ghost()
+						}
+						if btn.Clicked() && act.OnSelectChapter != nil {
+							act.OnSelectChapter(item.SectionID)
+						}
+					}
+				})
+			})
+		})
+
+		v.Column(c).Background(tok.Surface).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(20).PadY(16).Gap(10).Grow(1).FillHeight().Children(func() {
+			v.Row(c).Gap(6).Items(v.Center).Children(func() {
+				v.Column(c).Gap(2).Grow(1).Children(func() {
+					v.Text(c, TruncateLabel(orDefault(st.BookTitle, "原典精读器"), 36)).FontSize(16).Bold().Color(tok.Text)
+					v.Text(c, TruncateLabel(orDefault(st.SectionTitle, st.SectionID), 48)).FontSize(12).Color(tok.TextMuted)
+				})
+				if v.Button(c, "窗口 -").Small().Ghost().Clicked() && act.OnWindowChange != nil {
+					act.OnWindowChange(-1)
+				}
+				Pill(c, fmt.Sprintf("±%d 段", st.Window), tok.CardAlt, tok.TextMuted)
+				if v.Button(c, "窗口 +").Small().Ghost().Clicked() && act.OnWindowChange != nil {
+					act.OnWindowChange(1)
+				}
+				if v.Button(c, "反链 / 批注").Small().Secondary().Clicked() && act.OnToggleInspector != nil {
+					act.OnToggleInspector()
+				}
+			})
+
+			v.Divider(c)
+
+			if len(st.Passages) == 0 {
+				v.Column(c).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).Pad(20).Grow(1).Children(func() {
+					v.Wrap(c, "请从「书库」选择一本书，或从 Wiki 点击任意 [^n] 引文跳转至此精读原典上下文。").FontSize(13).Color(tok.TextMuted)
+				})
+				return
 			}
-		}
+
+			v.List(c, &st.ListState, len(st.Passages), func(r v.ListRow) {
+				text := st.Passages[r.Index]
+				bg, bd := tok.Card, tok.BorderSub
+				if st.Highlight != "" && strings.Contains(text, st.Highlight) {
+					bg, bd = tok.AccentSoft, tok.Accent
+				}
+				r.Element.Background(bg).Border(1, bd).Radius(tok.Radius).PadX(16).PadY(12).MarginBottom(6)
+				v.Wrap(r.C, text).FontSize(14).Color(tok.Text).Grow(1)
+			}).Grow(1)
+		})
 	})
-	panel(c).Width(246).Children(func() {
-		heading(c, "Footnotes")
-		if len(w.Footnotes) == 0 {
-			v.Text(c, "No footnotes").Muted()
-		}
-		for _, note := range w.Footnotes {
-			v.Wrap(c, note.RawText)
-		}
-		heading(c, "Referenced By (Backlinks)")
-		if len(w.Backlinks) == 0 {
-			v.Text(c, "No citations").Muted()
-		}
-		for i, b := range w.Backlinks {
-			if v.Button(c.KeyInt(i), b.WikiTitle).Outline().FillWidth().Clicked() {
-				open(b.WikiSlug)
-			}
-		}
-	})
-	return
 }
