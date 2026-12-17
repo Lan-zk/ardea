@@ -1,9 +1,13 @@
 [app]
-name = "Ardea Dev"
-id = "dev.ardea.desktop.dev"
-version = "0.1.0-dev"
+name = "Ardea"
+id = "io.github.lan-zk.ardea"
+version = "0.0.1"
 executable = "ardea-desktop"
 package = "./cmd/ardea-desktop"
 
 [mac]
 category = "public.app-category.productivity"
+min_system = "12.0"
+
+[windows]
+scope = "user"

@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"log"
+	"os"
 	"runtime"
 
 	"github.com/Lan-zk/ardea/internal/library"
@@ -45,5 +46,15 @@ func run(dir string) error {
 	e := pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Vector, s.Provider, s.Budget)
 	a := ui.NewApp(s, e)
 	defer a.Close()
-	return app.RunCanvas(a.Config(), &gfx.Canvas{})
+
+	return app.RunApplication(func(application *app.Application) error {
+		a.SetQuitFunc(application.Quit)
+		if _, err := application.OpenWindow(a.Config(), &gfx.Canvas{}); err != nil {
+			return err
+		}
+		if ui.AppVersion != "0.0.0" || os.Getenv("ARDEA_CHECK_UPDATES") == "1" {
+			a.CheckForUpdatesAsync(true)
+		}
+		return nil
+	})
 }
