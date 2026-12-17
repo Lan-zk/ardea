@@ -27,11 +27,12 @@ type App struct {
 	svc    *service.Service
 	engine *pipeline.Engine
 
-	page  *v.Page
-	tree  gfx.Tree
-	theme gfx.Theme
-	wake  app.Invalidator
-	m     uiState
+	page   *v.Page
+	tree   gfx.Tree
+	theme  gfx.Theme
+	wake   app.Invalidator
+	m      uiState
+	quitFn func()
 
 	mu      sync.Mutex
 	pending []func()
@@ -71,15 +72,17 @@ func (a *App) Close() error {
 // Config returns the Viva desktop window configuration.
 func (a *App) Config() app.Config {
 	return a.page.Config(app.Config{
-		Tree:        &a.tree,
-		Title:       "Ardea — 个人知识库与深度阅读工作台",
-		Width:       1340,
-		Height:      860,
-		MinWidth:    1080,
-		MinHeight:   680,
-		OnWake:      a.onWake,
-		Invalidator: &a.wake,
-		OnFileDrop:  a.onFileDrop,
+		Tree:           &a.tree,
+		Title:          "Ardea",
+		Width:          1340,
+		Height:         860,
+		MinWidth:       1080,
+		MinHeight:      680,
+		WindowMode:     app.WindowCustomTitlebar,
+		TitlebarHeight: 40,
+		OnWake:         a.onWake,
+		Invalidator:    &a.wake,
+		OnFileDrop:     a.onFileDrop,
 	})
 }
 
@@ -122,69 +125,80 @@ func (a *App) draw(c v.C) {
 
 	v.Stack(c).Grow(1).Fill().Children(func() {
 		v.Column(c).Background(tok.Bg).Grow(1).Fill().Children(func() {
-			v.Row(c).Grow(1).Children(func() {
-				a.drawSidebar(c, tok)
-
-				if a.m.inspector.Open {
-					isReader := a.m.active == "reader"
-					v.Column(c).Width(a.m.inspectorSplit.Pos).FillHeight().Children(func() {
-						a.drawMainWorkspace(c, tok)
-					})
-					v.Splitter(c, &a.m.inspectorSplit).Mins(520, 270)
-					views.RenderInspector(c, tok, &a.m.inspector, isReader, views.InspectorActions{
-						OnClose: func() {
-							a.m.inspector.Open = false
-						},
-						OnConfirmAnchor: func(anchorID string) {
-							if a.svc != nil {
-								_ = a.svc.Meta.UpdateAnchorStatus(context.Background(), anchorID, model.AnchorActive)
-								a.inspectAnchor(anchorID)
-								a.m.toasts.Show("锚点已确认", "状态已更新为 active", v.ToastSuccess)
-							}
-						},
-						OnJumpReader: func(anchorID string) {
-							a.jumpToAnchorInReader(anchorID)
-						},
-						OnOpenWiki: func(slug string) {
-							a.selectWikiPage(slug)
-							a.m.active = "wiki"
-						},
-						OnAddAnnotation: func(note string) {
-							ann := views.Annotation{
-								ID:        fmt.Sprintf("ann-%d", len(a.m.workspace.Annotations)+1),
-								BookID:    a.m.reader.BookID,
-								SectionID: a.m.reader.SectionID,
-								Note:      note,
-								CreatedAt: views.NowStamp(),
-							}
-							a.m.workspace.Annotations = append(a.m.workspace.Annotations, ann)
-							a.m.inspector.Annotations = append(a.m.inspector.Annotations, ann)
-							a.m.inspector.NewNote = ""
-							if a.svc != nil && a.svc.Lib != nil {
-								_ = views.SaveWorkspaceData(a.svc.Lib.Root, a.m.workspace)
-							}
-							a.m.toasts.Show("已保存批注", "", v.ToastSuccess)
-						},
-						OnDeleteAnnotation: func(id string) {
-							var next []views.Annotation
-							for _, an := range a.m.workspace.Annotations {
-								if an.ID != id {
-									next = append(next, an)
-								}
-							}
-							a.m.workspace.Annotations = next
-							a.loadReaderBook(a.m.reader.BookID, a.m.reader.SectionID, a.m.reader.Highlight)
-							if a.svc != nil && a.svc.Lib != nil {
-								_ = views.SaveWorkspaceData(a.svc.Lib.Root, a.m.workspace)
-							}
-						},
-					})
-				} else {
-					v.Column(c).Grow(1).FillHeight().Children(func() {
-						a.drawMainWorkspace(c, tok)
-					})
+			v.Row(c).Grow(1).Height(0).Children(func() {
+				if a.m.sidebarOpen {
+					a.drawSidebar(c, tok)
+					v.Row(c).Width(1).FillHeight().Background(tok.Border)
 				}
+
+				v.Column(c).Grow(1).FillHeight().Children(func() {
+					a.drawTopTabsBar(c, tok)
+					v.Row(c).Height(1).FillWidth().Background(tok.Border)
+
+					v.Row(c).Grow(1).Height(0).Children(func() {
+						if a.m.inspector.Open {
+							isReader := a.m.active == "reader"
+							v.Column(c).Width(a.m.inspectorSplit.Pos).FillHeight().Children(func() {
+								a.drawMainWorkspace(c, tok)
+							})
+							v.Splitter(c, &a.m.inspectorSplit).Mins(480, 260)
+							views.RenderInspector(c, tok, &a.m.inspector, isReader, views.InspectorActions{
+								OnClose: func() {
+									a.m.inspector.Open = false
+								},
+								OnConfirmAnchor: func(anchorID string) {
+									if a.svc != nil {
+										_ = a.svc.Meta.UpdateAnchorStatus(context.Background(), anchorID, model.AnchorActive)
+										a.inspectAnchor(anchorID)
+										a.m.toasts.Show("锚点已确认", "状态已更新为 active", v.ToastSuccess)
+									}
+								},
+								OnJumpReader: func(anchorID string) {
+									a.jumpToAnchorInReader(anchorID)
+								},
+								OnOpenWiki: func(slug string) {
+									a.selectWikiPage(slug)
+									a.activateTab("wiki")
+								},
+								OnAddAnnotation: func(note string) {
+									ann := views.Annotation{
+										ID:        fmt.Sprintf("ann-%d", len(a.m.workspace.Annotations)+1),
+										BookID:    a.m.reader.BookID,
+										SectionID: a.m.reader.SectionID,
+										Note:      note,
+										CreatedAt: views.NowStamp(),
+									}
+									a.m.workspace.Annotations = append(a.m.workspace.Annotations, ann)
+									a.m.inspector.Annotations = append(a.m.inspector.Annotations, ann)
+									a.m.inspector.NewNote = ""
+									if a.svc != nil && a.svc.Lib != nil {
+										_ = views.SaveWorkspaceData(a.svc.Lib.Root, a.m.workspace)
+									}
+									a.m.toasts.Show("已保存批注", "", v.ToastSuccess)
+								},
+								OnDeleteAnnotation: func(id string) {
+									var next []views.Annotation
+									for _, an := range a.m.workspace.Annotations {
+										if an.ID != id {
+											next = append(next, an)
+										}
+									}
+									a.m.workspace.Annotations = next
+									a.loadReaderBook(a.m.reader.BookID, a.m.reader.SectionID, a.m.reader.Highlight)
+									if a.svc != nil && a.svc.Lib != nil {
+										_ = views.SaveWorkspaceData(a.svc.Lib.Root, a.m.workspace)
+									}
+								},
+							})
+						} else {
+							v.Column(c).Grow(1).FillHeight().Children(func() {
+								a.drawMainWorkspace(c, tok)
+							})
+						}
+					})
+				})
 			})
+			v.Row(c).Height(1).FillWidth().Background(tok.Border)
 			a.drawStatusBar(c, tok)
 		})
 
@@ -200,102 +214,285 @@ func (a *App) draw(c v.C) {
 	})
 }
 
-func (a *App) drawSidebar(c v.C, tok views.Tokens) {
-	navItems := []struct {
-		Key   string
-		Label string
-	}{
-		{"library", "书库"},
-		{"wiki", "Wiki"},
-		{"map", "知识地图"},
-		{"outputs", "产出"},
-		{"health", "体检"},
+func (a *App) activateTab(key string) {
+	a.m.active = key
+	for _, t := range a.m.openTabs {
+		if t == key {
+			return
+		}
 	}
+	a.m.openTabs = append(a.m.openTabs, key)
+}
 
-	v.Column(c).Width(216).Background(tok.Rail).Border(1, tok.BorderSub).PadX(10).PadY(12).Gap(8).FillHeight().Children(func() {
-		v.Row(c).Items(v.Center).Children(func() {
-			v.Text(c, "Ardea").FontSize(15).Bold().Color(tok.Text).Grow(1)
-			if v.Button(c, "⌘K").Small().Ghost().Clicked() {
-				a.m.palette.Open = true
-				a.m.palette.Query = ""
+func (a *App) tabDisplayTitle(key string) string {
+	switch key {
+	case "library":
+		return "书库"
+	case "wiki":
+		return "Wiki"
+	case "map":
+		return "知识地图"
+	case "outputs":
+		return "产出"
+	case "health":
+		return "体检"
+	case "reader":
+		return "精读器"
+	case "thread":
+		return views.TruncateLabel(a.m.thread.Title, 18)
+	case "onboarding":
+		return "初始化向导"
+	case "settings":
+		return "设置"
+	default:
+		return key
+	}
+}
+
+func (a *App) drawTopTabsBar(c v.C, tok views.Tokens) {
+	v.Row(c).Height(40).Background(tok.Bg).PadX(12).Gap(6).Items(v.Center).MovesWindow().Children(func() {
+		if !a.m.sidebarOpen {
+			if v.Button(c, "").Icon(views.IconSidebarLeft).IconOnly().Small().Ghost().Tooltip("展开侧栏").Clicked() {
+				a.m.sidebarOpen = true
 			}
-		})
-
-		v.Column(c).Gap(4).Children(func() {
-			for _, it := range navItems {
-				item := it
-				btn := v.Button(c, item.Label).Small()
-				if a.m.active == item.Key {
-					btn = btn.Secondary()
-				} else {
-					btn = btn.Ghost()
-				}
-				if btn.Clicked() {
-					a.m.active = item.Key
-				}
+		}
+		for i, key := range a.m.openTabs {
+			tabKey := key
+			active := a.m.active == tabKey
+			bg := tok.Bg
+			fg := tok.TextMuted
+			if active {
+				bg = tok.CardAlt
+				fg = tok.Text
 			}
-		})
-
-		v.Divider(c)
-		v.Text(c, "书库与问答").FontSize(11).Bold().Color(tok.TextMuted)
-
-		v.Scroll(c).Grow(1).Children(func() {
-			v.Column(c).Gap(4).Children(func() {
-				for i := range a.m.libraries {
-					lib := a.m.libraries[i]
-					bg := tok.Rail
-					if lib.Active {
-						bg = tok.CardAlt
-					}
-					libDir := lib.Dir
-					libCtx := c.Key("lib:" + libDir)
-					row := v.Row(libCtx).Background(bg).Border(1, tok.BorderSub).Radius(6).PadX(8).PadY(6).Items(v.Center).Hit(v.ID(libCtx), libDir).Children(func() {
-						v.Text(c, views.TruncateLabel(lib.Name, 14)).FontSize(12).Bold().Color(tok.Text).Grow(1)
-						if v.Button(c, "+ 提问").Small().Ghost().Clicked() {
-							if !lib.Active {
-								a.switchLibrary(libDir)
+			tCtx := c.Key("tab:" + tabKey)
+			pill := v.Row(tCtx).Background(bg).Radius(6).PadSides(5, 6, 5, 10).Gap(4).Items(v.Center).Hit(v.ID(tCtx), tabKey).Children(func() {
+				lbl := v.Text(c, a.tabDisplayTitle(tabKey)).FontSize(12).Color(fg)
+				if active {
+					lbl.Bold()
+				}
+				if len(a.m.openTabs) > 1 {
+					if v.Button(c.KeyInt(i), "").Icon(views.IconClose).IconOnly().XSmall().Ghost().Clicked() {
+						var next []string
+						for _, t := range a.m.openTabs {
+							if t != tabKey {
+								next = append(next, t)
 							}
-							a.startNewThread()
 						}
-					})
-					if row.Clicked() && !lib.Active {
-						a.switchLibrary(libDir)
-					}
-
-					if lib.Active {
-						for _, th := range a.m.workspace.Threads {
-							thread := th
-							tBtn := v.Button(c.Key("th:"+thread.ID), "· "+views.TruncateLabel(thread.Title, 18)).Small()
-							if a.m.active == "thread" && a.m.thread.ThreadID == thread.ID {
-								tBtn = tBtn.Secondary()
-							} else {
-								tBtn = tBtn.Ghost()
-							}
-							if tBtn.Clicked() {
-								a.m.thread.ThreadID = thread.ID
-								a.m.thread.Title = thread.Title
-								a.m.thread.Messages = thread.Messages
-								a.m.active = "thread"
-							}
+						a.m.openTabs = next
+						if a.m.active == tabKey && len(next) > 0 {
+							a.m.active = next[len(next)-1]
 						}
 					}
 				}
 			})
+			if pill.Clicked() {
+				a.m.active = tabKey
+			}
+		}
+		v.Spacer(c)
+		inspBtn := v.Button(c, "").Icon(views.IconPanelRight).IconOnly().Small().Tooltip("伴读检视器")
+		if a.m.inspector.Open {
+			inspBtn = inspBtn.Secondary()
+		} else {
+			inspBtn = inspBtn.Ghost()
+		}
+		if inspBtn.Clicked() {
+			a.m.inspector.Open = !a.m.inspector.Open
+		}
+	})
+}
+
+func (a *App) drawSidebar(c v.C, tok views.Tokens) {
+	v.Column(c).Width(232).Background(tok.Rail).FillHeight().Children(func() {
+		// Top 40px custom titlebar region (leaves 76px on left for macOS traffic lights).
+		v.Row(c).Height(40).PadSides(0, 10, 0, 76).Items(v.Center).MovesWindow().Children(func() {
+			v.Text(c, "Ardea").FontSize(13).Bold().Color(tok.Text).Grow(1)
+			if v.Button(c, "").Icon(views.IconSidebarLeft).IconOnly().Small().Ghost().Tooltip("收起侧栏").Clicked() {
+				a.m.sidebarOpen = false
+			}
 		})
 
-		v.Divider(c)
-		v.Row(c).Gap(4).Children(func() {
-			if v.Button(c, "精读器").Small().Ghost().Grow(1).Clicked() {
-				a.m.active = "reader"
+		v.Column(c).PadX(10).PadY(6).Gap(8).Grow(1).Children(func() {
+			// Prominent Codex "+ 新建问答" action button.
+			askCtx := c.Key("new-ask-btn")
+			newAskRow := v.Row(askCtx).Background(tok.Surface).Border(1, tok.Border).Radius(8).PadX(10).PadY(7).Gap(8).Items(v.Center).Hit(v.ID(askCtx), "新建问答").Children(func() {
+				v.Icon(c, views.IconPlus).Size(14, 14).Color(tok.Text)
+				v.Text(c, "新建问答").FontSize(12.5).Bold().Color(tok.Text)
+			})
+			if newAskRow.Clicked() {
+				a.startNewThread()
 			}
-			if v.Button(c, "引导").Small().Ghost().Clicked() {
-				a.m.active = "onboarding"
+
+			libLabel := "当前：" + views.TruncateLabel(orDefaultStr(a.m.library.LibraryName, "默认书库"), 20)
+			v.Text(c, libLabel).FontSize(11).Color(tok.TextFaint).PadX(4)
+
+			// Core 5 navigation items with vector icons and right-aligned counts.
+			navItems := []struct {
+				Key   string
+				Label string
+				Icon  gfx.Icon
+				Count int
+				Warn  bool
+			}{
+				{"library", "书库", views.IconLibrary, len(a.m.library.Books), false},
+				{"wiki", "Wiki", views.IconWiki, len(a.m.wiki.Items), false},
+				{"map", "知识地图", views.IconMap, 0, false},
+				{"outputs", "产出", views.IconOutputs, len(a.m.outputs.Items), false},
+				{"health", "体检", views.IconHealth, len(a.m.health.LintIssues), len(a.m.health.LintIssues) > 0},
 			}
-			if v.Button(c, "设置").Small().Ghost().Clicked() {
-				a.m.active = "settings"
+
+			v.Column(c).Gap(2).Children(func() {
+				for _, it := range navItems {
+					item := it
+					active := a.m.active == item.Key
+					bg := tok.Rail
+					fg := tok.TextMuted
+					if active {
+						bg = tok.Active
+						fg = tok.Text
+					}
+					nCtx := c.Key("nav:" + item.Key)
+					row := v.Row(nCtx).Background(bg).Radius(7).PadX(10).PadY(6).Gap(8).Items(v.Center).Hit(v.ID(nCtx), item.Label).Children(func() {
+						v.Icon(c, item.Icon).Size(15, 15).Color(fg)
+						txt := v.Text(c, item.Label).FontSize(13).Color(fg).Grow(1)
+						if active {
+							txt.Bold()
+						}
+						if item.Count > 0 {
+							if item.Warn {
+								views.Pill(c, fmt.Sprintf("%d", item.Count), tok.AmberSoft, tok.Amber)
+							} else {
+								v.Text(c, fmt.Sprintf("%d", item.Count)).FontSize(11).Color(tok.TextFaint)
+							}
+						}
+					})
+					if row.Clicked() {
+						a.activateTab(item.Key)
+					}
+				}
+			})
+
+			v.Divider(c)
+			v.Text(c, "书库与问答").FontSize(11).Color(tok.TextFaint).PadX(4)
+
+			v.Scroll(c).Grow(1).Children(func() {
+				v.Column(c).Gap(2).Children(func() {
+					for i := range a.m.libraries {
+						lib := a.m.libraries[i]
+						libDir := lib.Dir
+						libCtx := c.Key("lib:" + libDir)
+						chev := views.IconChevronRight
+						if lib.Active {
+							chev = views.IconChevronDown
+						}
+						row := v.Row(libCtx).Radius(6).PadX(6).PadY(5).Gap(5).Items(v.Center).Hit(v.ID(libCtx), lib.Name).Children(func() {
+							v.Icon(c, chev).Size(12, 12).Color(tok.TextFaint)
+							nameTxt := v.Text(c, views.TruncateLabel(lib.Name, 16)).FontSize(12).Grow(1)
+							if lib.Active {
+								nameTxt.Bold().Color(tok.Text)
+							} else {
+								nameTxt.Color(tok.TextMuted)
+							}
+							if lib.Active {
+								v.Row(c).Size(6, 6).Radius(999).Background(tok.Accent)
+							}
+							if v.Button(c, "").Icon(views.IconPlus).IconOnly().XSmall().Ghost().Tooltip("在此书库提问").Clicked() {
+								if !lib.Active {
+									a.switchLibrary(libDir)
+								}
+								a.startNewThread()
+							}
+						})
+						if row.Clicked() && !lib.Active {
+							a.switchLibrary(libDir)
+						}
+
+						if lib.Active {
+							for _, th := range a.m.workspace.Threads {
+								thread := th
+								tActive := a.m.active == "thread" && a.m.thread.ThreadID == thread.ID
+								tBg := tok.Rail
+								tFg := tok.TextMuted
+								if tActive {
+									tBg = tok.Active
+									tFg = tok.Text
+								}
+								outKind := a.threadOutputBadge(thread)
+								tCtx := c.Key("th:" + thread.ID)
+								tRow := v.Row(tCtx).Background(tBg).Radius(6).PadSides(5, 8, 5, 18).Gap(6).Items(v.Center).Hit(v.ID(tCtx), thread.Title).Children(func() {
+									v.Icon(c, views.IconFileText).Size(12, 12).Color(tok.TextFaint)
+									tTxt := v.Text(c, views.TruncateLabel(thread.Title, 14)).FontSize(12).Color(tFg).Grow(1)
+									if tActive {
+										tTxt.Bold()
+									}
+									if outKind != "" {
+										v.Row(c).Background(tok.CardAlt).Border(1, tok.Border).Radius(4).PadX(4).PadY(1).Children(func() {
+											v.Text(c, outKind).FontSize(9.5).Color(tok.TextFaint).Bold()
+										})
+									}
+								})
+								if tRow.Clicked() {
+									a.m.thread.ThreadID = thread.ID
+									a.m.thread.Title = thread.Title
+									a.m.thread.Messages = thread.Messages
+									a.activateTab("thread")
+								}
+							}
+						}
+					}
+				})
+			})
+		})
+
+		// Compact bottom utility footer.
+		v.Row(c).Height(1).FillWidth().Background(tok.Border)
+		v.Row(c).Height(36).PadX(8).Gap(2).Items(v.Center).Children(func() {
+			v.Row(c).Size(6, 6).Radius(999).Background(tok.Green)
+			v.Text(c, "MCP").FontSize(11).Color(tok.TextMuted).PadLeft(3)
+			if v.Button(c, "引导").XSmall().Ghost().Clicked() {
+				a.activateTab("onboarding")
+			}
+			v.Spacer(c)
+			if v.Button(c, "").Icon(views.IconSearch).IconOnly().XSmall().Ghost().Tooltip("命令面板 (⌘K)").Clicked() {
+				a.m.palette.Open = true
+				a.m.palette.Query = ""
+			}
+			themeIcon := views.IconMoon
+			if a.m.settings.DarkMode {
+				themeIcon = views.IconSun
+			}
+			if v.Button(c, "").Icon(themeIcon).IconOnly().XSmall().Ghost().Tooltip("切换深浅色主题").Clicked() {
+				a.m.settings.DarkMode = !a.m.settings.DarkMode
+				a.refreshTheme()
+				a.persistPrefs()
+			}
+			if v.Button(c, "").Icon(views.IconSettings).IconOnly().XSmall().Ghost().Tooltip("设置中心").Clicked() {
+				a.activateTab("settings")
 			}
 		})
 	})
+}
+
+func (a *App) threadOutputBadge(th views.Thread) string {
+	for _, m := range th.Messages {
+		if m.OutputID == "" {
+			continue
+		}
+		for _, o := range a.m.workspace.Outputs {
+			if o.ID == m.OutputID {
+				return strings.ToUpper(o.Kind)
+			}
+		}
+	}
+	return ""
+}
+
+func orDefaultStr(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return s
 }
 
 func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
@@ -499,7 +696,13 @@ func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
 				a.exportKnowledgeAsync("html")
 			},
 			OnOpenHealth: func() {
-				a.m.active = "health"
+				a.activateTab("health")
+			},
+			OnCheckUpdates: func() {
+				a.CheckForUpdatesAsync(false)
+			},
+			OnInstallUpdate: func() {
+				a.DownloadAndInstallUpdateAsync()
 			},
 		})
 
@@ -536,16 +739,40 @@ func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
 }
 
 func (a *App) drawStatusBar(c v.C, tok views.Tokens) {
-	inspLabel := "展开伴读检视器"
-	if a.m.inspector.Open {
-		inspLabel = "收起伴读检视器"
+	summary := fmt.Sprintf("%s · %d 书 · %d Wiki · %d 产出",
+		views.TruncateLabel(orDefaultStr(a.m.library.LibraryName, "书库"), 18),
+		len(a.m.library.Books),
+		len(a.m.wiki.Items),
+		len(a.m.outputs.Items),
+	)
+	vecDot := tok.Green
+	if !a.m.health.VectorOK {
+		vecDot = tok.Amber
 	}
-	v.Row(c).Background(tok.Rail).Border(1, tok.BorderSub).PadX(12).PadY(4).Gap(8).Items(v.Center).Children(func() {
-		v.Text(c, views.TruncateLabel(a.m.status, 60)).FontSize(11).Color(tok.TextMuted).Grow(1)
-		if v.Button(c, inspLabel).Small().Ghost().Clicked() {
-			a.m.inspector.Open = !a.m.inspector.Open
+	v.Row(c).Height(26).Background(tok.Rail).PadX(12).Gap(10).Items(v.Center).Children(func() {
+		v.Text(c, summary).FontSize(11).Color(tok.TextMuted)
+		v.Row(c).Width(1).Height(12).Background(tok.Border)
+		vecCtx := c.Key("vec-status")
+		vecRow := v.Row(vecCtx).Gap(5).Items(v.Center).Hit(v.ID(vecCtx), "VectorSpace").Children(func() {
+			v.Row(c).Size(6, 6).Radius(999).Background(vecDot)
+			v.Text(c, "VectorSpace").FontSize(11).Color(tok.TextMuted)
+		})
+		if vecRow.Clicked() {
+			a.activateTab("health")
 		}
-		if v.Button(c, "⌘K 命令面板").Small().Ghost().Clicked() {
+		v.Spacer(c)
+		if a.m.updater.status == "available" {
+			uCtx := c.Key("update-pill")
+			uRow := v.Row(uCtx).Background(tok.AccentSoft).Border(1, tok.Accent).Radius(999).PadX(8).PadY(2).Hit(v.ID(uCtx), "更新可用").Children(func() {
+				v.Text(c, "有新版本 "+a.m.updater.latestVersion).FontSize(10.5).Bold().Color(tok.AccentText)
+			})
+			if uRow.Clicked() {
+				a.m.settings.Category = "general"
+				a.activateTab("settings")
+			}
+		}
+		v.Text(c, views.TruncateLabel(a.m.status, 42)).FontSize(11).Color(tok.TextMuted)
+		if v.Button(c, "⌘K").XSmall().Ghost().Clicked() {
 			a.m.palette.Open = true
 		}
 	})
@@ -1035,9 +1262,13 @@ func (a *App) saveSettingsConfig() {
 	cfg.LLM.Provider = strings.TrimSpace(a.m.settings.ChatProvider)
 	cfg.LLM.BaseURL = strings.TrimSpace(a.m.settings.ChatBaseURL)
 	cfg.LLM.StrongModel = strings.TrimSpace(a.m.settings.ChatModel)
-	if cfg.LLM.FastModel == "" {
+	if strings.TrimSpace(a.m.settings.FastModel) != "" {
+		cfg.LLM.FastModel = strings.TrimSpace(a.m.settings.FastModel)
+	} else if cfg.LLM.FastModel == "" {
 		cfg.LLM.FastModel = cfg.LLM.StrongModel
 	}
+	cfg.LLM.AuditModel = strings.TrimSpace(a.m.settings.AuditModel)
+	cfg.LLM.CacheEnabled = a.m.settings.CacheEnabled
 	if strings.TrimSpace(a.m.settings.ChatAPIKey) != "" {
 		cfg.LLM.APIKey = strings.TrimSpace(a.m.settings.ChatAPIKey)
 	}

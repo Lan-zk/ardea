@@ -1,9 +1,9 @@
 package views
 
 import (
-	"fmt"
 	"strings"
 
+	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
 
@@ -64,32 +64,43 @@ var wikiTypeFilters = []struct {
 	Label string
 }{
 	{"all", "全部"},
-	{"concept", "概念"},
 	{"topic", "主题"},
+	{"concept", "概念"},
 	{"person", "人物"},
+	{"place", "地点"},
 	{"event", "事件"},
 	{"claim", "命题"},
 }
 
-// RenderWiki renders the 2-column Wiki space (inner multi-type directory + editorial page).
+// RenderWiki renders the seamless 2-column Wiki space matching ardea-workbench-b.html.
 func RenderWiki(c v.C, tok Tokens, st *WikiViewState, act WikiActions) {
 	if st.TypeFilter == "" {
 		st.TypeFilter = "all"
 	}
 	filtered := filterWikiItems(st.Items, st.FilterQuery, st.TypeFilter)
 
-	v.Row(c).Gap(12).Pad(14).Grow(1).Children(func() {
-		v.Column(c).Width(252).Background(tok.Surface).Border(1, tok.BorderSub).Radius(tok.Radius).Pad(12).Gap(8).FillHeight().Children(func() {
-			v.Row(c).Items(v.Center).Children(func() {
-				v.Text(c, "Wiki 知识库").FontSize(14).Bold().Color(tok.Text)
-				v.Spacer(c)
-				Pill(c, fmt.Sprintf("%d 篇", len(st.Items)), tok.CardAlt, tok.TextMuted)
-			})
-			v.TextField(c, &st.FilterQuery, "", "搜索概念 / 人物 / 主题...")
+	v.Row(c).Grow(1).FillHeight().Children(func() {
+		// Left inner directory (256px, hairline right border, no heavy outer box).
+		v.Column(c).Width(256).Shrink(0).Background(tok.Bg).Pad(12).Gap(8).FillHeight().Children(func() {
+			v.TextField(c, &st.FilterQuery, "", "筛选 Wiki...")
 			v.Flow(c).Gap(4).Children(func() {
 				for _, tf := range wikiTypeFilters {
 					item := tf
-					if modeBtn(c, item.Label, st.TypeFilter == item.Key) {
+					active := st.TypeFilter == item.Key
+					bg := tok.Bg
+					fg := tok.TextMuted
+					if active {
+						bg = tok.Active
+						fg = tok.Text
+					}
+					chipCtx := c.Key("wt:" + item.Key)
+					chip := v.Row(chipCtx).Background(bg).Radius(5).PadX(7).PadY(3).Hit(v.ID(chipCtx), item.Label).Children(func() {
+						t := v.Text(c, item.Label).FontSize(11).Color(fg)
+						if active {
+							t.Bold()
+						}
+					})
+					if chip.Clicked() {
 						st.TypeFilter = item.Key
 						if act.OnSelectType != nil {
 							act.OnSelectType(item.Key)
@@ -97,36 +108,31 @@ func RenderWiki(c v.C, tok Tokens, st *WikiViewState, act WikiActions) {
 					}
 				}
 			})
+			v.Row(c).Height(1).FillWidth().Background(tok.BorderSub)
+
 			v.Scroll(c).Grow(1).Children(func() {
-				v.Column(c).Gap(6).Children(func() {
+				v.Column(c).Gap(2).FillWidth().Children(func() {
 					if len(filtered) == 0 {
-						v.Column(c).Background(tok.CardAlt).Radius(6).Pad(12).Children(func() {
-							v.Wrap(c, "暂无匹配条目。可在「体检」运行编译，或在「知识地图」按需编译。").FontSize(12).Color(tok.TextMuted)
-						})
+						v.Wrap(c, "暂无匹配条目。可在「体检」运行编译，或在「知识地图」按需编译。").FontSize(12).Color(tok.TextMuted).Pad(8)
 						return
 					}
 					for i, it := range filtered {
 						item := it
 						selected := item.Slug == st.Slug
-						bg, bd := tok.Card, tok.BorderSub
+						bg := tok.Bg
+						fg := tok.TextMuted
 						if selected {
-							bg, bd = tok.AccentSoft, tok.Accent
-						}
-						tBg, tFg := WikiTypeBadgeColors(tok, item.PageType)
-						statusDot := ""
-						if item.Status == "needs_review" {
-							statusDot = " · ⚠"
-						} else if item.Locked {
-							statusDot = " · 锁"
+							bg = tok.Active
+							fg = tok.Text
 						}
 						rowCtx := c.KeyInt(i)
-						row := v.Column(rowCtx).Background(bg).Border(1, bd).Radius(6).PadX(10).PadY(8).Gap(4).Hit(v.ID(rowCtx), item.Slug).Children(func() {
-							v.Row(c).Items(v.Center).Children(func() {
-								Pill(c, WikiTypeLabel(item.PageType), tBg, tFg)
-								v.Spacer(c)
-								v.Text(c, fmt.Sprintf("%d 引%s", item.CiteCount, statusDot)).FontSize(10).Color(tok.TextFaint)
-							})
-							v.Text(c, TruncateLabel(orDefault(item.Title, item.Slug), 24)).FontSize(13).Bold().Color(tok.Text)
+						row := v.Row(rowCtx).Background(bg).Radius(6).PadX(8).PadY(7).Gap(6).FillWidth().Items(v.Center).Hit(v.ID(rowCtx), item.Slug).Children(func() {
+							v.Icon(c, IconWiki).Size(13, 13).Color(tok.TextFaint)
+							lbl := v.Text(c, TruncateLabel(orDefault(item.Title, item.Slug), 14)).FontSize(12.5).Color(fg).Grow(1)
+							if selected {
+								lbl.Bold()
+							}
+							v.Text(c, WikiTypeLabel(item.PageType)).FontSize(10.5).Color(tok.TextFaint)
 						})
 						if row.Clicked() && act.OnSelectPage != nil {
 							act.OnSelectPage(item.Slug)
@@ -136,101 +142,104 @@ func RenderWiki(c v.C, tok Tokens, st *WikiViewState, act WikiActions) {
 			})
 		})
 
-		v.Column(c).Background(tok.Surface).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(18).PadY(16).Gap(10).Grow(1).FillHeight().Children(func() {
-			if strings.TrimSpace(st.Slug) == "" {
-				v.Text(c, "选择左侧任意 Wiki 条目开始阅读").FontSize(15).Bold().Color(tok.Text)
-				v.Wrap(c, "Wiki 区分概念、主题、人物、地点、事件与命题；每个段落都标注原典引文，点击 [^n] 可在右侧伴读检视器核对原文与各书立场。").FontSize(12).Color(tok.TextMuted)
-				return
-			}
+		v.Row(c).Width(1).FillHeight().Background(tok.Border)
 
-			tBg, tFg := WikiTypeBadgeColors(tok, st.PageType)
-			v.Row(c).Gap(6).Items(v.Center).Children(func() {
-				Pill(c, WikiTypeLabel(st.PageType), tBg, tFg)
-				if st.Preview {
-					Pill(c, "预览编译", tok.AmberSoft, tok.Amber)
+		// Right editorial reading pane.
+		v.Scroll(c).Grow(1).FillHeight().Background(tok.Bg).Children(func() {
+			v.Column(c).PadX(32).PadY(24).Gap(14).MaxWidth(780).Children(func() {
+				if strings.TrimSpace(st.Slug) == "" {
+					v.Text(c, "选择左侧任意 Wiki 条目开始阅读").FontSize(16).Bold().Color(tok.Text)
+					v.Wrap(c, "Wiki 区分概念、主题、人物、地点、事件与命题；每个段落都标注原典引文，点击 [^n] 可在右侧伴读检视器核对原文与各书立场。").FontSize(13).Color(tok.TextMuted)
+					return
 				}
-				if st.Status == "needs_review" {
-					Pill(c, "含待复核引文", tok.RedSoft, tok.Red)
-				}
+
+				tBg, tFg := WikiTypeBadgeColors(tok, st.PageType)
+				lockLabel := "锁定"
 				if st.Locked {
-					Pill(c, "已人工锁定", tok.GreenSoft, tok.Green)
+					lockLabel = "解锁"
 				}
-			})
+				editLabel := "编辑"
+				if st.Editing {
+					editLabel = "取消编辑"
+				}
 
-			lockLabel := "锁定"
-			if st.Locked {
-				lockLabel = "解锁"
-			}
-			editLabel := "编辑"
-			if st.Editing {
-				editLabel = "取消编辑"
-			}
-
-			v.Row(c).Gap(10).Items(v.Center).Children(func() {
-				v.Text(c, TruncateLabel(orDefault(st.Title, st.Slug), 36)).FontSize(20).Bold().Color(tok.Text).Grow(1)
-				v.Row(c).Gap(6).Items(v.Center).Children(func() {
-					if v.Button(c, editLabel).Small().Ghost().Clicked() && act.OnToggleEdit != nil {
+				v.Flow(c).Gap(6).Children(func() {
+					Pill(c, WikiTypeLabel(st.PageType), tBg, tFg)
+					if st.Locked {
+						Pill(c, "人工节保护", tok.DirectBg, tok.DirectFg)
+					}
+					if st.Preview {
+						Pill(c, "预览编译", tok.WarnBg, tok.WarnFg)
+					}
+					if st.Status == "needs_review" {
+						Pill(c, "含待复核引文", tok.DangerBg, tok.DangerFg)
+					}
+					if v.Button(c, editLabel).Icon(IconEdit).Small().Outline().Clicked() && act.OnToggleEdit != nil {
 						act.OnToggleEdit()
+					}
+					if v.Button(c, "重编").Icon(IconRefresh).Small().Outline().Clicked() && act.OnRebuildPage != nil {
+						act.OnRebuildPage(st.Slug)
 					}
 					if v.Button(c, lockLabel).Small().Ghost().Clicked() && act.OnToggleLock != nil {
 						act.OnToggleLock()
 					}
-					if v.Button(c, "重编此页").Small().Secondary().Clicked() && act.OnRebuildPage != nil {
-						act.OnRebuildPage(st.Slug)
-					}
-					if v.Button(c, "围绕提问").Small().Clicked() && act.OnAskAboutPage != nil {
+					if v.Button(c, "围绕提问").Small().Secondary().Clicked() && act.OnAskAboutPage != nil {
 						act.OnAskAboutPage(st.Slug)
 					}
 				})
-			})
 
-			v.Divider(c)
+				v.Text(c, orDefault(st.Title, st.Slug)).FontSize(22).Bold().Color(tok.Text)
 
-			if st.Editing {
-				v.TextArea(c, &st.EditBody, "", "编辑 Wiki Markdown...").Grow(1)
-				v.Row(c).Items(v.Center).Children(func() {
-					v.Text(c, "保存后将自动保留人工编辑状态，并建议锁定页面防止重编覆盖。").FontSize(11).Color(tok.TextMuted).Grow(1)
-					if v.Button(c, "保存修改").Clicked() && act.OnSaveEdit != nil {
-						act.OnSaveEdit()
-					}
-				})
-				return
-			}
+				if st.Editing {
+					v.TextArea(c, &st.EditBody, "", "编辑 Wiki Markdown...").Height(380)
+					v.Row(c).Items(v.Center).Children(func() {
+						v.Text(c, "保存后将自动保留人工编辑状态，并建议锁定页面防止重编覆盖。").FontSize(11.5).Color(tok.TextMuted).Grow(1)
+						if v.Button(c, "保存修改").Icon(IconCheck).Clicked() && act.OnSaveEdit != nil {
+							act.OnSaveEdit()
+						}
+					})
+					return
+				}
 
-			v.Scroll(c).Grow(1).Children(func() {
-				v.Column(c).Gap(10).Children(func() {
-					if len(st.Paragraphs) > 0 {
-						for pi, p := range st.Paragraphs {
-							para := p
-							paraBg, paraBorder := tok.Card, tok.BorderSub
-							if para.Kind == "consensus" {
-								paraBg, paraBorder = tok.GreenSoft, tok.Green
-							} else if para.Kind == "contrast" {
-								paraBg, paraBorder = tok.AmberSoft, tok.Amber
-							}
-							v.Column(c.KeyInt(pi)).Background(paraBg).Border(1, paraBorder).Radius(tok.Radius).PadX(14).PadY(12).Gap(6).Children(func() {
-								if para.Heading != "" || para.Kind != "neutral" {
-									v.Row(c).Gap(8).Items(v.Center).Children(func() {
-										if para.Heading != "" {
-											v.Text(c, para.Heading).FontSize(14).Bold().Color(tok.Text)
-										}
-										if para.Kind == "consensus" {
-											Pill(c, "跨书共识", tok.Card, tok.Green)
-										} else if para.Kind == "contrast" {
-											Pill(c, "立场分歧", tok.Card, tok.Amber)
-										}
-									})
-								}
-								v.Wrap(c, para.Text).FontSize(13).Color(tok.Text)
+				if len(st.Paragraphs) > 0 {
+					for pi, p := range st.Paragraphs {
+						para := p
+						paraBg := tok.DirectBg
+						stripCol := tok.DirectFg
+						tagLabel := "原文明示"
+						if para.Kind == "contrast" {
+							paraBg = tok.GapBg
+							stripCol = tok.GapFg
+							tagLabel = "立场分歧"
+						} else if para.Kind == "neutral" && para.Heading != "" {
+							paraBg = tok.SynthBg
+							stripCol = tok.SynthFg
+							tagLabel = "跨书归纳"
+						}
+						v.Row(c.KeyInt(pi)).Background(paraBg).Radius(6).Children(func() {
+							v.Row(c).Width(3).FillHeight().Background(stripCol)
+							v.Column(c).PadX(14).PadY(12).Gap(6).Grow(1).Children(func() {
+								v.Row(c).Gap(8).Items(v.Center).Children(func() {
+									v.Text(c, tagLabel).FontSize(11).Bold().Color(stripCol)
+									if para.Heading != "" {
+										v.Text(c, "· "+para.Heading).FontSize(12).Bold().Color(tok.Text)
+									}
+								})
+								v.Wrap(c, para.Text).FontSize(13.5).Color(tok.Text)
 								if len(para.Cites) > 0 {
 									v.Flow(c).Gap(6).Children(func() {
 										for ci, cid := range para.Cites {
 											anchorID := cid
-											btn := v.Button(c.KeyInt(ci), "[^"+TruncateLabel(anchorID, 14)+"]").Small()
-											if st.ActiveCite != anchorID {
-												btn = btn.Secondary()
+											active := st.ActiveCite == anchorID
+											cBg, cFg, cBd := tok.CardAlt, tok.AccentText, tok.Border
+											if active {
+												cBg, cFg, cBd = tok.WarnBg, tok.WarnFg, tok.WarnFg
 											}
-											if btn.Clicked() {
+											cCtx := c.Key("cite:" + anchorID + fmtInt(ci))
+											chip := v.Row(cCtx).Background(cBg).Border(1, cBd).Radius(4).PadX(6).PadY(2).Hit(v.ID(cCtx), anchorID).Children(func() {
+												v.Text(c, "[^"+TruncateLabel(anchorID, 12)+"]").FontSize(11).Mono().Bold().Color(cFg)
+											})
+											if chip.Clicked() {
 												st.ActiveCite = anchorID
 												if act.OnSelectCite != nil {
 													act.OnSelectCite(anchorID)
@@ -240,27 +249,27 @@ func RenderWiki(c v.C, tok Tokens, st *WikiViewState, act WikiActions) {
 									})
 								}
 							})
-						}
-					} else {
-						v.Column(c).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(16).PadY(14).Children(func() {
-							v.Wrap(c, orDefault(st.Markdown, "暂无正文内容。")).FontSize(13).Color(tok.Text)
 						})
 					}
+				} else {
+					v.Column(c).Background(tok.DirectBg).Radius(6).PadX(16).PadY(14).Children(func() {
+						v.Wrap(c, orDefault(st.Markdown, "暂无正文内容。")).FontSize(13.5).Color(tok.Text)
+					})
+				}
 
-					if len(st.Backlinks) > 0 {
-						v.Column(c).Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(12).PadY(10).Gap(6).Children(func() {
-							v.Text(c, "关联条目").FontSize(12).Bold().Color(tok.TextMuted)
-							v.Flow(c).Gap(6).Children(func() {
-								for bi, bl := range st.Backlinks {
-									target := bl
-									if v.Button(c.KeyInt(bi), "[[ "+TruncateLabel(target, 18)+" ]]").Small().Ghost().Clicked() && act.OnSelectPage != nil {
-										act.OnSelectPage(target)
-									}
+				if len(st.Backlinks) > 0 {
+					v.Column(c).Background(tok.CardAlt).Border(1, tok.Border).Radius(8).PadX(14).PadY(10).Gap(6).Children(func() {
+						v.Text(c, "关联条目").FontSize(11.5).Bold().Color(tok.TextMuted)
+						v.Flow(c).Gap(6).Children(func() {
+							for bi, bl := range st.Backlinks {
+								target := bl
+								if v.Button(c.KeyInt(bi), "[[ "+TruncateLabel(target, 18)+" ]]").Small().Ghost().Clicked() && act.OnSelectPage != nil {
+									act.OnSelectPage(target)
 								}
-							})
+							}
 						})
-					}
-				})
+					})
+				}
 			})
 		})
 	})
@@ -280,3 +289,10 @@ func filterWikiItems(items []WikiItem, q, typeFilter string) []WikiItem {
 	}
 	return out
 }
+
+func fmtInt(i int) string {
+	return string(rune('0' + i%10))
+}
+
+// Unused gfx import guard if needed.
+var _ = gfx.Color{}

@@ -45,75 +45,65 @@ type LibraryActions struct {
 	OnCreateLib  func(name, dir string)
 }
 
-// RenderLibrary renders the Book-Cover Shelf Grid / List view and import controls.
+// RenderLibrary renders the Book-Cover Shelf Grid / List view matching ardea-workbench-b.html.
 func RenderLibrary(c v.C, tok Tokens, st *LibraryViewState, act LibraryActions) {
 	if st.ViewMode == "" {
 		st.ViewMode = "shelf"
 	}
 	filtered := filterBooks(st.Books, st.Query)
 
-	v.Column(c).Gap(tok.Gap).Pad(16).Grow(1).Children(func() {
-		v.Row(c).Gap(12).Items(v.Center).Children(func() {
-			v.Column(c).Gap(2).Grow(1).Children(func() {
-				v.Row(c).Gap(8).Items(v.Center).Children(func() {
-					v.Text(c, TruncateLabel(orDefault(st.LibraryName, "当前书库"), 28)).FontSize(18).Bold().Color(tok.Text)
-					Pill(c, fmt.Sprintf("%d 本书", len(st.Books)), tok.CardAlt, tok.TextMuted)
-				})
-				v.Text(c, TruncateLabel(st.LibraryDir, 68)).FontSize(11).Color(tok.TextFaint)
-			})
-			v.Row(c).Gap(6).Items(v.Center).Children(func() {
-				if modeBtn(c, "书架", st.ViewMode == "shelf") && act.OnToggleView != nil {
+	v.Column(c).Gap(14).PadX(24).PadY(18).Grow(1).Children(func() {
+		// Clean prototype dropzone + segmented toggle bar.
+		v.Row(c).Background(tok.CardAlt).Border(1, tok.Border).Radius(10).PadX(14).PadY(9).Gap(10).Items(v.Center).Children(func() {
+			v.Text(c, "拖入 EPUB / PDF / Markdown 至「"+TruncateLabel(orDefault(st.LibraryName, "当前书库"), 16)+"」").FontSize(12).Color(tok.TextMuted)
+			v.TextField(c, &st.Query, "", "筛选书名 / 作者...").Width(190)
+			v.Spacer(c)
+			if v.Button(c, "导入电子书").Icon(IconUpload).Small().Clicked() && act.OnImport != nil {
+				act.OnImport()
+			}
+			v.Row(c).Background(tok.Active).Radius(7).Pad(2).Gap(2).Children(func() {
+				if segBtn(c, tok, "书封网格", st.ViewMode == "shelf") && act.OnToggleView != nil {
 					act.OnToggleView("shelf")
 				}
-				if modeBtn(c, "列表", st.ViewMode == "list") && act.OnToggleView != nil {
+				if segBtn(c, tok, "列表", st.ViewMode == "list") && act.OnToggleView != nil {
 					act.OnToggleView("list")
 				}
-				if v.Button(c, "新建书库").Small().Ghost().Clicked() && act.OnToggleNew != nil {
-					act.OnToggleNew()
-				}
-				if v.Button(c, "切换目录").Small().Ghost().Clicked() && act.OnOpenDir != nil {
-					act.OnOpenDir()
-				}
-				if v.Button(c, "导入电子书").Small().Clicked() && act.OnImport != nil {
-					act.OnImport()
-				}
 			})
+			if v.Button(c, "切换").Small().Ghost().Clicked() && act.OnOpenDir != nil {
+				act.OnOpenDir()
+			}
+			if v.Button(c, "+ 新建").Small().Ghost().Clicked() && act.OnToggleNew != nil {
+				act.OnToggleNew()
+			}
 		})
 
 		if st.ShowNewLib {
-			v.Column(c).Background(tok.Surface).Border(1, tok.Border).Radius(tok.Radius).PadX(14).PadY(12).Gap(8).Children(func() {
-				v.Text(c, "新建个人书库").FontSize(13).Bold().Color(tok.Text)
-				v.Row(c).Gap(8).Items(v.Center).Children(func() {
-					v.TextField(c, &st.NewLibName, "", "书库名称（如：哲学与科学史）").Grow(1)
-					v.TextField(c, &st.NewLibDir, "", "目录路径（留空则自动选择）").Grow(1)
-					if v.Button(c, "创建并切换").Small().Clicked() && act.OnCreateLib != nil {
-						act.OnCreateLib(st.NewLibName, st.NewLibDir)
-					}
-					if v.Button(c, "取消").Small().Ghost().Clicked() && act.OnToggleNew != nil {
-						act.OnToggleNew()
-					}
-				})
+			v.Row(c).Background(tok.Surface).Border(1, tok.Border).Radius(tok.Radius).PadX(14).PadY(10).Gap(8).Items(v.Center).Children(func() {
+				v.Text(c, "新建书库").FontSize(12).Bold().Color(tok.Text)
+				v.TextField(c, &st.NewLibName, "", "书库名称（如：哲学与科学史）").Grow(1)
+				v.TextField(c, &st.NewLibDir, "", "目录路径（留空则自动选择）").Grow(1)
+				if v.Button(c, "创建并切换").Small().Clicked() && act.OnCreateLib != nil {
+					act.OnCreateLib(st.NewLibName, st.NewLibDir)
+				}
+				if v.Button(c, "取消").Small().Ghost().Clicked() && act.OnToggleNew != nil {
+					act.OnToggleNew()
+				}
 			})
 		}
-
-		v.Row(c).Gap(12).Items(v.Center).Children(func() {
-			v.TextField(c, &st.Query, "", "筛选书名、作者或格式 (EPUB / PDF / Markdown)...").Grow(1)
-			v.Text(c, "提示：也可直接将电子书拖入窗口导入").FontSize(11).Color(tok.TextFaint)
-		})
 
 		if len(filtered) == 0 {
 			emptyMsg := "书库中还没有书籍，点击右上角「导入电子书」或将 EPUB / PDF / Markdown 拖入窗口。"
 			if len(st.Books) > 0 {
 				emptyMsg = "没有匹配当前筛选条件的书籍。"
 			}
-			v.Column(c).Background(tok.Surface).Border(1, tok.Border).Radius(tok.Radius).Pad(24).Gap(10).Grow(1).Children(func() {
+			v.Column(c).Background(tok.Surface).Border(1, tok.Border).Radius(10).Pad(28).Gap(10).Grow(1).Children(func() {
 				v.Text(c, "空书架").FontSize(15).Bold().Color(tok.Text)
-				v.Wrap(c, emptyMsg).FontSize(12).Color(tok.TextMuted)
+				v.Wrap(c, emptyMsg).FontSize(12.5).Color(tok.TextMuted)
 				v.Row(c).Gap(8).Children(func() {
-					if v.Button(c, "导入电子书").Clicked() && act.OnImport != nil {
+					if v.Button(c, "导入电子书").Icon(IconUpload).Clicked() && act.OnImport != nil {
 						act.OnImport()
 					}
-					if v.Button(c, "打开已有书库目录").Ghost().Clicked() && act.OnOpenDir != nil {
+					if v.Button(c, "打开已有书库目录").Secondary().Clicked() && act.OnOpenDir != nil {
 						act.OnOpenDir()
 					}
 				})
@@ -126,24 +116,23 @@ func RenderLibrary(c v.C, tok Tokens, st *LibraryViewState, act LibraryActions) 
 				v.Column(c).Gap(6).Children(func() {
 					for i, b := range filtered {
 						book := b
-						coverBg, coverAccent := BookCoverColor(book.ID)
-						idxLabel, idxBg, idxFg := "待索引", tok.AmberSoft, tok.Amber
+						cs := BookCoverStyleFor(book.ID)
+						pct := "0%"
 						if book.Indexed {
-							idxLabel, idxBg, idxFg = "已索引", tok.GreenSoft, tok.Green
+							pct = "100%"
 						}
-						v.Row(c.KeyInt(i)).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(12).PadY(10).Gap(10).Items(v.Center).Children(func() {
-							v.Row(c).Background(coverBg).Radius(4).PadX(8).PadY(6).Children(func() {
-								v.Text(c, strings.ToUpper(orDefault(book.Format, "TXT"))).FontSize(10).Bold().Color(coverAccent)
+						v.Row(c.KeyInt(i)).Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(12).PadY(10).Gap(12).Items(v.Center).Children(func() {
+							v.Row(c).Background(cs.Bg).Radius(5).PadX(8).PadY(5).Children(func() {
+								v.Text(c, strings.ToUpper(orDefault(book.Format, "MD"))).FontSize(10).Bold().Color(cs.LineColor)
 							})
 							v.Column(c).Gap(2).Grow(1).Children(func() {
-								v.Text(c, TruncateLabel(book.Title, 42)).FontSize(13).Bold().Color(tok.Text)
-								v.Text(c, TruncateLabel(orDefault(book.Author, "未知作者"), 28)+" · "+fmt.Sprintf("%d 章节", book.Sections)).FontSize(11).Color(tok.TextMuted)
+								v.Text(c, "《"+TruncateLabel(book.Title, 38)+"》").FontSize(13).Bold().Color(tok.Text)
+								v.Text(c, TruncateLabel(orDefault(book.Author, "未知作者"), 28)+" · "+fmt.Sprintf("%d 章节 · 索引 %s", book.Sections, pct)).FontSize(11).Color(tok.TextMuted)
 							})
-							Pill(c, idxLabel, idxBg, idxFg)
-							if v.Button(c, "精读").Small().Ghost().Clicked() && act.OnReadBook != nil {
+							if v.Button(c, "精读").Small().Secondary().Clicked() && act.OnReadBook != nil {
 								act.OnReadBook(book.ID)
 							}
-							if v.Button(c, "提问").Small().Secondary().Clicked() && act.OnAskBook != nil {
+							if v.Button(c, "提问").Small().Ghost().Clicked() && act.OnAskBook != nil {
 								act.OnAskBook(book.ID)
 							}
 						})
@@ -154,46 +143,133 @@ func RenderLibrary(c v.C, tok Tokens, st *LibraryViewState, act LibraryActions) 
 		}
 
 		v.Scroll(c).Grow(1).Children(func() {
-			v.Grid(c, 220).Gap(12).Children(func() {
+			v.Grid(c, 186).Gap(16).Children(func() {
 				for i, b := range filtered {
 					book := b
-					coverBg, coverAccent := BookCoverColor(book.ID)
-					selectedBorder := tok.BorderSub
-					if st.SelectedBookID == book.ID {
-						selectedBorder = tok.Accent
-					}
-					idxLabel, idxBg, idxFg := "待索引", tok.AmberSoft, tok.Amber
+					cs := BookCoverStyleByIndex(book.ID, i)
+					pctText := "0%"
+					pctFrac := float32(0.06)
 					if book.Indexed {
-						idxLabel, idxBg, idxFg = "已索引", tok.GreenSoft, tok.Green
+						pctText = "100%"
+						pctFrac = 1.0
 					}
-					v.Column(c.KeyInt(i)).Background(tok.Card).Border(1, selectedBorder).Radius(tok.Radius).Pad(10).Gap(8).Children(func() {
-						v.Column(c).Background(coverBg).Radius(6).Pad(12).Gap(6).Height(132).Children(func() {
+					cardCtx := c.Key("book:" + book.ID)
+					card := v.Column(cardCtx).Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(10).Gap(8).Hit(v.ID(cardCtx), book.Title).Children(func() {
+						// Portrait editorial cover with minimalist geometric publisher artwork.
+						cover := v.Column(c).Background(cs.Bg).Radius(7).Pad(12).Height(208).Children(func() {
+							v.Wrap(c, TruncateLabel(book.Title, 20)).FontSize(13.5).Bold().Color(cs.TitleColor)
+							v.Text(c, TruncateLabel(orDefault(book.Author, "未知作者"), 18)).FontSize(11).Color(cs.AuthorColor)
+							v.Spacer(c)
 							v.Row(c).Items(v.Center).Children(func() {
-								Pill(c, strings.ToUpper(orDefault(book.Format, "BOOK")), gfx.RGB(255, 255, 255).WithAlpha(0.16), coverAccent)
+								v.Row(c).Background(cs.PillBg).Radius(4).PadX(6).PadY(2).Children(func() {
+									v.Text(c, strings.ToUpper(orDefault(book.Format, "BOOK"))).FontSize(10).Bold().Color(cs.PillFg)
+								})
 								v.Spacer(c)
-								Pill(c, idxLabel, idxBg, idxFg)
 							})
-							v.Spacer(c)
-							v.Wrap(c, TruncateLabel(book.Title, 24)).FontSize(14).Bold().Color(gfx.RGB(250, 248, 243))
-							v.Text(c, TruncateLabel(orDefault(book.Author, "未知作者"), 20)).FontSize(11).Color(coverAccent)
 						})
-						v.Row(c).Items(v.Center).Children(func() {
-							v.Text(c, fmt.Sprintf("%d 章节 · %d 关联", book.Sections, book.WikiCount)).FontSize(11).Color(tok.TextMuted)
-							v.Spacer(c)
+						cover.DrawOver(func(dc *v.DrawContext) {
+							drawBookArtwork(dc.Canvas, dc.Rect, cs.ArtworkKind, cs.LineColor.WithAlpha(0.55))
 						})
-						v.Row(c).Gap(6).Children(func() {
-							if v.Button(c, "精读原典").Small().Secondary().Grow(1).Clicked() && act.OnReadBook != nil {
-								act.OnReadBook(book.ID)
-							}
-							if v.Button(c, "提问").Small().Ghost().Clicked() && act.OnAskBook != nil {
-								act.OnAskBook(book.ID)
-							}
+
+						v.Column(c).Gap(4).Children(func() {
+							v.Text(c, "《"+TruncateLabel(book.Title, 16)+"》").FontSize(13).Bold().Color(tok.Text)
+							v.Row(c).Items(v.Center).Children(func() {
+								v.Text(c, TruncateLabel(orDefault(book.Author, "未知作者"), 14)).FontSize(11).Color(tok.TextMuted).Grow(1)
+								v.Text(c, pctText).FontSize(11).Color(tok.TextMuted)
+							})
+							// Subtle 2px progress bar matching prototype card footer.
+							v.Row(c).Height(2).FillWidth().Background(tok.Border).Radius(2).Draw(func(dc *v.DrawContext) {
+								fillRect := dc.Rect
+								fillRect.Width = dc.Rect.Width * pctFrac
+								dc.Canvas.Fill(fillRect, tok.Accent)
+							})
+							v.Row(c).Gap(4).Items(v.Center).Children(func() {
+								v.Text(c, fmt.Sprintf("%d 章节", book.Sections)).FontSize(10.5).Color(tok.TextFaint).Grow(1)
+								if v.Button(c.KeyInt(i), "提问").XSmall().Ghost().Clicked() && act.OnAskBook != nil {
+									act.OnAskBook(book.ID)
+								}
+							})
 						})
 					})
+					if card.Clicked() && act.OnReadBook != nil {
+						act.OnReadBook(book.ID)
+					}
 				}
 			})
 		})
 	})
+}
+
+func drawBookArtwork(cv *gfx.Canvas, r gfx.Rect, kind int, lineCol gfx.Color) {
+	cx := r.Width * 0.5
+	cy := r.Height * 0.56
+	var pb gfx.PathBuilder
+	switch kind % 5 {
+	case 0: // Concentric circles
+		addCircle(&pb, cx, cy, 26)
+		addCircle(&pb, cx, cy, 10)
+	case 1: // Classical arch
+		pb.MoveTo(cx-18, cy+24)
+		pb.LineTo(cx-18, cy-4)
+		pb.QuadTo(cx-18, cy-24, cx, cy-24)
+		pb.QuadTo(cx+18, cy-24, cx+18, cy-4)
+		pb.LineTo(cx+18, cy+24)
+		pb.LineTo(cx-18, cy+24)
+	case 2: // Three classical pillars
+		pb.MoveTo(cx-24, cy-16)
+		pb.LineTo(cx+24, cy-16)
+		for _, dx := range []float32{-16, 0, 16} {
+			pb.MoveTo(cx+dx, cy-16)
+			pb.LineTo(cx+dx, cy+22)
+		}
+	case 3: // Four-quadrant frame
+		pb.MoveTo(cx-20, cy-18)
+		pb.LineTo(cx+20, cy-18)
+		pb.LineTo(cx+20, cy+18)
+		pb.LineTo(cx-20, cy+18)
+		pb.Close()
+		pb.MoveTo(cx, cy-18)
+		pb.LineTo(cx, cy+18)
+		pb.MoveTo(cx-20, cy)
+		pb.LineTo(cx+20, cy)
+	default: // Minimal editorial bars
+		pb.MoveTo(cx-22, cy-6)
+		pb.LineTo(cx+22, cy-6)
+		pb.MoveTo(cx-16, cy+4)
+		pb.LineTo(cx+16, cy+4)
+		pb.MoveTo(cx-10, cy+14)
+		pb.LineTo(cx+10, cy+14)
+	}
+	cv.DrawPath(pb.Path(r.Width, r.Height), r, gfx.PathStyle{
+		Stroke:      lineCol,
+		StrokeWidth: 1.4,
+	})
+}
+
+func addCircle(pb *gfx.PathBuilder, cx, cy, rad float32) {
+	k := rad * 0.55228
+	pb.MoveTo(cx+rad, cy)
+	pb.CubicTo(cx+rad, cy+k, cx+k, cy+rad, cx, cy+rad)
+	pb.CubicTo(cx-k, cy+rad, cx-rad, cy+k, cx-rad, cy)
+	pb.CubicTo(cx-rad, cy-k, cx-k, cy-rad, cx, cy-rad)
+	pb.CubicTo(cx+k, cy-rad, cx+rad, cy-k, cx+rad, cy)
+}
+
+func segBtn(c v.C, tok Tokens, label string, active bool) bool {
+	bg := tok.Active
+	fg := tok.TextMuted
+	if active {
+		bg = tok.Card
+		fg = tok.Text
+	}
+	rCtx := c.Key("seg:" + label)
+	r := v.Row(rCtx).Background(bg).Radius(5).PadX(10).PadY(4).Items(v.Center).Hit(v.ID(rCtx), label).Children(func() {
+		t := v.Text(c, label).FontSize(11.5).Color(fg)
+		if active {
+			t.Bold()
+		}
+	})
+	return r.Clicked()
 }
 
 func modeBtn(c v.C, label string, active bool) bool {

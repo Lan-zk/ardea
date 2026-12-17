@@ -27,10 +27,12 @@ type LibraryEntry struct {
 }
 
 type uiState struct {
-	active    string // "library" | "wiki" | "map" | "outputs" | "health" | "reader" | "thread" | "onboarding" | "settings"
-	status    string
-	tok       views.Tokens
-	statePath string
+	active      string // "library" | "wiki" | "map" | "outputs" | "health" | "reader" | "thread" | "onboarding" | "settings"
+	sidebarOpen bool
+	openTabs    []string
+	status      string
+	tok         views.Tokens
+	statePath   string
 
 	libraries []LibraryEntry
 	workspace views.WorkspaceData
@@ -49,6 +51,7 @@ type uiState struct {
 	inspectorSplit v.SplitterState
 	palette        views.PaletteState
 	toasts         v.Toaster
+	updater        updaterState
 }
 
 func newUIState(lib *library.Library) uiState {
@@ -76,10 +79,12 @@ func newUIState(lib *library.Library) uiState {
 	}
 
 	st := uiState{
-		active:    "library",
-		status:    "就绪",
-		tok:       tok,
-		statePath: sp,
+		active:      "library",
+		sidebarOpen: true,
+		openTabs:    []string{"library", "wiki", "outputs"},
+		status:      "就绪",
+		tok:         tok,
+		statePath:   sp,
 		wikiPages: map[string]*model.WikiPage{},
 		library: views.LibraryViewState{
 			ViewMode: viewMode,
@@ -109,10 +114,15 @@ func newUIState(lib *library.Library) uiState {
 			Step: 1,
 		},
 		settings: views.SettingsViewState{
-			Category: "general",
-			DarkMode: ds.DarkMode,
-			Density:  density,
-			FontSize: v.SliderState{Value: fontSize},
+			Category:          "general",
+			DarkMode:          ds.DarkMode,
+			Density:           density,
+			FontSize:          v.SliderState{Value: fontSize},
+			AppVersion:        AppVersion,
+			AppDisplayVersion: AppDisplayVersion,
+		},
+		updater: updaterState{
+			status: "idle",
 		},
 		inspector: views.InspectorState{
 			Tab: "source",
@@ -143,6 +153,12 @@ func (st *uiState) applyLibraryConfig(lib *library.Library) {
 	st.settings.ChatProvider = lib.Config.LLM.Provider
 	st.settings.ChatBaseURL = lib.Config.LLM.BaseURL
 	st.settings.ChatModel = lib.Config.LLM.StrongModel
+	st.settings.FastModel = lib.Config.LLM.FastModel
+	st.settings.StrongModel = lib.Config.LLM.StrongModel
+	st.settings.AuditModel = lib.Config.LLM.AuditModel
+	st.settings.Temperature = v.SliderState{Value: float32(lib.Config.LLM.Temperature)}
+	st.settings.MaxConcurrency = fmt.Sprintf("%d", maxInt(lib.Config.LLM.MaxConcurrency, 4))
+	st.settings.CacheEnabled = lib.Config.LLM.CacheEnabled
 	if st.settings.ChatModel == "" {
 		st.settings.ChatModel = lib.Config.LLM.FastModel
 	}
@@ -211,13 +227,23 @@ func (a *App) refreshAll() {
 	a.m.applyLibraryConfig(lib)
 	a.m.workspace = views.LoadWorkspaceData(lib.Root)
 
-	// Load libraries list for the Codex-style sidebar.
+	// Load libraries list for the Codex-style sidebar, filtering stale or temp-dir entries.
 	ds, _ := library.LoadDesktopState(a.m.statePath)
 	seen := map[string]bool{}
 	var libs []LibraryEntry
+	tmpDir := filepath.Clean(os.TempDir())
 	addLib := func(dir string, active bool) {
-		if strings.TrimSpace(dir) == "" || seen[dir] {
+		dir = filepath.Clean(strings.TrimSpace(dir))
+		if dir == "" || dir == "." || seen[dir] {
 			return
+		}
+		if !active {
+			if strings.HasPrefix(dir, tmpDir) || strings.Contains(dir, "/var/folders/") {
+				return
+			}
+			if _, err := os.Stat(filepath.Join(dir, "ardea.toml")); err != nil {
+				return
+			}
 		}
 		seen[dir] = true
 		libs = append(libs, LibraryEntry{

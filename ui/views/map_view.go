@@ -43,6 +43,8 @@ type MapViewState struct {
 	PanY         float32
 	MergeAlias   string
 	StatusNote   string
+	lastW        float32
+	lastH        float32
 }
 
 // MapActions wires Knowledge Map interactions to the app controller.
@@ -54,7 +56,7 @@ type MapActions struct {
 	OnResetView   func()
 }
 
-// RenderMap renders the 2D vector Knowledge Map with inline merges.yaml curation.
+// RenderMap renders the framed 2D Knowledge Map + inline merges.yaml curation matching ardea-workbench-b.html.
 func RenderMap(c v.C, tok Tokens, st *MapViewState, act MapActions) {
 	if st.Zoom <= 0 {
 		st.Zoom = 1
@@ -63,17 +65,17 @@ func RenderMap(c v.C, tok Tokens, st *MapViewState, act MapActions) {
 		st.TypeFilter = "all"
 	}
 
-	v.Column(c).Gap(tok.Gap).Pad(14).Grow(1).Children(func() {
+	v.Column(c).Gap(12).PadX(24).PadY(18).Grow(1).Children(func() {
 		v.Row(c).Gap(8).Items(v.Center).Children(func() {
-			v.Text(c, "知识地图").FontSize(16).Bold().Color(tok.Text)
-			v.TextField(c, &st.Query, "", "高亮节点...").Width(180)
-			if v.Button(c, "放大").Small().Ghost().Clicked() && st.Zoom < 2.4 {
-				st.Zoom *= 1.18
+			v.Text(c, "知识地图").FontSize(15).Bold().Color(tok.Text)
+			v.TextField(c, &st.Query, "", "高亮节点...").Width(170)
+			if v.Button(c, "放大").Small().Ghost().Clicked() && st.Zoom < 2.2 {
+				st.Zoom *= 1.15
 			}
-			if v.Button(c, "缩小").Small().Ghost().Clicked() && st.Zoom > 0.45 {
-				st.Zoom /= 1.18
+			if v.Button(c, "缩小").Small().Ghost().Clicked() && st.Zoom > 0.5 {
+				st.Zoom /= 1.15
 			}
-			if v.Button(c, "重置视角").Small().Ghost().Clicked() {
+			if v.Button(c, "重置").Small().Ghost().Clicked() {
 				st.Zoom = 1
 				st.PanX = 0
 				st.PanY = 0
@@ -82,19 +84,19 @@ func RenderMap(c v.C, tok Tokens, st *MapViewState, act MapActions) {
 				}
 			}
 			v.Spacer(c)
-			Pill(c, fmt.Sprintf("%d 节点 · %d 连线", len(st.Nodes), len(st.Edges)), tok.CardAlt, tok.TextMuted)
+			v.Text(c, fmt.Sprintf("%d 节点 · %d 连线", len(st.Nodes), len(st.Edges))).FontSize(11.5).Color(tok.TextMuted)
 		})
 
-		graphBox := v.Stack(c).Background(tok.Surface).Border(1, tok.BorderSub).Radius(tok.Radius).Clip().Grow(1)
+		graphBox := v.Stack(c).Background(tok.Bg).Border(1, tok.Border).Radius(10).Clip().Grow(1)
 		graphBox.Draw(func(dc *v.DrawContext) {
 			szW, szH := dc.Rect.Width, dc.Rect.Height
-			dc.Canvas.Fill(dc.Rect, tok.Surface)
+			st.lastW, st.lastH = szW, szH
+			dc.Canvas.Fill(dc.Rect, tok.Bg)
 
 			posBySlug := make(map[string]gfx.Point, len(st.Nodes))
 			for _, n := range st.Nodes {
-				px := szW/2 + (n.X+st.PanX)*st.Zoom
-				py := szH/2 + (n.Y+st.PanY)*st.Zoom
-				posBySlug[n.Slug] = gfx.Point{X: px, Y: py}
+				px, py := mapNodeTopLeft(n, st.PanX, st.PanY, st.Zoom, szW, szH)
+				posBySlug[n.Slug] = gfx.Point{X: px + 64, Y: py + 16}
 			}
 
 			for _, e := range st.Edges {
@@ -118,38 +120,39 @@ func RenderMap(c v.C, tok Tokens, st *MapViewState, act MapActions) {
 				})
 			}
 		}).Children(func() {
-			rect := graphBox.Rect()
-			w, h := rect.Width, rect.Height
+			w, h := st.lastW, st.lastH
+			if w <= 0 || h <= 0 {
+				rect := graphBox.Rect()
+				w, h = rect.Width, rect.Height
+			}
 			if w <= 0 {
-				w = 780
+				w = 1052
 			}
 			if h <= 0 {
-				h = 460
+				h = 560
 			}
 			q := strings.ToLower(strings.TrimSpace(st.Query))
 			for i, n := range st.Nodes {
 				node := n
-				px := w/2 + (node.X+st.PanX)*st.Zoom - 48
-				py := h/2 + (node.Y+st.PanY)*st.Zoom - 16
-				if px < 8 || py < 8 || px > w-110 || py > h-40 {
-					continue
-				}
-				bg, bd := tok.Card, tok.Border
+				px, py := mapNodeTopLeft(node, st.PanX, st.PanY, st.Zoom, w, h)
+				bg, bd, fg := tok.Card, tok.Border, tok.Text
+				icon := IconWiki
+				iconCol := tok.TextMuted
 				if !node.Active {
-					bg = tok.CardAlt
-				}
-				if node.Preview {
-					bd = tok.Amber
+					icon = IconSparkles
 				}
 				if q != "" && (strings.Contains(strings.ToLower(node.Title), q) || strings.Contains(strings.ToLower(node.Slug), q)) {
-					bg, bd = tok.BlueSoft, tok.Blue
+					bg, bd, fg = tok.SynthBg, tok.SynthFg, tok.SynthFg
+					iconCol = tok.SynthFg
 				}
 				if node.Slug == st.SelectedSlug {
-					bg, bd = tok.AccentSoft, tok.Accent
+					bg, bd, fg = tok.Accent, tok.Accent, tok.AccentFg
+					iconCol = tok.AccentFg
 				}
 				chipCtx := c.KeyInt(i)
-				chip := v.Row(chipCtx).At(px, py).Background(bg).Border(1, bd).Radius(999).PadX(10).PadY(5).Hit(v.ID(chipCtx), node.Slug).Children(func() {
-					v.Text(c, TruncateLabel(orDefault(node.Title, node.Slug), 12)).FontSize(11).Bold().Color(tok.Text)
+				chip := v.Row(chipCtx).Absolute().Left(px).Top(py).Background(bg).Border(1, bd).Radius(8).PadX(10).PadY(6).Gap(6).Items(v.Center).Hit(v.ID(chipCtx), node.Slug).Children(func() {
+					v.Icon(c, icon).Size(12, 12).Color(iconCol)
+					v.Text(c, TruncateLabel(orDefault(node.Title, node.Slug), 14)).FontSize(12).Bold().Color(fg)
 				})
 				if chip.Clicked() {
 					st.SelectedSlug = node.Slug
@@ -161,31 +164,51 @@ func RenderMap(c v.C, tok Tokens, st *MapViewState, act MapActions) {
 		})
 
 		if sel := findMapNode(st.Nodes, st.SelectedSlug); sel != nil {
-			statusText := fmt.Sprintf("关联度 %d · 原典锚定 %.0f%%", sel.Degree, sel.AnchorRatio*100)
+			badge := WikiTypeLabel(sel.PageType)
 			if !sel.Active {
-				statusText += " · 尚未生成 Wiki 页面"
+				badge += " (未编译)"
 			}
-			v.Row(c).Background(tok.Card).Border(1, tok.BorderSub).Radius(tok.Radius).PadX(12).PadY(10).Gap(8).Items(v.Center).Children(func() {
-				v.Column(c).Gap(3).Grow(1).Children(func() {
-					v.Row(c).Gap(8).Items(v.Center).Children(func() {
-						Pill(c, WikiTypeLabel(sel.PageType), tok.AccentSoft, tok.AccentText)
-						v.Text(c, TruncateLabel(orDefault(sel.Title, sel.Slug), 28)).FontSize(14).Bold().Color(tok.Text)
-					})
-					v.Text(c, statusText).FontSize(11).Color(tok.TextMuted)
-				})
-				v.TextField(c, &st.MergeAlias, "", "输入同义词并入 merges.yaml...").Width(210)
-				if v.Button(c, "合并别名").Small().Secondary().Clicked() && act.OnAddMerge != nil && strings.TrimSpace(st.MergeAlias) != "" {
-					act.OnAddMerge(sel.Slug, st.MergeAlias)
-				}
-				if v.Button(c, "按需编译").Small().Ghost().Clicked() && act.OnCompileNode != nil {
+			v.Row(c).Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(14).PadY(10).Gap(10).Items(v.Center).Children(func() {
+				Pill(c, badge, tok.CardAlt, tok.TextMuted)
+				v.Text(c, TruncateLabel(orDefault(sel.Title, sel.Slug), 28)).FontSize(13.5).Bold().Color(tok.Text).Grow(1)
+				if v.Button(c, "按需编译此页").Icon(IconSparkles).Small().Secondary().Clicked() && act.OnCompileNode != nil {
 					act.OnCompileNode(sel.Slug)
 				}
 				if v.Button(c, "打开 Wiki").Small().Clicked() && act.OnOpenWiki != nil {
 					act.OnOpenWiki(sel.Slug)
 				}
 			})
+
+			v.Column(c).Gap(6).Children(func() {
+				v.Text(c, "概念合并与消歧 (merges.yaml)").FontSize(11.5).Color(tok.TextMuted)
+				v.Row(c).Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(12).PadY(8).Gap(8).Items(v.Center).Children(func() {
+					Pill(c, "别名并入", tok.GapBg, tok.GapFg)
+					v.TextField(c, &st.MergeAlias, "", "输入同义词并入「"+TruncateLabel(orDefault(sel.Title, sel.Slug), 12)+"」...").Grow(1)
+					if v.Button(c, "应用").Small().Outline().Clicked() && act.OnAddMerge != nil && strings.TrimSpace(st.MergeAlias) != "" {
+						act.OnAddMerge(sel.Slug, st.MergeAlias)
+					}
+				})
+			})
 		}
 	})
+}
+
+func mapNodeTopLeft(n MapNode, panX, panY, zoom, w, h float32) (float32, float32) {
+	px := w/2 + (n.X+panX)*zoom - 64
+	py := h/2 + (n.Y+panY)*zoom - 16
+	if px < 12 {
+		px = 12
+	}
+	if py < 12 {
+		py = 12
+	}
+	if w > 160 && px > w-150 {
+		px = w - 150
+	}
+	if h > 60 && py > h-44 {
+		py = h - 44
+	}
+	return px, py
 }
 
 func findMapNode(nodes []MapNode, slug string) *MapNode {

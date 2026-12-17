@@ -22,55 +22,47 @@ type PaletteState struct {
 	Selected int
 }
 
-// RenderPalette renders the modal-like Command Palette overlay when Open is true.
+// RenderPalette renders the modal Command Palette overlay when Open is true.
 func RenderPalette(c v.C, tok Tokens, st *PaletteState, onPick func(PaletteItem), onClose func()) {
 	filtered := FilterPalette(st.Results, st.Query)
 	if st.Selected >= len(filtered) {
 		st.Selected = 0
 	}
 
-	v.Column(c).Background(tok.Bg.WithAlpha(0.72)).Grow(1).Fill().Children(func() {
-		v.Spacer(c).Height(64)
-		v.Row(c).Children(func() {
-			v.Spacer(c)
-			v.Column(c).Width(560).Background(tok.Surface).Border(1, tok.Border).Radius(tok.Radius).PadX(16).PadY(14).Gap(8).Children(func() {
-				v.Row(c).Items(v.Center).Children(func() {
-					v.Text(c, "命令面板 (⌘K)").FontSize(13).Bold().Color(tok.Text).Grow(1)
-					if v.Button(c, "Esc 关闭").Small().Ghost().Clicked() && onClose != nil {
-						onClose()
+	v.Modal(c, &st.Open, "命令面板 (⌘K)", func() {
+		v.Column(c).Width(520).Gap(10).Children(func() {
+			v.TextField(c, &st.Query, "", "搜索视图、书目、Wiki 条目、产出或操作...")
+			v.Column(c).Gap(3).Children(func() {
+				maxShow := len(filtered)
+				if maxShow > 10 {
+					maxShow = 10
+				}
+				if maxShow == 0 {
+					v.Text(c, "没有匹配的命令、书籍、Wiki 或产出。").FontSize(12).Color(tok.TextMuted)
+					return
+				}
+				for i := 0; i < maxShow; i++ {
+					item := filtered[i]
+					bg, bd := tok.Card, tok.BorderSub
+					if i == st.Selected {
+						bg, bd = tok.Active, tok.Border
 					}
-				})
-				v.TextField(c, &st.Query, "", "搜索视图、书目、Wiki 条目、产出或操作...")
-				v.Column(c).Gap(4).Children(func() {
-					maxShow := len(filtered)
-					if maxShow > 10 {
-						maxShow = 10
+					rowCtx := c.KeyInt(i)
+					row := v.Row(rowCtx).Background(bg).Border(1, bd).Radius(7).PadX(10).PadY(7).Gap(8).Items(v.Center).Hit(v.ID(rowCtx), item.ID).Children(func() {
+						Pill(c, paletteKindLabel(item.Kind), tok.CardAlt, tok.TextMuted)
+						v.Text(c, TruncateLabel(item.Title, 32)).FontSize(13).Bold().Color(tok.Text).Grow(1)
+						v.Text(c, TruncateLabel(item.Subtitle, 20)).FontSize(11).Color(tok.TextFaint)
+					})
+					if row.Clicked() && onPick != nil {
+						onPick(item)
 					}
-					if maxShow == 0 {
-						v.Text(c, "没有匹配的命令、书籍、Wiki 或产出。").FontSize(12).Color(tok.TextMuted)
-						return
-					}
-					for i := 0; i < maxShow; i++ {
-						item := filtered[i]
-						bg, bd := tok.Card, tok.BorderSub
-						if i == st.Selected {
-							bg, bd = tok.AccentSoft, tok.Accent
-						}
-						rowCtx := c.KeyInt(i)
-						row := v.Row(rowCtx).Background(bg).Border(1, bd).Radius(6).PadX(10).PadY(8).Gap(8).Items(v.Center).Hit(v.ID(rowCtx), item.ID).Children(func() {
-							Pill(c, paletteKindLabel(item.Kind), tok.CardAlt, tok.TextMuted)
-							v.Text(c, TruncateLabel(item.Title, 32)).FontSize(13).Bold().Color(tok.Text).Grow(1)
-							v.Text(c, TruncateLabel(item.Subtitle, 20)).FontSize(11).Color(tok.TextFaint)
-						})
-						if row.Clicked() && onPick != nil {
-							onPick(item)
-						}
-					}
-				})
+				}
 			})
-			v.Spacer(c)
 		})
-		v.Spacer(c)
+	}, func() {
+		if v.Button(c, "关闭").Small().Ghost().Clicked() && onClose != nil {
+			onClose()
+		}
 	})
 }
 
