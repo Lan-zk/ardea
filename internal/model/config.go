@@ -56,10 +56,11 @@ type SearchConfig struct {
 
 // BuildConfig controls ingest and wiki compilation defaults.
 type BuildConfig struct {
-	DefaultMode    string  `toml:"default_mode" json:"default_mode"`
-	DefaultBudget  float64 `toml:"default_budget_usd" json:"default_budget_usd"`
-	SectionMinRune int     `toml:"section_min_runes" json:"section_min_runes"`
-	SectionMaxRune int     `toml:"section_max_runes" json:"section_max_runes"`
+	DefaultMode         string  `toml:"default_mode" json:"default_mode"`
+	DefaultBudget       float64 `toml:"default_budget_usd" json:"default_budget_usd"`
+	SectionMinRune      int     `toml:"section_min_runes" json:"section_min_runes"`
+	SectionMaxRune      int     `toml:"section_max_runes" json:"section_max_runes"`
+	MaxAutoConceptPages int     `toml:"max_auto_concept_pages" json:"max_auto_concept_pages"`
 }
 
 // PluginEntry configures an external stdio JSON-RPC parser plugin.
@@ -77,6 +78,7 @@ type SchemaWikiConfig struct {
 	EpistemicLabels      []string `toml:"epistemic_labels" json:"epistemic_labels"`
 	StanceValues         []string `toml:"stance_values" json:"stance_values"`
 	MaxCardsPerPage      int      `toml:"max_cards_per_page" json:"max_cards_per_page"`
+	PinnedPages          []string `toml:"pinned_pages" json:"pinned_pages"`
 }
 
 // PageTypeSchema maps to schema/page-types/<type>.toml.
@@ -94,10 +96,23 @@ type CurationAliases struct {
 	Aliases map[string][]string `yaml:"aliases" json:"aliases"`
 }
 
+// ConceptSenseRule defines one sense of an ambiguous concept term.
+type ConceptSenseRule struct {
+	Slug    string   `yaml:"slug" json:"slug"`
+	Context []string `yaml:"context" json:"context"`
+}
+
+// ConceptDisambiguateRule splits a homonym concept across different contexts.
+type ConceptDisambiguateRule struct {
+	Term   string             `yaml:"term" json:"term"`
+	Senses []ConceptSenseRule `yaml:"senses" json:"senses"`
+}
+
 // CurationMerges maps to curation/merges.yaml.
 type CurationMerges struct {
-	ForceMerge [][]string `yaml:"force_merge" json:"force_merge"`
-	DoNotMerge [][]string `yaml:"do_not_merge" json:"do_not_merge"`
+	ForceMerge   [][]string                `yaml:"force_merge" json:"force_merge"`
+	DoNotMerge   [][]string                `yaml:"do_not_merge" json:"do_not_merge"`
+	Disambiguate []ConceptDisambiguateRule `yaml:"disambiguate,omitempty" json:"disambiguate,omitempty"`
 }
 
 // CurationPins maps to curation/pins.yaml.

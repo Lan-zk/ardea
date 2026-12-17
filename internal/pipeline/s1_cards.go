@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/Lan-zk/ardea/internal/anchor"
+	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/wiki"
 )
 
@@ -60,11 +62,12 @@ var s1CardSchema = map[string]any{
 }
 
 type sectionTask struct {
-	doc   *model.CanonicalDocument
-	sec   model.Section
-	text  string
-	cards map[string]model.SectionCard
-	done  bool
+	doc       *model.CanonicalDocument
+	sec       model.Section
+	text      string
+	cards     map[string]model.SectionCard
+	done      bool
+	embedOnly bool
 }
 
 func (t sectionTask) key() string { return t.doc.Revision.RevisionID + ":" + t.sec.SectionID }
@@ -187,6 +190,10 @@ func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]se
 			modelMatch := existingCard.Model == "" || fastModel == "" || existingCard.Model == fastModel
 			promptMatch := existingCard.PromptHash == "" || existingCard.PromptHash == promptHash
 			t.done = done[t.key()] && exists && nonEmpty && modelMatch && promptMatch
+			if t.done && b.Vector != nil && !b.Vector.Has(sec.SectionID) && !model.IsNonContentSection(sec.HeadingPath, sec.Title, len(existingCard.Claims)) {
+				t.done = false
+				t.embedOnly = true
+			}
 			tasks = append(tasks, t)
 		}
 	}
@@ -226,6 +233,14 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 	defer cancel(nil)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
+	vectorsUpdated := 0
+	if b.Vector != nil && b.Provider != nil {
+		if meta := vectorSpaceFromProvider(b.Provider); meta.Model != "" && b.Vector.Len() > 0 {
+			if err := b.Vector.SetProvenance(meta); err != nil {
+				return err
+			}
+		}
+	}
 	// Serialize the file replacement and checkpoint. A crash before MarkJobItem
 	// replays the section by ID, without appending a duplicate card.
 	commit := func(t sectionTask, c model.SectionCard, anchors []model.Anchor, v []float32) error {
@@ -295,6 +310,37 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 				if work.Err() != nil {
 					return
 				}
+				if t.embedOnly {
+					existingCard := t.cards[t.sec.SectionID]
+					embedInput := model.BuildSectionEmbedInput(t.doc.Book.Title, t.sec.HeadingPath, existingCard.Summary, existingCard.Claims, t.text)
+					vecs, err := b.embed(work, []string{embedInput})
+					if err == nil {
+						meta := map[string]string{"book_id": existingCard.BookID, "book_title": t.doc.Book.Title, "section_id": existingCard.SectionID, "snippet": existingCard.Summary, "page_label": t.sec.PageStart}
+						if blkID := firstBodyBlockID(t.doc, existingCard.SectionID); blkID != "" {
+							meta["block_id"] = blkID
+						} else if len(t.sec.BlockIDs) > 0 {
+							meta["block_id"] = t.sec.BlockIDs[0]
+						}
+						mu.Lock()
+						if err = work.Err(); err == nil {
+							err = b.Vector.Upsert(existingCard.SectionID, vecs[0], meta)
+							if err == nil {
+								err = b.Meta.MarkJobItem(work, model.JobItem{JobID: job.JobID, ItemKey: t.key(), Status: model.JobCompleted, UpdatedAt: time.Now().UTC()})
+							}
+							if err == nil {
+								vectorsUpdated++
+								job.DoneItems++
+								b.opts.ProgressFn("S1", job.DoneItems, len(tasks), existingCard.SectionID+" (embed)")
+							}
+						}
+						mu.Unlock()
+					}
+					if err != nil {
+						cancel(fmt.Errorf("%s: %w", t.key(), err))
+						return
+					}
+					continue
+				}
 				card, anchors, v, err := b.extractOne(work, t)
 				if err == nil {
 					err = commit(t, card, anchors, v)
@@ -307,18 +353,46 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 		})
 	}
 	wg.Wait()
+	setProv := func() error {
+		if b.Vector != nil && b.Provider != nil {
+			if meta := vectorSpaceFromProvider(b.Provider); meta.Model != "" {
+				return b.Vector.SetProvenance(meta)
+			}
+		}
+		return nil
+	}
 	if cause := context.Cause(work); cause != nil {
-		if b.result.CardsCreated > 0 {
+		if b.result.CardsCreated > 0 || vectorsUpdated > 0 {
+			_ = setProv()
 			_ = b.Vector.Save()
 		}
 		return cause
 	}
-	if b.result.CardsCreated > 0 {
+	if b.result.CardsCreated > 0 || vectorsUpdated > 0 {
+		if err := setProv(); err != nil {
+			return err
+		}
 		if err := b.Vector.Save(); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func vectorSpaceFromProvider(p llm.ModelProvider) storage.VectorSpaceMeta {
+	if p == nil {
+		return storage.VectorSpaceMeta{}
+	}
+	if id, ok := p.(interface{ EmbedIdentity() (string, string, string) }); ok {
+		prov, baseURL, mdl := id.EmbedIdentity()
+		return storage.VectorSpaceMeta{
+			Provider:     prov,
+			BaseURL:      baseURL,
+			Model:        mdl,
+			InputVersion: model.EmbedInputVersion,
+		}
+	}
+	return storage.VectorSpaceMeta{}
 }
 
 func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCard, []model.Anchor, []float32, error) {
@@ -341,13 +415,19 @@ func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCar
 			c.Mentions = response.Mentions
 		}
 		var rejected []model.Claim
+		allowedStances := b.Lib.WikiRules.StanceValues
 		for _, claim := range response.Claims {
 			a, err := anchor.MintAnchor(t.doc, t.sec.SectionID, claim.EvidenceQuote)
-			if err != nil || !model.ValidAuthorStance(claim.AuthorStance) || strings.TrimSpace(claim.Proposition) == "" {
+			stanceOK := model.ValidAuthorStance(claim.AuthorStance)
+			if stanceOK && len(allowedStances) > 0 {
+				stanceOK = slices.Contains(allowedStances, string(claim.AuthorStance))
+			}
+			if err != nil || !stanceOK || strings.TrimSpace(claim.Proposition) == "" {
 				rejected = append(rejected, claim)
 				continue
 			}
 			claim.AnchorID = a.AnchorID
+			claim.VerificationStatus = model.ClaimVerified
 			if !slices.Contains(c.Claims, claim) {
 				c.Claims = append(c.Claims, claim)
 				anchors = append(anchors, *a)

@@ -82,8 +82,12 @@ func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIProvider {
 		batchSize = 12
 	}
 	maxRunes := cfg.MaxInputRunes
-	if maxRunes <= 0 && strings.Contains(strings.ToLower(cfg.EmbeddingModel), "qwen3-embedding") {
-		maxRunes = 1400
+	if maxRunes <= 0 {
+		if strings.Contains(strings.ToLower(cfg.EmbeddingModel), "qwen3-embedding") {
+			maxRunes = 1400
+		} else {
+			maxRunes = 4000
+		}
 	}
 	client := cfg.HTTPClient
 	embedClient := cfg.HTTPClient
@@ -119,6 +123,14 @@ func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIProvider {
 		maxRetries:     maxRetries,
 		retryBaseDelay: backoff,
 	}
+}
+
+// EmbedIdentity reports the provider name, normalized endpoint base URL, and embedding model.
+func (p *OpenAIProvider) EmbedIdentity() (provider, baseURL, model string) {
+	if p == nil {
+		return "", "", ""
+	}
+	return "openai", p.baseURL, p.embeddingModel
 }
 
 func normalizeBaseURL(raw string) string {

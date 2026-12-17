@@ -128,8 +128,8 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 					} else {
 						fmt.Printf("[added] %s (%s) — %d sections, %d blocks, %d footnotes, %d chars\n",
 							res.Title, res.BookID, res.Sections, res.Blocks, res.Footnotes, res.CharCount)
-						if res.ReboundAnchors > 0 || res.OrphanedAnchors > 0 {
-							fmt.Printf("  anchors migrated: %d rebound, %d orphaned\n", res.ReboundAnchors, res.OrphanedAnchors)
+						if res.ReboundAnchors > 0 || res.NeedsReviewAnchors > 0 || res.OrphanedAnchors > 0 {
+							fmt.Printf("  anchors migrated: %d rebound, %d needs_review, %d orphaned\n", res.ReboundAnchors, res.NeedsReviewAnchors, res.OrphanedAnchors)
 						}
 						for _, w := range res.Warnings {
 							fmt.Printf("  warning: %s\n", w)
@@ -314,7 +314,34 @@ func newBooksCmd(opts *cliOptions) *cobra.Command {
 			return nil
 		},
 	}
-	booksCmd.AddCommand(lsCmd)
+	rmCmd := &cobra.Command{
+		Use:   "rm <book_id>",
+		Short: "Remove a book and its derived index/build artifacts",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+
+			res, err := svc.RemoveBook(context.Background(), args[0])
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(res)
+			}
+			fmt.Printf("[removed] %s (%s)\n", res.Title, res.BookID)
+			if res.WikiPageArchived {
+				fmt.Printf("  archived source wiki page: wiki/.archive/sources/%s.md\n", res.BookID)
+			} else if res.WikiPagePreserved {
+				fmt.Printf("  preserved human-edited source wiki page: wiki/sources/%s.md\n", res.BookID)
+			}
+			return nil
+		},
+	}
+	booksCmd.AddCommand(lsCmd, rmCmd)
 	return booksCmd
 }
 
@@ -500,6 +527,7 @@ func newWikiCmd(opts *cliOptions) *cobra.Command {
 
 func newQueryCmd(opts *cliOptions) *cobra.Command {
 	var (
+		bookIDs   []string
 		save      bool
 		saveSlug  string
 		pageType  string
@@ -518,6 +546,7 @@ func newQueryCmd(opts *cliOptions) *cobra.Command {
 
 			res, err := newEngine(svc).Query(context.Background(), pipeline.QueryOptions{
 				Question:  strings.Join(args, " "),
+				BookIDs:   bookIDs,
 				Save:      save || saveSlug != "",
 				SaveSlug:  saveSlug,
 				PageType:  pageType,
@@ -536,6 +565,7 @@ func newQueryCmd(opts *cliOptions) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringSliceVar(&bookIDs, "book", nil, "Filter query evidence to specific book IDs")
 	cmd.Flags().BoolVar(&save, "save", false, "Save the grounded answer as a synthesis/question Wiki page")
 	cmd.Flags().StringVar(&saveSlug, "slug", "", "Custom slug when saving the Wiki page (implies --save)")
 	cmd.Flags().StringVar(&pageType, "type", "synthesis", "Saved page type: synthesis|question")

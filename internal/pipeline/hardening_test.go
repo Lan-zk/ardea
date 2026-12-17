@@ -141,7 +141,12 @@ func TestFreeEmbeddingBound(t *testing.T) {
 		b := e.newBuild(BuildOptions{BudgetUSD: 1e-10})
 		_, err := b.embed(t.Context(), []string{strings.Repeat("中", 4001)})
 		check(t, err)
-		if provider.input != strings.Repeat("中", 4000) || b.ledger.Spent() != 0 {
+		if provider.input != strings.Repeat("中", 4001) || b.ledger.Spent() != 0 {
+			t.Fatal(name)
+		}
+		_, err = b.embed(t.Context(), []string{strings.Repeat("中", 32001)})
+		check(t, err)
+		if provider.input != strings.Repeat("中", 32000) || b.ledger.Spent() != 0 {
 			t.Fatal(name)
 		}
 	}

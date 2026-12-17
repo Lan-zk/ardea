@@ -38,6 +38,8 @@ CGO_ENABLED=0 go build -o bin/ardea ./cmd/ardea
 
 # 3. 零 Token 导入书籍与毫秒级全文检索（MD / TXT / EPUB / 原生 PDF）
 ./bin/ardea -L ./my-library add /path/to/book1.epub /path/to/book2.pdf
+./bin/ardea -L ./my-library books ls
+./bin/ardea -L ./my-library books rm <book_id>
 ./bin/ardea -L ./my-library search --mode lexical "恩典"
 ./bin/ardea -L ./my-library read <anchor_id_or_book:seq>
 
@@ -48,7 +50,7 @@ CGO_ENABLED=0 go build -o bin/ardea ./cmd/ardea
 ./bin/ardea -L ./my-library wiki ls
 
 # 5. 溯源问答写回、健康体检与本地 API 守护服务
-./bin/ardea -L ./my-library query --save "grace-and-freedom" "恩典与自由的关系是什么？"
+./bin/ardea -L ./my-library query --book <book_id> --save "grace-and-freedom" "恩典与自由的关系是什么？"
 ./bin/ardea -L ./my-library lint
 ./bin/ardea -L ./my-library lint --deep --counterfactual
 ./bin/ardea -L ./my-library serve --addr 127.0.0.1:7331
@@ -66,6 +68,7 @@ go run ./cmd/ardea-desktop -L ./my-library
 ## 快速导航
 
 - **正式架构设计规范**：[docs/architecture/design.md](docs/architecture/design.md)
+- **核心工程契约**：[docs/architecture/contracts.md](docs/architecture/contracts.md)
 - **任务规划与路线图**：[docs/plan/implementation-plan.md](docs/plan/implementation-plan.md)
 - 文档总览：[docs/README.md](docs/README.md)
 - 前期技术调研归档：[docs/research/](docs/research/)

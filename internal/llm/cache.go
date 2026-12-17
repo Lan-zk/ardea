@@ -53,6 +53,8 @@ func ChatFingerprint(req ChatRequest) string {
 	return chatFingerprint(req, req.JSONSchema != nil, req.Temperature)
 }
 
+const cacheFormatVersion = "v2"
+
 func chatFingerprint(req ChatRequest, jsonMode bool, temperature float64) string {
 	return chatFingerprintWithEnv(req, "", jsonMode, temperature)
 }
@@ -67,6 +69,8 @@ func chatFingerprintWithEnv(req ChatRequest, baseURL string, jsonMode bool, temp
 	}
 
 	h := sha256.New()
+	h.Write([]byte(cacheFormatVersion))
+	h.Write([]byte{0})
 	h.Write([]byte(mode))
 	h.Write([]byte{0})
 	h.Write([]byte(strings.TrimRight(baseURL, "/")))
@@ -96,6 +100,8 @@ func EmbeddingFingerprintWithLimit(model string, maxInputRunes int, text string)
 // EmbeddingFingerprintWithBaseURL isolates embedding cache entries by endpoint base URL.
 func EmbeddingFingerprintWithBaseURL(baseURL, model string, maxInputRunes int, text string) string {
 	h := sha256.New()
+	h.Write([]byte(cacheFormatVersion))
+	h.Write([]byte{0})
 	h.Write([]byte("embed"))
 	h.Write([]byte{0})
 	h.Write([]byte(baseURL))

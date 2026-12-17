@@ -21,6 +21,7 @@ import (
 
 type QueryOptions struct {
 	Question  string
+	BookIDs   []string
 	Save      bool
 	SaveSlug  string
 	PageType  string
@@ -58,7 +59,41 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	}
 
 	terms := queryTerms(question)
-	wikiContext, err := e.queryWikiPages(terms)
+	lexicalQuery := question
+	if e.Meta != nil {
+		if concepts, cErr := e.Meta.ListConcepts(ctx); cErr == nil && len(concepts) > 0 {
+			var extraTerms []string
+			lowerQ := fold(question)
+			for _, c := range concepts {
+				matched := strings.Contains(lowerQ, fold(c.Canonical))
+				if !matched {
+					for _, al := range c.Aliases {
+						if al = strings.TrimSpace(al); al != "" && strings.Contains(lowerQ, fold(al)) {
+							matched = true
+							break
+						}
+					}
+				}
+				if matched {
+					for _, sym := range append([]string{c.Canonical}, c.Aliases...) {
+						sym = strings.TrimSpace(sym)
+						if sym == "" {
+							continue
+						}
+						f := fold(sym)
+						if f != "" && !containsString(terms, f) {
+							terms = append(terms, f)
+							extraTerms = append(extraTerms, sym)
+						}
+					}
+				}
+			}
+			if len(extraTerms) > 0 && len(extraTerms) <= 8 {
+				lexicalQuery = question + " " + strings.Join(extraTerms, " ")
+			}
+		}
+	}
+	wikiContext, err := e.queryWikiPages(terms, opts.BookIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -66,8 +101,23 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
+	if len(opts.BookIDs) > 0 {
+		wantedBooks := make(map[string]bool, len(opts.BookIDs))
+		for _, id := range opts.BookIDs {
+			if id = strings.TrimSpace(id); id != "" {
+				wantedBooks[id] = true
+			}
+		}
+		var filtered []model.SectionCard
+		for _, c := range cards {
+			if wantedBooks[c.BookID] {
+				filtered = append(filtered, c)
+			}
+		}
+		cards = filtered
+	}
 	selectedCards := selectQueryCards(cards, terms, 5)
-	blockIDs, err := e.queryBlockIDs(ctx, question)
+	blockIDs, err := e.queryBlockIDs(ctx, lexicalQuery, opts.BookIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +145,7 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	if strings.TrimSpace(prompt) == "" {
 		return nil, errors.New("missing prompt query.md")
 	}
-	contextText := e.queryPromptContext(ctx, question, wikiContext, selectedCards, windows)
+	contextText := e.queryPromptContext(ctx, question, opts.BookIDs, cards, wikiContext, selectedCards, windows)
 	cfg := e.Lib.Config.LLM
 	modelName := cfg.StrongModel
 	if modelName == "" {
@@ -116,7 +166,31 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	if resp == nil || strings.TrimSpace(resp.Content) == "" {
 		return nil, errors.New("query: empty answer")
 	}
-	sanitized, err := e.sanitizeAnchors(ctx, resp.Content)
+	allowedAnchors := map[string]bool{}
+	for _, id := range wiki.ExtractAnchorIDs(wikiContext) {
+		allowedAnchors[id] = true
+	}
+	for _, c := range selectedCards {
+		for _, cl := range c.Claims {
+			if cl.AnchorID != "" {
+				allowedAnchors[cl.AnchorID] = true
+			}
+		}
+	}
+	anchorCache := map[string][]model.Anchor{}
+	for _, w := range windows {
+		if w.Anchor != nil && w.Anchor.AnchorID != "" {
+			allowedAnchors[w.Anchor.AnchorID] = true
+		}
+		for _, a := range e.anchorsForBlock(ctx, anchorCache, w.Book.BookID, w.Target.BlockID) {
+			allowedAnchors[a.AnchorID] = true
+		}
+	}
+	content := resp.Content
+	if len(allowedAnchors) > 0 {
+		content = quarantineInvalidAnchors(content, allowedAnchors)
+	}
+	sanitized, err := e.sanitizeAnchors(ctx, content)
 	if err != nil {
 		return nil, err
 	}
@@ -213,10 +287,16 @@ func truncateRunes(s string, n int) string {
 	return string(r[:n]) + "…"
 }
 
-func (e *Engine) queryWikiPages(terms []string) (string, error) {
+func (e *Engine) queryWikiPages(terms []string, bookIDs []string) (string, error) {
 	pages, err := ListWikiPages(e.Lib)
 	if err != nil {
 		return "", err
+	}
+	wantedBooks := map[string]bool{}
+	for _, id := range bookIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			wantedBooks[id] = true
+		}
 	}
 	type rankedPage struct {
 		page  model.WikiPage
@@ -225,6 +305,9 @@ func (e *Engine) queryWikiPages(terms []string) (string, error) {
 	var ranked []rankedPage
 	for _, p := range pages {
 		if filepath.Base(p.RelPath) == "index.md" || filepath.Base(p.RelPath) == "log.md" {
+			continue
+		}
+		if len(wantedBooks) > 0 && p.Frontmatter.PageType == "source" && !wantedBooks[p.Slug] {
 			continue
 		}
 		score := queryScore(p.Frontmatter.Title, terms) * 3
@@ -304,10 +387,10 @@ func selectQueryCards(cards []model.SectionCard, terms []string, limit int) []mo
 	return out
 }
 
-func (e *Engine) queryBlockIDs(ctx context.Context, question string) ([]string, error) {
+func (e *Engine) queryBlockIDs(ctx context.Context, question string, bookIDs []string) ([]string, error) {
 	var hitLists [][]storage.SearchHit
 	if e.Lexical != nil {
-		hits, err := e.Lexical.Search(ctx, storage.SearchQuery{Query: question, Limit: 10})
+		hits, err := e.Lexical.Search(ctx, storage.SearchQuery{Query: question, BookIDs: bookIDs, Limit: 10})
 		if err != nil {
 			return nil, err
 		}
@@ -322,7 +405,7 @@ func (e *Engine) queryBlockIDs(ctx context.Context, question string) ([]string, 
 			return nil, err
 		}
 		if len(vecs) > 0 {
-			hits, err := e.Vector.Search(vecs[0], 10, nil)
+			hits, err := e.Vector.Search(vecs[0], 10, bookIDs)
 			if err != nil {
 				return nil, err
 			}
@@ -509,62 +592,97 @@ func (e *Engine) anchorsForBlock(ctx context.Context, cache map[string][]model.A
 	return out
 }
 
-func (e *Engine) queryPromptContext(ctx context.Context, question, wikiContext string, cards []model.SectionCard, windows []*storage.AttributionWindow) string {
+func containsString(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) queryPromptContext(ctx context.Context, question string, bookIDs []string, allCards []model.SectionCard, wikiContext string, cards []model.SectionCard, windows []*storage.AttributionWindow) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "问题：%s\n", question)
+	if e.Meta != nil {
+		if books, err := e.Meta.ListBooks(ctx); err == nil && len(books) > 0 {
+			extractedByBook := map[string]int{}
+			for _, c := range allCards {
+				extractedByBook[c.BookID]++
+			}
+			wanted := map[string]bool{}
+			for _, id := range bookIDs {
+				if id = strings.TrimSpace(id); id != "" {
+					wanted[id] = true
+				}
+			}
+			b.WriteString("\n## 检索覆盖范围（Coverage）\n")
+			for _, bk := range books {
+				if len(wanted) > 0 && !wanted[bk.BookID] {
+					continue
+				}
+				secs, _ := e.Meta.ListSections(ctx, bk.BookID, bk.ActiveRevID)
+				fmt.Fprintf(&b, "- 《%s》(%s): 已抽取 %d/%d 节\n", bk.Title, bk.BookID, extractedByBook[bk.BookID], len(secs))
+			}
+		}
+	}
 	if wikiContext != "" {
 		b.WriteString("\n## 已有 Wiki 页面\n")
-		b.WriteString(wikiContext)
+		b.WriteString(truncateRunes(wikiContext, 4500))
 	}
 	if len(cards) > 0 {
-		b.WriteString("\n## 节卡片（Section Cards）\n")
+		var cb strings.Builder
+		cb.WriteString("\n## 节卡片（Section Cards）\n")
 		for _, c := range cards {
-			fmt.Fprintf(&b, "\n### %s | book=%s | %s\n摘要：%s\n",
+			fmt.Fprintf(&cb, "\n### %s | book=%s | %s\n摘要：%s\n",
 				c.CardID, c.BookID, strings.Join(c.HeadingPath, " / "), c.Summary)
 			if len(c.Mentions) > 0 {
 				names := make([]string, 0, len(c.Mentions))
 				for _, m := range c.Mentions {
 					names = append(names, m.Surface)
 				}
-				fmt.Fprintf(&b, "提及：%s\n", strings.Join(names, "、"))
+				fmt.Fprintf(&cb, "提及：%s\n", strings.Join(names, "、"))
 			}
 			for _, cl := range c.Claims {
-				fmt.Fprintf(&b, "- 命题：%s（proposer=%s, author_stance=%s）锚点：[^%s] 原文证据：%q\n",
+				fmt.Fprintf(&cb, "- 命题：%s（proposer=%s, author_stance=%s）锚点：[^%s] 原文证据：%q\n",
 					cl.Proposition, cl.Proposer, cl.AuthorStance, cl.AnchorID, cl.EvidenceQuote)
 			}
 		}
+		b.WriteString(truncateRunes(cb.String(), 4500))
 	}
 	if len(windows) > 0 {
 		anchorCache := map[string][]model.Anchor{}
-		b.WriteString("\n## 原典归因窗口（Attribution Windows）\n")
+		var wb strings.Builder
+		wb.WriteString("\n## 原典归因窗口（Attribution Windows）\n")
 		for _, w := range windows {
-			fmt.Fprintf(&b, "\n### 《%s》 — %s\n", w.Book.Title, strings.Join(w.Section.HeadingPath, " / "))
+			fmt.Fprintf(&wb, "\n### 《%s》 — %s\n", w.Book.Title, strings.Join(w.Section.HeadingPath, " / "))
 			if w.Target.PageLabel != "" {
-				fmt.Fprintf(&b, "页码：%s\n", w.Target.PageLabel)
+				fmt.Fprintf(&wb, "页码：%s\n", w.Target.PageLabel)
 			}
 			seenAnchors := map[string]bool{}
 			if w.Anchor != nil {
 				seenAnchors[w.Anchor.AnchorID] = true
-				fmt.Fprintf(&b, "可用锚点：[^%s] 原文：%q\n", w.Anchor.AnchorID, w.Anchor.Exact)
+				fmt.Fprintf(&wb, "可用锚点：[^%s] 原文：%q\n", w.Anchor.AnchorID, w.Anchor.Exact)
 			}
 			for _, a := range e.anchorsForBlock(ctx, anchorCache, w.Book.BookID, w.Target.BlockID) {
 				if seenAnchors[a.AnchorID] {
 					continue
 				}
 				seenAnchors[a.AnchorID] = true
-				fmt.Fprintf(&b, "可用锚点：[^%s] 原文：%q\n", a.AnchorID, a.Exact)
+				fmt.Fprintf(&wb, "可用锚点：[^%s] 原文：%q\n", a.AnchorID, a.Exact)
 			}
 			for _, blk := range w.Before {
-				fmt.Fprintf(&b, "前文：%s\n", blk.RawText)
+				fmt.Fprintf(&wb, "前文：%s\n", blk.RawText)
 			}
-			fmt.Fprintf(&b, "命中段（block=%s）：%s\n", w.Target.BlockID, w.Target.RawText)
+			fmt.Fprintf(&wb, "命中段（block=%s）：%s\n", w.Target.BlockID, w.Target.RawText)
 			for _, blk := range w.After {
-				fmt.Fprintf(&b, "后文：%s\n", blk.RawText)
+				fmt.Fprintf(&wb, "后文：%s\n", blk.RawText)
 			}
 			for _, blk := range w.Footnotes {
-				fmt.Fprintf(&b, "脚注：%s\n", blk.RawText)
+				fmt.Fprintf(&wb, "脚注：%s\n", blk.RawText)
 			}
 		}
+		b.WriteString(truncateRunes(wb.String(), 6000))
 	}
 	return b.String()
 }

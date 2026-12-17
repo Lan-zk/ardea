@@ -23,9 +23,11 @@ prompt_file = "s4_compile.md"
 - `s4_compile.md` / `s4_patch.md`：Wiki 编译与增量修补
 - `query.md` / `lint_deep.md`：溯源问答与深度立场复核
 
-## 3. 人工主权控制（`curation/*.yaml` 与段落级哈希锁）
+## 3. 人工主权控制（`curation/*.yaml`、规则与段落级哈希锁）
 
 - `curation/aliases.yaml`：手工声明跨语种/跨译本等价词（如 `Augustine: [奥古斯丁, 奥古斯汀]`）。
-- `curation/merges.yaml`：配置 `force_merge` 或 `do_not_merge`（禁止合并列表具有最高优先级，S2 阶段永久遵守）。
+- `curation/merges.yaml`：配置 `force_merge`（强制合并）、`do_not_merge`（禁止合并，具有最高优先级）与 `disambiguate`（按上下文关键词拆分同名多义词并自动互斥）。
+- `schema/wiki.toml`：配置 `require_anchor_in_claim`、`stance_values`、`epistemic_labels`、`pinned_pages`（绕过自动页数上限的固定页面列表）与 `max_cards_per_page`。
+- `ardea.toml` `[build]`：配置 `max_auto_concept_pages`（自动生成的独立概念页上限，默认 `24`；`pinned_pages` 与 `ardea wiki rebuild <slug>` 可按需绕过）。
 - `curation/pins.yaml`：覆写书目元数据或钉选页面。
-- **Wiki 直接编辑保护**：任意编辑器修改某篇 `wiki/**/*.md` 的某个 `##` 二级标题段落后，其内容指纹将与 Frontmatter 中的 `section_hashes` 不再一致，后续增量构建或单页 `rebuild` 会自动将该段落识别为 **Human-Owned** 并原样保留；若希望整页完全冻结，可在 Frontmatter 设置 `locked: true`。
+- **Wiki 直接编辑保护**：任意编辑器修改某篇 `wiki/**/*.md` 的某个 `##` 二级标题段落或导言后，其内容指纹将与 Frontmatter 中的 `section_hashes` 不再一致，后续增量构建或单页 `rebuild` 会自动将该段落识别为 **Human-Owned** 并原样保留；若希望整页完全冻结，可在 Frontmatter 设置 `locked: true`。

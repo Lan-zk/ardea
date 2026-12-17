@@ -108,3 +108,34 @@ func VerifyAnchor(doc *model.CanonicalDocument, a model.Anchor) bool {
 		a.Exact == b.Exact && a.Prefix == b.Prefix && a.Suffix == b.Suffix &&
 		a.PageLabel == b.PageLabel && a.NormOffsetHint == b.NormOffsetHint && slices.Equal(a.SectionPath, b.SectionPath)
 }
+
+// VerifyQuoteInBlock checks that an active anchor's Exact text still projects verbatim
+// inside its referenced block (or section if BlockID is empty) in doc, without requiring
+// identical surrounding Prefix/Suffix/NormOffsetHint metadata.
+func VerifyQuoteInBlock(doc *model.CanonicalDocument, a model.Anchor) bool {
+	if doc == nil || a.AnchorID == "" || a.Status != model.AnchorActive || a.Exact == "" {
+		return false
+	}
+	if a.BookID != "" && doc.Book.BookID != "" && a.BookID != doc.Book.BookID {
+		return false
+	}
+	if a.RevisionID != "" && doc.Revision.RevisionID != "" && a.RevisionID != doc.Revision.RevisionID {
+		return false
+	}
+	normQ, _ := Normalize(a.Exact)
+	if normQ == "" {
+		return false
+	}
+	for _, b := range doc.Blocks {
+		if a.BlockID != "" && b.BlockID != a.BlockID {
+			continue
+		}
+		if a.BlockID == "" && a.SectionID != "" && b.SectionID != a.SectionID {
+			continue
+		}
+		if off, raw := projectQuote(b, normQ); off >= 0 && raw == a.Exact {
+			return true
+		}
+	}
+	return false
+}

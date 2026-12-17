@@ -150,7 +150,7 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	frequency := map[string]int{}
 	summary := map[string]string{}
 	for _, card := range cards {
-		ids := cardConcepts(card, lookup)
+		ids := cardConceptsWithRules(card, lookup, b.Lib.Merges.Disambiguate)
 		for i, a := range ids {
 			frequency[a]++
 			if summary[a] == "" {
@@ -329,7 +329,7 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	if err = writeAtomic(b.mapPath(), data); err != nil {
 		return nil, err
 	}
-	specs, err := b.pages(ctx, cards, tree)
+	specs, err := b.pages(ctx, cards, tree, "")
 	if err != nil {
 		return nil, err
 	}
@@ -359,21 +359,37 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 		})
 		return sorted
 	}
+	var compiledConcepts int
+	for _, id := range ids {
+		if compiled[id] {
+			compiledConcepts++
+		}
+	}
+	uncompiledConcepts := len(ids) - compiledConcepts
 	var index strings.Builder
 	fmt.Fprintf(&index, "# 知识地图（%d 个概念）\n", len(ids))
+	if uncompiledConcepts > 0 {
+		fmt.Fprintf(&index, "\n> 注：当前已为 %d 个高频概念生成独立页面（带双链），其余 %d 个暂仅保留概念索引。\n", compiledConcepts, uncompiledConcepts)
+	}
+	renderConcept := func(id string) string {
+		if compiled[id] {
+			return link(id, names[id])
+		}
+		return names[id] + "（未生成页）"
+	}
 	for _, topic := range tree.Topics {
 		fmt.Fprintf(&index, "\n## %s（%d 个概念）\n\n%s\n", link(topic.TopicID, topic.Title), len(topic.ConceptIDs), topic.Intro)
 		if len(topic.Subtopics) <= 1 {
 			index.WriteString("\n")
 			for _, id := range sortConceptIDs(topic.ConceptIDs) {
-				fmt.Fprintf(&index, "- %s\n", link(id, names[id]))
+				fmt.Fprintf(&index, "- %s\n", renderConcept(id))
 			}
 			continue
 		}
 		for _, node := range topic.Subtopics {
 			fmt.Fprintf(&index, "\n### %s（%d）\n\n", node.Title, len(node.ConceptIDs))
 			for _, id := range sortConceptIDs(node.ConceptIDs) {
-				fmt.Fprintf(&index, "- %s\n", link(id, names[id]))
+				fmt.Fprintf(&index, "- %s\n", renderConcept(id))
 			}
 		}
 	}

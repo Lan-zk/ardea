@@ -24,6 +24,7 @@ type BuildOptions struct {
 	BookIDs      []string
 	Concurrency  int
 	ForceRebuild bool
+	VerifyStance bool
 	ProgressFn   func(stage string, done, total int, msg string)
 }
 
@@ -249,11 +250,23 @@ func (b *build) estimate(books int, tasks []sectionTask, cards []model.SectionCa
 	return r
 }
 
+type llmRole int
+
+const (
+	roleAuto llmRole = iota
+	roleFast
+	roleStrong
+)
+
 func (b *build) chat(ctx context.Context, file, format, input string, target any) (string, error) {
-	return b.chatWithSchema(ctx, file, format, input, nil, target)
+	return b.chatWithRole(ctx, roleAuto, file, format, input, nil, target)
 }
 
 func (b *build) chatWithSchema(ctx context.Context, file, format, input string, schema map[string]any, target any) (string, error) {
+	return b.chatWithRole(ctx, roleAuto, file, format, input, schema, target)
+}
+
+func (b *build) chatWithRole(ctx context.Context, role llmRole, file, format, input string, schema map[string]any, target any) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -263,7 +276,7 @@ func (b *build) chatWithSchema(ctx context.Context, file, format, input string, 
 	}
 	cfg := b.Lib.Config.LLM
 	name, limit := cfg.FastModel, 16384
-	if target == nil {
+	if role == roleStrong || (role == roleAuto && target == nil) {
 		name, limit = cfg.StrongModel, 16384
 	}
 	req := llm.ChatRequest{
@@ -317,7 +330,7 @@ func (b *build) embed(ctx context.Context, texts []string) ([][]float32, error) 
 	inputs := make([]string, len(texts))
 	for i, text := range texts {
 		r := []rune(text)
-		inputs[i] = string(r[:min(len(r), 4000)])
+		inputs[i] = string(r[:min(len(r), 32000)])
 	}
 	var cost float64
 	var resID uint64

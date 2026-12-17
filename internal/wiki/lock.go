@@ -169,6 +169,43 @@ func SplitSections(body string) (preamble string, sections []SectionBlock) {
 	return preamble, sections
 }
 
+// HasHumanEdits reports whether existing contains a locked flag, any section/preamble
+// marked "human", or any section/preamble whose current hash differs from its stored machine hash.
+func HasHumanEdits(existing *model.WikiPage) bool {
+	if existing == nil {
+		return false
+	}
+	if existing.Frontmatter.Locked {
+		return true
+	}
+	for _, owner := range existing.Frontmatter.SectionHashes {
+		if owner == "human" {
+			return true
+		}
+	}
+	oldPre, oldSecs := SplitSections(existing.Body)
+	if oldPre != "" {
+		storedPre := existing.Frontmatter.SectionHashes[preambleHashKey]
+		if storedPre == "human" || (storedPre != "" && HashText(oldPre) != storedPre) {
+			return true
+		}
+	}
+	seen := make(map[string]int, len(oldSecs))
+	for _, s := range oldSecs {
+		occ := seen[s.Heading]
+		seen[s.Heading] = occ + 1
+		key := sectionHashKey(s.Heading, occ)
+		stored := existing.Frontmatter.SectionHashes[key]
+		if stored == "" && occ > 0 {
+			stored = existing.Frontmatter.SectionHashes[s.Heading]
+		}
+		if stored == "" || stored == "human" || HashText(s.Body) != stored {
+			return true
+		}
+	}
+	return false
+}
+
 // MergePreservingHumanSections compares existing page sections against stored section_hashes.
 // Any section whose current hash differs from its stored hash (or the entire page if Locked==true)
 // is treated as Human-Owned and preserved verbatim over machine-generated content.

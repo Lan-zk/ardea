@@ -12,8 +12,10 @@ import (
 
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/llm"
+	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/service"
 	"github.com/Lan-zk/ardea/internal/storage"
+	"github.com/Lan-zk/ardea/internal/wiki"
 )
 
 func TestZeroLLMAddSearchReadReindex(t *testing.T) {
@@ -176,5 +178,98 @@ func TestHybridRRFAndChannelIsolation(t *testing.T) {
 	hybHits, err := svc.Search(ctx, storage.SearchQuery{Query: "隐喻", Mode: storage.SearchHybrid})
 	if err != nil || len(hybHits) == 0 {
 		t.Fatalf("expected hybrid hit for 隐喻, got %d, err=%v", len(hybHits), err)
+	}
+}
+
+func TestRemoveBookVerifyVectorSpaceAndReindexArchive(t *testing.T) {
+	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
+	root := t.TempDir()
+	if _, err := library.Init(root); err != nil {
+		t.Fatal(err)
+	}
+	src := filepath.Join(t.TempDir(), "sample.md")
+	if err := os.WriteFile(src, []byte("# Title\n\nAlpha sentence for anchor and removal test.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := service.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+
+	ctx := t.Context()
+	res, err := svc.AddBook(ctx, src, service.AddOptions{Title: "Sample"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Vector.SetProvenance(storage.VectorSpaceMeta{
+		Provider:     "openai",
+		BaseURL:      "https://api.example.com/v1",
+		Model:        "other-embed-model",
+		InputVersion: model.EmbedInputVersion,
+		Dim:          3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Vector.Upsert(res.BookID+"_s1", []float32{1, 0, 0}, map[string]string{"book_id": res.BookID}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Vector.Save(); err != nil {
+		t.Fatal(err)
+	}
+	svc.Provider = llm.NewOpenAIProvider(llm.OpenAIConfig{
+		BaseURL:        "https://api.example.com/v1",
+		APIKey:         "k",
+		EmbeddingModel: "text-embedding-3-small",
+	})
+	if err := svc.VerifyVectorSpace(); err == nil || !strings.Contains(err.Error(), "ardea reindex") {
+		t.Fatalf("expected vector space mismatch error, got %v", err)
+	}
+
+	// Write a machine-only source wiki page and an archived page; .archive must be skipped by Reindex.
+	srcWikiDir := filepath.Join(svc.Lib.WikiDir(), "sources")
+	archDir := filepath.Join(svc.Lib.WikiDir(), ".archive", "sources")
+	if err := os.MkdirAll(srcWikiDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(archDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rawPage, err := wiki.RenderPage(model.WikiFrontmatter{Title: "Sample", Slug: res.BookID, PageType: "source"}, "## 概述\n\n[[missing-link]]\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcWikiDir, res.BookID+".md"), []byte(rawPage), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(archDir, "old.md"), []byte("---\ntitle: Old\nslug: old_archived\npage_type: source\n---\n\n[[ghost]]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.Reindex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	links, err := svc.Meta.ListLinks(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, lk := range links {
+		if lk.SourceSlug == "old_archived" {
+			t.Fatalf("expected .archive page to be skipped by Reindex, got %+v", lk)
+		}
+	}
+
+	rmRes, err := svc.RemoveBook(ctx, res.BookID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rmRes.WikiPageArchived || rmRes.WikiPagePreserved {
+		t.Fatalf("expected machine source wiki page to be archived, got %+v", rmRes)
+	}
+	if _, err := svc.Meta.GetBook(ctx, res.BookID); err == nil {
+		t.Fatal("expected book to be deleted from SQLite")
+	}
+	if svc.Vector.Len() != 0 {
+		t.Fatalf("expected vectors deleted, got %d", svc.Vector.Len())
 	}
 }

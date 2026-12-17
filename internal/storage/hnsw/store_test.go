@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/Lan-zk/ardea/internal/storage"
 )
 
 func newStore(t *testing.T) (*Store, string) {
@@ -251,5 +253,53 @@ func TestDeleteLastNodeThenUpsertAndNestedSavePath(t *testing.T) {
 	}
 	if _, err := os.Stat(path + ".meta.json"); err != nil {
 		t.Fatalf("original sidecar missing: %v", err)
+	}
+}
+
+func TestHasAndProvenanceMismatch(t *testing.T) {
+	store, path := newStore(t)
+	if store.Has("sec_1") {
+		t.Fatal("empty store should not have sec_1")
+	}
+	if err := store.SetProvenance(storage.VectorSpaceMeta{
+		Provider:     "openai",
+		BaseURL:      "https://api.example.com/v1",
+		Model:        "text-embedding-3-small",
+		InputVersion: "v2",
+	}); err != nil {
+		t.Fatalf("SetProvenance: %v", err)
+	}
+	if err := store.Upsert("sec_1", []float32{1, 0, 0}, metaFor("b1", "sec_1", "alpha")); err != nil {
+		t.Fatalf("Upsert: %v", err)
+	}
+	if !store.Has("sec_1") {
+		t.Fatal("expected Has(sec_1) == true")
+	}
+	if err := store.Upsert("sec_2", []float32{1, 0}, metaFor("b1", "sec_2", "bad-dim")); err == nil {
+		t.Fatal("expected dimension mismatch error")
+	}
+	if err := store.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	_ = store.Close()
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer reopened.Close()
+	if !reopened.Has("sec_1") {
+		t.Fatal("reopened store should have sec_1")
+	}
+	if got := reopened.Provenance(); got.Model != "text-embedding-3-small" || got.Dim != 3 || got.InputVersion != "v2" {
+		t.Fatalf("unexpected provenance: %+v", got)
+	}
+	if err := reopened.SetProvenance(storage.VectorSpaceMeta{
+		Provider:     "openai",
+		BaseURL:      "https://api.example.com/v1",
+		Model:        "other-model",
+		InputVersion: "v2",
+	}); err == nil {
+		t.Fatal("expected model mismatch error on non-empty store")
 	}
 }

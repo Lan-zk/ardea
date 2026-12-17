@@ -583,3 +583,27 @@ func TestBudgetTrackerOutOfOrderReservations(t *testing.T) {
 		t.Fatalf("expected 8 remaining after releasing A, got %v", rem)
 	}
 }
+
+func TestCacheVersionV2AndEmbedIdentity(t *testing.T) {
+	if cacheFormatVersion != "v2" {
+		t.Fatalf("cacheFormatVersion = %q, want v2", cacheFormatVersion)
+	}
+	p := NewOpenAIProvider(OpenAIConfig{
+		BaseURL:        "https://api.example.com/v1/",
+		APIKey:         "test-key",
+		ChatModel:      "gpt-4o-mini",
+		EmbeddingModel: "text-embedding-3-small",
+	})
+	if p.maxInputRunes != 4000 {
+		t.Fatalf("default maxInputRunes = %d, want 4000", p.maxInputRunes)
+	}
+	prov, baseURL, mdl := p.EmbedIdentity()
+	if prov != "openai" || baseURL != "https://api.example.com/v1" || mdl != "text-embedding-3-small" {
+		t.Fatalf("unexpected EmbedIdentity: %q %q %q", prov, baseURL, mdl)
+	}
+	comp := &CompositeProvider{Embedder: p}
+	cProv, cURL, cMdl := comp.EmbedIdentity()
+	if cProv != prov || cURL != baseURL || cMdl != mdl {
+		t.Fatalf("CompositeProvider.EmbedIdentity mismatch: %q %q %q", cProv, cURL, cMdl)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -274,6 +275,13 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 						Message:  fmt.Sprintf("锚点 %s 已孤立（orphaned）", id),
 						AnchorID: id,
 					})
+				} else if a.Status == model.AnchorNeedsReview {
+					addIssue(LintIssue{
+						Severity: "warning", Kind: "anchor_needs_review",
+						File: p.RelPath, Line: lineNo,
+						Message:  fmt.Sprintf("锚点 %s 需人工复核（needs_review）：%s", id, a.MigrationNote),
+						AnchorID: id,
+					})
 				}
 				if !isFootnoteDef && !lintHasFootnoteDefinition(line) {
 					citations = append(citations, lintCitation{
@@ -296,6 +304,13 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 				}
 			}
 
+			if strings.Contains(line, quarantineMarker) {
+				addIssue(LintIssue{
+					Severity: "warning", Kind: "quarantined_claim",
+					File: p.RelPath, Line: lineNo,
+					Message: "该断言原引用无效并已被隔离标注，建议重新编译或人工核实",
+				})
+			}
 			if inLiteralSection && !lintHasFootnoteDefinition(line) && trimmed != "" {
 				if !strings.HasPrefix(trimmed, "#") &&
 					!reLintAnyFootnote.MatchString(trimmed) &&
@@ -323,6 +338,49 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 		}
 	}
 
+	if e.Meta != nil && e.Lib != nil {
+		if entries, dErr := os.ReadDir(filepath.Dir(e.Lib.CardsPath(""))); dErr == nil && len(entries) > 0 {
+			if allCards, cErr := e.readCards(ctx); cErr == nil {
+			for _, card := range allCards {
+				for _, cl := range card.Claims {
+					if cl.VerificationStatus == model.ClaimUnverifiedAnchor ||
+						cl.VerificationStatus == model.ClaimStanceMismatch ||
+						cl.VerificationStatus == model.ClaimNeedsHumanReview {
+						addIssue(LintIssue{
+							Severity: "warning", Kind: "unverified_claim",
+							File:     filepath.Join("build", "cards", card.BookID+".jsonl"),
+							Message:  fmt.Sprintf("节 %s 存在待复核断言（%s）：%s", card.SectionID, cl.VerificationStatus, cl.Proposition),
+							AnchorID: cl.AnchorID,
+						})
+					} else if e.Lib.WikiRules.RequireAnchorInClaim && cl.AnchorID == "" {
+						addIssue(LintIssue{
+							Severity: "warning", Kind: "unverified_claim",
+							File:    filepath.Join("build", "cards", card.BookID+".jsonl"),
+							Message: fmt.Sprintf("节 %s 存在缺少锚点的断言：%s", card.SectionID, cl.Proposition),
+						})
+					} else if len(e.Lib.WikiRules.StanceValues) > 0 && !slices.Contains(e.Lib.WikiRules.StanceValues, string(cl.AuthorStance)) {
+						addIssue(LintIssue{
+							Severity: "warning", Kind: "unverified_claim",
+							File:     filepath.Join("build", "cards", card.BookID+".jsonl"),
+							Message:  fmt.Sprintf("节 %s 断言立场 %q 不在 wiki.toml 允许列表内", card.SectionID, cl.AuthorStance),
+							AnchorID: cl.AnchorID,
+						})
+					}
+				}
+			}
+			}
+		}
+	}
+	for _, pinned := range e.Lib.WikiRules.PinnedPages {
+		pinned = strings.TrimSpace(pinned)
+		if pinned != "" && !knownSlugs[pinned] {
+			addIssue(LintIssue{
+				Severity: "warning", Kind: "missing_pinned_page",
+				File:    filepath.Join("schema", "wiki.toml"),
+				Message: fmt.Sprintf("wiki.toml 指定的固定页面 %q 尚未生成", pinned),
+			})
+		}
+	}
 	if opts.Deep && len(citations) > 0 {
 		if e.Provider == nil {
 			return nil, errors.New("deep lint requires a model provider")

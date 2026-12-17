@@ -106,6 +106,16 @@ type LexicalIndex interface {
 	Search(ctx context.Context, q SearchQuery) ([]SearchHit, error)
 }
 
+// VectorSpaceMeta records provenance for a vector index so mixed embedding
+// spaces (different model, endpoint, input version, or dimension) are caught.
+type VectorSpaceMeta struct {
+	Provider     string `json:"provider,omitempty"`
+	BaseURL      string `json:"base_url,omitempty"`
+	Model        string `json:"model,omitempty"`
+	InputVersion string `json:"input_version,omitempty"`
+	Dim          int    `json:"dim,omitempty"`
+}
+
 // VectorIndex provides section-level approximate nearest neighbor search.
 type VectorIndex interface {
 	Close() error
@@ -114,6 +124,9 @@ type VectorIndex interface {
 	Search(query []float32, topK int, filterBookIDs []string) ([]SearchHit, error)
 	Save() error
 	Len() int
+	Has(id string) bool
+	Provenance() VectorSpaceMeta
+	SetProvenance(meta VectorSpaceMeta) error
 }
 
 // RRFMerge combines multiple ranked hit lists using Reciprocal Rank Fusion (k=60 default)

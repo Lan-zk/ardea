@@ -25,10 +25,15 @@ type Store struct {
 	path  string
 	graph *hnswlib.Graph[string]
 	meta  map[string]map[string]string
+	prov  storage.VectorSpaceMeta
 }
 
 func metaPath(path string) string {
 	return path + ".meta.json"
+}
+
+func spacePath(path string) string {
+	return path + ".space.json"
 }
 
 // NewMemoryStore creates an in-memory HNSW index for ephemeral nearest-neighbor search (no disk I/O).
@@ -84,10 +89,67 @@ func Open(path string) (*Store, error) {
 		case err != nil:
 			return nil, fmt.Errorf("hnsw: read metadata: %w", err)
 		}
+		if spData, spErr := os.ReadFile(spacePath(path)); spErr == nil && len(spData) > 0 {
+			if err := json.Unmarshal(spData, &s.prov); err != nil {
+				return nil, fmt.Errorf("hnsw: decode vector space provenance: %w", err)
+			}
+		} else if spErr != nil && !errors.Is(spErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("hnsw: read vector space provenance: %w", spErr)
+		}
 	case err != nil && !errors.Is(err, os.ErrNotExist):
 		return nil, fmt.Errorf("hnsw: stat graph: %w", err)
 	}
 	return s, nil
+}
+
+// Has reports whether id exists in the vector index.
+func (s *Store) Has(id string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.meta[id]
+	return ok
+}
+
+// Provenance returns the recorded vector space metadata for this index.
+func (s *Store) Provenance() storage.VectorSpaceMeta {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.prov
+}
+
+// SetProvenance records or verifies vector space compatibility when vectors already exist.
+func (s *Store) SetProvenance(meta storage.VectorSpaceMeta) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if meta.Dim == 0 && s.prov.Dim > 0 {
+		meta.Dim = s.prov.Dim
+	}
+	if s.graph != nil && s.graph.Len() > 0 && s.prov != (storage.VectorSpaceMeta{}) {
+		if mismatch, reason := vectorSpaceMismatch(s.prov, meta); mismatch {
+			return fmt.Errorf("hnsw: vector space mismatch: %s", reason)
+		}
+	}
+	s.prov = meta
+	return nil
+}
+
+func vectorSpaceMismatch(existing, incoming storage.VectorSpaceMeta) (bool, string) {
+	if existing.Provider != "" && incoming.Provider != "" && existing.Provider != incoming.Provider {
+		return true, fmt.Sprintf("provider %q != %q", existing.Provider, incoming.Provider)
+	}
+	if existing.BaseURL != "" && incoming.BaseURL != "" && existing.BaseURL != incoming.BaseURL {
+		return true, fmt.Sprintf("base_url %q != %q", existing.BaseURL, incoming.BaseURL)
+	}
+	if existing.Model != "" && incoming.Model != "" && existing.Model != incoming.Model {
+		return true, fmt.Sprintf("model %q != %q", existing.Model, incoming.Model)
+	}
+	if existing.InputVersion != "" && incoming.InputVersion != "" && existing.InputVersion != incoming.InputVersion {
+		return true, fmt.Sprintf("input_version %q != %q", existing.InputVersion, incoming.InputVersion)
+	}
+	if existing.Dim > 0 && incoming.Dim > 0 && existing.Dim != incoming.Dim {
+		return true, fmt.Sprintf("dim %d != %d", existing.Dim, incoming.Dim)
+	}
+	return false, ""
 }
 
 // Len returns the number of indexed vectors.
@@ -114,6 +176,12 @@ func (s *Store) Upsert(id string, vec []float32, meta map[string]string) error {
 		if dims := s.graph.Dims(); dims != len(vec) {
 			return fmt.Errorf("hnsw: vector dimension %d does not match index dimension %d", len(vec), dims)
 		}
+	}
+	if s.prov.Dim > 0 && len(vec) != s.prov.Dim {
+		return fmt.Errorf("hnsw: vector dimension %d does not match provenance dimension %d", len(vec), s.prov.Dim)
+	}
+	if s.prov.Dim == 0 {
+		s.prov.Dim = len(vec)
 	}
 	if _, exists := s.graph.Lookup(id); exists {
 		s.rebuildLocked(map[string]struct{}{id: {}})
@@ -308,6 +376,18 @@ func (s *Store) Save() error {
 		return err
 	}); err != nil {
 		return fmt.Errorf("hnsw: save metadata: %w", err)
+	}
+	if s.prov != (storage.VectorSpaceMeta{}) {
+		provBytes, err := json.Marshal(s.prov)
+		if err != nil {
+			return fmt.Errorf("hnsw: marshal vector space provenance: %w", err)
+		}
+		if err := writeFileAtomic(spacePath(s.path), func(w io.Writer) error {
+			_, err := w.Write(provBytes)
+			return err
+		}); err != nil {
+			return fmt.Errorf("hnsw: save vector space provenance: %w", err)
+		}
 	}
 	return nil
 }

@@ -139,31 +139,6 @@ func splitSubpageSlug(slug string) (string, bool) {
 	return slug[:loc[0]], true
 }
 
-func hasHumanEdits(p *model.WikiPage) bool {
-	if p == nil {
-		return false
-	}
-	if p.Frontmatter.Locked {
-		return true
-	}
-	_, secs := wiki.SplitSections(p.Body)
-	for _, s := range secs {
-		owner := p.Frontmatter.SectionHashes[s.Heading]
-		if owner == "human" || owner == "" {
-			return true
-		}
-		if owner != wiki.HashText(s.Body) {
-			return true
-		}
-	}
-	for _, owner := range p.Frontmatter.SectionHashes {
-		if owner == "human" {
-			return true
-		}
-	}
-	return false
-}
-
 func splitConceptTerms(c model.Concept) (multi []string, single []string) {
 	for _, term := range conceptTerms(c) {
 		if utf8.RuneCountInString(term) >= 2 {
@@ -258,6 +233,10 @@ func scopeCardsForConcept(c model.Concept, cards []model.SectionCard) []model.Se
 }
 
 func pageCards(cards []model.SectionCard, concepts []model.Concept) map[string][]model.SectionCard {
+	return pageCardsWithRules(cards, concepts, nil)
+}
+
+func pageCardsWithRules(cards []model.SectionCard, concepts []model.Concept, rules []model.ConceptDisambiguateRule) map[string][]model.SectionCard {
 	groups := map[string][]model.SectionCard{}
 	lookup := conceptLookup(concepts)
 	topics := map[string]string{}
@@ -280,7 +259,7 @@ func pageCards(cards []model.SectionCard, concepts []model.Concept) map[string][
 				seenTopics[topic] = true
 			}
 		}
-		for _, id := range cardConcepts(card, lookup) {
+		for _, id := range cardConceptsWithRules(card, lookup, rules) {
 			addConcept(id)
 		}
 		for _, c := range concepts {
@@ -292,12 +271,12 @@ func pageCards(cards []model.SectionCard, concepts []model.Concept) map[string][
 	return groups
 }
 
-func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapTree) ([]pageSpec, error) {
+func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapTree, targetSlug string) ([]pageSpec, error) {
 	books, err := b.Meta.ListBooks(ctx)
 	if err != nil {
 		return nil, err
 	}
-	groups := pageCards(cards, tree.Concepts)
+	groups := pageCardsWithRules(cards, tree.Concepts, b.Lib.Merges.Disambiguate)
 	var out []pageSpec
 	for _, book := range books {
 		if group := groups[book.BookID]; len(group) > 0 {
@@ -326,8 +305,21 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 		}
 		return strings.Compare(a.ConceptID, c.ConceptID)
 	})
+	pinned := map[string]bool{}
+	for _, p := range b.Lib.WikiRules.PinnedPages {
+		if p = strings.TrimSpace(p); p != "" {
+			pinned[p] = true
+		}
+	}
+	if targetSlug != "" {
+		pinned[targetSlug] = true
+	}
+	maxAuto := b.Lib.Config.Build.MaxAutoConceptPages
+	if maxAuto <= 0 {
+		maxAuto = 24
+	}
 	topicsList := slices.Clone(tree.Topics)
-	if b.opts.Mode == "preview" {
+	if b.opts.Mode == "preview" && targetSlug == "" {
 		if len(concepts) > 5 {
 			concepts = concepts[:5]
 		}
@@ -340,13 +332,23 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 		if len(topicsList) > 3 {
 			topicsList = topicsList[:3]
 		}
-	} else if len(concepts) > 15 {
-		concepts = slices.DeleteFunc(concepts, func(c model.Concept) bool {
-			return len(groups[c.ConceptID]) < 2 && direct[c.ConceptID] < 3
-		})
-		if len(concepts) > 24 {
-			concepts = concepts[:24]
+	} else if targetSlug == "" && len(concepts) > 15 {
+		var selectedConcepts []model.Concept
+		autoCount := 0
+		for _, c := range concepts {
+			if pinned[c.ConceptID] {
+				selectedConcepts = append(selectedConcepts, c)
+				continue
+			}
+			if len(groups[c.ConceptID]) < 2 && direct[c.ConceptID] < 3 {
+				continue
+			}
+			if autoCount < maxAuto {
+				selectedConcepts = append(selectedConcepts, c)
+				autoCount++
+			}
 		}
+		concepts = selectedConcepts
 	}
 	for _, c := range concepts {
 		c := c
@@ -403,7 +405,7 @@ type availableLink struct {
 }
 
 func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *MapTree, slug string) error {
-	pages, err := b.pages(ctx, cards, tree)
+	pages, err := b.pages(ctx, cards, tree, slug)
 	if err != nil {
 		return err
 	}
@@ -433,7 +435,7 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 		if seen[p.Slug] {
 			continue
 		}
-		if slug == "" && (p.Frontmatter.PageType == "topic" || p.Frontmatter.PageType == "concept" || p.Frontmatter.PageType == "entity") && !hasHumanEdits(&p) {
+		if slug == "" && (p.Frontmatter.PageType == "topic" || p.Frontmatter.PageType == "concept" || p.Frontmatter.PageType == "entity") && !wiki.HasHumanEdits(&p) {
 			if base, ok := splitSubpageSlug(p.Slug); !ok || !seen[base] {
 				continue
 			}
@@ -498,7 +500,7 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 			}
 			switch p.Frontmatter.PageType {
 			case "topic", "concept", "entity":
-				if hasHumanEdits(&p) {
+				if wiki.HasHumanEdits(&p) {
 					continue
 				}
 				_ = archivePage(b.Lib.WikiDir(), p.RelPath)
@@ -556,13 +558,6 @@ func cardHashes(cards []model.SectionCard) ([]string, string, error) {
 		hashes[i] = wiki.HashText(string(data))
 	}
 	return hashes, wiki.HashText(strings.Join(hashes, "\n")), nil
-}
-
-// Store the input fingerprints alongside the aggregate hash so patches can
-// identify changed cards even if a previous compile sampled only a subset.
-type pageMetadata struct {
-	model.WikiFrontmatter `yaml:",inline"`
-	Inputs                []string `yaml:"source_card_hashes,omitempty"`
 }
 
 func buildPageFingerprint(fm model.WikiFrontmatter, promptFile, promptText string, maxCards int, mode string) string {
@@ -731,7 +726,7 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 						}
 						break
 					}
-					if hasHumanEdits(stalePage) {
+					if wiki.HasHumanEdits(stalePage) {
 						b.s4Mu.Lock()
 						b.activeSlugs[stalePage.Slug] = true
 						b.s4Mu.Unlock()
@@ -750,25 +745,16 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	inputs := p.cards
 	if old != nil && !b.opts.ForceRebuild {
 		file = "s4_patch.md"
-		existing = old.Body
-		var previous pageMetadata
-		normRaw := strings.ReplaceAll(old.RawMarkdown, "\r\n", "\n")
-		if strings.HasPrefix(normRaw, "---\n") {
-			if end := strings.Index(normRaw[4:], "\n---\n"); end >= 0 {
-				if err = yaml.Unmarshal([]byte(normRaw[4:4+end]), &previous); err != nil {
-					return err
-				}
-			}
-		}
+		existing = anchor.ExpandNumberedCitations(old.Body, old.Frontmatter.Anchors)
 		known := map[string]bool{}
-		for _, h := range previous.Inputs {
+		for _, h := range old.Frontmatter.SourceCardHashes {
 			known[h] = true
 		}
 		curHashSet := map[string]bool{}
 		for _, h := range hashes {
 			curHashSet[h] = true
 		}
-		for _, prevH := range previous.Inputs {
+		for _, prevH := range old.Frontmatter.SourceCardHashes {
 			if !curHashSet[prevH] {
 				removedCardsCount++
 			}
@@ -786,7 +772,13 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 				removedAnchors = append(removedAnchors, oldID)
 			}
 		}
-		// Identify newly added or changed cards across allCards so new evidence beyond top-24 is included.
+		if len(removedAnchors) > 0 {
+			// Deleted or superseded citations cannot safely remain via incremental patch; recompile cleanly.
+			file = "s4_compile.md"
+			existing = ""
+			inputs = p.cards
+		} else {
+			// Identify newly added or changed cards across allCards so new evidence beyond top-24 is included.
 		allSorted := slices.Clone(allCards)
 		slices.SortFunc(allSorted, func(a, b model.SectionCard) int { return strings.Compare(a.CardID, b.CardID) })
 		var changed []model.SectionCard
@@ -799,6 +791,7 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 			inputs = sample(changed, maxCards)
 		} else {
 			inputs = p.cards
+		}
 		}
 	}
 	if p.concept != nil && (fm.PageType == "concept" || fm.PageType == "entity") {
@@ -834,18 +827,61 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 			})
 		}
 	}
-	payload, err := json.Marshal(map[string]any{
+	var evidenceContexts []map[string]any
+	for _, card := range inputs {
+		for _, cl := range card.Claims {
+			if cl.AnchorID == "" || len(evidenceContexts) >= 12 {
+				continue
+			}
+			highRisk := cl.AuthorStance == model.StanceRefute ||
+				cl.AuthorStance == model.StanceIronic ||
+				cl.AuthorStance == model.StanceReport ||
+				(cl.Proposer != "" && cl.Proposer != "author" && cl.Proposer != "作者")
+			if !highRisk {
+				continue
+			}
+			if a, aErr := b.Meta.GetAnchor(ctx, cl.AnchorID); aErr == nil && a != nil && a.BlockID != "" {
+				if win, wErr := b.Meta.GetAttributionWindow(ctx, a.BlockID, 2); wErr == nil && win != nil {
+					var before, after []string
+					for _, blk := range win.Before {
+						before = append(before, blk.RawText)
+					}
+					for _, blk := range win.After {
+						after = append(after, blk.RawText)
+					}
+					evidenceContexts = append(evidenceContexts, map[string]any{
+						"anchor_id":    cl.AnchorID,
+						"book_title":   win.Book.Title,
+						"section_path": win.Section.HeadingPath,
+						"before":       before,
+						"exact":        a.Exact,
+						"target_block": win.Target.RawText,
+						"after":        after,
+					})
+				}
+			}
+		}
+	}
+	payloadMap := map[string]any{
 		"title": fm.Title, "slug": fm.Slug, "page_type": fm.PageType,
 		"description": schema.Description, "sections": schema.Sections,
 		"existing_body": existing, "cards": inputs, "available_links": links,
 		"hub_subpages": hubSubpages, "removed_anchors": removedAnchors, "removed_cards_count": removedCardsCount,
 		"build_mode": b.opts.Mode, "book_coverage": coverage,
 		"language": b.Lib.Config.Library.OutputLanguage,
-	})
+	}
+	if len(evidenceContexts) > 0 {
+		payloadMap["evidence_contexts"] = evidenceContexts
+	}
+	payload, err := json.Marshal(payloadMap)
 	if err != nil {
 		return err
 	}
-	body, err := b.chat(ctx, file, "输出完整 Markdown 正文，按 sections 使用 ## 标题。区分原文明示、跨书归纳与无直接证据；严禁将内部字段名（如 book_coverage/endorse/refute/report）写成双链或英文代码标签，立场请用“作者主张/批驳/转述”。仅使用所给证据的真实 ID，不要生成脚注定义，也不要用反引号包裹脚注 `[^a_xxxx]`。正文论述默认用“凝练转述 + [^a_xxxx]”，仅在独立引文块或关键定义处写 {{quote:a_xxxx}}，严禁在 {{quote:a_xxxx}} 外再套引号或紧跟 [^a_xxxx]。请在正文中自然地用 [[slug|标题]] 链接相关概念、主题和来源，只能使用 available_links 中的其他页面，严禁写成 `\\[[` 转义形式。", string(payload), nil)
+	formatInstr := "输出完整 Markdown 正文，按 sections 使用 ## 标题。区分原文明示、跨书归纳与无直接证据；严禁将内部字段名（如 book_coverage/endorse/refute/report）写成双链或英文代码标签，立场请用“作者主张/批驳/转述”。仅使用所给证据的真实 ID，不要生成脚注定义，也不要用反引号包裹脚注 `[^a_xxxx]`。正文论述默认用“凝练转述 + [^a_xxxx]”，仅在独立引文块或关键定义处写 {{quote:a_xxxx}}，严禁在 {{quote:a_xxxx}} 外再套引号或紧跟 [^a_xxxx]。请在正文中自然地用 [[slug|标题]] 链接相关概念、主题和来源，只能使用 available_links 中的其他页面，严禁写成 `\\[[` 转义形式。"
+	if len(b.Lib.WikiRules.EpistemicLabels) > 0 {
+		formatInstr += " 认识论标签请使用：" + strings.Join(b.Lib.WikiRules.EpistemicLabels, "、") + "。"
+	}
+	body, err := b.chat(ctx, file, formatInstr, string(payload), nil)
 	if err != nil {
 		return err
 	}
@@ -870,10 +906,10 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		if retried, retryErr := b.chat(ctx, file, "修正无效引用后输出完整 Markdown 正文，严禁编造锚点 ID。", fixPrompt, nil); retryErr == nil && strings.TrimSpace(retried) != "" {
 			body = retried
 			if stillBad, fErr := b.findInvalidAnchors(ctx, body, allowedAnchors); fErr == nil && len(stillBad) > 0 {
-				body = stripUnauthorizedAnchors(body, allowedAnchors)
+				body = quarantineInvalidAnchors(body, allowedAnchors)
 			}
 		} else {
-			body = stripUnauthorizedAnchors(body, allowedAnchors)
+			body = quarantineInvalidAnchors(body, allowedAnchors)
 		}
 	}
 	allowedLinks := make(map[string]bool, len(links)+len(hubSubpages))
@@ -1064,18 +1100,44 @@ func ensureHubSubpageLinks(body string, hubSubpages []availableLink) string {
 	return strings.TrimRight(body, "\r\n") + "\n\n## 深度子页导航\n\n" + strings.Join(missing, "\n") + "\n"
 }
 
-func stripUnauthorizedAnchors(body string, allowed map[string]bool) string {
-	return reAnyAnchorTag.ReplaceAllStringFunc(body, func(tok string) string {
-		m := reAnyAnchorTag.FindStringSubmatch(tok)
-		id := m[1]
-		if id == "" {
-			id = m[2]
+const quarantineMarker = "【待核实：原引用无效】"
+
+func quarantineInvalidAnchors(body string, allowed map[string]bool) string {
+	lines := strings.SplitAfter(body, "\n")
+	var out strings.Builder
+	for _, line := range lines {
+		hadInvalid := false
+		hasValid := false
+		cleaned := reAnyAnchorTag.ReplaceAllStringFunc(line, func(tok string) string {
+			m := reAnyAnchorTag.FindStringSubmatch(tok)
+			id := m[1]
+			if id == "" {
+				id = m[2]
+			}
+			if allowed[id] {
+				hasValid = true
+				return tok
+			}
+			hadInvalid = true
+			return ""
+		})
+		if hadInvalid && !hasValid {
+			trimmed := strings.TrimSpace(cleaned)
+			if trimmed != "" &&
+				!strings.HasPrefix(trimmed, "#") &&
+				!strings.HasPrefix(trimmed, "|") &&
+				!strings.HasPrefix(trimmed, "---") &&
+				!strings.Contains(trimmed, quarantineMarker) {
+				if strings.HasSuffix(cleaned, "\n") {
+					cleaned = strings.TrimRight(cleaned, "\r\n") + " " + quarantineMarker + "\n"
+				} else {
+					cleaned = strings.TrimRight(cleaned, "\r\n") + " " + quarantineMarker
+				}
+			}
 		}
-		if allowed[id] {
-			return tok
-		}
-		return ""
-	})
+		out.WriteString(cleaned)
+	}
+	return out.String()
 }
 
 func (b *build) savePage(ctx context.Context, rel string, old *model.WikiPage, fm model.WikiFrontmatter, body string, inputs []string) error {
@@ -1137,7 +1199,8 @@ func (b *build) savePageScoped(ctx context.Context, rel string, old *model.WikiP
 	for _, h := range human {
 		page.Frontmatter.SectionHashes[h] = "human"
 	}
-	header, err := yaml.Marshal(pageMetadata{page.Frontmatter, inputs})
+	page.Frontmatter.SourceCardHashes = inputs
+	header, err := yaml.Marshal(page.Frontmatter)
 	if err != nil {
 		return err
 	}

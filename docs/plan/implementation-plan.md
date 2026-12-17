@@ -185,15 +185,15 @@ MVP（M0–M6）跑通并验证底层数据流可靠后，进入桌面交互与�
   - **溯源 Wiki 阅读与编辑视图**：支持认知边界分色样式（原文明示 / 跨书归纳 / 库中空白）、行内锚点悬停原文卡片预览、段落人工接管状态徽章与一键单页重编。
   - **分屏原书阅读器**：按 Canonical IR 渲染干净正文与页底/侧栏脚注，高亮跳转锚点，并反向列出“本段被哪些 Wiki 页面引用”。
   - *开源协同*：将开发过程中打磨成熟的富文本排版、悬浮卡片或图谱交互等通用框架级组件抽离贡献回 `vivaui/viva`。
-- **M9：Python 复杂 PDF 插件与重解析锚点三级自愈**
-  - 在 `plugins/parser-docling` 提供通过 `uv` 一键托管运行的版面解析插件，攻克双栏学术排版与页底/章末脚注重组。
-  - 在 `internal/anchor` 上线跨 `revision` 三级级联锚点自愈迁移器（精确查找 → 前后缀夹击模糊匹配 → 局部字符指纹投票 → 低于阈值优雅降级为 `orphaned` 待人工确认）。
+- **M9：Python 复杂 PDF 插件与重解析锚点三级自愈（已落地核心能力）**
+  - 在 `plugins/parser-docling` 提供通过 `uv` 一键托管运行的版面解析插件，攻克双栏学术排版与页底/章末脚注重组；解析宿主与 EPUB 解析器均已加上解压与输出上限防护。
+  - 在 `internal/anchor` 上线跨 `revision` 三级级联锚点迁移器（Tier 1 精确回投保持 `active`；Tier 2/3 文本漂移保存候选信息并标为 `needs_review`；低于阈值标为 `orphaned`），严守 [工程契约规范](../architecture/contracts.md) 不静默改写原引文。
 
-### Phase 3：外部 Agent 生态与多形态导出
-- **M10：薄壳无状态 MCP 服务与本地 `SKILL.md`**
-  - 复用 `ardea serve` 接口封装总 Schema 极度精简（< 2,000 Token）的只读优先无状态 MCP 适配器及 CLI `SKILL.md`，让 Claude Code、Codex 等外部 Agent 即插即用地查阅已编译的 LLM-Wiki 与原典证据窗。
-- **M11：多形态导出与深度审计增强**
-  - 支持一键导出为标准纯 Markdown / Obsidian 双链库（将锚点渲染为静态原文折叠块或文末参考文献）及静态 HTML 知识站点；针对高争议神学/史学专题增加跨模型反事实立场二次审计可选项。
+### Phase 3：外部 Agent 生态、多形态导出与工程加固
+- **M10：薄壳无状态 MCP 服务与本地 `SKILL.md`（已落地）**
+  - 复用 `ardea serve` 接口封装总 Schema 极度精简的只读优先无状态 MCP 适配器及 CLI `SKILL.md`，让外部 Agent 即插即用地查阅已编译的 LLM-Wiki 与原典证据窗。
+- **M11：多形态导出、深度审计与生命周期闭环（已落地）**
+  - 支持标准 Obsidian 双链库导出（含 `[已失效引用]` / `[待复核引用]` 标注）及静态 HTML 知识站点导出；支持触发式反事实立场二次审计、向量空间血缘校验、`ardea books rm` / `DELETE /api/v1/books/{id}` 全链路清理，以及 `ARDEA_REAL_EVAL=1` 实模对比评测入口。
 
 ---
 

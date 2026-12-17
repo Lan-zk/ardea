@@ -8,5 +8,5 @@
    - 若某书 `relevant_sections == 0`，应标明“该书在本主题下未见直接相关证据”，不要误判为整书未抽取或库中空白；
    - 仅当 `build_mode == "preview"` 或 `extracted_sections < total_sections` 时，才说明“尚未抽样覆盖（preview 模式）”；
    - 遇到带编号的列举（如“四个成分”），若卡片包含全部项必须完整列出；若确有缺失项，严禁脑补，需注明尚未覆盖。
-5. 用自然中文标注立场差异（如“作者主张”“作者批驳”“作者转述”），**严禁**把内部字段名（`endorse`、`refute`、`report`、`book_coverage`）直接写入正文或双链。
+5. 用自然中文标注立场差异（如“作者主张”“作者批驳”“作者转述”），**严禁**把内部字段名（`endorse`、`refute`、`report`、`book_coverage`）直接写入正文或双链；若输入提供 `evidence_contexts`，务必结合上下文窗口判断立场真实归属。
 6. 正文中引用相关概念、主题和来源页时，直接写 `[[slug|标题]]`，只能使用 `available_links` 中存在的 `slug`，严禁写成 `\[[slug|标题]]` 转义形式。

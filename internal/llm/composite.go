@@ -27,6 +27,24 @@ func (p *CompositeProvider) Embed(ctx context.Context, texts []string) ([][]floa
 	return p.Chat.Embed(ctx, texts)
 }
 
+// EmbedIdentity reports the active embedding provider identity for vector-space provenance.
+func (p *CompositeProvider) EmbedIdentity() (provider, baseURL, model string) {
+	if p == nil {
+		return "", "", ""
+	}
+	if p.UseLocal && p.Local != nil {
+		return "local", "local://hash", "local-hash"
+	}
+	target := p.Embedder
+	if target == nil {
+		target = p.Chat
+	}
+	if id, ok := target.(interface{ EmbedIdentity() (string, string, string) }); ok {
+		return id.EmbedIdentity()
+	}
+	return "", "", ""
+}
+
 func (p *CompositeProvider) ChatText(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
 	return p.Chat.ChatText(ctx, req)
 }

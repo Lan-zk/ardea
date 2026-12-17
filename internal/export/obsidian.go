@@ -58,6 +58,8 @@ func prepare(ctx context.Context, meta storage.MetaStore, body string) (string, 
 		source := fmt.Sprintf("%s%s", b.Author, anchor.FormatBookTitle(b.Title))
 		if a.Status == model.AnchorOrphaned {
 			source = "[已失效引用] " + source
+		} else if a.Status == model.AnchorNeedsReview {
+			source = "[待复核引用] " + source
 		}
 		if len(a.SectionPath) > 0 {
 			source += " " + strings.Join(a.SectionPath, " / ")
@@ -65,7 +67,16 @@ func prepare(ctx context.Context, meta storage.MetaStore, body string) (string, 
 		if a.PageLabel != "" {
 			source += " " + a.PageLabel
 		}
-		notes = append(notes, note{id, source, a.Exact})
+		quoteText := a.Exact
+		if a.Status == model.AnchorNeedsReview {
+			if a.MigrationNote != "" {
+				quoteText += "（" + a.MigrationNote + "）"
+			}
+			if a.CandidateExact != "" && a.CandidateExact != a.Exact {
+				quoteText += "；候选新译文：" + a.CandidateExact
+			}
+		}
+		notes = append(notes, note{id, source, quoteText})
 		body = strings.ReplaceAll(body, "{{quote:"+id+"}}", "[^"+id+"]")
 	}
 	return strings.TrimSpace(body), notes, nil

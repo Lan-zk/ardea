@@ -41,7 +41,9 @@ CREATE TABLE IF NOT EXISTS blocks (
 CREATE TABLE IF NOT EXISTS anchors (
  anchor_id TEXT PRIMARY KEY, book_id TEXT, revision_id TEXT, section_id TEXT, block_id TEXT,
  section_path_json TEXT, page_label TEXT, exact TEXT, prefix TEXT, suffix TEXT,
- norm_offset_hint INTEGER, status TEXT, created_at DATETIME
+ norm_offset_hint INTEGER, status TEXT,
+ candidate_block_id TEXT, candidate_exact TEXT, candidate_prefix TEXT, candidate_suffix TEXT, migration_note TEXT,
+ created_at DATETIME
 );
 CREATE TABLE IF NOT EXISTS concepts (
  concept_id TEXT PRIMARY KEY, canonical TEXT, kind TEXT, aliases_json TEXT, description TEXT, topic_id TEXT, updated_at DATETIME
@@ -79,7 +81,41 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("initialize sqlite: %w", err)
 	}
+	if err = ensureAnchorColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate sqlite anchors: %w", err)
+	}
 	return &Store{db}, nil
+}
+
+func ensureAnchorColumns(db *sql.DB) error {
+	rows, err := db.Query(`PRAGMA table_info(anchors)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	existing := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		existing[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, col := range []string{"candidate_block_id", "candidate_exact", "candidate_prefix", "candidate_suffix", "migration_note"} {
+		if !existing[col] {
+			if _, err := db.Exec(`ALTER TABLE anchors ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -342,7 +378,7 @@ func (s *Store) GetAttributionWindow(ctx context.Context, id string, window int)
 	return &w, nil
 }
 
-const anchorCols = "anchor_id,book_id,revision_id,section_id,block_id,section_path_json,page_label,exact,prefix,suffix,norm_offset_hint,status,created_at"
+const anchorCols = "anchor_id,book_id,revision_id,section_id,block_id,section_path_json,page_label,exact,prefix,suffix,norm_offset_hint,status,candidate_block_id,candidate_exact,candidate_prefix,candidate_suffix,migration_note,created_at"
 
 func (s *Store) SaveAnchor(ctx context.Context, a *model.Anchor) error {
 	return s.SaveAnchors(ctx, []model.Anchor{*a})
@@ -359,11 +395,14 @@ func (s *Store) SaveAnchors(ctx context.Context, anchors []model.Anchor) error {
 			} else if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, `INSERT INTO anchors (`+anchorCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+			_, err := tx.ExecContext(ctx, `INSERT INTO anchors (`+anchorCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
  ON CONFLICT(anchor_id) DO UPDATE SET book_id=excluded.book_id,revision_id=excluded.revision_id,
  section_id=excluded.section_id,block_id=excluded.block_id,section_path_json=excluded.section_path_json,
  page_label=excluded.page_label,exact=excluded.exact,prefix=excluded.prefix,suffix=excluded.suffix,
- norm_offset_hint=excluded.norm_offset_hint,status=excluded.status`, a.AnchorID, a.BookID, a.RevisionID, a.SectionID, a.BlockID, jsonField{a.SectionPath}, a.PageLabel, a.Exact, a.Prefix, a.Suffix, a.NormOffsetHint, a.Status, a.CreatedAt.UTC())
+ norm_offset_hint=excluded.norm_offset_hint,status=excluded.status,
+ candidate_block_id=excluded.candidate_block_id,candidate_exact=excluded.candidate_exact,
+ candidate_prefix=excluded.candidate_prefix,candidate_suffix=excluded.candidate_suffix,
+ migration_note=excluded.migration_note`, a.AnchorID, a.BookID, a.RevisionID, a.SectionID, a.BlockID, jsonField{a.SectionPath}, a.PageLabel, a.Exact, a.Prefix, a.Suffix, a.NormOffsetHint, a.Status, a.CandidateBlockID, a.CandidateExact, a.CandidatePrefix, a.CandidateSuffix, a.MigrationNote, a.CreatedAt.UTC())
 			if err != nil {
 				return err
 			}
@@ -374,7 +413,7 @@ func (s *Store) SaveAnchors(ctx context.Context, anchors []model.Anchor) error {
 
 func scanAnchor(row scanner) (*model.Anchor, error) {
 	var v model.Anchor
-	err := row.Scan(&v.AnchorID, &v.BookID, &v.RevisionID, &v.SectionID, &v.BlockID, jsonField{&v.SectionPath}, &v.PageLabel, &v.Exact, &v.Prefix, &v.Suffix, &v.NormOffsetHint, &v.Status, &v.CreatedAt)
+	err := row.Scan(&v.AnchorID, &v.BookID, &v.RevisionID, &v.SectionID, &v.BlockID, jsonField{&v.SectionPath}, &v.PageLabel, &v.Exact, &v.Prefix, &v.Suffix, &v.NormOffsetHint, &v.Status, &v.CandidateBlockID, &v.CandidateExact, &v.CandidatePrefix, &v.CandidateSuffix, &v.MigrationNote, &v.CreatedAt)
 	if err != nil {
 		return nil, err
 	}

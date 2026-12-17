@@ -64,3 +64,41 @@ func TestPreambleDuplicateH2AndFencedCodeProtection(t *testing.T) {
 		t.Fatalf("unexpected merged body:\n%s", merged)
 	}
 }
+
+func TestHasHumanEdits(t *testing.T) {
+	raw, err := wiki.RenderPage(model.WikiFrontmatter{Title: "T", Slug: "t", PageType: "concept"}, "导言。\n\n## 概述\n\n正文。\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clean, err := wiki.ParsePage("concepts/t.md", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wiki.HasHumanEdits(clean) {
+		t.Fatal("clean machine page should not report HasHumanEdits")
+	}
+
+	editedSec, err := wiki.ParsePage("concepts/t.md", strings.Replace(raw, "正文。", "人工修改正文。", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !wiki.HasHumanEdits(editedSec) {
+		t.Fatal("edited section should report HasHumanEdits")
+	}
+
+	editedPre, err := wiki.ParsePage("concepts/t.md", strings.Replace(raw, "导言。", "人工修改导言。", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !wiki.HasHumanEdits(editedPre) {
+		t.Fatal("edited preamble should report HasHumanEdits")
+	}
+
+	addedSec, err := wiki.ParsePage("concepts/t.md", raw+"\n## 人工笔记\n\n补充。\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !wiki.HasHumanEdits(addedSec) {
+		t.Fatal("human-added section should report HasHumanEdits")
+	}
+}

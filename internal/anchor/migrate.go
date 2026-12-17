@@ -1,6 +1,7 @@
 package anchor
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -20,6 +21,7 @@ type MigrationStats struct {
 	ReboundTier1 int `json:"rebound_tier1"`
 	ReboundTier2 int `json:"rebound_tier2"`
 	ReboundTier3 int `json:"rebound_tier3"`
+	NeedsReview  int `json:"needs_review"`
 	Orphaned     int `json:"orphaned"`
 }
 
@@ -38,19 +40,35 @@ func MigrateAnchors(oldAnchors []model.Anchor, newDoc *model.CanonicalDocument) 
 		if cand, tier := mc.find(old); cand != nil {
 			a := old
 			a.RevisionID = revID
-			a.SectionID = cand.sectionID
-			a.BlockID = cand.blockID
-			a.SectionPath = cand.sectionPath
-			a.PageLabel = cand.pageLabel
-			a.NormOffsetHint = cand.normOffset
-			a.Exact = cand.exact
-			a.Prefix = cand.prefix
-			a.Suffix = cand.suffix
-			a.Status = model.AnchorActive
-			migrated = append(migrated, a)
-			switch tier {
-			case 1:
+			if tier == 1 {
+				a.SectionID = cand.sectionID
+				a.BlockID = cand.blockID
+				a.SectionPath = cand.sectionPath
+				a.PageLabel = cand.pageLabel
+				a.NormOffsetHint = cand.normOffset
+				a.Exact = cand.exact
+				a.Prefix = cand.prefix
+				a.Suffix = cand.suffix
+				a.Status = model.AnchorActive
+				a.CandidateBlockID = ""
+				a.CandidateExact = ""
+				a.CandidatePrefix = ""
+				a.CandidateSuffix = ""
+				a.MigrationNote = ""
+				migrated = append(migrated, a)
 				stats.ReboundTier1++
+				continue
+			}
+			// Tier 2/3 text drift: never overwrite original Exact or silently mark active.
+			a.Status = model.AnchorNeedsReview
+			a.CandidateBlockID = cand.blockID
+			a.CandidateExact = cand.exact
+			a.CandidatePrefix = cand.prefix
+			a.CandidateSuffix = cand.suffix
+			a.MigrationNote = fmt.Sprintf("tier%d candidate (score=%.2f)", tier, cand.score)
+			migrated = append(migrated, a)
+			stats.NeedsReview++
+			switch tier {
 			case 2:
 				stats.ReboundTier2++
 			case 3:

@@ -190,6 +190,7 @@ func pdfBlocks(d *model.CanonicalDocument, pages [][]string, heads map[int][]out
 				prev := &d.Blocks[len(d.Blocks)-1]
 				prev.RawText = string(para)
 				prev.NormText, prev.NormToRaw = anchor.Normalize(prev.RawText)
+				prev.PageLabel = mergePageLabelRange(prev.PageLabel, label)
 				continued = false
 			} else {
 				addBlock(d, model.BlockParagraph, string(para), 0, label)
@@ -237,4 +238,24 @@ var pdfTOCLeader = regexp.MustCompile(`(?:\.{3,}|…{2,}|·{3,})\s*\d*$`)
 
 func isPDFTOCLine(line string) bool {
 	return pdfTOCLeader.MatchString(strings.TrimSpace(line))
+}
+
+func mergePageLabelRange(prev, next string) string {
+	prev = strings.TrimSpace(prev)
+	next = strings.TrimSpace(next)
+	if prev == "" {
+		return next
+	}
+	if next == "" || prev == next {
+		return prev
+	}
+	pStart := strings.TrimPrefix(prev, "p. ")
+	if idx := strings.Index(pStart, "-"); idx >= 0 {
+		pStart = pStart[:idx]
+	}
+	pEnd := strings.TrimPrefix(next, "p. ")
+	if pStart == "" || pEnd == "" || pStart == pEnd {
+		return prev
+	}
+	return "p. " + pStart + "-" + pEnd
 }

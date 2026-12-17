@@ -280,8 +280,9 @@ type AddResult struct {
 	Blocks          int      `json:"blocks"`
 	Footnotes       int      `json:"footnotes"`
 	CharCount       int      `json:"char_count"`
-	ReboundAnchors  int      `json:"rebound_anchors,omitempty"`
-	OrphanedAnchors int      `json:"orphaned_anchors,omitempty"`
+	ReboundAnchors     int      `json:"rebound_anchors,omitempty"`
+	NeedsReviewAnchors int      `json:"needs_review_anchors,omitempty"`
+	OrphanedAnchors    int      `json:"orphaned_anchors,omitempty"`
 	Skipped         bool     `json:"skipped"`
 	Warnings        []string `json:"warnings,omitempty"`
 }
@@ -387,7 +388,7 @@ func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) 
 		return nil, fmt.Errorf("upsert sqlite: %w", err)
 	}
 
-	var reboundAnchors, orphanedAnchors int
+	var reboundAnchors, needsReviewAnchors, orphanedAnchors int
 	if opts.Reparse {
 		if oldAnchors, err := s.Meta.ListAnchorsByBook(ctx, doc.Book.BookID); err == nil && len(oldAnchors) > 0 {
 			migrated, stats := anchor.MigrateAnchors(oldAnchors, doc)
@@ -398,6 +399,7 @@ func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) 
 				return nil, fmt.Errorf("persist migrated anchors: %w", err)
 			}
 			reboundAnchors = stats.ReboundTier1 + stats.ReboundTier2 + stats.ReboundTier3
+			needsReviewAnchors = stats.NeedsReview
 			orphanedAnchors = stats.Orphaned
 		}
 		if s.Vector != nil {
@@ -435,8 +437,9 @@ func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) 
 		Blocks:          len(doc.Blocks),
 		Footnotes:       len(doc.Footnotes),
 		CharCount:       doc.Revision.CharCount,
-		ReboundAnchors:  reboundAnchors,
-		OrphanedAnchors: orphanedAnchors,
+		ReboundAnchors:     reboundAnchors,
+		NeedsReviewAnchors: needsReviewAnchors,
+		OrphanedAnchors:    orphanedAnchors,
 		Warnings:        doc.Warnings,
 	}, nil
 }
@@ -553,6 +556,136 @@ func (s *Service) Search(ctx context.Context, q storage.SearchQuery) ([]storage.
 	}
 }
 
+func (s *Service) ExpectedVectorSpace() storage.VectorSpaceMeta {
+	if s.Provider == nil {
+		return storage.VectorSpaceMeta{}
+	}
+	if id, ok := s.Provider.(interface{ EmbedIdentity() (string, string, string) }); ok {
+		prov, baseURL, mdl := id.EmbedIdentity()
+		return storage.VectorSpaceMeta{
+			Provider:     prov,
+			BaseURL:      baseURL,
+			Model:        mdl,
+			InputVersion: model.EmbedInputVersion,
+		}
+	}
+	return storage.VectorSpaceMeta{}
+}
+
+func (s *Service) VerifyVectorSpace() error {
+	if s.Vector == nil || s.Vector.Len() == 0 {
+		return nil
+	}
+	prov := s.Vector.Provenance()
+	exp := s.ExpectedVectorSpace()
+	if prov == (storage.VectorSpaceMeta{}) || exp.Model == "" {
+		return nil
+	}
+	if (prov.Provider != "" && exp.Provider != "" && prov.Provider != exp.Provider) ||
+		(prov.BaseURL != "" && exp.BaseURL != "" && prov.BaseURL != exp.BaseURL) ||
+		(prov.Model != "" && exp.Model != "" && prov.Model != exp.Model) ||
+		(prov.InputVersion != "" && exp.InputVersion != "" && prov.InputVersion != exp.InputVersion) {
+		return fmt.Errorf("vector space mismatch (index=%s/%s %s, configured=%s/%s %s): run 'ardea reindex' to rebuild vectors",
+			prov.Provider, prov.Model, prov.InputVersion, exp.Provider, exp.Model, exp.InputVersion)
+	}
+	return nil
+}
+
+// RemoveBookResult summarizes artifacts removed or preserved by RemoveBook.
+type RemoveBookResult struct {
+	BookID            string `json:"book_id"`
+	Title             string `json:"title"`
+	WikiPageArchived  bool   `json:"wiki_page_archived,omitempty"`
+	WikiPagePreserved bool   `json:"wiki_page_preserved,omitempty"`
+}
+
+// RemoveBook removes a book and its derived artifacts from SQLite, Bleve, HNSW, CAS, and build files.
+// Machine-only source wiki pages are archived; human-edited source wiki pages are preserved.
+func (s *Service) RemoveBook(ctx context.Context, bookID string) (*RemoveBookResult, error) {
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" {
+		return nil, errors.New("book_id is required")
+	}
+	book, err := s.Meta.GetBook(ctx, bookID)
+	if err != nil {
+		return nil, fmt.Errorf("lookup book %q: %w", bookID, err)
+	}
+	res := &RemoveBookResult{BookID: bookID, Title: book.Title}
+	if err := s.Meta.DeleteBook(ctx, bookID); err != nil {
+		return nil, fmt.Errorf("delete book metadata: %w", err)
+	}
+	if s.Lexical != nil {
+		if err := s.Lexical.DeleteBook(ctx, bookID); err != nil {
+			return nil, fmt.Errorf("delete book from bleve: %w", err)
+		}
+	}
+	if s.Vector != nil {
+		if err := s.Vector.DeleteByBook(bookID); err != nil {
+			return nil, fmt.Errorf("delete book vectors: %w", err)
+		}
+		if err := s.Vector.Save(); err != nil {
+			return nil, fmt.Errorf("save vectors: %w", err)
+		}
+	}
+	for _, path := range []string{
+		s.Lib.CardsPath(bookID),
+		filepath.Join(s.Lib.Root, "build", "anchors", bookID+".jsonl"),
+	} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("remove %s: %w", path, err)
+		}
+	}
+	if matches, err := filepath.Glob(filepath.Join(s.Lib.Root, "build", "doc-ir", bookID+"@*.json")); err == nil {
+		for _, m := range matches {
+			_ = os.RemoveAll(m)
+		}
+	}
+	revs := loadActiveRevisions(s.Lib)
+	if _, ok := revs[bookID]; ok {
+		delete(revs, bookID)
+		_ = writeJSONAtomic(revisionsPath(s.Lib), revs)
+	}
+	if book.SourcePath != "" {
+		sharedCAS := false
+		if remainingBooks, lErr := s.Meta.ListBooks(ctx); lErr == nil {
+			for _, other := range remainingBooks {
+				if other.SHA256 == book.SHA256 || other.SourcePath == book.SourcePath {
+					sharedCAS = true
+					break
+				}
+			}
+		}
+		if !sharedCAS {
+			casPath := book.SourcePath
+			if !filepath.IsAbs(casPath) {
+				casPath = filepath.Join(s.Lib.Root, casPath)
+			}
+			sourcesRoot := filepath.Clean(filepath.Join(s.Lib.Root, "sources")) + string(filepath.Separator)
+			if strings.HasPrefix(filepath.Clean(casPath), sourcesRoot) {
+				_ = os.Chmod(casPath, 0o644)
+				_ = os.Remove(casPath)
+			}
+		}
+	}
+	srcRel := filepath.Join("sources", bookID+".md")
+	srcWikiPath := filepath.Join(s.Lib.WikiDir(), srcRel)
+	if data, err := os.ReadFile(srcWikiPath); err == nil {
+		page, parseErr := wiki.ParsePage(srcRel, string(data))
+		if parseErr == nil && wiki.HasHumanEdits(page) {
+			res.WikiPagePreserved = true
+		} else {
+			archiveDst := filepath.Join(s.Lib.WikiDir(), ".archive", srcRel)
+			if mkErr := os.MkdirAll(filepath.Dir(archiveDst), 0o755); mkErr == nil {
+				if mvErr := os.Rename(srcWikiPath, archiveDst); mvErr == nil {
+					res.WikiPageArchived = true
+					_ = s.Meta.ReplaceWikiLinks(ctx, bookID, nil, nil)
+				}
+			}
+		}
+	}
+	return res, nil
+}
+
 func (s *Service) searchSemantic(ctx context.Context, q storage.SearchQuery) ([]storage.SearchHit, error) {
 	if s.Provider == nil {
 		return nil, fmt.Errorf("no embedding provider configured")
@@ -562,6 +695,9 @@ func (s *Service) searchSemantic(ctx context.Context, q storage.SearchQuery) ([]
 	}
 	if s.Vector == nil || s.Vector.Len() == 0 {
 		return nil, nil
+	}
+	if err := s.VerifyVectorSpace(); err != nil {
+		return nil, err
 	}
 	vecs, err := s.Provider.Embed(ctx, []string{q.Query})
 	if err != nil {
@@ -939,7 +1075,7 @@ func (s *Service) reloadAnchors(ctx context.Context, doc *model.CanonicalDocumen
 	}
 	filtered := anchors[:0]
 	for _, a := range anchors {
-		if a.Status == model.AnchorOrphaned {
+		if a.Status == model.AnchorOrphaned || a.Status == model.AnchorNeedsReview {
 			filtered = append(filtered, a)
 			continue
 		}
@@ -948,6 +1084,10 @@ func (s *Service) reloadAnchors(ctx context.Context, doc *model.CanonicalDocumen
 		}
 		if a.BlockID != "" && !validBlocks[a.BlockID] {
 			continue
+		}
+		if a.Status == model.AnchorActive && !anchor.VerifyQuoteInBlock(doc, a) {
+			a.Status = model.AnchorOrphaned
+			a.MigrationNote = "reindex quote verification failed"
 		}
 		filtered = append(filtered, a)
 	}
@@ -1070,7 +1210,13 @@ func (s *Service) reloadWikiLinks(ctx context.Context) error {
 			}
 			return err
 		}
-		if d.IsDir() || filepath.Ext(path) != ".md" {
+		if d.IsDir() {
+			if d.Name() == ".archive" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(path) != ".md" {
 			return nil
 		}
 		switch filepath.Base(path) {
@@ -1189,6 +1335,9 @@ func (s *Service) rebuildVectors(ctx context.Context, docs map[string]*model.Can
 	if len(items) == 0 {
 		return nil
 	}
+	if cp, ok := s.Provider.(*llm.CompositeProvider); ok && cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
+		return errors.New("reindex vector rebuild requires a configured real embedding model (local/none is disabled; configure [embedding] in ardea.toml)")
+	}
 	texts := make([]string, len(items))
 	for i := range items {
 		texts[i] = items[i].input
@@ -1203,6 +1352,11 @@ func (s *Service) rebuildVectors(ctx context.Context, docs map[string]*model.Can
 	for i := range items {
 		if err := s.Vector.Upsert(items[i].sectionID, vecs[i], items[i].meta); err != nil {
 			return fmt.Errorf("reindex vector %s: %w", items[i].sectionID, err)
+		}
+	}
+	if exp := s.ExpectedVectorSpace(); exp.Model != "" {
+		if err := s.Vector.SetProvenance(exp); err != nil {
+			return fmt.Errorf("set vector provenance: %w", err)
 		}
 	}
 	if err := s.Vector.Save(); err != nil {

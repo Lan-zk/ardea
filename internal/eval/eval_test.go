@@ -1,3 +1,7 @@
+// Package eval offline mock-pipeline wiring tests.
+// NOTE: eval_test.go exercises deterministic mock providers to validate wiring and
+// regression guards; it is NOT a real-model quality benchmark. For live model
+// evaluation against a hybrid-retrieval baseline, run live_eval_test.go with ARDEA_REAL_EVAL=1.
 package eval
 
 import (

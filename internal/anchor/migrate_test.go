@@ -100,15 +100,18 @@ func TestMigrateAnchorsTier2OCRBDrift(t *testing.T) {
 		"Epilogue sentence with distinctive marker charlie delta.",
 	)
 	migrated, stats := anchor.MigrateAnchors([]model.Anchor{*old}, newDoc)
-	if len(migrated) != 1 || stats.ReboundTier2 != 1 || stats.ReboundTier1 != 0 || stats.Orphaned != 0 {
+	if len(migrated) != 1 || stats.ReboundTier2 != 1 || stats.NeedsReview != 1 || stats.ReboundTier1 != 0 || stats.Orphaned != 0 {
 		t.Fatalf("unexpected migration result: %+v stats=%+v", migrated, stats)
 	}
 	got := migrated[0]
-	if got.AnchorID != old.AnchorID || got.Status != model.AnchorActive || got.RevisionID != "r2" || got.BlockID != "r2_blk000002" {
-		t.Fatalf("unexpected rebound anchor: %+v", got)
+	if got.AnchorID != old.AnchorID || got.Status != model.AnchorNeedsReview || got.RevisionID != "r2" || got.CandidateBlockID != "r2_blk000002" {
+		t.Fatalf("unexpected needs_review anchor: %+v", got)
 	}
-	if got.Exact != drifted {
-		t.Fatalf("exact quote = %q, want %q", got.Exact, drifted)
+	if got.Exact != quote {
+		t.Fatalf("original exact quote overwritten = %q, want %q", got.Exact, quote)
+	}
+	if got.CandidateExact != drifted {
+		t.Fatalf("candidate exact = %q, want %q", got.CandidateExact, drifted)
 	}
 }
 
@@ -134,15 +137,18 @@ func TestMigrateAnchorsTier3Rewrap(t *testing.T) {
 		"Epilogue context after the paragraph.",
 	)
 	migrated, stats := anchor.MigrateAnchors([]model.Anchor{*old}, newDoc)
-	if len(migrated) != 1 || stats.ReboundTier3 != 1 || stats.ReboundTier1 != 0 || stats.ReboundTier2 != 0 || stats.Orphaned != 0 {
+	if len(migrated) != 1 || stats.ReboundTier3 != 1 || stats.NeedsReview != 1 || stats.ReboundTier1 != 0 || stats.ReboundTier2 != 0 || stats.Orphaned != 0 {
 		t.Fatalf("unexpected migration result: %+v stats=%+v", migrated, stats)
 	}
 	got := migrated[0]
-	if got.AnchorID != old.AnchorID || got.Status != model.AnchorActive || got.RevisionID != "r2" || got.BlockID != "r2_blk000002" {
-		t.Fatalf("unexpected rebound anchor: %+v", got)
+	if got.AnchorID != old.AnchorID || got.Status != model.AnchorNeedsReview || got.RevisionID != "r2" || got.CandidateBlockID != "r2_blk000002" {
+		t.Fatalf("unexpected needs_review anchor: %+v", got)
 	}
-	if got.Exact != reordered {
-		t.Fatalf("exact quote = %q, want %q", got.Exact, reordered)
+	if got.Exact != quote {
+		t.Fatalf("original exact quote overwritten = %q, want %q", got.Exact, quote)
+	}
+	if got.CandidateExact != reordered {
+		t.Fatalf("candidate exact = %q, want %q", got.CandidateExact, reordered)
 	}
 }
 

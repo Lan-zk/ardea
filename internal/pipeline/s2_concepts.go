@@ -208,21 +208,60 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	if len(aliases.Aliases) == 0 {
 		aliases = b.Lib.Aliases
 	}
-	if len(merges.ForceMerge)+len(merges.DoNotMerge) == 0 {
+	if len(merges.ForceMerge)+len(merges.DoNotMerge)+len(merges.Disambiguate) == 0 {
 		merges = b.Lib.Merges
 	}
-	g := groups{parent: map[string]string{}, bans: merges.DoNotMerge}
+	disambig := make(map[string]model.ConceptDisambiguateRule, len(merges.Disambiguate))
+	var extraBans [][]string
+	for _, rule := range merges.Disambiguate {
+		term := strings.TrimSpace(rule.Term)
+		if term == "" || len(rule.Senses) == 0 {
+			continue
+		}
+		disambig[term] = rule
+		if len(rule.Senses) > 1 {
+			var senseNames []string
+			for _, sense := range rule.Senses {
+				if slug := strings.TrimSpace(sense.Slug); slug != "" {
+					senseNames = append(senseNames, slug)
+				}
+			}
+			if len(senseNames) > 1 {
+				extraBans = append(extraBans, senseNames)
+			}
+		}
+	}
+	bans := append(slices.Clone(merges.DoNotMerge), extraBans...)
+	g := groups{parent: map[string]string{}, bans: bans}
 	kinds, summaries := map[string]string{}, map[string]string{}
+	surfaceSnippets := map[string][]string{}
+	surfaceBooks := map[string]map[string]bool{}
 	for _, c := range cards {
+		cardText := c.Summary
+		for _, cl := range c.Claims {
+			cardText += " " + cl.Proposition
+		}
 		for _, m := range c.Mentions {
 			s := strings.TrimSpace(m.Surface)
 			if isNoisyConceptSurface(s) {
 				continue
 			}
+			if rule, ok := disambig[s]; ok {
+				if matched := matchDisambigSense(rule, cardText); matched != "" {
+					s = matched
+				}
+			}
 			g.parent[s] = s
 			kinds[s] = m.Kind
-			if summaries[s] == "" {
-				summaries[s] = c.Summary
+			if sum := strings.TrimSpace(c.Summary); sum != "" {
+				if surfaceBooks[s] == nil {
+					surfaceBooks[s] = map[string]bool{}
+				}
+				if len(surfaceSnippets[s]) < 3 && (!surfaceBooks[s][c.BookID] || len(surfaceSnippets[s]) == 0) {
+					surfaceBooks[s][c.BookID] = true
+					surfaceSnippets[s] = append(surfaceSnippets[s], sum)
+					summaries[s] = strings.Join(surfaceSnippets[s], " | ")
+				}
 			}
 		}
 	}
@@ -485,13 +524,61 @@ func conceptLookup(concepts []model.Concept) map[string]string {
 }
 
 func cardConcepts(card model.SectionCard, lookup map[string]string) []string {
+	return cardConceptsWithRules(card, lookup, nil)
+}
+
+func cardConceptsWithRules(card model.SectionCard, lookup map[string]string, rules []model.ConceptDisambiguateRule) []string {
+	var disambig map[string]model.ConceptDisambiguateRule
+	var cardText string
+	if len(rules) > 0 {
+		disambig = make(map[string]model.ConceptDisambiguateRule, len(rules))
+		for _, r := range rules {
+			if t := strings.TrimSpace(r.Term); t != "" {
+				disambig[t] = r
+			}
+		}
+		cardText = card.Summary
+		for _, cl := range card.Claims {
+			cardText += " " + cl.Proposition
+		}
+	}
 	ids := map[string]bool{}
 	for _, m := range card.Mentions {
-		if id := lookup[strings.TrimSpace(m.Surface)]; id != "" {
+		s := strings.TrimSpace(m.Surface)
+		if rule, ok := disambig[s]; ok {
+			if matched := matchDisambigSense(rule, cardText); matched != "" {
+				s = matched
+			}
+		}
+		if id := lookup[s]; id != "" {
 			ids[id] = true
 		}
 	}
 	return slices.Sorted(maps.Keys(ids))
+}
+
+func matchDisambigSense(rule model.ConceptDisambiguateRule, text string) string {
+	lower := strings.ToLower(text)
+	bestSlug := ""
+	bestHits := 0
+	for _, sense := range rule.Senses {
+		slug := strings.TrimSpace(sense.Slug)
+		if slug == "" {
+			continue
+		}
+		hits := 0
+		for _, kw := range sense.Context {
+			kw = strings.TrimSpace(kw)
+			if kw != "" && strings.Contains(lower, strings.ToLower(kw)) {
+				hits++
+			}
+		}
+		if hits > bestHits {
+			bestHits = hits
+			bestSlug = slug
+		}
+	}
+	return bestSlug
 }
 
 type neighborHit struct {

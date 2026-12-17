@@ -245,6 +245,9 @@ func (s *Server) Handler() http.Handler {
 		}
 		return svc.AddBook(r.Context(), in.Path, in.AddOptions)
 	})
+	route("DELETE /api/v1/books/{id}", func(r *http.Request) (any, error) {
+		return svc.RemoveBook(r.Context(), r.PathValue("id"))
+	})
 	route("GET /api/v1/map", func(r *http.Request) (any, error) { return s.engine().LoadMap(r.Context()) })
 	route("GET /api/v1/wiki", func(r *http.Request) (any, error) { return pipeline.ListWikiPages(svc.Lib) })
 	route("GET /api/v1/wiki/{slug}", func(r *http.Request) (any, error) { return pipeline.ReadWikiPage(svc.Lib, r.PathValue("slug")) })
@@ -290,6 +293,7 @@ func (s *Server) Handler() http.Handler {
 	route("POST /api/v1/query", func(r *http.Request) (any, error) {
 		var in struct {
 			Question  string
+			BookIDs   []string `json:"book_ids"`
 			Save      bool
 			SaveSlug  string `json:"save_slug"`
 			PageType  string `json:"page_type"`
@@ -302,7 +306,7 @@ func (s *Server) Handler() http.Handler {
 			return nil, invalid("invalid question or max_window")
 		}
 		return s.engine().Query(r.Context(), pipeline.QueryOptions{
-			Question: in.Question, Save: in.Save, SaveSlug: in.SaveSlug,
+			Question: in.Question, BookIDs: in.BookIDs, Save: in.Save, SaveSlug: in.SaveSlug,
 			PageType: in.PageType, MaxWindow: in.MaxWindow,
 		})
 	})

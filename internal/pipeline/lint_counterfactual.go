@@ -89,12 +89,16 @@ func (e *Engine) auditStance(ctx context.Context, id, line, auditModel string, w
 		return "", errors.New("counterfactual lint requires a model provider")
 	}
 
+	prompt := counterfactualPrompt
+	if len(e.Lib.WikiRules.StanceValues) > 0 {
+		prompt += "\nAllowed stances: " + strings.Join(e.Lib.WikiRules.StanceValues, ", ") + "."
+	}
 	input := fmt.Sprintf("Wiki：%s\n锚点 [^%s]：%q\n原典归因窗口：\n%s", line, id, a.Exact, source)
 	var audit deepAuditResponse
 	_, err = e.Provider.ChatJSON(ctx, llm.ChatRequest{
 		Model: auditModel, Temperature: e.Lib.Config.LLM.Temperature, MaxTokens: 4096,
 		Messages: []llm.Message{
-			{Role: "system", Content: counterfactualPrompt},
+			{Role: "system", Content: prompt},
 			{Role: "user", Content: input},
 		},
 	}, &audit)

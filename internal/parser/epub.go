@@ -140,19 +140,54 @@ func epubTOC(root *html.Node, file string, heads map[string]outline) {
 	}
 }
 
+const (
+	maxEPUBEntries    = 4096
+	maxEPUBEntryBytes = int64(64 << 20)
+	maxEPUBTotalBytes = int64(256 << 20)
+	maxEPUBZipRatio   = uint64(100)
+)
+
 func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.CanonicalDocument, error) {
 	z, err := zip.OpenReader(o.SourcePath)
 	if err != nil {
 		return nil, err
 	}
 	defer z.Close()
+	if len(z.File) > maxEPUBEntries {
+		return nil, fmt.Errorf("EPUB contains too many zip entries (%d > %d)", len(z.File), maxEPUBEntries)
+	}
+	var declaredTotal uint64
+	for _, f := range z.File {
+		if f.UncompressedSize64 > uint64(maxEPUBEntryBytes) {
+			return nil, fmt.Errorf("EPUB entry too large: %s (%d bytes)", f.Name, f.UncompressedSize64)
+		}
+		if f.CompressedSize64 > 0 && f.UncompressedSize64 > 1<<20 && f.UncompressedSize64/f.CompressedSize64 > maxEPUBZipRatio {
+			return nil, fmt.Errorf("EPUB entry compression ratio suspiciously high: %s", f.Name)
+		}
+		declaredTotal += f.UncompressedSize64
+		if declaredTotal > uint64(maxEPUBTotalBytes) {
+			return nil, fmt.Errorf("EPUB total declared size exceeds limit (%d bytes)", maxEPUBTotalBytes)
+		}
+	}
+	var readTotal int64
 	read := func(file string, v any) error {
 		r, err := z.Open(file)
 		if err != nil {
 			return err
 		}
 		defer r.Close()
-		return xml.NewDecoder(r).Decode(v)
+		rem := maxEPUBTotalBytes - readTotal
+		if rem <= 0 {
+			return fmt.Errorf("EPUB total decompressed size exceeds %d bytes", maxEPUBTotalBytes)
+		}
+		capBytes := min(maxEPUBEntryBytes, rem)
+		limited := &io.LimitedReader{R: r, N: capBytes}
+		err = xml.NewDecoder(limited).Decode(v)
+		readTotal += capBytes - limited.N
+		if limited.N == 0 {
+			return fmt.Errorf("EPUB XML resource too large: %s", file)
+		}
+		return err
 	}
 	var container struct {
 		Root struct {
@@ -197,9 +232,16 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 		if err != nil {
 			return nil, err
 		}
-		limited := &io.LimitedReader{R: r, N: 64 << 20}
+		rem := maxEPUBTotalBytes - readTotal
+		if rem <= 0 {
+			r.Close()
+			return nil, fmt.Errorf("EPUB total decompressed size exceeds %d bytes", maxEPUBTotalBytes)
+		}
+		capBytes := min(maxEPUBEntryBytes, rem)
+		limited := &io.LimitedReader{R: r, N: capBytes}
 		root, err := html.Parse(limited)
 		r.Close()
+		readTotal += capBytes - limited.N
 		if err != nil {
 			return nil, err
 		}

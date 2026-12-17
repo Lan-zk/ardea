@@ -75,7 +75,8 @@ func (p StdioPlugin) Parse(parent context.Context, o ParseOptions) (*model.Canon
 			<-done
 		}
 	}()
-	enc, dec := json.NewEncoder(in), json.NewDecoder(out)
+	const maxPluginOutputBytes = int64(256 << 20)
+	enc, dec := json.NewEncoder(in), json.NewDecoder(io.LimitReader(out, maxPluginOutputBytes))
 	call := func(id int, method string, params any) (json.RawMessage, error) {
 		if err := enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
 			return nil, err
@@ -145,6 +146,13 @@ func (p StdioPlugin) Parse(parent context.Context, o ParseOptions) (*model.Canon
 		file = obj.Path
 	}
 	if file != "" {
+		info, err := os.Stat(file)
+		if err != nil {
+			return nil, err
+		}
+		if info.Size() > maxPluginOutputBytes {
+			return nil, fmt.Errorf("plugin doc_ir_path exceeds max size (%d > %d)", info.Size(), maxPluginOutputBytes)
+		}
 		result, err = os.ReadFile(file)
 		if err != nil {
 			return nil, err

@@ -42,14 +42,28 @@ type Mention struct {
 	Kind    string `json:"kind"` // concept | entity | work | term
 }
 
+// ClaimVerificationStatus tracks whether a claim's citation/stance has been verified.
+type ClaimVerificationStatus string
+
+const (
+	ClaimVerified          ClaimVerificationStatus = "verified"
+	ClaimUnverifiedAnchor  ClaimVerificationStatus = "unverified_anchor"
+	ClaimStanceMismatch    ClaimVerificationStatus = "stance_mismatch"
+	ClaimNeedsHumanReview  ClaimVerificationStatus = "needs_human_review"
+)
+
+// EmbedInputVersion identifies the canonical section embedding input format.
+const EmbedInputVersion = "v2"
+
 // Claim is a structured proposition tied to a verified verbatim anchor.
 type Claim struct {
-	Proposition   string       `json:"proposition"`
-	Proposer      string       `json:"proposer"`
-	AuthorStance  AuthorStance `json:"author_stance"`
-	Modality      Modality     `json:"modality"`
-	EvidenceQuote string       `json:"evidence_quote,omitempty"`
-	AnchorID      string       `json:"anchor_id"`
+	Proposition        string                  `json:"proposition"`
+	Proposer           string                  `json:"proposer"`
+	AuthorStance       AuthorStance            `json:"author_stance"`
+	Modality           Modality                `json:"modality"`
+	EvidenceQuote      string                  `json:"evidence_quote,omitempty"`
+	AnchorID           string                  `json:"anchor_id"`
+	VerificationStatus ClaimVerificationStatus `json:"verification_status,omitempty"`
 }
 
 // SectionCard is the intermediate knowledge unit bridging books and Wiki pages.
@@ -83,8 +97,8 @@ func BuildSectionEmbedInput(bookTitle string, headingPath []string, summary stri
 	}
 	full := fmt.Sprintf("[%s | %s]\n%s", bookTitle, strings.Join(headingPath, " / "), strings.Join(parts, "\n"))
 	r := []rune(full)
-	if len(r) > 4000 {
-		return string(r[:4000])
+	if len(r) > 32000 {
+		return string(r[:32000])
 	}
 	return full
 }

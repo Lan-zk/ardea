@@ -27,6 +27,11 @@ type Store struct {
 	path string
 	vecs map[string][]float32
 	meta map[string]map[string]string
+	prov storage.VectorSpaceMeta
+}
+
+func spacePath(path string) string {
+	return path + ".space.json"
 }
 
 // NewMemoryStore creates an in-memory vector index for ephemeral nearest-neighbor search.
@@ -65,7 +70,61 @@ func Open(path string) (*Store, error) {
 			}
 		}
 	}
+	if spData, spErr := os.ReadFile(spacePath(path)); spErr == nil && len(spData) > 0 {
+		if err := json.Unmarshal(spData, &s.prov); err != nil {
+			return nil, fmt.Errorf("hnsw: decode vector space provenance: %w", err)
+		}
+	} else if spErr != nil && !os.IsNotExist(spErr) {
+		return nil, fmt.Errorf("hnsw: read vector space provenance: %w", spErr)
+	}
 	return s, nil
+}
+
+func (s *Store) Has(id string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.vecs[id]
+	return ok
+}
+
+func (s *Store) Provenance() storage.VectorSpaceMeta {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.prov
+}
+
+func (s *Store) SetProvenance(meta storage.VectorSpaceMeta) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if meta.Dim == 0 && s.prov.Dim > 0 {
+		meta.Dim = s.prov.Dim
+	}
+	if len(s.vecs) > 0 && s.prov != (storage.VectorSpaceMeta{}) {
+		if mismatch, reason := vectorSpaceMismatch(s.prov, meta); mismatch {
+			return fmt.Errorf("hnsw: vector space mismatch: %s", reason)
+		}
+	}
+	s.prov = meta
+	return nil
+}
+
+func vectorSpaceMismatch(existing, incoming storage.VectorSpaceMeta) (bool, string) {
+	if existing.Provider != "" && incoming.Provider != "" && existing.Provider != incoming.Provider {
+		return true, fmt.Sprintf("provider %q != %q", existing.Provider, incoming.Provider)
+	}
+	if existing.BaseURL != "" && incoming.BaseURL != "" && existing.BaseURL != incoming.BaseURL {
+		return true, fmt.Sprintf("base_url %q != %q", existing.BaseURL, incoming.BaseURL)
+	}
+	if existing.Model != "" && incoming.Model != "" && existing.Model != incoming.Model {
+		return true, fmt.Sprintf("model %q != %q", existing.Model, incoming.Model)
+	}
+	if existing.InputVersion != "" && incoming.InputVersion != "" && existing.InputVersion != incoming.InputVersion {
+		return true, fmt.Sprintf("input_version %q != %q", existing.InputVersion, incoming.InputVersion)
+	}
+	if existing.Dim > 0 && incoming.Dim > 0 && existing.Dim != incoming.Dim {
+		return true, fmt.Sprintf("dim %d != %d", existing.Dim, incoming.Dim)
+	}
+	return false, ""
 }
 
 func (s *Store) Len() int {
@@ -83,6 +142,12 @@ func (s *Store) Upsert(id string, vec []float32, meta map[string]string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.prov.Dim > 0 && len(vec) != s.prov.Dim {
+		return fmt.Errorf("hnsw: vector dimension %d does not match provenance dimension %d", len(vec), s.prov.Dim)
+	}
+	if s.prov.Dim == 0 {
+		s.prov.Dim = len(vec)
+	}
 	s.vecs[id] = append([]float32(nil), vec...)
 	cp := make(map[string]string, len(meta))
 	for k, v := range meta {
@@ -186,6 +251,7 @@ func (s *Store) Save() error {
 	for id, vec := range s.vecs {
 		saved[id] = persistedRecord{Vec: vec, Meta: s.meta[id]}
 	}
+	prov := s.prov
 	s.mu.RUnlock()
 
 	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
@@ -199,7 +265,23 @@ func (s *Store) Save() error {
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.path)
+	if err := os.Rename(tmp, s.path); err != nil {
+		return err
+	}
+	if prov != (storage.VectorSpaceMeta{}) {
+		provBytes, err := json.Marshal(prov)
+		if err != nil {
+			return err
+		}
+		spTmp := spacePath(s.path) + ".tmp"
+		if err := os.WriteFile(spTmp, provBytes, 0o644); err != nil {
+			return err
+		}
+		if err := os.Rename(spTmp, spacePath(s.path)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Store) Close() error { return nil }

@@ -229,3 +229,40 @@ func TestPDFAlternatingMargins(t *testing.T) {
 		}
 	}
 }
+
+func TestEPUBZipEntryLimitAndPDFPageRange(t *testing.T) {
+	if got := mergePageLabelRange("p. 1", "p. 2"); got != "p. 1-2" {
+		t.Fatalf("mergePageLabelRange(p. 1, p. 2) = %q, want p. 1-2", got)
+	}
+	if got := mergePageLabelRange("p. 1-2", "p. 3"); got != "p. 1-3" {
+		t.Fatalf("mergePageLabelRange(p. 1-2, p. 3) = %q, want p. 1-3", got)
+	}
+	d := document(ParseOptions{}, "pdfium")
+	pdfBlocks(d, [][]string{
+		{"This paragraph starts on page one and continues without"},
+		{"ending until page two finishes it."},
+	}, nil)
+	if len(d.Blocks) != 1 || d.Blocks[0].PageLabel != "p. 1-2" {
+		t.Fatalf("expected merged cross-page block with p. 1-2, got %+v", d.Blocks)
+	}
+
+	// EPUB entry-count guard rejects zip bombs with > maxEPUBEntries entries.
+	epubPath := filepath.Join(t.TempDir(), "bomb.epub")
+	f, err := os.Create(epubPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for i := 0; i <= maxEPUBEntries; i++ {
+		w, err := zw.Create(fmt.Sprintf("item_%d.txt", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("x"))
+	}
+	_ = zw.Close()
+	_ = f.Close()
+	if _, err := (EPUBParser{}).Parse(context.Background(), ParseOptions{SourcePath: epubPath}); err == nil || !strings.Contains(err.Error(), "too many zip entries") {
+		t.Fatalf("expected too many zip entries error, got %v", err)
+	}
+}
