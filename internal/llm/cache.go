@@ -90,8 +90,15 @@ func EmbeddingFingerprint(model, text string) string {
 
 // EmbeddingFingerprintWithLimit includes maxInputRunes so chunked vs unchunked embeddings never collide.
 func EmbeddingFingerprintWithLimit(model string, maxInputRunes int, text string) string {
+	return EmbeddingFingerprintWithBaseURL("", model, maxInputRunes, text)
+}
+
+// EmbeddingFingerprintWithBaseURL isolates embedding cache entries by endpoint base URL.
+func EmbeddingFingerprintWithBaseURL(baseURL, model string, maxInputRunes int, text string) string {
 	h := sha256.New()
 	h.Write([]byte("embed"))
+	h.Write([]byte{0})
+	h.Write([]byte(baseURL))
 	h.Write([]byte{0})
 	h.Write([]byte(model))
 	h.Write([]byte{0})

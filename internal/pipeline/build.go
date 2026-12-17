@@ -320,18 +320,25 @@ func (b *build) embed(ctx context.Context, texts []string) ([][]float32, error) 
 		inputs[i] = string(r[:min(len(r), 4000)])
 	}
 	var cost float64
+	var resID uint64
+	recorded := false
 	if b.paidEmbedding() {
 		cost = llm.EstimateCost(b.Lib.Config.Embedding.Model, llm.EstimateTokens(strings.Join(inputs, " ")), 0)
-		if err := b.ledger.ReserveOrFail(cost); err != nil {
+		var err error
+		resID, err = b.ledger.Reserve(cost)
+		if err != nil {
 			return nil, err
 		}
+		defer func() {
+			if !recorded {
+				b.ledger.ReleaseReservation(resID)
+			}
+		}()
 	}
 	vecs, err := b.Provider.Embed(ctx, inputs)
-	if b.paidEmbedding() {
-		if err != nil {
-			cost = 0
-		}
-		err = errors.Join(err, b.ledger.Record(cost))
+	if b.paidEmbedding() && err == nil {
+		recorded = true
+		err = b.ledger.RecordReservation(resID, cost)
 	}
 	if err != nil {
 		return nil, err

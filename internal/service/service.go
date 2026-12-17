@@ -535,6 +535,9 @@ func (s *Service) Search(ctx context.Context, q storage.SearchQuery) ([]storage.
 		if lexErr != nil && semErr != nil {
 			return nil, errors.Join(lexErr, semErr)
 		}
+		if semErr != nil {
+			return nil, semErr
+		}
 		if lexErr != nil {
 			return semHits, nil
 		}
@@ -1163,6 +1166,9 @@ func (s *Service) rebuildVectors(ctx context.Context, docs map[string]*model.Can
 				if fn.SectionID == card.SectionID {
 					blockTexts = append(blockTexts, "注："+fn.RawText)
 				}
+			}
+			if model.IsNonContentSection(headingPath, "", len(card.Claims)) {
+				continue
 			}
 			input := model.BuildSectionEmbedInput(doc.Book.Title, headingPath, card.Summary, card.Claims, strings.Join(blockTexts, "\n"))
 			meta := map[string]string{

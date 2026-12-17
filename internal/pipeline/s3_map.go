@@ -411,7 +411,7 @@ func (e *Engine) BuildMapTree(ctx context.Context) (*MapTree, error) { return e.
 
 func isInvalidTopicTitle(title string) bool {
 	t := strings.TrimSpace(title)
-	return t == "" || strings.HasPrefix(t, "无法生成") || strings.Contains(t, "缺少聚类数据")
+	return t == "" || strings.HasPrefix(t, "无法") || strings.Contains(t, "缺少聚类数据") || strings.Contains(t, "输入内容")
 }
 
 func meanCentroid(ids []string, vectors map[string][]float32) []float32 {
@@ -491,17 +491,23 @@ func mergeOrphanClusters(groups [][]string, vectors map[string][]float32, freque
 	}
 	for _, o := range orphans {
 		oc := meanCentroid(o, vectors)
-		bestIdx := 0
+		bestIdx := -1
 		bestSim := -2.0
+		largestIdx := 0
 		for i, kc := range centroids {
-			sim := -1.0
+			if len(keep[i]) > len(keep[largestIdx]) {
+				largestIdx = i
+			}
 			if len(oc) > 0 && len(kc) > 0 {
-				sim = cosine(oc, kc)
+				sim := cosine(oc, kc)
+				if sim >= 0.50 && (sim > bestSim || (sim == bestSim && len(keep[i]) > len(keep[bestIdx]))) {
+					bestSim = sim
+					bestIdx = i
+				}
 			}
-			if sim > bestSim || (sim == bestSim && len(keep[i]) > len(keep[bestIdx])) {
-				bestSim = sim
-				bestIdx = i
-			}
+		}
+		if bestIdx < 0 {
+			bestIdx = largestIdx
 		}
 		keep[bestIdx] = append(keep[bestIdx], o...)
 		slices.Sort(keep[bestIdx])

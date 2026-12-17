@@ -19,6 +19,7 @@ import (
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/service"
 	"github.com/Lan-zk/ardea/internal/storage"
+	"github.com/Lan-zk/ardea/internal/wiki"
 )
 
 func check(t *testing.T, err error) {
@@ -492,10 +493,10 @@ func TestS4HubFastSkipAndPartialProgressResilience(t *testing.T) {
 	cards2 := []model.SectionCard{{CardID: "card_1", BookID: "b1", Summary: "s1"}, {CardID: "card_2", BookID: "b1", Summary: "s2"}}
 	_, hash2, err := cardHashes(cards2)
 	check(t, err)
-	check(t, os.WriteFile(hubPath, []byte(fmt.Sprintf("---\nslug: c_hub\ntitle: 概念：总览\npage_type: concept\nsource_cards_hash: %s\n---\n\n详见 [[c_hub_d1|子维度1]]。\n", hash2)), 0o600))
+	check(t, os.WriteFile(hubPath, []byte(fmt.Sprintf("---\nslug: c_hub\ntitle: 总览\npage_type: concept\nsource_cards_hash: %s\n---\n\n详见 [[c_hub_d1|子维度1]]。\n", hash2)), 0o600))
 
 	spec := pageSpec{fm: model.WikiFrontmatter{Slug: "c_hub", PageType: "concept", Title: "总览"}, cards: cards2}
-	check(t, b2.compilePage(context.Background(), spec, lib.PageTypes["concept"], nil))
+	check(t, b2.compilePage(context.Background(), spec, lib.PageTypes["concept"], nil, nil))
 	if zeroProv.calls.Load() != 0 {
 		t.Fatalf("expected 0 provider calls on unchanged Hub fast-skip, got %d", zeroProv.calls.Load())
 	}
@@ -519,4 +520,92 @@ func TestTopKNeighborsDeterministic(t *testing.T) {
 			t.Fatalf("non-deterministic topKNeighbors on run %d: got=%v base=%v", run, got, base)
 		}
 	}
+}
+
+func TestReviewFixesP0P1P2Invariants(t *testing.T) {
+	// P1-2: hex IDs starting with d must NOT be misclassified as subpages.
+	if _, ok := splitSubpageSlug("c_d1047eed5dd5db0d"); ok {
+		t.Fatal("c_d1047eed5dd5db0d misclassified as subpage")
+	}
+	if base, ok := splitSubpageSlug("c_d1047eed5dd5db0d_d2"); !ok || base != "c_d1047eed5dd5db0d" {
+		t.Fatalf("expected _d2 subpage match, got base=%q ok=%v", base, ok)
+	}
+
+	// P2-1: single-char alias "神" must not match "神话" or "精神" without explicit mention.
+	concept := model.Concept{Canonical: "上帝", Aliases: []string{"神"}}
+	hayekCard := model.SectionCard{
+		CardID:   "c1",
+		Mentions: []model.Mention{{Surface: "自由", Kind: "concept"}},
+		Claims:   []model.Claim{{Proposition: "极权主义制造神话并控制精神生活"}},
+	}
+	if n := conceptDirectEvidenceCount(concept, []model.SectionCard{hayekCard}); n != 0 {
+		t.Fatalf("expected 0 direct hits for single-char alias inside 神话/精神, got %d", n)
+	}
+
+	// P1-7: sanitizeWikiLinks strips internal fields and keeps allowed targets.
+	cleaned := sanitizeWikiLinks("见 [[c_ok|自由]]、[[book_coverage]] 与 [[endorse]]，未知 [[c_dead|旧页]]。", map[string]bool{"c_ok": true})
+	if strings.Contains(cleaned, "[[book_coverage]]") || strings.Contains(cleaned, "[[endorse]]") || strings.Contains(cleaned, "[[c_dead") {
+		t.Fatalf("sanitizeWikiLinks left disallowed links: %s", cleaned)
+	}
+	if !strings.Contains(cleaned, "[[c_ok|自由]]") || !strings.Contains(cleaned, "作者主张") || !strings.Contains(cleaned, "旧页") {
+		t.Fatalf("unexpected sanitized output: %s", cleaned)
+	}
+
+	// P0-1 & P1-5: Preview never deletes existing pages; Full archives machine-only obsolete pages, keeps human-edited ones, and prunes SQLite.
+	root := t.TempDir()
+	_, err := library.Init(root)
+	check(t, err)
+	svc, err := service.Open(root)
+	check(t, err)
+	defer svc.Close()
+	lib := svc.Lib
+
+	humanRel := filepath.Join("concepts", "c_human.md")
+	staleRel := filepath.Join("topics", "t_stale.md")
+	check(t, os.MkdirAll(filepath.Join(lib.WikiDir(), "concepts"), 0o755))
+	check(t, os.MkdirAll(filepath.Join(lib.WikiDir(), "topics"), 0o755))
+	check(t, os.WriteFile(filepath.Join(lib.WikiDir(), humanRel), []byte("---\nslug: c_human\ntitle: 人工页\npage_type: concept\nsection_hashes:\n  人工笔记: human\n---\n\n## 人工笔记\n保留我。\n"), 0o600))
+	check(t, os.WriteFile(filepath.Join(lib.WikiDir(), staleRel), []byte("---\nslug: t_stale\ntitle: 旧主题\npage_type: topic\nsection_hashes:\n  概述: sha256:bad\n---\n\n## 概述\n旧。\n"), 0o600))
+	// Force machine-only hash match on t_stale so hasHumanEdits is false.
+	stalePage, err := readPage(lib, staleRel)
+	check(t, err)
+	_, secs := wiki.SplitSections(stalePage.Body)
+	check(t, os.WriteFile(filepath.Join(lib.WikiDir(), staleRel), []byte(fmt.Sprintf("---\nslug: t_stale\ntitle: 旧主题\npage_type: topic\nsection_hashes:\n  概述: %s\n---\n\n## 概述\n旧。\n", wiki.HashText(secs[0].Body))), 0o600))
+	check(t, svc.Meta.ReplaceWikiLinks(context.Background(), "t_stale", []model.Link{{SourceSlug: "t_stale", TargetSlug: "c_human", Kind: "wikilink", Weight: 1}}, nil))
+
+	prov := &stubS4Provider{}
+	eng := &Engine{Lib: lib, Meta: svc.Meta, Vector: svc.Vector, Lexical: svc.Lexical, Provider: prov}
+	cards := []model.SectionCard{{CardID: "card_ok", BookID: "b1", Summary: "s", Mentions: []model.Mention{{Surface: "新概念", Kind: "concept"}}, Claims: []model.Claim{{Proposition: "新概念"}}}}
+	tree := &MapTree{Concepts: []model.Concept{{ConceptID: "c_new", Canonical: "新概念", Kind: "concept"}}}
+
+	// Preview must NOT delete t_stale or c_human.
+	bPrev := eng.newBuild(BuildOptions{Mode: "preview", Concurrency: 1})
+	check(t, bPrev.compile(context.Background(), cards, tree, ""))
+	if _, err := os.Stat(filepath.Join(lib.WikiDir(), staleRel)); err != nil {
+		t.Fatalf("preview deleted t_stale: %v", err)
+	}
+
+	// Full build archives t_stale, preserves c_human, and prunes t_stale from SQLite links.
+	bFull := eng.newBuild(BuildOptions{Mode: "full", Concurrency: 1})
+	check(t, bFull.compile(context.Background(), cards, tree, ""))
+	if _, err := os.Stat(filepath.Join(lib.WikiDir(), humanRel)); err != nil {
+		t.Fatalf("full build deleted human-edited page: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(lib.WikiDir(), staleRel)); !os.IsNotExist(err) {
+		t.Fatalf("expected t_stale to be archived out of active wiki/")
+	}
+	if _, err := os.Stat(filepath.Join(lib.WikiDir(), ".archive", staleRel)); err != nil {
+		t.Fatalf("expected t_stale in .archive/: %v", err)
+	}
+	links, err := svc.Meta.ListLinks(context.Background())
+	check(t, err)
+	for _, l := range links {
+		if l.SourceSlug == "t_stale" {
+			t.Fatalf("expected t_stale pruned from SQLite links, found %+v", l)
+		}
+	}
+}
+
+func readPageSectionHashesForTest(p *model.WikiPage) (string, map[string]string) {
+	return p.Slug, p.Frontmatter.SectionHashes
 }

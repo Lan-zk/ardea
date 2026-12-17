@@ -258,8 +258,10 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 		} else if len(t.sec.BlockIDs) > 0 {
 			meta["block_id"] = t.sec.BlockIDs[0]
 		}
-		if err := b.Vector.Upsert(c.SectionID, v, meta); err != nil {
-			return err
+		if !model.IsNonContentSection(t.sec.HeadingPath, t.sec.Title, len(c.Claims)) {
+			if err := b.Vector.Upsert(c.SectionID, v, meta); err != nil {
+				return err
+			}
 		}
 		if (b.result.CardsCreated+1)%25 == 0 {
 			if err := b.Vector.Save(); err != nil {

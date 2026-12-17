@@ -15,16 +15,18 @@ type Concept struct {
 
 // WikiFrontmatter stores machine metadata and human-ownership hashes in a Wiki page.
 type WikiFrontmatter struct {
-	Title           string            `yaml:"title" json:"title"`
-	Slug            string            `yaml:"slug" json:"slug"`
-	PageType        string            `yaml:"page_type" json:"page_type"`
-	Topic           string            `yaml:"topic,omitempty" json:"topic,omitempty"`
-	Concepts        []string          `yaml:"concepts,omitempty" json:"concepts,omitempty"`
-	Locked          bool              `yaml:"locked" json:"locked"`
-	Anchors         map[string]string `yaml:"anchors,omitempty" json:"anchors,omitempty"`
-	SourceCardsHash string            `yaml:"source_cards_hash,omitempty" json:"source_cards_hash,omitempty"`
-	SectionHashes   map[string]string `yaml:"section_hashes,omitempty" json:"section_hashes,omitempty"`
-	UpdatedAt       time.Time         `yaml:"updated_at" json:"updated_at"`
+	Title            string            `yaml:"title" json:"title"`
+	Slug             string            `yaml:"slug" json:"slug"`
+	PageType         string            `yaml:"page_type" json:"page_type"`
+	Topic            string            `yaml:"topic,omitempty" json:"topic,omitempty"`
+	Concepts         []string          `yaml:"concepts,omitempty" json:"concepts,omitempty"`
+	Subpages         []string          `yaml:"subpages,omitempty" json:"subpages,omitempty"`
+	Locked           bool              `yaml:"locked" json:"locked"`
+	Anchors          map[string]string `yaml:"anchors,omitempty" json:"anchors,omitempty"`
+	SourceCardsHash  string            `yaml:"source_cards_hash,omitempty" json:"source_cards_hash,omitempty"`
+	BuildFingerprint string            `yaml:"build_fingerprint,omitempty" json:"build_fingerprint,omitempty"`
+	SectionHashes    map[string]string `yaml:"section_hashes,omitempty" json:"section_hashes,omitempty"`
+	UpdatedAt        time.Time         `yaml:"updated_at" json:"updated_at"`
 }
 
 // WikiPage represents a Markdown knowledge page under wiki/.

@@ -235,3 +235,40 @@ func TestOpenAIProviderSSEInBandErrorRetries(t *testing.T) {
 		t.Fatalf("content=%q attempts=%d", resp.Content, attempts.Load())
 	}
 }
+
+func TestOpenAIProviderSSEPartialTruncationAndCorruptChunkRetry(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := attempts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		switch n {
+		case 1:
+			// Partial content followed by premature EOF without [DONE] or finish_reason.
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n")
+		case 2:
+			// Corrupted JSON chunk before completion.
+			_, _ = fmt.Fprint(w, "data: {corrupt\n\n")
+		default:
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"complete\"},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenAIProvider(OpenAIConfig{
+		BaseURL:        srv.URL + "/v1",
+		ChatModel:      "m1",
+		MaxRetries:     3,
+		RetryBaseDelay: 5 * time.Millisecond,
+	})
+	scoped := p.WithBudget(NewBudgetTracker(10.0))
+	resp, err := scoped.ChatText(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatText failed: %v", err)
+	}
+	if resp.Content != "complete" || attempts.Load() != 3 {
+		t.Fatalf("content=%q attempts=%d", resp.Content, attempts.Load())
+	}
+}

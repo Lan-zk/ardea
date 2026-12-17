@@ -84,6 +84,7 @@ type MetaStore interface {
 	ReplaceConcepts(ctx context.Context, concepts []model.Concept) error
 	ListConcepts(ctx context.Context) ([]model.Concept, error)
 	ReplaceWikiLinks(ctx context.Context, sourceSlug string, links []model.Link, backlinks []model.Backlink) error
+	PruneWikiLinks(ctx context.Context, activeSlugs []string) error
 	ListLinks(ctx context.Context) ([]model.Link, error)
 	ListBacklinksForAnchor(ctx context.Context, anchorID string) ([]model.Backlink, error)
 	ListBacklinksForBlock(ctx context.Context, blockID string) ([]model.Backlink, error)

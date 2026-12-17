@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -190,14 +191,27 @@ func (p *OpenAIProvider) EstimateCost(model string, promptTokens, completionToke
 	return EstimateCost(model, promptTokens, completionTokens)
 }
 
-// WithBudget returns a shallow copy bound to a fresh budget tracker.
+// WithBudget returns a copy bound to a fresh budget tracker without copying mutex state.
 func (p *OpenAIProvider) WithBudget(budget *BudgetTracker) ModelProvider {
 	if p == nil {
 		return nil
 	}
-	cp := *p
-	cp.budget = budget
-	return &cp
+	return &OpenAIProvider{
+		baseURL:        p.baseURL,
+		baseURLs:       slices.Clone(p.baseURLs),
+		apiKey:         p.apiKey,
+		chatModel:      p.chatModel,
+		embeddingModel: p.embeddingModel,
+		temperature:    p.temperature,
+		embedBatchSize: p.embedBatchSize,
+		maxInputRunes:  p.maxInputRunes,
+		cache:          p.cache,
+		budget:         budget,
+		client:         p.client,
+		embedClient:    p.embedClient,
+		maxRetries:     p.maxRetries,
+		retryBaseDelay: p.retryBaseDelay,
+	}
 }
 
 func (p *OpenAIProvider) ChatText(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
@@ -522,7 +536,7 @@ func (p *OpenAIProvider) Embed(ctx context.Context, texts []string) ([][]float32
 			return nil, errors.New("llm: empty embedding input")
 		}
 		if p.cache != nil {
-			key := EmbeddingFingerprintWithLimit(model, p.maxInputRunes, text)
+			key := EmbeddingFingerprintWithBaseURL(p.baseURL, model, p.maxInputRunes, text)
 			if entry, ok := p.cache.Get(key); ok && entry.Kind == "embedding" && len(entry.Vector) > 0 {
 				out[i] = append([]float32(nil), entry.Vector...)
 				continue
@@ -568,7 +582,7 @@ func (p *OpenAIProvider) Embed(ctx context.Context, texts []string) ([][]float32
 		idx := missIdx[i]
 		out[idx] = vec
 		if p.cache != nil {
-			key := EmbeddingFingerprintWithLimit(model, p.maxInputRunes, missTexts[i])
+			key := EmbeddingFingerprintWithBaseURL(p.baseURL, model, p.maxInputRunes, missTexts[i])
 			if err := p.cache.Put(key, &CacheEntry{
 				Fingerprint: key,
 				Kind:        "embedding",
@@ -743,11 +757,6 @@ func (p *OpenAIProvider) postJSON(ctx context.Context, path string, payload any,
 	if err != nil {
 		return fmt.Errorf("llm: marshal request: %w", err)
 	}
-	base, err := p.resolveEndpoint(ctx)
-	if err != nil {
-		return err
-	}
-	endpoint := base + path
 	httpClient := p.client
 	if path == "/embeddings" && p.embedClient != nil {
 		httpClient = p.embedClient
@@ -757,6 +766,11 @@ func (p *OpenAIProvider) postJSON(ctx context.Context, path string, payload any,
 	var lastErr error
 
 	for attempt := 0; attempt < attempts; attempt++ {
+		base, err := p.resolveEndpoint(ctx)
+		if err != nil {
+			return err
+		}
+		endpoint := base + path
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 		if err != nil {
 			return fmt.Errorf("llm: build request: %w", err)
@@ -825,12 +839,6 @@ func (p *OpenAIProvider) postChat(ctx context.Context, payload chatCompletionReq
 	payload.Stream = true
 	payload.StreamOptions = &streamOptions{IncludeUsage: true}
 
-	base, err := p.resolveEndpoint(ctx)
-	if err != nil {
-		return nil, err
-	}
-	endpoint := base + "/chat/completions"
-
 	attempts := p.maxRetries + 1
 	backoff := p.retryBaseDelay
 	const maxBackoff = 30 * time.Second
@@ -841,6 +849,11 @@ func (p *OpenAIProvider) postChat(ctx context.Context, payload chatCompletionReq
 	degradations := 0
 
 	for attempt := 0; attempt < attempts; {
+		base, err := p.resolveEndpoint(ctx)
+		if err != nil {
+			return nil, err
+		}
+		endpoint := base + "/chat/completions"
 		body, err := json.Marshal(payload)
 		if err != nil {
 			return nil, fmt.Errorf("llm: marshal request: %w", err)
@@ -1049,6 +1062,9 @@ func readSSEChatResponse(body io.ReadCloser, idleTimeout time.Duration) (*chatCo
 		}
 		var chunk sseChatChunk
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			if !sawDone && finishReason == "" {
+				return nil, fmt.Errorf("llm: malformed stream chunk: %w", err)
+			}
 			continue
 		}
 		if chunk.Error != nil {
@@ -1088,8 +1104,8 @@ func readSSEChatResponse(body io.ReadCloser, idleTimeout time.Duration) (*chatCo
 		}
 		return nil, fmt.Errorf("llm: read stream: %w", err)
 	}
-	if !sawDone && finishReason == "" && content.Len() == 0 {
-		return nil, errors.New("llm: stream closed prematurely without completion")
+	if !sawDone && finishReason == "" {
+		return nil, errors.New("llm: stream truncated before completion")
 	}
 	if strings.TrimSpace(content.String()) == "" && finishReason != "length" {
 		return nil, errEmptyStreamContent

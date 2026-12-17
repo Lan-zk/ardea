@@ -307,7 +307,9 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		candidatePairs = append(candidatePairs, key)
 	}
 	for p := range inline {
-		addPair(p[0], p[1])
+		if sameKindCompatible(kinds[p[0]], kinds[p[1]]) {
+			addPair(p[0], p[1])
+		}
 	}
 	neighbors, err := topKNeighbors(ctx, names, vecs, 12, 0.80)
 	if err != nil {
@@ -566,7 +568,7 @@ func topKNeighbors(ctx context.Context, ids []string, vecs [][]float32, k int, m
 		}
 		hits, searchErr := mem.Search(vecs[i], searchK, nil)
 		if searchErr != nil {
-			continue
+			return nil, fmt.Errorf("hnsw search %s: %w", id, searchErr)
 		}
 		var list []neighborHit
 		for _, h := range hits {

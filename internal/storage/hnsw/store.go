@@ -48,9 +48,11 @@ func Open(path string) (*Store, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, errors.New("hnsw: path is required")
 	}
+	g := hnswlib.NewGraph[string]()
+	g.EfSearch = 64
 	s := &Store{
 		path:  path,
-		graph: hnswlib.NewGraph[string](),
+		graph: g,
 		meta:  make(map[string]map[string]string),
 	}
 
@@ -212,18 +214,34 @@ func (s *Store) Search(query []float32, topK int, filterBookIDs []string) ([]sto
 		}
 	}
 
-	k := topK
-	if filter != nil {
-		// Filtered queries need enough candidates so filtering still yields topK hits.
-		k = s.graph.Len()
-	}
-	if k > s.graph.Len() {
-		k = s.graph.Len()
-	}
-	nodes := s.graph.Search(query, k)
 	distance := s.graph.Distance
 	if distance == nil {
 		distance = hnswlib.CosineDistance
+	}
+
+	var nodes []hnswlib.Node[string]
+	if s.graph.Len() <= 5000 {
+		nodes = make([]hnswlib.Node[string], 0, len(s.meta))
+		for id, meta := range s.meta {
+			if filter != nil {
+				if _, ok := filter[meta["book_id"]]; !ok {
+					continue
+				}
+			}
+			if vec, ok := s.graph.Lookup(id); ok {
+				nodes = append(nodes, hnswlib.MakeNode(id, vec))
+			}
+		}
+	} else {
+		k := topK
+		if filter != nil {
+			// Filtered queries need enough candidates so filtering still yields topK hits.
+			k = s.graph.Len()
+		}
+		if k > s.graph.Len() {
+			k = s.graph.Len()
+		}
+		nodes = s.graph.Search(query, k)
 	}
 
 	type ranked struct {

@@ -314,6 +314,9 @@ func (e *Engine) queryBlockIDs(ctx context.Context, question string) ([]string, 
 		hitLists = append(hitLists, hits)
 	}
 	if e.Vector != nil && e.Vector.Len() > 0 && e.Provider != nil {
+		if cp, ok := e.Provider.(*llm.CompositeProvider); ok && cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
+			return nil, errors.New("query semantic recall requires a configured real embedding model (local/none is disabled; configure [embedding] in ardea.toml)")
+		}
 		vecs, err := e.Provider.Embed(ctx, []string{question})
 		if err != nil {
 			return nil, err

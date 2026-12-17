@@ -88,3 +88,18 @@ func BuildSectionEmbedInput(bookTitle string, headingPath []string, summary stri
 	}
 	return full
 }
+
+// IsNonContentSection returns true for frontmatter/TOC sections with zero claims
+// so they do not pollute semantic vector retrieval.
+func IsNonContentSection(headingPath []string, title string, claimsCount int) bool {
+	if claimsCount > 0 {
+		return false
+	}
+	joined := strings.ToLower(strings.TrimSpace(strings.Join(append(append([]string(nil), headingPath...), title), " ")))
+	for _, kw := range []string{"目录", "版权", "封面", "扉页", "contents", "table of contents", "copyright"} {
+		if strings.Contains(joined, kw) {
+			return true
+		}
+	}
+	return false
+}

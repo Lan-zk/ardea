@@ -487,7 +487,13 @@ var lintMetaPhrases = []string{
 
 func lintIsClaimLine(s string) bool {
 	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "**") && strings.HasSuffix(s, "**") {
+		return false
+	}
 	s = strings.TrimLeft(s, ">*-+_ \t")
+	if strings.HasPrefix(s, "[[") && strings.HasSuffix(s, "]]") && !strings.Contains(s, "。") {
+		return false
+	}
 	if utf8.RuneCountInString(s) <= 25 || strings.HasSuffix(s, ":") || strings.HasSuffix(s, "：") || strings.HasPrefix(s, "#") {
 		return false
 	}

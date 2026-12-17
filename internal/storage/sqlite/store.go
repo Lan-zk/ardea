@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage"
@@ -443,6 +444,30 @@ func (s *Store) ReplaceWikiLinks(ctx context.Context, slug string, links []model
 			if err != nil {
 				return err
 			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) PruneWikiLinks(ctx context.Context, activeSlugs []string) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if len(activeSlugs) == 0 {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM links"); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, "DELETE FROM backlinks")
+			return err
+		}
+		placeholders := strings.Repeat(",?", len(activeSlugs))[1:]
+		args := make([]any, len(activeSlugs))
+		for i, slug := range activeSlugs {
+			args[i] = slug
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM links WHERE source_slug NOT IN ("+placeholders+")", args...); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM backlinks WHERE wiki_slug NOT IN ("+placeholders+")", args...); err != nil {
+			return err
 		}
 		return nil
 	})

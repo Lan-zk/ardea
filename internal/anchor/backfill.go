@@ -14,8 +14,9 @@ var (
 	numberedDefinition = regexp.MustCompile(`(?m)^\[\^\d+\]:[^\n]*(?:\n    [^\n]*)*(?:\n|$)`)
 	numberedRef        = regexp.MustCompile(`\[\^(\d+)\]`)
 	citation           = regexp.MustCompile(`\{\{quote:(a_[\w-]+)\}\}|\[\^(a_[\w-]+)\]`)
-	malformedCite      = regexp.MustCompile(`\[\^(a_[0-9a-f]{12,32})[^0-9a-f\]][^\]]*\]`)
-	bareAnchorID       = regexp.MustCompile(`a_[0-9a-f]{12,32}`)
+	malformedCite      = regexp.MustCompile(`\[\^(a_[0-9a-f]{4,32})[^0-9a-f\]][^\]]*\]`)
+	bareAnchorID       = regexp.MustCompile(`\ba_[0-9a-f]{6,32}\b`)
+	backtickFootnote   = regexp.MustCompile("`(" + `\[\^(?:a_[0-9a-f]{4,32}|\d+)\]` + ")`")
 	emptyParens        = regexp.MustCompile(`[（(]\s*[)）]`)
 )
 
@@ -148,7 +149,7 @@ func backfill(md string, numbered bool, lookup func(string) (*model.Anchor, *mod
 			if hasSingleOuterPair(quotes[id]) {
 				out.WriteString(quotes[id])
 			} else {
-				fmt.Fprintf(&out, "“%s”", quotes[id])
+				fmt.Fprintf(&out, "“%s”", innerQuotesToSingle(quotes[id]))
 			}
 		}
 		fmt.Fprintf(&out, "[^%s]", labelByID[id])
@@ -162,6 +163,7 @@ func backfill(md string, numbered bool, lookup func(string) (*model.Anchor, *mod
 }
 
 func sanitizeLeakedAnchors(body string, cleanBare bool, lookup func(string) (*model.Anchor, *model.Book, error)) string {
+	body = backtickFootnote.ReplaceAllString(body, "$1")
 	body = malformedCite.ReplaceAllStringFunc(body, func(tok string) string {
 		m := malformedCite.FindStringSubmatch(tok)
 		if len(m) > 1 {
@@ -215,4 +217,8 @@ func hasSingleOuterPair(s string) bool {
 		}
 	}
 	return depth == 0
+}
+
+func innerQuotesToSingle(s string) string {
+	return strings.NewReplacer("“", "‘", "”", "’").Replace(s)
 }
