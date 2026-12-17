@@ -11,3 +11,4 @@
 | 技术调研 | [research/00-architecture-overview.md](research/00-architecture-overview.md) | Ardea：个人智能图书馆架构设计汇总 | 早期项目构想汇总、6 大工程痛点分析与深度调研 Prompt（背景参考）。 |
 | 技术调研 | [research/01-local-first-architecture-survey.md](research/01-local-first-architecture-survey.md) | 个人单机、本地优先“Agent + 按需 LLM-Wiki”图书馆架构调研 | 前期调研参考一：双库隔离（`core/derived`）、Docling、FTS5、USearch 与版本化 Schema 分析。 |
 | 技术调研 | [research/02-microkernel-oss-and-tradeoffs.md](research/02-microkernel-oss-and-tradeoffs.md) | 个人单机“Agent+按需LLM-Wiki”图书馆架构深度调研：微内核设计、开源选型与工程权衡 | 前期调研参考二：三库挂载、MinerU 路由、双列 FTS5、抗漂移锚点与归因防幻觉文献综述。 |
+| 技术调研 | [research/repos/README.md](research/repos/README.md) | 开源 RAG / 知识库项目深度分析（RAGFlow、LightRAG、RAG-Anything、GraphRAG、Open Notebook） | 固定仓库快照逐项分析架构、决策记录、设计哲学与项目灵魂（每条结论锚定 commit/路径/行号），附横向对比小结与锚点校验脚本。 |

@@ -13,4 +13,5 @@ bin/
 coverage.out
 .ardea/
 test-lib/
+/repos/
 tmp/
