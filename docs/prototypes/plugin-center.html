@@ -1,0 +1,4153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ardea · 插件中心原型</title>
+<style>
+html, body { margin: 0; padding: 0; background: #e9ebef; }
+#proto-app, #proto-app * { box-sizing: border-box; }
+#proto-app {
+  --bg: #ffffff;
+  --rail: #f7f7f8;
+  --card: #ffffff;
+  --card-alt: #f7f7f8;
+  --active: #e8e8ec;
+  --border: #e6e6e9;
+  --border-sub: #ededf0;
+  --hover: #f0f0f3;
+  --text: #141417;
+  --muted: #6c6d76;
+  --faint: #9798a1;
+  --accent: #295d66;
+  --accent-fg: #ffffff;
+  --accent-soft: #eaf1f2;
+  --accent-text: #295d66;
+  --green: #2b6b5c;
+  --green-soft: #eaf5f1;
+  --amber: #a86210;
+  --amber-soft: #fdf5e6;
+  --blue: #365973;
+  --blue-soft: #f3f6fa;
+  --red: #c03939;
+  --red-soft: #fdf0f0;
+  --purple: #6d28d9;
+  --purple-soft: #f2ecfe;
+  --sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", "Segoe UI", "Microsoft YaHei", sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  height: 100vh;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 13.5px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+#proto-app.dark {
+  --bg: #111215;
+  --rail: #16171b;
+  --card: #16171b;
+  --card-alt: #1e2026;
+  --active: #252830;
+  --border: #252730;
+  --border-sub: #1f2129;
+  --hover: #1e2026;
+  --text: #ececf0;
+  --muted: #8c8e99;
+  --faint: #5d5f6a;
+  --accent: #5cb3a7;
+  --accent-fg: #0b1615;
+  --accent-soft: #1a2d2c;
+  --accent-text: #5cb3a7;
+  --green: #64bfa8;
+  --green-soft: #14211e;
+  --amber: #e0a34d;
+  --amber-soft: #282013;
+  --blue: #78a9cc;
+  --blue-soft: #161d26;
+  --red: #e56b6b;
+  --red-soft: #281718;
+  --purple: #c084fc;
+  --purple-soft: #312148;
+}
+#proto-app button, #proto-app input { font: inherit; color: inherit; }
+#proto-app button { cursor: pointer; }
+#proto-app :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#proto-app h1, #proto-app h2, #proto-app h3, #proto-app p, #proto-app dl, #proto-app dd, #proto-app blockquote { margin: 0; }
+
+.ico { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+.ico.sm { width: 14px; height: 14px; }
+.ico.lg { width: 20px; height: 20px; }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.dot { width: 6px; height: 6px; border-radius: 999px; display: inline-block; flex-shrink: 0; background: var(--faint); }
+.dot.green { background: var(--green); }
+.dot.amber { background: var(--amber); }
+.dot.red { background: var(--red); }
+
+/* ---------- sidebar ---------- */
+.sidebar { width: 232px; flex: 0 0 232px; background: var(--rail); border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; padding-bottom: 8px; }
+.brand { height: 48px; display: flex; align-items: center; gap: 9px; padding: 0 16px; font-weight: 700; font-size: 15px; letter-spacing: .01em; }
+.brand-mark { width: 24px; height: 24px; border-radius: 7px; background: var(--accent); color: var(--accent-fg); display: grid; place-items: center; flex-shrink: 0; }
+.new-ask { margin: 2px 12px 10px; display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); font-weight: 600; font-size: 12.5px; text-align: left; }
+.new-ask:hover { background: var(--hover); }
+.lib-label { padding: 0 16px 8px; font-size: 11px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nav { display: flex; flex-direction: column; gap: 2px; padding: 0 10px 6px; }
+.nav-item { display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 10px; border: none; background: transparent; border-radius: 7px; color: var(--muted); font-size: 13px; text-align: left; }
+.nav-item:hover { background: var(--hover); color: var(--text); }
+.nav-item.is-active { background: var(--active); color: var(--text); font-weight: 600; }
+.nav-item .count { margin-left: auto; font-size: 11px; color: var(--faint); }
+.divider { height: 1px; background: var(--border-sub); margin: 8px 14px; }
+.side-label { padding: 4px 16px 6px; font-size: 11px; color: var(--faint); }
+.threads { padding: 0 10px; display: flex; flex-direction: column; gap: 1px; }
+.thread-btn { display: flex; align-items: center; gap: 8px; padding: 6px 10px 6px 14px; border: none; background: transparent; border-radius: 6px; color: var(--muted); font-size: 12px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 100%; }
+.thread-btn:hover { background: var(--hover); color: var(--text); }
+.thread-btn span { overflow: hidden; text-overflow: ellipsis; }
+.side-spacer { flex: 1; }
+.side-footer { border-top: 1px solid var(--border); margin-top: 8px; padding: 8px 10px 0; display: flex; align-items: center; gap: 4px; }
+.mcp { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); margin-right: auto; padding-left: 4px; }
+.side-icon-btn { width: 28px; height: 28px; border-radius: 6px; border: none; background: transparent; color: var(--muted); display: grid; place-items: center; }
+.side-icon-btn:hover { background: var(--hover); color: var(--text); }
+.side-icon-btn.is-active { background: var(--active); color: var(--text); }
+
+/* ---------- main shell ---------- */
+.app-main { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; background: var(--bg); }
+.topbar { height: 46px; flex: 0 0 46px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 0 20px; }
+.crumbs { font-size: 12.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.crumbs b { color: var(--text); font-weight: 600; }
+.lib-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; background: var(--card-alt); white-space: nowrap; }
+.view-host { flex: 1; min-height: 0; position: relative; }
+.proto-view { height: 100%; min-height: 0; }
+
+/* ---------- shared controls ---------- */
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: 7px; border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 12.5px; font-weight: 500; white-space: nowrap; transition: background .12s ease, border-color .12s ease; }
+.btn:hover:not(:disabled) { background: var(--hover); }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); font-weight: 600; }
+.btn.primary:hover:not(:disabled) { filter: brightness(1.06); }
+.btn.danger { background: var(--red); border-color: var(--red); color: #fff; }
+.btn.danger:hover:not(:disabled) { filter: brightness(1.06); }
+.btn.danger-ghost { color: var(--red); border-color: transparent; background: transparent; }
+.btn.danger-ghost:hover:not(:disabled) { background: var(--red-soft); }
+.btn.sm { height: 28px; padding: 0 9px; font-size: 12px; }
+.icon-btn { width: 28px; height: 28px; border-radius: 6px; border: 1px solid var(--border); background: var(--card); display: inline-grid; place-items: center; color: var(--text); }
+.icon-btn:hover:not(:disabled) { background: var(--hover); }
+.icon-btn:disabled { opacity: .35; cursor: not-allowed; }
+.tag { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 4px; background: var(--card-alt); border: 1px solid var(--border-sub); font-size: 11px; color: var(--muted); white-space: nowrap; }
+.tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.pill { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600; white-space: nowrap; }
+.pill.ready { background: var(--green-soft); color: var(--green); }
+.pill.bad { background: var(--red-soft); color: var(--red); }
+
+/* ---------- settings layout ---------- */
+.settings-layout { display: flex; height: 100%; min-height: 0; }
+.settings-rail { width: 204px; flex: 0 0 204px; border-right: 1px solid var(--border); padding: 12px 10px; overflow-y: auto; background: var(--bg); display: flex; flex-direction: column; gap: 2px; }
+.cat-btn { display: flex; align-items: center; gap: 9px; height: 32px; padding: 0 10px; border: none; border-radius: 7px; background: transparent; color: var(--muted); font-size: 12.5px; text-align: left; white-space: nowrap; width: 100%; }
+.cat-btn:hover { background: var(--hover); color: var(--text); }
+.cat-btn.is-active { background: var(--active); color: var(--text); font-weight: 600; }
+.settings-content { flex: 1; min-width: 0; overflow-y: auto; padding: 22px 28px 40px; }
+.settings-inner { max-width: 1080px; margin: 0 auto; }
+.page-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 14px; }
+.page-head h1 { font-size: 21px; line-height: 1.25; margin: 0 0 4px; letter-spacing: -.01em; font-weight: 650; }
+.page-sub { margin: 0; color: var(--muted); font-size: 12.5px; max-width: 640px; }
+.head-actions { display: flex; gap: 8px; flex-shrink: 0; padding-top: 2px; }
+.summary-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; padding: 9px 13px; border: 1px solid var(--border); background: var(--card-alt); border-radius: 8px; font-size: 12px; color: var(--muted); margin-bottom: 16px; }
+.sum-item { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.sum-item b { color: var(--text); font-weight: 600; }
+.sum-item.warn { color: var(--amber); }
+.sum-item[hidden] { display: none; }
+.sum-sep { width: 1px; height: 12px; background: var(--border); }
+.sum-builtin { margin-left: auto; color: var(--faint); font-size: 11.5px; text-align: right; }
+
+/* ---------- plugins page ---------- */
+.plugins-layout { display: flex; gap: 16px; align-items: flex-start; }
+.plugin-list { width: 286px; flex: 0 0 286px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); padding: 8px; max-height: calc(100vh - 252px); overflow-y: auto; }
+.group-label { display: flex; align-items: center; gap: 6px; font-size: 10.5px; letter-spacing: .06em; color: var(--faint); padding: 8px 8px 5px; font-weight: 600; }
+.group-label:first-child { padding-top: 4px; }
+.plugin-row { width: 100%; display: flex; align-items: center; gap: 9px; padding: 9px 8px; border: none; border-radius: 8px; background: transparent; text-align: left; margin-bottom: 2px; }
+.plugin-row:hover { background: var(--hover); }
+.plugin-row.is-selected { background: var(--accent-soft); }
+.plugin-row.is-selected .p-name { color: var(--accent-text); }
+.p-icon { width: 30px; height: 30px; border-radius: 8px; background: var(--card-alt); border: 1px solid var(--border-sub); display: grid; place-items: center; color: var(--muted); flex: 0 0 30px; }
+.plugin-row.is-selected .p-icon { background: var(--bg); color: var(--accent-text); border-color: var(--border); }
+.p-main { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 1px; }
+.p-name { font-size: 12.5px; font-weight: 600; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.p-meta { font-size: 11px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.status-text { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 600; flex-shrink: 0; }
+.status-text.ready { color: var(--green); }
+.status-text.bad { color: var(--red); }
+
+.plugin-detail { flex: 1; min-width: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--card); padding: 18px 20px; display: flex; flex-direction: column; gap: 13px; }
+.detail-head { display: flex; align-items: center; gap: 12px; }
+.detail-icon { width: 42px; height: 42px; border-radius: 10px; background: var(--accent-soft); color: var(--accent-text); display: grid; place-items: center; flex: 0 0 42px; }
+.detail-name-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.detail-name-row h2 { font-size: 17px; font-weight: 650; line-height: 1.3; }
+.detail-id { font-size: 11.5px; color: var(--faint); margin-top: 2px; }
+.detail-desc { color: var(--muted); font-size: 12.5px; max-width: 640px; }
+.error-box { border: 1px solid var(--border); background: var(--red-soft); border-radius: 8px; padding: 11px 13px; display: flex; flex-direction: column; gap: 3px; }
+.error-box[hidden] { display: none; }
+.eb-title { font-weight: 650; font-size: 12.5px; display: flex; align-items: center; gap: 6px; color: var(--red); }
+.eb-body { color: var(--text); font-size: 12px; line-height: 1.55; }
+.eb-code { color: var(--faint); font-size: 10.5px; }
+.detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px 18px; padding: 14px 0; border-top: 1px solid var(--border-sub); border-bottom: 1px solid var(--border-sub); }
+.dg-item { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.dg-item.wide { grid-column: 1 / -1; }
+.dg-label { font-size: 10.5px; color: var(--faint); letter-spacing: .02em; }
+.dg-val { font-size: 12.5px; color: var(--text); word-break: break-word; line-height: 1.5; }
+.dg-val.path { font-size: 11px; color: var(--muted); }
+.check-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.check-result { font-size: 12px; padding: 7px 10px; border-radius: 7px; display: inline-flex; align-items: center; gap: 6px; line-height: 1.45; }
+.check-result[hidden] { display: none; }
+.check-result.ok { background: var(--green-soft); color: var(--green); }
+.check-result.fail { background: var(--red-soft); color: var(--red); }
+.detail-footer { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: auto; padding-top: 2px; }
+.detail-foot-note { font-size: 11.5px; color: var(--faint); }
+
+/* ---------- empty state ---------- */
+.empty-state { border: 1px solid var(--border); border-radius: 12px; background: var(--card); padding: 46px 28px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 10px; }
+.empty-icon { width: 48px; height: 48px; border-radius: 12px; background: var(--accent-soft); color: var(--accent-text); display: grid; place-items: center; margin-bottom: 2px; }
+.empty-state h2 { font-size: 16px; font-weight: 650; }
+.empty-state p { color: var(--muted); font-size: 12.5px; max-width: 520px; line-height: 1.6; }
+.empty-builtin { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; margin-top: 4px; }
+.empty-actions { display: flex; gap: 8px; margin-top: 12px; }
+
+/* ---------- add plugin ---------- */
+.back-link { display: inline-flex; align-items: center; gap: 6px; border: none; background: transparent; color: var(--muted); font-size: 12px; padding: 4px 0; margin-bottom: 8px; }
+.back-link:hover { color: var(--text); }
+.add-form { display: flex; flex-direction: column; gap: 14px; max-width: 780px; }
+.form-card { border: 1px solid var(--border); border-radius: 10px; background: var(--card); padding: 18px 20px; display: flex; flex-direction: column; gap: 16px; }
+.field { display: flex; flex-direction: column; gap: 6px; }
+.field label { font-size: 12.5px; font-weight: 600; }
+.field-help { font-size: 12px; color: var(--muted); }
+.path-row { display: flex; gap: 8px; align-items: stretch; }
+.path-row input { flex: 1; min-width: 0; height: 34px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); padding: 0 10px; font-family: var(--mono); font-size: 12px; color: var(--text); }
+.path-row input:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.path-row input[aria-invalid="true"] { border-color: var(--red); }
+.field-hint { font-size: 11px; color: var(--faint); line-height: 1.5; }
+.trust-note { display: flex; gap: 9px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--border-sub); border-radius: 8px; background: var(--card-alt); font-size: 12px; color: var(--muted); line-height: 1.55; }
+.trust-note .ico { color: var(--muted); margin-top: 1px; }
+.trust-note b { color: var(--text); font-weight: 600; }
+.manifest-preview { border: 1px solid var(--border); border-radius: 9px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; background: var(--bg); }
+.preview-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.preview-ok { display: inline-flex; align-items: center; gap: 6px; color: var(--green); font-size: 12px; font-weight: 600; }
+.preview-state { font-size: 11px; color: var(--faint); }
+.preview-state.warn { color: var(--amber); font-weight: 600; }
+.preview-body { display: flex; gap: 12px; align-items: flex-start; }
+.preview-icon { width: 36px; height: 36px; border-radius: 9px; background: var(--accent-soft); color: var(--accent-text); display: grid; place-items: center; flex: 0 0 36px; }
+.preview-name { font-size: 14px; font-weight: 650; line-height: 1.4; }
+.preview-ver { color: var(--faint); font-weight: 500; font-size: 12px; margin-left: 5px; }
+.preview-id { font-size: 11px; color: var(--faint); margin-top: 1px; }
+.preview-desc { margin-top: 6px; font-size: 12px; color: var(--muted); line-height: 1.55; }
+.preview-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px 18px; border-top: 1px solid var(--border-sub); padding-top: 10px; }
+.pv-item { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.pv-item.wide { grid-column: 1 / -1; }
+.pv-label { font-size: 10.5px; color: var(--faint); }
+.pv-val { font-size: 12px; word-break: break-word; line-height: 1.5; }
+.pv-val.path { font-size: 11px; color: var(--muted); }
+.preview-exists { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-radius: 7px; background: var(--amber-soft); color: var(--amber); font-size: 12px; line-height: 1.45; }
+.preview-note { font-size: 12px; color: var(--muted); line-height: 1.55; }
+.form-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.add-error { border: 1px solid var(--border); background: var(--red-soft); border-radius: 9px; padding: 14px 16px; display: flex; flex-direction: column; gap: 5px; }
+.ae-head { display: flex; align-items: center; gap: 6px; color: var(--red); font-size: 11.5px; font-weight: 650; }
+.add-error h3 { font-size: 14px; color: var(--text); font-weight: 650; line-height: 1.45; }
+.add-error p { font-size: 12.5px; color: var(--muted); line-height: 1.55; }
+.add-error .ae-detail { font-size: 11px; color: var(--faint); word-break: break-word; }
+
+/* ---------- outputs ---------- */
+.outputs-layout { display: flex; height: 100%; min-height: 0; }
+.outputs-list { width: 252px; flex: 0 0 252px; border-right: 1px solid var(--border); display: flex; flex-direction: column; min-height: 0; background: var(--bg); }
+.filter-row { display: flex; gap: 4px; padding: 12px 12px 8px; flex-wrap: wrap; }
+.chip { border: none; background: transparent; color: var(--muted); font-size: 11.5px; font-weight: 500; padding: 4px 8px; border-radius: 5px; white-space: nowrap; }
+.chip:hover { background: var(--hover); color: var(--text); }
+.chip.is-active { background: var(--active); color: var(--text); font-weight: 600; }
+.out-list-body { flex: 1; overflow-y: auto; padding: 4px 10px 12px; display: flex; flex-direction: column; gap: 2px; }
+.out-item { display: flex; align-items: flex-start; gap: 8px; padding: 9px 8px; border: none; border-radius: 8px; background: transparent; text-align: left; width: 100%; }
+.out-item:hover { background: var(--hover); }
+.out-item.is-selected { background: var(--active); }
+.out-item[hidden] { display: none; }
+.out-badge { display: inline-flex; align-items: center; justify-content: center; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; letter-spacing: .02em; flex-shrink: 0; line-height: 1.4; }
+.out-badge.pptx { background: var(--amber-soft); color: var(--amber); }
+.out-badge.big { font-size: 11px; padding: 4px 8px; border-radius: 6px; margin-top: 2px; }
+.out-main { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.out-title { font-size: 12.5px; font-weight: 600; color: var(--text); line-height: 1.4; }
+.out-meta { font-size: 11px; color: var(--faint); }
+.out-empty { padding: 22px 12px; text-align: center; color: var(--muted); font-size: 12px; display: flex; flex-direction: column; gap: 8px; align-items: center; line-height: 1.5; }
+.out-empty[hidden] { display: none; }
+.link-btn { border: none; background: transparent; color: var(--accent-text); font-size: 12px; font-weight: 600; padding: 2px 4px; border-radius: 4px; }
+.link-btn:hover { text-decoration: underline; }
+.outputs-stage { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; background: var(--bg); }
+.stage-scroll { max-width: 960px; margin: 0 auto; padding: 22px 28px 96px; display: flex; flex-direction: column; gap: 16px; }
+.art-head { display: flex; align-items: flex-start; gap: 10px; }
+.art-title-wrap { min-width: 0; flex: 1; }
+.art-head h1 { font-size: 19px; font-weight: 650; letter-spacing: -.01em; line-height: 1.3; margin-bottom: 3px; }
+.art-meta { font-size: 11.5px; color: var(--muted); line-height: 1.45; }
+.viewer-card { border: 1px solid var(--border); border-radius: 12px; background: var(--card); overflow: hidden; }
+.viewer-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 14px; border-bottom: 1px solid var(--border-sub); font-size: 11.5px; color: var(--muted); }
+.viewer-plugin { display: inline-flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.viewer-page { font-family: var(--mono); font-size: 11px; color: var(--faint); white-space: nowrap; }
+.slide-stage { background: var(--card-alt); padding: 20px; overflow: auto; text-align: center; }
+.slide { display: inline-block; vertical-align: top; text-align: left; width: calc(82% * var(--slide-zoom, 1)); max-width: calc(800px * var(--slide-zoom, 1)); min-width: 340px; aspect-ratio: 16 / 9; container-type: inline-size; border-radius: 6px; overflow: hidden; box-shadow: 0 10px 30px rgba(15, 23, 30, .12); background: #fbfaf6; color: #20272b; }
+.slide-inner { width: 100%; height: 100%; display: flex; flex-direction: column; position: relative; padding: 5.4cqw 6.2cqw 4.2cqw; background: radial-gradient(120% 100% at 100% 0%, rgba(41, 93, 102, .07), transparent 55%), #fbfaf6; }
+.slide-inner.cover { background: linear-gradient(135deg, #1e454d 0%, #295d66 58%, #34707a 100%); color: #f6f2e9; padding: 6.5cqw 7cqw; }
+.s-eyebrow { font-size: 1.45cqw; letter-spacing: .14em; text-transform: uppercase; font-weight: 650; color: #8a6d3a; margin-bottom: 1.5cqw; }
+.cover .s-eyebrow { color: #d8bd8b; }
+.s-title { font-size: 4.35cqw; line-height: 1.18; font-weight: 700; letter-spacing: -.015em; margin-bottom: 2.2cqw; color: #1c2a2e; }
+.cover .s-title { font-size: 5.5cqw; color: #fbf7ee; margin-bottom: 2.2cqw; max-width: 86%; }
+.s-rule { width: 6.5cqw; height: .38cqw; background: #b58a45; border-radius: 99px; margin-bottom: 2.6cqw; flex-shrink: 0; }
+.s-sub { font-size: 2.25cqw; color: #d9e3e4; line-height: 1.5; max-width: 78%; }
+.cover-meta { margin-top: auto; font-size: 1.5cqw; color: #b9cfd2; letter-spacing: .03em; }
+.s-bullets { display: flex; flex-direction: column; gap: 1.8cqw; margin-top: .4cqw; }
+.s-bullet { display: flex; gap: 1.5cqw; align-items: flex-start; font-size: 2.32cqw; line-height: 1.5; color: #2a3338; }
+.s-num { flex: 0 0 3.1cqw; height: 3.1cqw; border-radius: 99px; background: #eaf1f2; color: #295d66; font-size: 1.55cqw; font-weight: 700; display: flex; align-items: center; justify-content: center; margin-top: .2cqw; }
+.s-bullet b { font-weight: 700; color: #173a41; }
+.s-foot { position: absolute; left: 6.2cqw; right: 6.2cqw; bottom: 3.2cqw; display: flex; align-items: center; justify-content: space-between; gap: 2cqw; border-top: 1px solid rgba(30, 60, 66, .14); padding-top: 1.6cqw; font-size: 1.4cqw; color: #758187; }
+.s-cite { color: #295d66; font-weight: 600; }
+.s-page { font-family: var(--mono); letter-spacing: .06em; color: #97a2a7; white-space: nowrap; }
+.cover .s-foot { border-top-color: rgba(255, 255, 255, .18); color: #b9cfd2; }
+.cover .s-cite { color: #d8bd8b; }
+.cover .s-page { color: #9db8bc; }
+.viewer-controls { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border-sub); flex-wrap: wrap; }
+.viewer-controls .spacer { flex: 1; }
+.zoom-group { display: inline-flex; align-items: center; gap: 4px; }
+.zoom-label { font-size: 11px; color: var(--muted); min-width: 38px; text-align: center; }
+
+.provenance { border: 1px solid var(--border); border-radius: 12px; background: var(--card); padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; }
+.prov-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.prov-head h2 { font-size: 13.5px; font-weight: 650; }
+.prov-tags { display: flex; gap: 6px; flex-wrap: wrap; }
+.prov-sub { font-size: 12px; color: var(--muted); line-height: 1.55; }
+.prov-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.prov-quote { border: 1px solid var(--border-sub); border-radius: 8px; background: var(--card-alt); padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.q-src { font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.anchor { color: var(--accent-text); font-size: 10.5px; background: var(--bg); border: 1px solid var(--border-sub); padding: 1px 5px; border-radius: 4px; }
+.prov-quote blockquote { font-size: 12.5px; line-height: 1.6; color: var(--text); }
+.prov-foot { font-size: 11px; color: var(--faint); line-height: 1.5; word-break: break-word; }
+
+.missing-viewer { border: 1px solid var(--border); border-radius: 12px; background: var(--card); padding: 36px 24px; display: flex; flex-direction: column; align-items: center; text-align: center; gap: 9px; }
+.mv-icon { width: 52px; height: 52px; border-radius: 12px; background: var(--amber-soft); color: var(--amber); display: grid; place-items: center; margin-bottom: 2px; }
+.missing-viewer h2 { font-size: 16px; font-weight: 650; }
+.missing-viewer p { font-size: 12.5px; color: var(--muted); max-width: 520px; line-height: 1.6; }
+.file-chip { display: inline-flex; align-items: center; gap: 6px; margin-top: 4px; padding: 5px 10px; border: 1px solid var(--border-sub); border-radius: 7px; background: var(--card-alt); font-size: 11px; color: var(--muted); max-width: 100%; }
+.file-chip .mono { font-size: 10.5px; word-break: break-all; text-align: left; }
+.mv-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; margin-top: 10px; }
+
+/* ---------- modal & toast ---------- */
+.modal-root { position: absolute; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; padding: 24px; }
+.modal-root[hidden] { display: none; }
+.modal-scrim { position: absolute; inset: 0; background: rgba(18, 19, 24, .36); }
+.modal-card { position: relative; width: min(460px, 100%); max-height: calc(100% - 32px); overflow-y: auto; background: var(--card); border: 1px solid var(--border); border-radius: 12px; box-shadow: 0 20px 60px rgba(15, 20, 25, .25); padding: 18px 20px; display: flex; flex-direction: column; gap: 10px; }
+.modal-card:focus { outline: none; }
+.modal-card h2 { font-size: 15px; font-weight: 650; line-height: 1.4; }
+.modal-body { font-size: 12.5px; color: var(--muted); line-height: 1.6; display: flex; flex-direction: column; gap: 8px; }
+.modal-body strong { color: var(--text); font-weight: 600; }
+.diag-item { display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--border-sub); border-radius: 7px; background: var(--card-alt); }
+.diag-item .dot { margin-top: 5px; }
+.diag-item .diag-text { min-width: 0; }
+.diag-item b { color: var(--text); font-weight: 600; display: block; }
+.modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+.modal-actions .btn[hidden] { display: none; }
+.toast-region { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 120; display: flex; flex-direction: column; align-items: center; gap: 6px; pointer-events: none; max-width: calc(100% - 32px); }
+.toast { background: #1c2024; color: #fff; font-size: 12px; padding: 8px 13px; border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, .2); animation: toastIn .18s ease-out; max-width: 100%; text-align: center; line-height: 1.45; }
+#proto-app.dark .toast { background: #2c3238; }
+@keyframes toastIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+
+/* ---------- responsive ---------- */
+@media (max-width: 1060px) {
+  .sidebar { width: 64px; flex-basis: 64px; align-items: stretch; }
+  .brand { justify-content: center; padding: 0; }
+  .brand-text, .new-ask .btn-label, .lib-label, .side-label, .threads, .nav-item .nav-label, .nav-item .count, .mcp span { display: none; }
+  .new-ask { width: 38px; margin: 4px auto 10px; padding: 0; justify-content: center; }
+  .nav-item { justify-content: center; padding: 0; }
+  .side-footer { justify-content: center; padding: 8px 0 0; }
+  .settings-rail { width: 176px; flex-basis: 176px; }
+}
+@media (max-width: 900px) {
+  .settings-rail { width: 56px; flex-basis: 56px; padding: 12px 7px; }
+  .cat-btn { justify-content: center; padding: 0; }
+  .cat-label { display: none; }
+  .settings-content { padding: 18px 16px 34px; }
+  .page-head { flex-direction: column; gap: 10px; }
+  .head-actions { flex-wrap: wrap; }
+  .sum-builtin { margin-left: 0; text-align: left; width: 100%; }
+  .plugins-layout { flex-direction: column; align-items: stretch; }
+  .plugin-list { width: 100%; flex-basis: auto; max-height: 232px; }
+  .detail-grid, .preview-grid, .prov-grid { grid-template-columns: 1fr; }
+  .outputs-list { width: 204px; flex-basis: 204px; }
+  .stage-scroll { padding: 18px 16px 34px; }
+  .art-head { flex-wrap: wrap; }
+}
+@media (max-width: 720px) {
+  .outputs-layout { flex-direction: column; }
+  .outputs-list { width: 100%; flex-basis: auto; border-right: none; border-bottom: 1px solid var(--border); max-height: 168px; }
+  .filter-row { padding: 8px 10px 4px; }
+  .slide { width: calc(92% * var(--slide-zoom, 1)); min-width: 260px; }
+  .path-row { flex-direction: column; align-items: stretch; }
+  .viewer-controls .spacer { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #proto-app *, #proto-app *::before, #proto-app *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+}
+</style>
+<style id="proto-ui-style">
+/*
+ * proto-ui annotation layer runtime styles.
+ * Inline this file inside <style id="proto-ui-style"> in the prototype HTML.
+ * All chrome is neutral and scoped under .proto-ui-* / #proto-ui-* so it never
+ * changes the prototype's own visual style.
+ */
+
+/* Views are managed by the runtime: only the active view is shown. */
+.proto-view[hidden] {
+  display: none !important;
+}
+
+/* ---------- Clean-mode entry button ---------- */
+
+.proto-ui-toggle {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2147483000;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #1f2937;
+  font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.14);
+  backdrop-filter: blur(6px);
+}
+
+.proto-ui-toggle:hover {
+  background: #ffffff;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.18);
+}
+
+.proto-ui-toggle:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+.proto-ui-toggle[hidden] {
+  display: none !important;
+}
+
+.proto-ui-toggle-key {
+  font-size: 10px;
+  font-weight: 500;
+  color: #6b7280;
+}
+
+/* ---------- Annotation mode overlay ---------- */
+
+.proto-ui-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483000;
+  overflow: hidden;
+  background: #e9ebef;
+  color: #1f2937;
+  font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: left;
+}
+
+.proto-ui-overlay *,
+.proto-ui-overlay *::before,
+.proto-ui-overlay *::after {
+  box-sizing: border-box;
+}
+
+.proto-ui-overlay[hidden] {
+  display: none !important;
+}
+
+.proto-ui-overlay [hidden] {
+  display: none !important;
+}
+
+/* ---------- Top bar ---------- */
+
+.proto-ui-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 16px;
+  background: rgba(255, 255, 255, 0.88);
+  border-bottom: 1px solid rgba(15, 23, 42, 0.1);
+  backdrop-filter: blur(8px);
+  z-index: 8;
+}
+
+.proto-ui-bar-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: #111827;
+}
+
+.proto-ui-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.proto-ui-btn {
+  appearance: none;
+  -webkit-appearance: none;
+  margin: 0;
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  border-radius: 6px;
+  background: #ffffff;
+  color: #1f2937;
+  padding: 5px 10px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.proto-ui-btn:hover {
+  background: #f3f4f6;
+}
+
+.proto-ui-btn:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+.proto-ui-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+  background: #ffffff;
+}
+
+.proto-ui-btn-primary {
+  background: #111827;
+  border-color: #111827;
+  color: #ffffff;
+}
+
+.proto-ui-btn-primary:hover {
+  background: #1f2937;
+}
+
+/* ---------- Screen / state index ---------- */
+
+.proto-ui-index {
+  position: absolute;
+  top: 54px;
+  right: 16px;
+  width: 250px;
+  max-height: 70vh;
+  overflow: auto;
+  padding: 8px;
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 10px;
+  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.18);
+  z-index: 9;
+  pointer-events: auto;
+}
+
+.proto-ui-index-group + .proto-ui-index-group {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+}
+
+.proto-ui-index-title {
+  padding: 3px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #6b7280;
+}
+
+.proto-ui-index-item {
+  appearance: none;
+  -webkit-appearance: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  margin: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #374151;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.proto-ui-index-item:hover {
+  background: #f3f4f6;
+}
+
+.proto-ui-index-item.is-active {
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.proto-ui-index-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #2563eb;
+  opacity: 0;
+}
+
+.proto-ui-index-item.is-active .proto-ui-index-dot {
+  opacity: 1;
+}
+
+/* ---------- Stage & screen-in-screen frame ---------- */
+
+.proto-ui-stage {
+  position: absolute;
+  top: 58px;
+  left: 0;
+  right: 0;
+  bottom: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.proto-ui-overlay.is-fallback .proto-ui-stage {
+  right: 248px;
+}
+
+.proto-ui-overlay.proto-ui-touring .proto-ui-stage {
+  bottom: var(--proto-tour-reserve, 190px);
+}
+
+.proto-ui-frame-wrap {
+  position: relative;
+  flex: none;
+  overflow: hidden;
+  border-radius: 10px;
+  box-shadow: 0 14px 48px rgba(15, 23, 42, 0.22), 0 0 0 1px rgba(15, 23, 42, 0.12);
+  background: #ffffff;
+}
+
+.proto-ui-frame {
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: auto;
+  transform-origin: top left;
+  background: #ffffff;
+}
+
+/* ---------- Connector lines, pins, cards, focus ---------- */
+
+.proto-ui-lines {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.proto-ui-lines path {
+  fill: none;
+  stroke: #94a3b8;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  transition: stroke 0.12s ease, stroke-width 0.12s ease;
+}
+
+.proto-ui-lines path.is-active {
+  stroke: #2563eb;
+  stroke-width: 2;
+}
+
+.proto-ui-pins,
+.proto-ui-cards,
+.proto-ui-focus {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.proto-ui-focus {
+  z-index: 6;
+}
+
+.proto-ui-pin {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  padding: 0;
+  border: 2px solid #ffffff;
+  border-radius: 50%;
+  background: #2563eb;
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 1px 5px rgba(15, 23, 42, 0.35);
+  pointer-events: auto;
+  transform: translate(-50%, -50%);
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+
+.proto-ui-pin:hover,
+.proto-ui-pin.is-active {
+  background: #1d4ed8;
+  transform: translate(-50%, -50%) scale(1.15);
+}
+
+.proto-ui-pin:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
+}
+
+.proto-ui-card {
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 9px 11px;
+  border: 1px solid rgba(15, 23, 42, 0.13);
+  border-radius: 9px;
+  background: #ffffff;
+  color: #1f2937;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.12);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.48;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
+}
+
+.proto-ui-card:hover,
+.proto-ui-card.is-hover {
+  border-color: rgba(37, 99, 235, 0.45);
+}
+
+.proto-ui-card.is-active {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.18), 0 6px 20px rgba(15, 23, 42, 0.16);
+}
+
+.proto-ui-card-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 0;
+}
+
+.proto-ui-card-num {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #e0e7ff;
+  color: #1d4ed8;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.proto-ui-card-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #111827;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.proto-ui-card-summary {
+  margin-top: 3px;
+  color: #4b5563;
+  font-size: 11.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.proto-ui-card-summary:empty {
+  display: none;
+}
+
+.proto-ui-card-body {
+  display: none;
+  margin: 7px 0 0;
+  color: #4b5563;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.proto-ui-card.is-expanded {
+  z-index: 20;
+  padding: 10px 12px;
+}
+
+.proto-ui-card.is-expanded .proto-ui-card-title {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.proto-ui-card.is-expanded .proto-ui-card-summary {
+  display: none;
+}
+
+.proto-ui-card.is-expanded .proto-ui-card-body {
+  display: block;
+}
+
+.proto-ui-card.is-focused {
+  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.24), 0 0 0 2px rgba(37, 99, 235, 0.18);
+}
+
+/* ---------- Fallback collapsed entry list ---------- */
+
+.proto-ui-list {
+  position: absolute;
+  top: 58px;
+  right: 12px;
+  width: 220px;
+  max-height: calc(100vh - 84px);
+  overflow: auto;
+  padding: 6px;
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(15, 23, 42, 0.16);
+  z-index: 7;
+  pointer-events: auto;
+}
+
+.proto-ui-entry {
+  appearance: none;
+  -webkit-appearance: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  width: 100%;
+  margin: 0;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: #374151;
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.proto-ui-entry + .proto-ui-entry {
+  margin-top: 2px;
+}
+
+.proto-ui-entry:hover {
+  background: #f3f4f6;
+}
+
+.proto-ui-entry.is-active {
+  background: #eff6ff;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.proto-ui-entry .proto-ui-card-num {
+  width: 17px;
+  height: 17px;
+  font-size: 10px;
+}
+
+.proto-ui-entry-title {
+  min-width: 0;
+  padding-top: 1px;
+  overflow-wrap: anywhere;
+}
+
+/* ---------- Highlight box ---------- */
+
+.proto-ui-hl {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border: 2px solid #2563eb;
+  border-radius: 6px;
+  background: rgba(37, 99, 235, 0.08);
+  box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.14);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.proto-ui-hl.proto-ui-hl-tour {
+  border-width: 3px;
+  border-color: #d97706;
+  background: rgba(245, 158, 11, 0.1);
+  box-shadow: 0 0 0 5px rgba(245, 158, 11, 0.18);
+}
+
+/* ---------- Step walkthrough panel ---------- */
+
+.proto-ui-tour {
+  position: absolute;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  width: min(560px, calc(100vw - 32px));
+  max-height: 42vh;
+  overflow: auto;
+  padding: 14px 16px;
+  background: #ffffff;
+  border: 1px solid rgba(15, 23, 42, 0.12);
+  border-radius: 12px;
+  box-shadow: 0 14px 40px rgba(15, 23, 42, 0.22);
+  z-index: 10;
+  pointer-events: auto;
+}
+
+.proto-ui-tour-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.proto-ui-tour-step {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: #d97706;
+}
+
+.proto-ui-tour-hint {
+  font-size: 11px;
+  color: #6b7280;
+}
+
+.proto-ui-tour-title {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #111827;
+}
+
+.proto-ui-tour-body {
+  margin: 4px 0 12px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: #4b5563;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.proto-ui-tour-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* While a walkthrough is active, keep focus on the target and step panel. */
+.proto-ui-overlay.proto-ui-touring .proto-ui-cards,
+.proto-ui-overlay.proto-ui-touring .proto-ui-pins,
+.proto-ui-overlay.proto-ui-touring .proto-ui-lines,
+.proto-ui-overlay.proto-ui-touring .proto-ui-list,
+.proto-ui-overlay.proto-ui-touring .proto-ui-focus {
+  display: none !important;
+}
+
+</style>
+</head>
+<body>
+<div id="proto-app">
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+    <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></symbol>
+    <symbol id="i-wiki" viewBox="0 0 24 24"><path d="M4 4h11a3 3 0 0 1 3 3v13H7a3 3 0 0 1-3-3V4z"/><path d="M8 8h6M8 12h6"/></symbol>
+    <symbol id="i-map" viewBox="0 0 24 24"><path d="M9 4 3 6v14l6-2 6 2 6-2V4l-6 2-6-2z"/><path d="M9 4v14M15 6v14"/></symbol>
+    <symbol id="i-outputs" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+    <symbol id="i-health" viewBox="0 0 24 24"><path d="M3 12h4l2-5 4 10 2-5h6"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5h.1a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/><path d="M1 14h6M9 8h6M17 16h6"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 2 9 5-9 5-9-5 9-5z"/><path d="m3 12 9 5 9-5M3 17l9 5 9-5"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M12 22v-5M9 8V2M15 8V2M18 8v4a6 6 0 0 1-12 0V8h12z"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 5 5L20 7"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+    <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="M19 12H5M12 19l-7-7 7-7"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 4l14 8-14 8V4z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6"/></symbol>
+    <symbol id="i-scan" viewBox="0 0 24 24"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/></symbol>
+    <symbol id="i-presentation" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20l4-4 4 4M12 16v-4"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6z"/><path d="M14 2v6h6"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+  </svg>
+
+  <aside class="sidebar" aria-label="主导航">
+    <div class="brand">
+      <span class="brand-mark"><svg class="ico sm" aria-hidden="true"><use href="#i-book"/></svg></span>
+      <span class="brand-text">Ardea</span>
+    </div>
+    <button type="button" class="new-ask" data-boundary="新建问答">
+      <svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg>
+      <span class="btn-label">新建问答</span>
+    </button>
+    <div class="lib-label">当前：认知与决策研究</div>
+    <nav class="nav" aria-label="工作区">
+      <button type="button" class="nav-item" data-nav="library" data-nav-label="书库" title="书库">
+        <svg class="ico" aria-hidden="true"><use href="#i-book"/></svg><span class="nav-label">书库</span><span class="count">6</span>
+      </button>
+      <button type="button" class="nav-item" data-nav="wiki" data-nav-label="Wiki" title="Wiki">
+        <svg class="ico" aria-hidden="true"><use href="#i-wiki"/></svg><span class="nav-label">Wiki</span><span class="count">14</span>
+      </button>
+      <button type="button" class="nav-item" data-nav="map" data-nav-label="知识地图" title="知识地图">
+        <svg class="ico" aria-hidden="true"><use href="#i-map"/></svg><span class="nav-label">知识地图</span>
+      </button>
+      <button type="button" class="nav-item" data-nav="outputs" data-nav-label="产出" title="产出">
+        <svg class="ico" aria-hidden="true"><use href="#i-outputs"/></svg><span class="nav-label">产出</span><span class="count">1</span>
+      </button>
+      <button type="button" class="nav-item" data-nav="health" data-nav-label="体检" title="体检">
+        <svg class="ico" aria-hidden="true"><use href="#i-health"/></svg><span class="nav-label">体检</span>
+      </button>
+    </nav>
+    <div class="divider"></div>
+    <div class="side-label">书库与问答</div>
+    <div class="threads">
+      <button type="button" class="thread-btn" data-boundary="问答"><svg class="ico sm" aria-hidden="true"><use href="#i-file"/></svg><span>系统 1 与系统 2 的边界</span></button>
+      <button type="button" class="thread-btn" data-boundary="问答"><svg class="ico sm" aria-hidden="true"><use href="#i-file"/></svg><span>注意力与记忆：跨书对比</span></button>
+      <button type="button" class="thread-btn" data-boundary="问答"><svg class="ico sm" aria-hidden="true"><use href="#i-file"/></svg><span>行为经济学阅读笔记</span></button>
+    </div>
+    <div class="side-spacer"></div>
+    <div class="side-footer">
+      <span class="mcp"><i class="dot green"></i><span>MCP</span></span>
+      <button type="button" class="side-icon-btn" id="themeToggle" aria-label="切换深色主题" title="切换深色主题">
+        <svg class="ico sm" aria-hidden="true"><use id="themeIconUse" href="#i-moon"/></svg>
+      </button>
+      <button type="button" class="side-icon-btn" id="settingsNav" aria-label="设置中心" title="设置中心">
+        <svg class="ico sm" aria-hidden="true"><use href="#i-settings"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <div class="app-main">
+    <header class="topbar">
+      <div class="crumbs"><span id="crumbText">设置 / 解析器与插件</span></div>
+      <span class="lib-chip"><svg class="ico sm" aria-hidden="true"><use href="#i-folder"/></svg>认知与决策研究</span>
+    </header>
+    <div class="view-host">
+
+      <!-- ============ 设置 · 解析器与插件（已配置） ============ -->
+      <section class="proto-view is-active" data-proto-view="plugins-default" data-proto-screen="plugins" data-proto-title="设置 · 解析器与插件" data-proto-state="已配置插件">
+        <div class="settings-layout">
+          <nav class="settings-rail" aria-label="设置分类" data-settings-rail></nav>
+          <div class="settings-content">
+            <div class="settings-inner">
+              <header class="page-head">
+                <div>
+                  <h1>解析器与插件</h1>
+                  <p class="page-sub">解析文档、生成成品文件与阅读产物的外部能力。插件按需运行，未添加不影响已有内容。</p>
+                </div>
+                <div class="head-actions">
+                  <button type="button" class="btn" id="diagnosticsBtn" data-proto-anno="diagnostics-btn">
+                    <svg class="ico sm" aria-hidden="true"><use href="#i-refresh"/></svg>诊断
+                  </button>
+                  <button type="button" class="btn primary" id="addPluginBtn" data-proto-anno="add-btn">
+                    <svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg>添加插件
+                  </button>
+                </div>
+              </header>
+              <div class="summary-bar">
+                <span class="sum-item"><b id="pluginTotal">4</b>个插件</span>
+                <span class="sum-sep" aria-hidden="true"></span>
+                <span class="sum-item"><i class="dot green"></i><span><b id="pluginReady">3</b>个就绪</span></span>
+                <span class="sum-item warn" id="pluginAttentionWrap"><i class="dot amber"></i><span><b id="pluginAttention">1</b>个需处理</span></span>
+                <span class="sum-builtin">内置能力始终可用：Markdown · TXT · EPUB · PDF（基础）</span>
+              </div>
+              <div class="plugins-layout">
+                <aside class="plugin-list" aria-label="已配置的插件" data-proto-anno="plugin-list">
+                  <div id="pluginGroups"></div>
+                </aside>
+                <section class="plugin-detail" aria-live="polite" data-proto-anno="plugin-detail">
+                  <div class="detail-head">
+                    <span class="detail-icon" id="detailIcon"><svg class="ico lg" aria-hidden="true"><use href="#i-scan"/></svg></span>
+                    <div>
+                      <div class="detail-name-row">
+                        <h2 id="detailName">Docling 解析器</h2>
+                        <span class="pill ready" id="detailStatus"><i class="dot green"></i>就绪</span>
+                      </div>
+                      <div class="detail-id" id="detailId">docling · v0.2.4 · 解析</div>
+                    </div>
+                  </div>
+                  <p class="detail-desc" id="detailDesc"></p>
+                  <div class="error-box" id="detailError" role="alert" hidden>
+                    <div class="eb-title"><svg class="ico sm" aria-hidden="true"><use href="#i-alert"/></svg><span id="detailErrorTitle"></span></div>
+                    <div class="eb-body" id="detailErrorBody"></div>
+                    <div class="eb-code mono" id="detailErrorCode"></div>
+                  </div>
+                  <dl class="detail-grid" id="detailGrid"></dl>
+                  <div class="check-row">
+                    <button type="button" class="btn sm" id="selfCheckBtn" data-proto-anno="selfcheck">
+                      <svg class="ico sm" aria-hidden="true"><use href="#i-play"/></svg><span id="selfCheckLabel">运行自检</span>
+                    </button>
+                    <div class="check-result" id="selfCheckResult" role="status" hidden></div>
+                  </div>
+                  <div class="detail-footer">
+                    <button type="button" class="btn sm danger-ghost" id="removeBtn" data-proto-anno="remove">
+                      <svg class="ico sm" aria-hidden="true"><use href="#i-trash"/></svg>移除插件
+                    </button>
+                    <span class="detail-foot-note">移除只影响当前书库，不删除插件目录、已解析文档与产物。</span>
+                  </div>
+                </section>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 设置 · 解析器与插件（空状态） ============ -->
+      <section class="proto-view" data-proto-view="plugins-empty" data-proto-screen="plugins" data-proto-title="设置 · 解析器与插件" data-proto-state="未添加插件" hidden>
+        <div class="settings-layout">
+          <nav class="settings-rail" aria-label="设置分类" data-settings-rail></nav>
+          <div class="settings-content">
+            <div class="settings-inner">
+              <header class="page-head">
+                <div>
+                  <h1>解析器与插件</h1>
+                  <p class="page-sub">解析文档、生成成品文件与阅读产物的外部能力。插件按需运行，未添加不影响已有内容。</p>
+                </div>
+              </header>
+              <div class="summary-bar">
+                <span class="sum-item"><b>0</b>个插件</span>
+                <span class="sum-builtin">内置能力始终可用：Markdown · TXT · EPUB · PDF（基础）</span>
+              </div>
+              <div class="empty-state" data-proto-anno="empty-state">
+                <span class="empty-icon"><svg class="ico lg" aria-hidden="true"><use href="#i-plug"/></svg></span>
+                <h2>尚未添加外部插件</h2>
+                <p>内置解析器（Markdown、TXT、EPUB、基础 PDF）与内置导出仍然可用，已有文档、Wiki、产物和来源记录不受影响。添加插件可以扩展扫描版 PDF 解析、PPT 生成与内嵌阅读等能力。</p>
+                <div class="empty-builtin">
+                  <span class="tag">内置解析：Markdown、TXT、EPUB、基础 PDF</span>
+                  <span class="tag">内置导出：Obsidian、HTML、Markdown</span>
+                </div>
+                <div class="empty-actions">
+                  <button type="button" class="btn primary" data-proto-anno="empty-add">
+                    <svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg>添加插件
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 添加插件（清单检查通过） ============ -->
+      <section class="proto-view" data-proto-view="plugins-add" data-proto-screen="add-plugin" data-proto-title="添加插件" data-proto-state="清单检查通过" hidden>
+        <div class="settings-layout">
+          <nav class="settings-rail" aria-label="设置分类" data-settings-rail></nav>
+          <div class="settings-content">
+            <div class="settings-inner">
+              <button type="button" class="back-link" id="addBack">
+                <svg class="ico sm" aria-hidden="true"><use href="#i-arrow-left"/></svg><span id="addBackText">返回解析器与插件</span>
+              </button>
+              <header class="page-head">
+                <div>
+                  <h1>添加插件</h1>
+                  <p class="page-sub">选择插件目录中的清单文件，确认能力与兼容性后添加到当前书库。</p>
+                </div>
+              </header>
+              <form class="add-form" id="addForm" novalidate>
+                <div class="form-card">
+                  <div class="field">
+                    <label for="manifestPath">插件清单文件</label>
+                    <p class="field-help">填写本机上 plugin.json 的完整路径。</p>
+                    <div class="path-row">
+                      <input type="text" id="manifestPath" name="manifestPath" autocomplete="off" spellcheck="false" value="D:\ardea-plugins\parser-rapidocr\plugin.json" data-proto-anno="manifest-path" aria-describedby="manifestHint">
+                      <button type="button" class="btn" id="checkManifestBtn" data-proto-anno="add-check">检查清单</button>
+                    </div>
+                    <p class="field-hint" id="manifestHint">原型演示：parser-rapidocr（可添加）、viewer-pptx（可添加）、parser-old-ocr（接口不兼容）、其他路径（无效清单）。</p>
+                  </div>
+                  <div class="trust-note" data-proto-anno="trust-note">
+                    <svg class="ico sm" aria-hidden="true"><use href="#i-shield"/></svg>
+                    <div><b>信任边界</b>　插件作为独立程序以当前用户权限运行，没有系统沙箱。Ardea 不会向插件提供模型密钥或登录凭据，只添加你信任的插件。</div>
+                  </div>
+                  <section class="manifest-preview" id="manifestPreview" data-proto-anno="manifest-preview" aria-live="polite"></section>
+                </div>
+                <div class="form-actions">
+                  <button type="button" class="btn" id="addCancel">取消</button>
+                  <button type="button" class="btn primary" id="addSubmit" data-proto-anno="add-submit">添加插件</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 添加插件（无法添加） ============ -->
+      <section class="proto-view" data-proto-view="plugins-add-error" data-proto-screen="add-plugin" data-proto-title="添加插件" data-proto-state="无法添加" hidden>
+        <div class="settings-layout">
+          <nav class="settings-rail" aria-label="设置分类" data-settings-rail></nav>
+          <div class="settings-content">
+            <div class="settings-inner">
+              <button type="button" class="back-link" id="addErrorCancelTop">
+                <svg class="ico sm" aria-hidden="true"><use href="#i-arrow-left"/></svg><span>返回</span>
+              </button>
+              <header class="page-head">
+                <div>
+                  <h1>添加插件</h1>
+                  <p class="page-sub">选择插件目录中的清单文件，确认能力与兼容性后添加到当前书库。</p>
+                </div>
+              </header>
+              <form class="add-form" novalidate>
+                <div class="form-card">
+                  <div class="field">
+                    <label for="manifestPathError">插件清单文件</label>
+                    <p class="field-help">填写本机上 plugin.json 的完整路径。</p>
+                    <div class="path-row">
+                      <input type="text" id="manifestPathError" name="manifestPathError" autocomplete="off" spellcheck="false" value="D:\ardea-plugins\parser-old-ocr\plugin.json" aria-invalid="true" aria-describedby="addErrorCard">
+                      <button type="button" class="btn" id="checkManifestBtnError">检查清单</button>
+                    </div>
+                  </div>
+                  <div class="trust-note">
+                    <svg class="ico sm" aria-hidden="true"><use href="#i-shield"/></svg>
+                    <div><b>信任边界</b>　插件作为独立程序以当前用户权限运行，没有系统沙箱。Ardea 不会向插件提供模型密钥或登录凭据，只添加你信任的插件。</div>
+                  </div>
+                  <section class="add-error" id="addErrorCard" role="alert" data-proto-anno="add-error">
+                    <div class="ae-head"><svg class="ico sm" aria-hidden="true"><use href="#i-alert"/></svg>无法添加</div>
+                    <h3 id="addErrorTitle">接口版本不兼容</h3>
+                    <p id="addErrorBody">该插件声明的宿主接口版本为 2，当前 Ardea 仅支持版本 1。请更新插件，或升级到支持该版本的 Ardea 后重试。</p>
+                    <p class="ae-detail mono" id="addErrorDetail">plugin.json · api_version: 2 · 当前宿主支持: 1</p>
+                  </section>
+                </div>
+                <div class="form-actions">
+                  <button type="button" class="btn" id="addErrorCancel">取消</button>
+                  <button type="button" class="btn primary" id="addErrorBack" data-proto-anno="add-error-back">返回修改</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 产出：PPTX 阅读（阅读插件就绪） ============ -->
+      <section class="proto-view" data-proto-view="outputs-artifact" data-proto-screen="outputs" data-proto-title="产出" data-proto-state="PPTX · 阅读插件就绪" hidden>
+        <div class="outputs-layout">
+          <aside class="outputs-list" aria-label="产出列表">
+            <div class="filter-row" role="group" aria-label="筛选产出类型">
+              <button type="button" class="chip is-active" data-filter="all" aria-pressed="true">全部</button>
+              <button type="button" class="chip" data-filter="pptx" aria-pressed="false">PPTX</button>
+              <button type="button" class="chip" data-filter="report" aria-pressed="false">报告</button>
+              <button type="button" class="chip" data-filter="outline" aria-pressed="false">大纲</button>
+            </div>
+            <div class="out-list-body" data-proto-anno="output-list">
+              <button type="button" class="out-item is-selected" aria-current="true">
+                <span class="out-badge pptx">PPTX</span>
+                <span class="out-main">
+                  <span class="out-title">系统 1 与系统 2：阅读提纲</span>
+                  <span class="out-meta">5 页 · 由 PPT 生成</span>
+                </span>
+              </button>
+              <div class="out-empty" hidden>
+                <span>此筛选下暂无产出</span>
+                <button type="button" class="link-btn" data-filter-reset>查看全部</button>
+              </div>
+            </div>
+          </aside>
+          <div class="outputs-stage">
+            <div class="stage-scroll">
+              <header class="art-head">
+                <span class="out-badge pptx big">PPTX</span>
+                <div class="art-title-wrap">
+                  <h1>系统 1 与系统 2：阅读提纲</h1>
+                  <div class="art-meta" data-proto-anno="artifact-meta">
+                    <span data-meta-producer>由「PPT 生成」v1.1.0 生成</span> · 5 页 · 2026-12-18 · 来源：问答《系统 1 与系统 2 的边界》
+                  </div>
+                </div>
+                <button type="button" class="btn sm" data-system-open data-proto-anno="system-open">
+                  <svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg>用系统程序打开
+                </button>
+              </header>
+              <section class="viewer-card">
+                <div class="viewer-top">
+                  <span class="viewer-plugin"><svg class="ico sm" aria-hidden="true"><use href="#i-eye"/></svg>预览由「PPT 阅读器」v0.4.2 提供</span>
+                  <span class="viewer-page" id="viewerPageTop">第 1 / 5 页</span>
+                </div>
+                <div class="slide-stage" data-proto-anno="viewer-frame">
+                  <div class="slide" id="slideCanvas"></div>
+                </div>
+                <div class="viewer-controls" data-proto-anno="viewer-controls">
+                  <button type="button" class="btn sm" id="prevSlide">← 上一页</button>
+                  <button type="button" class="btn sm" id="nextSlide" data-proto-anno="viewer-next">下一页 →</button>
+                  <span class="zoom-group" aria-label="缩放画面">
+                    <button type="button" class="icon-btn" id="zoomOut" aria-label="缩小">−</button>
+                    <span class="zoom-label mono" id="zoomLabel">100%</span>
+                    <button type="button" class="icon-btn" id="zoomIn" aria-label="放大">+</button>
+                  </span>
+                  <span class="spacer"></span>
+                </div>
+              </section>
+              <section class="provenance" data-proto-anno="artifact-provenance">
+                <header class="prov-head">
+                  <h2>来源与内容快照</h2>
+                  <span class="prov-tags">
+                    <span class="tag mono">slide-deck@1</span>
+                    <span class="tag mono">art_7c41d9</span>
+                  </span>
+                </header>
+                <p class="prov-sub">成品文件与生成时的内容快照保存在同一产物目录。移除插件或清理缓存后，以下引文仍可追溯。</p>
+                <div class="prov-grid">
+                  <div class="prov-quote">
+                    <div class="q-src">《思考，快与慢》· p.24 <span class="anchor mono">a_8f31c29b</span></div>
+                    <blockquote>“系统 1 的运行是快速、自动的，并且持续进行，几乎不需要或完全不需要付出努力。”</blockquote>
+                  </div>
+                  <div class="prov-quote">
+                    <div class="q-src">《思考，快与慢》· p.86 <span class="anchor mono">a_44d01e7c</span></div>
+                    <blockquote>“认知放松让人更容易相信熟悉的信息，也更难察觉其中的矛盾。”</blockquote>
+                  </div>
+                </div>
+                <div class="prov-foot">来源问答《系统 1 与系统 2 的边界》 · 文件 artifacts/art_7c41d9/presentation.pptx · 1.4 MB · 生成时快照，不随缓存清理</div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ 产出：PPTX（缺少阅读插件） ============ -->
+      <section class="proto-view" data-proto-view="outputs-viewer-missing" data-proto-screen="outputs" data-proto-title="产出" data-proto-state="PPTX · 缺少阅读插件" hidden>
+        <div class="outputs-layout">
+          <aside class="outputs-list" aria-label="产出列表">
+            <div class="filter-row" role="group" aria-label="筛选产出类型">
+              <button type="button" class="chip is-active" data-filter="all" aria-pressed="true">全部</button>
+              <button type="button" class="chip" data-filter="pptx" aria-pressed="false">PPTX</button>
+              <button type="button" class="chip" data-filter="report" aria-pressed="false">报告</button>
+              <button type="button" class="chip" data-filter="outline" aria-pressed="false">大纲</button>
+            </div>
+            <div class="out-list-body" data-proto-anno="output-list">
+              <button type="button" class="out-item is-selected" aria-current="true">
+                <span class="out-badge pptx">PPTX</span>
+                <span class="out-main">
+                  <span class="out-title">系统 1 与系统 2：阅读提纲</span>
+                  <span class="out-meta">5 页 · 由 PPT 生成</span>
+                </span>
+              </button>
+              <div class="out-empty" hidden>
+                <span>此筛选下暂无产出</span>
+                <button type="button" class="link-btn" data-filter-reset>查看全部</button>
+              </div>
+            </div>
+          </aside>
+          <div class="outputs-stage">
+            <div class="stage-scroll">
+              <header class="art-head">
+                <span class="out-badge pptx big">PPTX</span>
+                <div class="art-title-wrap">
+                  <h1>系统 1 与系统 2：阅读提纲</h1>
+                  <div class="art-meta">
+                    <span data-meta-producer>由「PPT 生成」v1.1.0 生成</span> · 5 页 · 2026-12-18 · 来源：问答《系统 1 与系统 2 的边界》
+                  </div>
+                </div>
+                <button type="button" class="btn sm" data-system-open>
+                  <svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg>用系统程序打开
+                </button>
+              </header>
+              <section class="missing-viewer" data-proto-anno="missing-viewer">
+                <span class="mv-icon"><svg class="ico lg" aria-hidden="true"><use href="#i-presentation"/></svg></span>
+                <h2>无法在此预览 PPTX</h2>
+                <p>未安装支持 .pptx 的阅读插件。成品文件已保存在产物目录，不影响打开、分享或重新生成其他格式。</p>
+                <span class="file-chip"><svg class="ico sm" aria-hidden="true"><use href="#i-file"/></svg><span class="mono">artifacts/art_7c41d9/presentation.pptx · 1.4 MB</span></span>
+                <div class="mv-actions">
+                  <button type="button" class="btn primary" data-proto-anno="missing-open" data-system-open>
+                    <svg class="ico sm" aria-hidden="true"><use href="#i-external"/></svg>用系统默认程序打开
+                  </button>
+                  <button type="button" class="btn" id="missingAddViewer" data-proto-anno="missing-add">
+                    <svg class="ico sm" aria-hidden="true"><use href="#i-plus"/></svg>添加阅读插件
+                  </button>
+                </div>
+              </section>
+              <section class="provenance">
+                <header class="prov-head">
+                  <h2>来源与内容快照</h2>
+                  <span class="prov-tags">
+                    <span class="tag mono">slide-deck@1</span>
+                    <span class="tag mono">art_7c41d9</span>
+                  </span>
+                </header>
+                <p class="prov-sub">成品文件与生成时的内容快照保存在同一产物目录。移除插件或清理缓存后，以下引文仍可追溯。</p>
+                <div class="prov-grid">
+                  <div class="prov-quote">
+                    <div class="q-src">《思考，快与慢》· p.24 <span class="anchor mono">a_8f31c29b</span></div>
+                    <blockquote>“系统 1 的运行是快速、自动的，并且持续进行，几乎不需要或完全不需要付出努力。”</blockquote>
+                  </div>
+                  <div class="prov-quote">
+                    <div class="q-src">《思考，快与慢》· p.86 <span class="anchor mono">a_44d01e7c</span></div>
+                    <blockquote>“认知放松让人更容易相信熟悉的信息，也更难察觉其中的矛盾。”</blockquote>
+                  </div>
+                </div>
+                <div class="prov-foot">来源问答《系统 1 与系统 2 的边界》 · 文件 artifacts/art_7c41d9/presentation.pptx · 1.4 MB · 生成时快照，不随缓存清理</div>
+              </section>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </div>
+  </div>
+
+  <!-- 模态框与轻提示 -->
+  <div class="modal-root" id="modalRoot" hidden>
+    <div class="modal-scrim" data-modal-close></div>
+    <div class="modal-card" id="modalCard" role="dialog" aria-modal="true" aria-labelledby="modalTitle" tabindex="-1">
+      <h2 id="modalTitle"></h2>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="modalCancel">取消</button>
+        <button type="button" class="btn primary" id="modalConfirm">确认</button>
+      </div>
+    </div>
+  </div>
+  <div class="toast-region" id="toastRegion" role="status" aria-live="polite"></div>
+</div>
+
+<script type="application/json" id="proto-ui-data">
+{
+  "title": "Ardea 插件中心原型",
+  "lang": "zh",
+  "initialView": "plugins-default",
+  "annotations": [
+    {
+      "view": "plugins-default",
+      "target": "[data-proto-anno='plugin-list']",
+      "title": "插件列表与状态",
+      "summary": "按角色分组展示外部插件及状态",
+      "body": "按角色分组展示当前书库已配置的外部插件（解析、产物、阅读），每项显示名称、版本和状态。\n- 可运行的插件标为「就绪」；已配置但无法运行的标为「不可用」并写明原因（如缺少模型文件）。\n- 选择一项后右侧显示对应详情；内置解析与导出不在列表中，移除全部插件也不影响它们。\n- 添加或移除插件后，列表与顶部数量立即更新，其他插件的选择不受影响。"
+    },
+    {
+      "view": "plugins-default",
+      "target": "[data-plugin-row='mineru']",
+      "title": "不可用状态与原因",
+      "summary": "不可用插件标原因且不会被自动选中",
+      "body": "插件缺少运行环境或模型时，行内显示「不可用」及简短原因，不会被自动选中执行。\n- 用户仍可点开查看详情，右侧给出具体错误与下一步；修复后点「运行自检」重新检查，无需重启应用。\n- 自动选择解析器或阅读器时跳过不可用插件，继续按配置顺序寻找下一个可用候选。"
+    },
+    {
+      "view": "plugins-default",
+      "target": "[data-proto-anno='plugin-detail']",
+      "title": "插件详情与能力",
+      "summary": "展示插件角色、能力与最近使用记录",
+      "body": "显示所选插件的角色、支持的文件类型或内容包格式、声明的能力、接口版本、清单路径与最近使用记录。\n- 能力标签只用于按需选择插件，不代表质量高低或自动排序；用户显式指定的插件优先。\n- 不可用插件在详情中说明具体原因与下一步；原型中 MinerU 的模型缺失状态为示例数据。"
+    },
+    {
+      "view": "plugins-default",
+      "target": "[data-proto-anno='selfcheck']",
+      "title": "运行自检",
+      "summary": "轻量握手检查插件能否启动",
+      "body": "对所选插件执行一次轻量握手或环境检查，只确认能否启动与必需资源是否存在，不解析文档、不生成文件。\n- 检查中按钮禁用并显示进行状态，避免重复触发；结果留在详情内，切换插件后清空。\n- 通过时显示耗时与就绪项；失败时保留原因与下一步，不把插件标为就绪。原型中结果为模拟，不启动真实进程。"
+    },
+    {
+      "view": "plugins-default",
+      "target": "[data-proto-anno='remove']",
+      "title": "移除插件",
+      "summary": "仅解除书库引用，不删除任何内容",
+      "body": "移除前弹出确认，明确说明只解除当前书库对这个插件的引用，不删除插件目录，也不删除已解析文档、Wiki、产物与来源记录。\n- 确认后插件从列表消失；若移除的是生成或阅读插件，相关产物仍保留，并分别显示「插件已移除」或改用系统默认程序打开的兜底。\n- 重新添加同一插件即可恢复能力；移除最后一个插件后进入无插件空状态。"
+    },
+    {
+      "view": "plugins-default",
+      "target": "[data-proto-anno='add-btn']",
+      "title": "添加插件",
+      "summary": "通过清单路径登记插件能力",
+      "body": "进入添加插件界面，通过插件目录中的清单文件登记能力。\n- 只记录清单路径，不复制插件文件、不自动安装运行环境或下载模型；插件以当前用户权限运行，添加即表示信任。\n- 每次添加一个清单；已在当前书库中的插件不会重复添加。"
+    },
+    {
+      "view": "plugins-default",
+      "target": "[data-proto-anno='diagnostics-btn']",
+      "title": "诊断",
+      "summary": "只读汇总插件问题与下一步",
+      "body": "汇总当前书库所有插件的状态与需处理项，只读取清单、配置与最近结果，不启动插件、不加载模型，因此打开书库或查看诊断都不会因插件变慢。\n- 不兼容、清单缺失或不可用的插件单独列出原因与下一步，不影响其他插件和书库使用。\n- 原型中诊断内容根据当前列表汇总，不执行真实检查。"
+    },
+    {
+      "view": "plugins-empty",
+      "target": "[data-proto-anno='empty-state']",
+      "title": "无外部插件",
+      "summary": "空状态说明内置能力仍可用",
+      "body": "没有任何外部插件时显示空状态，说明内置能力仍可用：内置解析器（Markdown、TXT、EPUB、基础 PDF）与内置导出不受影响，已有文档、Wiki、产物和来源仍然可读。\n- 从列表移除最后一个插件后也进入此状态；空状态提供明确的添加入口。"
+    },
+    {
+      "view": "plugins-empty",
+      "target": "[data-proto-anno='empty-add']",
+      "title": "添加插件",
+      "summary": "从空状态进入添加并返回新列表",
+      "body": "从空状态进入添加插件界面；添加成功后返回插件列表并显示新插件，顶部数量随之更新。"
+    },
+    {
+      "view": "plugins-add",
+      "target": "[data-proto-anno='manifest-path']",
+      "title": "插件清单路径",
+      "summary": "填写并校验 plugin.json 本机路径",
+      "body": "填写插件目录内 plugin.json 的完整本机路径。\n- 输入框预填路径用于原型演示：parser-rapidocr 与 viewer-pptx 检查通过；parser-old-ocr 返回接口不兼容；其他路径返回无效清单。\n- 修改路径后原有检查结果作废，「添加插件」禁用，必须重新检查。检查只读取清单内容，不启动插件、不安装依赖。"
+    },
+    {
+      "view": "plugins-add",
+      "target": "[data-proto-anno='add-check']",
+      "title": "检查清单",
+      "summary": "检查路径对应清单并切换预览/错误",
+      "body": "读取当前路径的清单并重新检查，结果与当前输入对应。\n- 检查通过就更新预览并允许添加；路径为空、文件不存在、清单无效或接口不兼容时进入错误状态，不写入任何配置。\n- 取消或返回列表不会留下未完成的添加。"
+    },
+    {
+      "view": "plugins-add",
+      "target": "[data-proto-anno='trust-note']",
+      "title": "信任说明",
+      "summary": "添加前说明插件权限与信任边界",
+      "body": "添加前说明信任边界：插件作为独立程序以当前用户权限运行，没有系统沙箱；Ardea 不把模型密钥等凭据传给插件。\n- 用户确认信任后才可添加；此说明常驻添加界面，不折叠隐藏。"
+    },
+    {
+      "view": "plugins-add",
+      "target": "[data-proto-anno='manifest-preview']",
+      "title": "清单预览",
+      "summary": "只读展示待添加插件身份与能力",
+      "body": "检查通过后显示即将添加的插件身份、版本、角色、支持类型与声明的能力，供用户确认。\n- 同一 id 已在当前书库中时不重复添加并明确提示；接口版本不兼容或缺少必填字段时不显示此预览，转入错误状态并说明原因。\n- 预览只读，不能在此修改插件声明。"
+    },
+    {
+      "view": "plugins-add",
+      "target": "[data-proto-anno='add-submit']",
+      "title": "添加插件",
+      "summary": "检查通过且未重复时才可添加",
+      "body": "仅在最近一次检查通过且插件未在当前书库中时可用。\n- 点击后登记清单路径，选中新插件并返回列表，提示添加成功；不复制插件目录，不下载模型或运行环境。\n- 添加后插件仍需实际能够启动才算就绪；运行环境未准备时列表显示「不可用」及原因。原型中演示为添加后即就绪。"
+    },
+    {
+      "view": "plugins-add-error",
+      "target": "[data-proto-anno='add-error']",
+      "title": "无法添加的原因",
+      "summary": "按错误类型说明原因与修改方式",
+      "body": "错误按原因分类说明并给出下一步：接口版本不兼容写明插件要求与宿主支持版本；清单无效写明缺失字段或路径问题；已在当前书库中则不重复添加。\n- 错误状态下不提供添加操作，只能修改路径重新检查或取消。错误与输入框关联，修改路径后重新检查，成功则回到可添加预览。"
+    },
+    {
+      "view": "plugins-add-error",
+      "target": "[data-proto-anno='add-error-back']",
+      "title": "返回修改",
+      "summary": "保留路径回到添加页并作废旧结果",
+      "body": "带着当前路径回到添加插件界面，原检查结果作废并提示重新检查；不改变插件列表。取消则直接关闭添加流程。"
+    },
+    {
+      "view": "outputs-artifact",
+      "target": "[data-proto-anno='output-list']",
+      "title": "产出列表与筛选",
+      "summary": "按产物类型筛选并保持选中高亮",
+      "body": "按产物类型筛选（全部 / PPTX / 报告 / 大纲）。此库只有 PPTX 产物，切换到其他筛选时显示空结果与「查看全部」入口。\n- 选择产出后右侧显示对应内容与来源；选中项保持高亮。"
+    },
+    {
+      "view": "outputs-artifact",
+      "target": "[data-proto-anno='artifact-meta']",
+      "title": "产物清单与生成信息",
+      "summary": "显示生成插件、页数及可追溯来源",
+      "body": "显示产物类型、标题、生成插件与版本、页数及来源。\n- 生成插件被移除后，此处保留插件名称并追加「插件已移除」，成品仍可阅读和打开；重新添加同一插件后标注消失。\n- 来源记录随产物保存，不依赖可清理缓存。"
+    },
+    {
+      "view": "outputs-artifact",
+      "target": "[data-proto-anno='viewer-frame']",
+      "title": "阅读插件画面区",
+      "summary": "宿主外框内由阅读插件渲染当前页",
+      "body": "主区域是宿主的通用画面区，由「PPT 阅读器」插件渲染当前页。宿主负责外框、翻页、缩放与关闭；翻页或缩放时插件重新送出当前页画面。\n- 未安装或已移除可用的阅读插件时，此区域不显示，改为无法预览与系统程序打开的兜底。\n- 原型用可操作的页面模拟插件送回的位图画面。【待确认】首版位图画面不支持文字选择与页内搜索。"
+    },
+    {
+      "view": "outputs-artifact",
+      "target": "[data-proto-anno='viewer-controls']",
+      "title": "翻页与缩放",
+      "summary": "范围内翻页缩放，越界时按钮禁用",
+      "body": "上一页 / 下一页只在页数范围内生效，到达首页或末页时对应按钮禁用；缩放改变请求的画面尺寸，达到上下限时对应按钮禁用。\n- 切换页面保留当前缩放比例；页面顶部显示当前位置（第 n / 总数 页）。\n- 闲置较长时间后宿主先关闭阅读会话，再退出插件进程。"
+    },
+    {
+      "view": "outputs-artifact",
+      "target": "[data-proto-anno='system-open']",
+      "title": "用系统程序打开",
+      "summary": "交给系统默认程序打开，始终可用",
+      "body": "把磁盘上的成品文件交给系统默认程序打开，始终可用，不依赖阅读插件是否安装。\n- 原型仅提示动作，不实际启动外部程序。"
+    },
+    {
+      "view": "outputs-artifact",
+      "target": "[data-proto-anno='artifact-provenance']",
+      "title": "来源与内容快照",
+      "summary": "随产物保存快照，清理后仍可追溯",
+      "body": "产物目录随成品保存生成时的内容快照（引文原文、来源锚点、来源问答）与插件版本，清理缓存或移除插件后仍能追溯每条引文的出处。\n- 该区域由宿主根据产物自身记录显示，不依赖阅读插件；原型中的引文为静态展示，不跳转阅读页。\n- 【待确认】内容快照与成品同目录保存在书库 artifacts/ 下。"
+    },
+    {
+      "view": "outputs-viewer-missing",
+      "target": "[data-proto-anno='missing-viewer']",
+      "title": "缺少阅读插件时的兜底",
+      "summary": "无阅读插件时说明文件位置与替代方式",
+      "body": "当没有可用的阅读插件支持该文件类型时，预览区替换为说明：文件仍保存在产物目录，可交给系统默认程序打开，或添加支持该类型的阅读插件。\n- 已生成的成品、来源记录和其他产物的阅读不受影响。\n- 添加并启用支持该类型的阅读插件后，再次进入此页恢复内嵌预览。"
+    },
+    {
+      "view": "outputs-viewer-missing",
+      "target": "[data-proto-anno='missing-open']",
+      "title": "用系统默认程序打开",
+      "summary": "无阅读插件时同样可交给系统打开",
+      "body": "与有阅读插件时的「用系统程序打开」一致，始终可用；原型中仅提示，不实际启动外部程序。"
+    },
+    {
+      "view": "outputs-viewer-missing",
+      "target": "[data-proto-anno='missing-add']",
+      "title": "添加阅读插件",
+      "summary": "预填可用阅读器路径并恢复内嵌预览",
+      "body": "进入添加插件界面，并预填一组可用的 PPT 阅读器清单路径供演示；添加成功后返回插件列表，再到「产出」即可恢复内嵌预览。"
+    }
+  ],
+  "tour": {
+    "steps": [
+      {
+        "view": "plugins-default",
+        "target": "[data-proto-anno='plugin-list']",
+        "title": "插件按角色集中管理",
+        "body": "列表按解析、产物、阅读分组，并标出每个插件的状态与不可用原因。先看清当前书库已有能力。",
+        "advanceOn": "manual"
+      },
+      {
+        "view": "plugins-default",
+        "target": "[data-proto-anno='add-btn']",
+        "title": "打开添加插件",
+        "body": "点击「添加插件」，进入清单检查流程。",
+        "advanceOn": "click"
+      },
+      {
+        "view": "plugins-add",
+        "target": "[data-proto-anno='add-submit']",
+        "title": "检查通过后添加",
+        "body": "清单已通过检查并显示预览。点击「添加插件」把 RapidOCR 解析器加入当前书库，随后返回插件列表。",
+        "advanceOn": "click"
+      },
+      {
+        "view": "plugins-default",
+        "target": "[data-nav='outputs']",
+        "title": "进入产出阅读",
+        "body": "新增插件已出现在列表中。点击侧栏「产出」，查看由插件生成的 PPTX 产物。",
+        "advanceOn": "click"
+      },
+      {
+        "view": "outputs-artifact",
+        "target": "[data-proto-anno='viewer-next']",
+        "title": "翻页查看阅读插件画面",
+        "body": "点击「下一页」，阅读插件渲染下一页画面，页码同步更新。",
+        "advanceOn": "click"
+      },
+      {
+        "view": "outputs-artifact",
+        "target": "[data-proto-anno='artifact-provenance']",
+        "title": "核对产物来源",
+        "body": "产物目录保存了内容快照与引文出处；移除插件或清理缓存后仍可追溯。点击「完成引导」结束。",
+        "advanceOn": "manual"
+      }
+    ]
+  }
+}
+</script>
+<script id="proto-ui-script">
+/*
+ * proto-ui annotation layer runtime.
+ * Inline this file inside <script id="proto-ui-script"> in the prototype HTML,
+ * after the #proto-app markup and the #proto-ui-data JSON block.
+ * Exposes window.ProtoUI = { show(viewId), enterAnnotations(), exitAnnotations(), startTour() }.
+ */
+(function () {
+  'use strict';
+
+  if (window.ProtoUI && window.ProtoUI.__protoUi) return;
+
+  var dataEl = document.getElementById('proto-ui-data');
+  var config = {};
+  if (dataEl) {
+    try {
+      config = JSON.parse(dataEl.textContent || '{}') || {};
+    } catch (err) {
+      console.warn('[proto-ui] invalid #proto-ui-data JSON:', err);
+      config = {};
+    }
+  }
+
+  var annotationsData = Array.isArray(config.annotations) ? config.annotations : [];
+  var tourSteps = config.tour && Array.isArray(config.tour.steps) ? config.tour.steps : [];
+
+  var DICT = {
+    zh: {
+      annotate: '批注',
+      openAnnotate: '打开批注模式',
+      openAnnotateTitle: '打开批注模式 (Alt+Shift+A)',
+      index: '屏幕 / 状态',
+      tour: '开始引导',
+      exitAnnotate: '退出批注',
+      prototype: '原型',
+      defaultState: '默认',
+      note: '批注 ',
+      step: '步骤 ',
+      completed: '已完成',
+      tourDone: '引导完成',
+      tourDoneBody: '已走完原型主流程。',
+      restart: '重新开始',
+      exitTour: '退出引导',
+      prev: '上一步',
+      next: '下一步',
+      finish: '完成引导',
+      missingTarget: '当前视图未找到目标元素，可点击「下一步」',
+      manualHint: '阅读后点击「下一步」',
+      autoHint: '在原型中完成该操作即可继续，也可点击「下一步」'
+    },
+    en: {
+      annotate: 'Notes',
+      openAnnotate: 'Open annotation mode',
+      openAnnotateTitle: 'Open annotation mode (Alt+Shift+A)',
+      index: 'Screens / States',
+      tour: 'Start walkthrough',
+      exitAnnotate: 'Exit annotations',
+      prototype: 'Prototype',
+      defaultState: 'Default',
+      note: 'Note ',
+      step: 'Step ',
+      completed: 'Completed',
+      tourDone: 'Walkthrough complete',
+      tourDoneBody: 'You have walked through the main prototype flow.',
+      restart: 'Restart',
+      exitTour: 'Exit walkthrough',
+      prev: 'Previous',
+      next: 'Next',
+      finish: 'Finish',
+      missingTarget: 'Target not found in this view; click Next to continue',
+      manualHint: 'Read, then click Next',
+      autoHint: 'Perform the action in the prototype to continue, or click Next'
+    }
+  };
+  var L = (function () {
+    var raw = config.lang || (document.documentElement && document.documentElement.getAttribute('lang')) || 'zh';
+    var base = DICT[/^en/i.test(String(raw)) ? 'en' : 'zh'];
+    var out = {};
+    var k;
+    for (k in base) if (Object.prototype.hasOwnProperty.call(base, k)) out[k] = base[k];
+    if (config.labels && typeof config.labels === 'object') {
+      for (k in config.labels) {
+        if (typeof config.labels[k] === 'string' && out[k] !== config.labels[k]) out[k] = config.labels[k];
+      }
+    }
+    return out;
+  })();
+
+  var state = {
+    inited: false,
+    annotationMode: false,
+    app: null,
+    appParent: null,
+    appNext: null,
+    views: [],
+    currentView: null,
+    entries: [],
+    layout: { fallback: false, selected: -1, hover: -1, dirty: false },
+    tour: { active: false, index: 0, targetEl: null, complete: false },
+    rafId: 0,
+    lastTick: 0,
+    resizePending: false
+  };
+
+  var el = {};
+  var warned = {};
+
+  /* ---------- helpers ---------- */
+
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+  function safeQuery(root, selector) {
+    if (!root || !selector) return null;
+    try { return root.querySelector(selector); } catch (err) { return null; }
+  }
+  function safeQueryAll(root, selector) {
+    if (!root || !selector) return [];
+    try { return $$(selector, root); } catch (err) { return []; }
+  }
+  function warnOnce(key, msg) {
+    if (warned[key]) return;
+    warned[key] = true;
+    console.warn('[proto-ui] ' + msg);
+  }
+  function findView(id) {
+    if (!id) return null;
+    for (var i = 0; i < state.views.length; i++) {
+      if (state.views[i].getAttribute('data-proto-view') === id) return state.views[i];
+    }
+    return null;
+  }
+  function activeContainer() {
+    if (!state.views.length) return state.app;
+    return findView(state.currentView) || state.app;
+  }
+  function resolveInActiveView(selector) {
+    var container = activeContainer();
+    var found = safeQuery(container, selector);
+    if (found) return found;
+    if (container !== state.app) {
+      var all = safeQueryAll(state.app, selector);
+      for (var i = 0; i < all.length; i++) {
+        var owner = all[i].closest ? all[i].closest('.proto-view') : null;
+        if (!owner || owner === container) return all[i];
+      }
+    }
+    return null;
+  }
+  function rectOf(node) {
+    var r = node.getBoundingClientRect();
+    return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+  }
+  function intersectRect(a, b) {
+    var left = Math.max(a.left, b.left);
+    var top = Math.max(a.top, b.top);
+    var right = Math.min(a.right, b.right);
+    var bottom = Math.min(a.bottom, b.bottom);
+    if (right - left < 1 || bottom - top < 1) return null;
+    return { left: left, top: top, right: right, bottom: bottom, width: right - left, height: bottom - top };
+  }
+  function isEditable(t) {
+    if (!t || !t.tagName) return false;
+    var tag = t.tagName.toLowerCase();
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || t.isContentEditable === true;
+  }
+
+  /* ---------- init ---------- */
+
+  function init() {
+    if (state.inited) return;
+    var app = document.getElementById('proto-app');
+    if (!app) {
+      console.warn('[proto-ui] #proto-app not found; runtime disabled.');
+      return;
+    }
+    state.inited = true;
+    state.app = app;
+    state.appParent = app.parentNode;
+    state.appNext = app.nextSibling;
+    state.views = $$('.proto-view', app);
+
+    createToggle();
+    createOverlay();
+    buildIndex();
+
+    app.addEventListener('click', onAppClickCapture, true);
+    app.addEventListener('click', onAppClickBubble);
+    app.addEventListener('mouseover', onAppMouseOver);
+    app.addEventListener('mouseleave', onAppMouseLeave);
+    app.addEventListener('input', onAppInputEvent, true);
+    app.addEventListener('change', onAppInputEvent, true);
+    app.addEventListener('submit', onAppInputEvent, true);
+    document.addEventListener('keydown', onKeyDown);
+    window.addEventListener('resize', onResize);
+
+    if (state.views.length) {
+      var initial = config.initialView;
+      if (!findView(initial)) {
+        var marked = null;
+        for (var i = 0; i < state.views.length; i++) {
+          if (state.views[i].classList.contains('is-active')) { marked = state.views[i]; break; }
+        }
+        initial = (marked || state.views[0]).getAttribute('data-proto-view');
+      }
+      showView(initial, true);
+    }
+  }
+
+  /* ---------- toggle button & overlay chrome ---------- */
+
+  function createToggle() {
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'proto-ui-toggle';
+    btn.className = 'proto-ui-toggle';
+    btn.title = L.openAnnotateTitle;
+    btn.setAttribute('aria-label', L.openAnnotate);
+    var label = document.createElement('span');
+    label.textContent = L.annotate;
+    var key = document.createElement('span');
+    key.className = 'proto-ui-toggle-key';
+    key.textContent = 'Alt+Shift+A';
+    btn.appendChild(label);
+    btn.appendChild(key);
+    btn.addEventListener('click', function () { enterAnnotation(); });
+    document.body.appendChild(btn);
+    el.toggle = btn;
+  }
+
+  function createOverlay() {
+    var overlay = document.createElement('div');
+    overlay.id = 'proto-ui-overlay';
+    overlay.className = 'proto-ui-overlay';
+    overlay.hidden = true;
+    overlay.innerHTML = [
+      '<div class="proto-ui-bar">',
+      '  <div class="proto-ui-bar-title" id="proto-ui-title"></div>',
+      '  <div class="proto-ui-bar-actions">',
+      '    <button type="button" class="proto-ui-btn" data-act="index" aria-expanded="false"></button>',
+      '    <button type="button" class="proto-ui-btn" data-act="tour"></button>',
+      '    <button type="button" class="proto-ui-btn" data-act="exit"></button>',
+      '  </div>',
+      '</div>',
+      '<div class="proto-ui-index" id="proto-ui-index" hidden></div>',
+      '<div class="proto-ui-stage">',
+      '  <div class="proto-ui-frame-wrap" id="proto-ui-frame-wrap">',
+      '    <div class="proto-ui-frame" id="proto-ui-frame"></div>',
+      '  </div>',
+      '</div>',
+      '<svg class="proto-ui-lines" id="proto-ui-lines" aria-hidden="true"></svg>',
+      '<div class="proto-ui-pins" id="proto-ui-pins"></div>',
+      '<div class="proto-ui-cards" id="proto-ui-cards"></div>',
+      '<div class="proto-ui-focus" id="proto-ui-focus"></div>',
+      '<div class="proto-ui-list" id="proto-ui-list" hidden></div>',
+      '<div class="proto-ui-hl" id="proto-ui-hl" hidden></div>',
+      '<div class="proto-ui-tour" id="proto-ui-tour" hidden></div>'
+    ].join('');
+    document.body.appendChild(overlay);
+
+    el.overlay = overlay;
+    el.bar = $('.proto-ui-bar', overlay);
+    el.title = $('#proto-ui-title', overlay);
+    el.indexBtn = $('[data-act="index"]', overlay);
+    el.tourBtn = $('[data-act="tour"]', overlay);
+    el.index = $('#proto-ui-index', overlay);
+    el.stage = $('.proto-ui-stage', overlay);
+    el.wrap = $('#proto-ui-frame-wrap', overlay);
+    el.frame = $('#proto-ui-frame', overlay);
+    el.svg = $('#proto-ui-lines', overlay);
+    el.pins = $('#proto-ui-pins', overlay);
+    el.cards = $('#proto-ui-cards', overlay);
+    el.focus = $('#proto-ui-focus', overlay);
+    el.list = $('#proto-ui-list', overlay);
+    el.hl = $('#proto-ui-hl', overlay);
+    el.tourPanel = $('#proto-ui-tour', overlay);
+
+    el.indexBtn.textContent = L.index;
+    el.tourBtn.textContent = L.tour;
+    $('[data-act="exit"]', overlay).textContent = L.exitAnnotate;
+    el.title.textContent = config.title || document.title || L.prototype;
+    if (state.views.length <= 1) el.indexBtn.hidden = true;
+    if (!tourSteps.length) el.tourBtn.hidden = true;
+
+    overlay.addEventListener('click', onOverlayClick);
+    el.index.addEventListener('click', onIndexClick);
+    el.tourPanel.addEventListener('click', onTourPanelClick);
+  }
+
+  function onOverlayClick(ev) {
+    var t = ev.target;
+    var actBtn = t.closest ? t.closest('[data-act]') : null;
+    if (actBtn) {
+      var act = actBtn.getAttribute('data-act');
+      if (act === 'exit') { exitAnnotation(); return; }
+      if (act === 'index') { toggleIndex(); return; }
+      if (act === 'tour') { startTour(); return; }
+    }
+    if (t.closest && t.closest('.proto-ui-index')) return;
+    if (t.closest && t.closest('.proto-ui-tour')) return;
+    closeIndex();
+    if (t.closest && t.closest('.proto-ui-card, .proto-ui-pin, .proto-ui-entry, .proto-ui-frame-wrap, .proto-ui-bar')) return;
+    if (!state.tour.active) clearSelection();
+  }
+
+  /* ---------- screen / state index ---------- */
+
+  function buildIndex() {
+    el.index.innerHTML = '';
+    var groups = [];
+    var map = {};
+    state.views.forEach(function (v) {
+      var viewId = v.getAttribute('data-proto-view') || '';
+      var screenId = v.getAttribute('data-proto-screen') || viewId;
+      var title = v.getAttribute('data-proto-title') || screenId;
+      var stateLabel = v.getAttribute('data-proto-state') || '';
+      if (!map[screenId]) {
+        map[screenId] = { title: title, items: [] };
+        groups.push(map[screenId]);
+      }
+      map[screenId].items.push({ view: viewId, label: stateLabel, title: title });
+    });
+    groups.forEach(function (g) {
+      var group = document.createElement('div');
+      group.className = 'proto-ui-index-group';
+      var single = g.items.length === 1 && !g.items[0].label;
+      if (!single) {
+        var head = document.createElement('div');
+        head.className = 'proto-ui-index-title';
+        head.textContent = g.title;
+        group.appendChild(head);
+      }
+      g.items.forEach(function (item) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'proto-ui-index-item';
+        btn.setAttribute('data-view', item.view);
+        var label = document.createElement('span');
+        label.textContent = single ? item.title : (item.label || L.defaultState);
+        btn.appendChild(label);
+        var dot = document.createElement('span');
+        dot.className = 'proto-ui-index-dot';
+        btn.appendChild(dot);
+        group.appendChild(btn);
+      });
+      el.index.appendChild(group);
+    });
+    updateIndexActive();
+  }
+
+  function updateIndexActive() {
+    if (!el.index) return;
+    $$('.proto-ui-index-item', el.index).forEach(function (btn) {
+      btn.classList.toggle('is-active', btn.getAttribute('data-view') === state.currentView);
+    });
+  }
+
+  function toggleIndex() {
+    if (!el.index) return;
+    var willShow = el.index.hidden;
+    el.index.hidden = !willShow;
+    el.indexBtn.setAttribute('aria-expanded', willShow ? 'true' : 'false');
+    if (willShow) updateIndexActive();
+  }
+
+  function closeIndex() {
+    if (!el.index || el.index.hidden) return;
+    el.index.hidden = true;
+    el.indexBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function onIndexClick(ev) {
+    var btn = ev.target.closest ? ev.target.closest('.proto-ui-index-item') : null;
+    if (!btn) return;
+    var viewId = btn.getAttribute('data-view');
+    closeIndex();
+    if (state.tour.active) exitTour();
+    showView(viewId);
+  }
+
+  /* ---------- view switching ---------- */
+
+  function showView(id, isInitial) {
+    if (!state.views.length) return;
+    var target = findView(id);
+    if (!target) {
+      if (!isInitial) console.warn('[proto-ui] unknown view:', id);
+      return;
+    }
+    state.currentView = id;
+    state.views.forEach(function (v) {
+      var on = v === target;
+      v.classList.toggle('is-active', on);
+      if (on) {
+        v.removeAttribute('hidden');
+        v.hidden = false;
+      } else {
+        v.setAttribute('hidden', '');
+        v.hidden = true;
+      }
+    });
+    updateIndexActive();
+    if (!isInitial) {
+      try {
+        document.dispatchEvent(new CustomEvent('protoviewchange', { detail: { view: id } }));
+      } catch (err) { /* ignore */ }
+    }
+    if (state.annotationMode && !state.tour.active) {
+      clearSelection();
+      refreshAnnotations();
+    }
+  }
+
+  function onAppClickBubble(ev) {
+    var goEl = ev.target.closest ? ev.target.closest('[data-proto-go]') : null;
+    if (!goEl) return;
+    var viewId = goEl.getAttribute('data-proto-go');
+    if (!viewId) return;
+    ev.preventDefault();
+    showView(viewId);
+  }
+
+  /* ---------- annotation mode enter / exit ---------- */
+
+  function enterAnnotation() {
+    if (!state.inited || state.annotationMode) return;
+    state.annotationMode = true;
+    state.layout.selected = -1;
+    state.layout.hover = -1;
+    el.toggle.hidden = true;
+    el.overlay.hidden = false;
+    el.overlay.classList.remove('proto-ui-touring');
+    el.tourPanel.hidden = true;
+
+    var bodyBg = '#ffffff';
+    try {
+      var bg = getComputedStyle(document.body).backgroundColor;
+      if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') bodyBg = bg;
+    } catch (err) { /* ignore */ }
+    el.frame.style.backgroundColor = bodyBg;
+    el.frame.appendChild(state.app);
+
+    el.overlay.classList.remove('is-fallback');
+    el.overlay.style.removeProperty('--proto-tour-reserve');
+    refreshAnnotations();
+    startLoop();
+  }
+
+  function exitAnnotation() {
+    if (!state.annotationMode) return;
+    if (state.tour.active) exitTour(true);
+    state.annotationMode = false;
+    stopLoop();
+    clearSelection();
+    clearOverlayContent();
+    closeIndex();
+    el.overlay.style.removeProperty('--proto-tour-reserve');
+    el.overlay.hidden = true;
+    if (state.app && state.appParent) {
+      if (state.appNext && state.appNext.parentNode === state.appParent) {
+        state.appParent.insertBefore(state.app, state.appNext);
+      } else {
+        state.appParent.appendChild(state.app);
+      }
+    }
+    el.toggle.hidden = false;
+  }
+
+  function logicalSize() {
+    var vw = window.innerWidth;
+    var vh = window.innerHeight;
+    var vp = config.viewport;
+    if (vp && Number(vp.width) > 0) {
+      var w = Number(vp.width);
+      var h = Number(vp.height) > 0 ? Number(vp.height) : Math.round(w * 0.625);
+      return { w: w, h: h };
+    }
+    return { w: vw, h: vh };
+  }
+
+  function applyFrameScale(scale) {
+    var size = logicalSize();
+    el.frame.style.width = size.w + 'px';
+    el.frame.style.height = size.h + 'px';
+    el.frame.style.transform = 'scale(' + scale + ')';
+    el.wrap.style.width = Math.round(size.w * scale) + 'px';
+    el.wrap.style.height = Math.round(size.h * scale) + 'px';
+    state.frameScale = scale;
+  }
+
+  function stageRect() {
+    return rectOf(el.stage || el.overlay);
+  }
+
+  function fitFrameToStage() {
+    var sr = stageRect();
+    var size = logicalSize();
+    var margin = 12;
+    var scale = Math.min((sr.width - margin * 2) / size.w, (sr.height - margin * 2) / size.h);
+    if (!isFinite(scale) || scale <= 0) scale = 0.2;
+    applyFrameScale(scale);
+  }
+
+  function syncTourReserve() {
+    if (!el.tourPanel || !el.overlay) return;
+    var vh = window.innerHeight;
+    var panelH = el.tourPanel.hidden ? 0 : el.tourPanel.offsetHeight;
+    var reserve = panelH ? Math.min(vh * 0.55, panelH + 32) : 12;
+    el.overlay.style.setProperty('--proto-tour-reserve', Math.round(reserve) + 'px');
+  }
+
+  function layoutTourFrame() {
+    fitFrameToStage();
+  }
+
+  function onResize() {
+    if (!state.annotationMode || state.resizePending) return;
+    state.resizePending = true;
+    requestAnimationFrame(function () {
+      state.resizePending = false;
+      if (!state.annotationMode) return;
+      if (state.tour.active) {
+        syncTourReserve();
+        layoutTourFrame();
+        updateConnectors();
+      } else {
+        layoutAnnotations();
+        updateConnectors();
+      }
+    });
+  }
+
+  /* ---------- update loop ---------- */
+
+  function startLoop() {
+    if (state.rafId) return;
+    state.lastTick = 0;
+    state.rafId = requestAnimationFrame(tick);
+  }
+
+  function stopLoop() {
+    if (state.rafId) {
+      cancelAnimationFrame(state.rafId);
+      state.rafId = 0;
+    }
+  }
+
+  function tick(ts) {
+    state.rafId = 0;
+    if (!state.annotationMode) return;
+    if (state.layout.dirty) {
+      state.layout.dirty = false;
+      layoutAnnotations();
+    }
+    if (!state.lastTick || ts - state.lastTick >= 50) {
+      state.lastTick = ts;
+      updateConnectors();
+    }
+    state.rafId = requestAnimationFrame(tick);
+  }
+
+  /* ---------- annotations: build ---------- */
+
+  function clearOverlayContent() {
+    el.pins.innerHTML = '';
+    el.cards.innerHTML = '';
+    el.focus.innerHTML = '';
+    el.list.innerHTML = '';
+    while (el.svg.firstChild) el.svg.removeChild(el.svg.firstChild);
+    el.hl.hidden = true;
+    el.hl.classList.remove('proto-ui-hl-tour');
+    el.list.hidden = true;
+    state.entries = [];
+    state.layout.fallback = false;
+    state.layout.selected = -1;
+    state.layout.hover = -1;
+    state.layout.dirty = false;
+    if (el.overlay) el.overlay.classList.remove('is-fallback');
+  }
+
+  function refreshAnnotations() {
+    if (!state.inited || !state.annotationMode || state.tour.active) return;
+    clearOverlayContent();
+    var viewId = state.currentView;
+
+    annotationsData.forEach(function (a, i) {
+      var number = i + 1;
+      if (!a || typeof a !== 'object') return;
+      var selector = a.target;
+      if (!selector) {
+        warnOnce('nosel-' + i, 'annotation #' + number + ' has no target selector.');
+        return;
+      }
+      if (state.views.length && a.view && a.view !== viewId) return;
+      var targetEl = resolveInActiveView(selector);
+      if (!targetEl) {
+        warnOnce('missing-' + i + '-' + (viewId || ''), 'annotation #' + number + ' target not found in current view: ' + selector);
+        return;
+      }
+      state.entries.push(createEntry(number, a, targetEl));
+    });
+
+    layoutAnnotations();
+    updateConnectors();
+  }
+
+  function deriveSummary(body) {
+    if (!body) return '';
+    var lines = String(body).split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].replace(/^\s*(?:[-*•]|\d+[.、)])\s*/, '').trim();
+      if (!line) continue;
+      var m = line.match(/^[\s\S]*?[。！？!?；;]/);
+      var s = m ? m[0] : line;
+      s = s.trim();
+      if (s.length > 72) s = s.slice(0, 71) + '…';
+      return s;
+    }
+    return '';
+  }
+
+  function createEntry(number, data, targetEl) {
+    var entry = {
+      number: number,
+      data: data,
+      targetEl: targetEl,
+      visible: false,
+      collapsedH: 0,
+      cardEl: null,
+      pinEl: null,
+      lineEl: null,
+      listEl: null,
+      pos: null,
+      side: null
+    };
+
+    var card = document.createElement('div');
+    card.className = 'proto-ui-card';
+    card.setAttribute('data-number', String(number));
+    card.setAttribute('role', 'button');
+    card.setAttribute('tabindex', '0');
+    card.setAttribute('aria-expanded', 'false');
+    var head = document.createElement('div');
+    head.className = 'proto-ui-card-head';
+    var num = document.createElement('span');
+    num.className = 'proto-ui-card-num';
+    num.textContent = String(number);
+    var title = document.createElement('span');
+    title.className = 'proto-ui-card-title';
+    title.textContent = data.title || (L.note + number);
+    head.appendChild(num);
+    head.appendChild(title);
+    var summaryText = typeof data.summary === 'string' && data.summary.trim()
+      ? data.summary.trim()
+      : deriveSummary(data.body);
+    var summary = document.createElement('div');
+    summary.className = 'proto-ui-card-summary';
+    summary.textContent = summaryText;
+    if (!summaryText) summary.hidden = true;
+    var body = document.createElement('div');
+    body.className = 'proto-ui-card-body';
+    body.textContent = data.body || '';
+    if (!data.body) body.hidden = true;
+    card.appendChild(head);
+    card.appendChild(summary);
+    card.appendChild(body);
+    card.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      selectEntry(entry);
+    });
+    card.addEventListener('mouseenter', function () { setHover(entry); });
+    card.addEventListener('mouseleave', function () { clearHover(entry); });
+    card.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        selectEntry(entry);
+      }
+    });
+    el.cards.appendChild(card);
+    card.style.width = '200px';
+    card.style.display = 'block';
+    entry.collapsedH = card.offsetHeight || 0;
+    card.style.display = 'none';
+
+    var pin = document.createElement('button');
+    pin.type = 'button';
+    pin.className = 'proto-ui-pin';
+    pin.textContent = String(number);
+    pin.title = data.title || (L.note + number);
+    pin.setAttribute('aria-label', L.note + number + ': ' + (data.title || ''));
+    pin.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      selectEntry(entry);
+    });
+    pin.addEventListener('mouseenter', function () { setHover(entry); });
+    pin.addEventListener('mouseleave', function () { clearHover(entry); });
+    el.pins.appendChild(pin);
+
+    var path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    el.svg.appendChild(path);
+
+    var listBtn = document.createElement('button');
+    listBtn.type = 'button';
+    listBtn.className = 'proto-ui-entry';
+    var lnum = document.createElement('span');
+    lnum.className = 'proto-ui-card-num';
+    lnum.textContent = String(number);
+    var ltitle = document.createElement('span');
+    ltitle.className = 'proto-ui-entry-title';
+    ltitle.textContent = data.title || (L.note + number);
+    listBtn.appendChild(lnum);
+    listBtn.appendChild(ltitle);
+    listBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      if (entry.targetEl && entry.targetEl.scrollIntoView) {
+        try { entry.targetEl.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) { /* ignore */ }
+      }
+      selectEntry(entry, true);
+    });
+    listBtn.addEventListener('mouseenter', function () { setHover(entry); });
+    listBtn.addEventListener('mouseleave', function () { clearHover(entry); });
+    el.list.appendChild(listBtn);
+
+    entry.cardEl = card;
+    entry.pinEl = pin;
+    entry.lineEl = path;
+    entry.listEl = listBtn;
+    return entry;
+  }
+
+  /* ---------- annotations: layout ---------- */
+
+  function findSlot(intervals, idealStart, size, laneMin, laneMax, gap) {
+    var maxStart = laneMax - size;
+    if (maxStart < laneMin) return null;
+    var sorted = intervals.slice().sort(function (a, b) { return a.start - b.start; });
+    var start = clamp(idealStart, laneMin, maxStart);
+    var i, s, ok;
+
+    s = start;
+    for (i = 0; i < sorted.length; i++) {
+      if (s < sorted[i].end + gap && s + size > sorted[i].start - gap) {
+        s = sorted[i].end + gap;
+      }
+    }
+    if (s <= maxStart) {
+      ok = true;
+      for (i = 0; i < sorted.length; i++) {
+        if (s < sorted[i].end + gap && s + size > sorted[i].start - gap) { ok = false; break; }
+      }
+      if (ok) return s;
+    }
+
+    s = start;
+    for (i = sorted.length - 1; i >= 0; i--) {
+      if (s < sorted[i].end + gap && s + size > sorted[i].start - gap) {
+        s = sorted[i].start - gap - size;
+      }
+    }
+    if (s >= laneMin) {
+      ok = true;
+      for (i = 0; i < sorted.length; i++) {
+        if (s < sorted[i].end + gap && s + size > sorted[i].start - gap) { ok = false; break; }
+      }
+      if (ok) return s;
+    }
+    return null;
+  }
+
+  function computeLayoutGeometry(maxCardH) {
+    var pad = 12;
+    var gap = 14;
+    var sr = stageRect();
+    var minSide = 180;
+    var maxW = sr.width - 2 * (pad + gap + minSide + 1);
+    var maxH = sr.height - 2 * (gap + maxCardH + 1);
+    var size = logicalSize();
+    var maxScale = Math.min(1, maxW / size.w, maxH / size.h);
+    return { maxScale: maxScale };
+  }
+
+  function tryLayoutAtFrame() {
+    var vw = window.innerWidth;
+    var vh = window.innerHeight;
+    var pad = 12;
+    var gap = 14;
+    var barR = rectOf(el.bar);
+    var topBound = barR.bottom + 10;
+    var fr = rectOf(el.wrap);
+    var frameRect = { left: fr.left, top: fr.top, right: fr.right, bottom: fr.bottom, width: fr.width, height: fr.height };
+
+    var lanes = {
+      left:   { x0: pad, x1: fr.left - gap, y0: topBound, y1: vh - pad },
+      right:  { x0: fr.right + gap, x1: vw - pad, y0: topBound, y1: vh - pad },
+      top:    { x0: fr.left, x1: fr.right, y0: topBound, y1: fr.top - gap },
+      bottom: { x0: fr.left, x1: fr.right, y0: fr.bottom + gap, y1: vh - pad }
+    };
+
+    function laneInfo(side) {
+      var lane = lanes[side];
+      var lw = lane.x1 - lane.x0;
+      if (side === 'left' || side === 'right') {
+        if (lw < 140) return null;
+        return { cardW: Math.min(230, lw), lane: lane };
+      }
+      var lh = lane.y1 - lane.y0;
+      if (lh < 24) return null;
+      var cw = Math.min(240, Math.max(170, Math.round(fr.width * 0.24)));
+      if (lw < cw) cw = lw;
+      if (cw < 140) return null;
+      return { cardW: cw, lane: lane };
+    }
+
+    var sideInfo = {
+      left: laneInfo('left'),
+      right: laneInfo('right'),
+      top: laneInfo('top'),
+      bottom: laneInfo('bottom')
+    };
+
+    var visibleEntries = [];
+    state.entries.forEach(function (entry) {
+      entry.visible = false;
+      entry.pos = null;
+      entry.side = null;
+      entry._vr = null;
+      if (!entry.targetEl || !entry.targetEl.isConnected) return;
+      var tr = rectOf(entry.targetEl);
+      var vr = intersectRect(tr, frameRect);
+      if (!vr) return;
+      entry.visible = true;
+      entry._vr = vr;
+      visibleEntries.push(entry);
+    });
+
+    var occupied = { left: [], right: [], top: [], bottom: [] };
+    for (var i = 0; i < visibleEntries.length; i++) {
+      var entry = visibleEntries[i];
+      var vr = entry._vr;
+      var cardH = entry.collapsedH || 46;
+      var cands = [
+        { side: 'left', d: vr.left - fr.left },
+        { side: 'right', d: fr.right - vr.right },
+        { side: 'top', d: vr.top - fr.top },
+        { side: 'bottom', d: fr.bottom - vr.bottom }
+      ].sort(function (a, b) { return a.d - b.d; });
+
+      var placedOk = false;
+      for (var c = 0; c < cands.length && !placedOk; c++) {
+        var side = cands[c].side;
+        var info = sideInfo[side];
+        if (!info) continue;
+        if (side === 'left' || side === 'right') {
+          if (cardH > info.lane.y1 - info.lane.y0) continue;
+          var startY = findSlot(occupied[side], vr.top + vr.height / 2 - cardH / 2, cardH, info.lane.y0, info.lane.y1, gap);
+          if (startY == null) continue;
+          occupied[side].push({ start: startY, end: startY + cardH });
+          var x = side === 'left' ? info.lane.x1 - info.cardW : info.lane.x0;
+          entry.pos = { x: x, y: startY, w: info.cardW, h: cardH };
+          entry.side = side;
+          placedOk = true;
+        } else {
+          if (cardH > info.lane.y1 - info.lane.y0) continue;
+          var startX = findSlot(occupied[side], vr.left + vr.width / 2 - info.cardW / 2, info.cardW, info.lane.x0, info.lane.x1, gap);
+          if (startX == null) continue;
+          occupied[side].push({ start: startX, end: startX + info.cardW });
+          var y = side === 'top' ? info.lane.y1 - cardH : info.lane.y0;
+          entry.pos = { x: startX, y: y, w: info.cardW, h: cardH };
+          entry.side = side;
+          placedOk = true;
+        }
+      }
+
+      if (!placedOk) return { ok: false };
+    }
+    return { ok: true };
+  }
+
+  function layoutAnnotations() {
+    if (!state.annotationMode || !el.wrap) return;
+    if (!state.entries.length) {
+      el.overlay.classList.remove('is-fallback');
+      el.list.hidden = true;
+      state.layout.fallback = false;
+      state.layout.selected = -1;
+      state.layout.hover = -1;
+      fitFrameToStage();
+      return;
+    }
+
+    el.overlay.classList.remove('is-fallback');
+    var maxCardH = 0;
+    state.entries.forEach(function (entry) {
+      if (entry.collapsedH > maxCardH) maxCardH = entry.collapsedH;
+    });
+    if (!maxCardH) maxCardH = 46;
+
+    var geo = computeLayoutGeometry(maxCardH);
+    var scale = geo.maxScale;
+    var minScale = 0.4;
+    var ok = false;
+    var attempts = 0;
+    if (isFinite(scale) && scale >= minScale) {
+      while (attempts < 18) {
+        applyFrameScale(scale);
+        var res = tryLayoutAtFrame();
+        if (res.ok) { ok = true; break; }
+        scale *= 0.94;
+        attempts++;
+        if (scale < minScale) break;
+      }
+    }
+
+    if (!ok) {
+      el.overlay.classList.add('is-fallback');
+      state.layout.fallback = true;
+      if (state.layout.selected >= state.entries.length) state.layout.selected = -1;
+      state.layout.hover = -1;
+      state.entries.forEach(function (entry) {
+        entry.visible = false;
+        entry.pos = null;
+        entry.side = null;
+        entry._vr = null;
+        entry.cardEl.style.display = 'none';
+        entry.cardEl.style.maxHeight = '';
+        entry.cardEl.style.overflowY = '';
+        entry.cardEl.classList.remove('is-focused');
+        if (entry.cardEl.parentNode !== el.cards) el.cards.appendChild(entry.cardEl);
+      });
+      fitFrameToStage();
+      el.list.hidden = false;
+      applyEntryStates();
+      syncFallback();
+      updateConnectors();
+      return;
+    }
+
+    state.layout.fallback = false;
+    el.list.hidden = true;
+    state.entries.forEach(function (entry) {
+      if (entry.cardEl.parentNode !== el.cards) el.cards.appendChild(entry.cardEl);
+      entry.cardEl.classList.remove('is-focused');
+      if (!entry.visible || !entry.pos) {
+        entry.cardEl.style.display = 'none';
+        return;
+      }
+      entry.cardEl.style.display = 'block';
+      entry.cardEl.style.width = entry.pos.w + 'px';
+      entry.cardEl.style.left = entry.pos.x + 'px';
+      entry.cardEl.style.top = entry.pos.y + 'px';
+    });
+    applyEntryStates();
+  }
+
+  function positionExpandedCard() {
+    if (state.layout.fallback) return;
+    var selected = state.layout.selected >= 0 ? state.entries[state.layout.selected] : null;
+    state.entries.forEach(function (entry) {
+      if (!entry.pos) return;
+      entry.cardEl.style.left = entry.pos.x + 'px';
+      entry.cardEl.style.top = entry.pos.y + 'px';
+      entry.cardEl.style.width = entry.pos.w + 'px';
+      entry.cardEl.style.maxHeight = '';
+      entry.cardEl.style.overflowY = '';
+    });
+    if (!selected || !selected.pos || !selected.visible) return;
+    if (!selected.cardEl.classList.contains('is-expanded')) return;
+    var sel = selected;
+    var fr = rectOf(el.wrap);
+    var vw = window.innerWidth;
+    var vh = window.innerHeight;
+    var pad = 12;
+    var gap = 14;
+    var topBound = (el.bar ? rectOf(el.bar).bottom : 48) + 10;
+    var availH = Math.max(120, vh - topBound - pad);
+
+    if (sel.side === 'top' || sel.side === 'bottom') {
+      var side = (sel.pos.x + sel.pos.w / 2) < (fr.left + fr.width / 2) ? 'left' : 'right';
+      var laneStart = side === 'left' ? pad : fr.right + gap;
+      var laneEnd = side === 'left' ? fr.left - gap : vw - pad;
+      var laneW = laneEnd - laneStart;
+      if (laneW >= 140) {
+        var w = Math.min(230, laneW);
+        sel.cardEl.style.width = w + 'px';
+        sel.cardEl.style.left = (side === 'left' ? laneEnd - w : laneStart) + 'px';
+      }
+    }
+
+    var h = sel.cardEl.offsetHeight;
+    if (h > availH) {
+      sel.cardEl.style.maxHeight = availH + 'px';
+      sel.cardEl.style.overflowY = 'auto';
+      h = sel.cardEl.offsetHeight;
+    }
+    var y = sel.pos.y + (sel.pos.h - h) / 2;
+    y = clamp(y, topBound, Math.max(topBound, vh - pad - h));
+    sel.cardEl.style.top = y + 'px';
+  }
+
+  function syncFallback() {
+    if (!state.layout.fallback) return;
+    var selected = state.layout.selected >= 0 ? state.entries[state.layout.selected] : null;
+    state.entries.forEach(function (entry) {
+      if (entry === selected) {
+        entry.cardEl.style.display = 'block';
+        entry.cardEl.classList.add('is-focused');
+        if (entry.cardEl.parentNode !== el.focus) el.focus.appendChild(entry.cardEl);
+      } else {
+        entry.cardEl.style.display = 'none';
+        entry.cardEl.classList.remove('is-focused');
+        if (entry.cardEl.parentNode !== el.cards) el.cards.appendChild(entry.cardEl);
+      }
+    });
+  }
+
+  /* ---------- connectors & highlight ---------- */
+
+  function round1(n) { return Math.round(n * 10) / 10; }
+
+  function borderPoint(rect, toward) {
+    var cx = rect.left + rect.width / 2;
+    var cy = rect.top + rect.height / 2;
+    var dx = toward.x - cx;
+    var dy = toward.y - cy;
+    if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) return { x: cx, y: cy };
+    var sx = Math.abs(dx) < 0.01 ? Infinity : (rect.width / 2) / Math.abs(dx);
+    var sy = Math.abs(dy) < 0.01 ? Infinity : (rect.height / 2) / Math.abs(dy);
+    var f = Math.min(sx, sy);
+    return { x: cx + dx * f, y: cy + dy * f };
+  }
+
+  function drawLine(entry, cardRect, targetRect, active) {
+    var cardCenter = { x: cardRect.left + cardRect.width / 2, y: cardRect.top + cardRect.height / 2 };
+    var targetCenter = { x: targetRect.left + targetRect.width / 2, y: targetRect.top + targetRect.height / 2 };
+    var s = borderPoint(cardRect, targetCenter);
+    var t = borderPoint(targetRect, cardCenter);
+    entry.lineEl.setAttribute('d', 'M ' + round1(s.x) + ' ' + round1(s.y) + ' L ' + round1(t.x) + ' ' + round1(t.y));
+    entry.lineEl.classList.toggle('is-active', !!active);
+  }
+
+  function positionHl(r, isTour) {
+    var pad = 3;
+    el.hl.style.left = (r.left - pad) + 'px';
+    el.hl.style.top = (r.top - pad) + 'px';
+    el.hl.style.width = Math.max(0, r.width + pad * 2) + 'px';
+    el.hl.style.height = Math.max(0, r.height + pad * 2) + 'px';
+    el.hl.hidden = false;
+    el.hl.classList.toggle('proto-ui-hl-tour', !!isTour);
+  }
+
+  function updateTourHighlight(frameRect) {
+    var target = state.tour.targetEl;
+    if (!target || !target.isConnected) {
+      el.hl.hidden = true;
+      return;
+    }
+    var vr = intersectRect(rectOf(target), frameRect);
+    if (!vr) {
+      el.hl.hidden = true;
+      return;
+    }
+    positionHl(vr, true);
+  }
+
+  function pickFallbackZone(frameRect, vw, vh, barBottom) {
+    var margin = 12;
+    var gap = 12;
+    var top = barBottom + 10;
+    var bottom = vh - margin;
+    var left = margin;
+    var right = vw - margin;
+    var lr = !el.list.hidden ? rectOf(el.list) : null;
+    var listRight = lr ? lr.right : 0;
+    var listBottom = lr ? lr.bottom : 0;
+    var listLeft = lr ? lr.left : right;
+    var zones = [
+      { x: listRight + gap, y: top, w: right - (listRight + gap), h: bottom - top },
+      { x: Math.max(left, listLeft), y: listBottom + gap, w: right - Math.max(left, listLeft), h: bottom - (listBottom + gap) },
+      { x: left, y: top, w: frameRect.left - gap - left, h: bottom - top },
+      { x: frameRect.right + gap, y: top, w: (lr ? listLeft - gap : right) - (frameRect.right + gap), h: bottom - top },
+      { x: left, y: top, w: (lr ? listLeft - gap : right) - left, h: frameRect.top - gap - top },
+      { x: left, y: frameRect.bottom + gap, w: (lr ? listLeft - gap : right) - left, h: bottom - (frameRect.bottom + gap) },
+      { x: left, y: Math.max(frameRect.bottom, listBottom) + gap, w: right - left, h: bottom - (Math.max(frameRect.bottom, listBottom) + gap) }
+    ];
+    function hits(a, b) {
+      return a.x < b.right && a.x + a.w > b.left && a.y < b.bottom && a.y + a.h > b.top;
+    }
+    zones = zones.filter(function (z) {
+      return z.w >= 150 && z.h >= 96 && !hits(z, frameRect) && !(lr && hits(z, lr));
+    });
+    zones.sort(function (a, b) { return b.w * b.h - a.w * a.h; });
+    return zones[0] || null;
+  }
+
+  function updateConnectors() {
+    if (!state.annotationMode || !el.wrap) return;
+    var vw = window.innerWidth;
+    var vh = window.innerHeight;
+    var fr = rectOf(el.wrap);
+    var frameRect = { left: fr.left, top: fr.top, right: fr.right, bottom: fr.bottom, width: fr.width, height: fr.height };
+
+    if (state.tour.active) {
+      updateTourHighlight(frameRect);
+      return;
+    }
+
+    var anyVisibilityChange = false;
+    var activeIdx = state.layout.selected >= 0 ? state.layout.selected : state.layout.hover;
+    var barBottom = el.bar ? rectOf(el.bar).bottom : 48;
+
+    state.entries.forEach(function (entry, idx) {
+      if (entry.targetEl && !entry.targetEl.isConnected) {
+        entry.targetEl = resolveInActiveView(entry.data.target);
+        anyVisibilityChange = true;
+      }
+      if (!entry.targetEl) {
+        entry.pinEl.style.display = 'none';
+        entry.lineEl.style.display = 'none';
+        return;
+      }
+      var tr = rectOf(entry.targetEl);
+      var vr = intersectRect(tr, frameRect);
+      var visibleNow = !!vr;
+      if (visibleNow !== entry.visible) {
+        entry.visible = visibleNow;
+        anyVisibilityChange = true;
+      }
+      if (!visibleNow) {
+        entry.pinEl.style.display = 'none';
+        entry.lineEl.style.display = 'none';
+        if (!state.layout.fallback) entry.cardEl.style.display = 'none';
+        return;
+      }
+
+      entry.pinEl.style.display = '';
+      entry.pinEl.style.left = (vr.left + 2) + 'px';
+      entry.pinEl.style.top = (vr.top + 2) + 'px';
+
+      var isActive = idx === activeIdx;
+
+      if (state.layout.fallback) {
+        if (idx === state.layout.selected) {
+          var cw = Math.min(280, Math.max(210, Math.round(vw * 0.2)));
+          var cmaxH = Math.max(120, vh - barBottom - 10 - 12);
+          var margin = 12;
+          var zone = pickFallbackZone(frameRect, vw, vh, barBottom);
+          var x, y, w, maxH;
+          if (zone) {
+            w = Math.min(cw, Math.max(150, Math.floor(zone.w)));
+            maxH = Math.max(96, Math.min(cmaxH, Math.floor(zone.h)));
+          } else {
+            w = cw;
+            maxH = cmaxH;
+          }
+          entry.cardEl.style.width = w + 'px';
+          entry.cardEl.style.maxHeight = maxH + 'px';
+          entry.cardEl.style.overflowY = 'auto';
+          var ch = entry.cardEl.offsetHeight;
+          if (zone) {
+            x = zone.x + Math.max(0, (zone.w - w) / 2);
+            y = zone.y + Math.max(0, (zone.h - ch) / 2);
+          } else {
+            var cgap = 18;
+            var maxRight = !el.list.hidden ? rectOf(el.list).left - margin : vw - margin;
+            var maxLeft = Math.max(margin, maxRight - w);
+            x = vr.right + cgap;
+            if (x + w > maxRight) x = vr.left - cgap - w;
+            if (x < margin) x = maxLeft;
+            if (x > maxLeft) x = maxLeft;
+            y = clamp(vr.top + vr.height / 2 - ch / 2, barBottom + 10, Math.max(barBottom + 10, vh - margin - ch));
+          }
+          x = clamp(x, margin, Math.max(margin, vw - margin - w));
+          y = clamp(y, barBottom + 10, Math.max(barBottom + 10, vh - margin - ch));
+          entry.cardEl.style.left = Math.round(x) + 'px';
+          entry.cardEl.style.top = Math.round(y) + 'px';
+          var cardRect = { left: x, top: y, right: x + w, bottom: y + ch, width: w, height: ch };
+          drawLine(entry, cardRect, vr, true);
+          entry.lineEl.style.display = '';
+        } else {
+          entry.lineEl.style.display = 'none';
+        }
+      } else if (entry.pos && entry.cardEl.style.display !== 'none') {
+        var cr = rectOf(entry.cardEl);
+        if (cr.width > 0) {
+          drawLine(entry, cr, vr, isActive);
+          entry.lineEl.style.display = '';
+        } else {
+          entry.lineEl.style.display = 'none';
+        }
+      } else {
+        entry.lineEl.style.display = 'none';
+      }
+    });
+
+    var hlEntry = activeIdx >= 0 ? state.entries[activeIdx] : null;
+    el.hl.classList.remove('proto-ui-hl-tour');
+    if (hlEntry && hlEntry.targetEl && hlEntry.targetEl.isConnected) {
+      var hvr = intersectRect(rectOf(hlEntry.targetEl), frameRect);
+      if (hvr) positionHl(hvr, false);
+      else el.hl.hidden = true;
+    } else {
+      el.hl.hidden = true;
+    }
+
+    if (anyVisibilityChange) state.layout.dirty = true;
+  }
+
+  /* ---------- selection & hover ---------- */
+
+  function indexOfEntry(entry) { return state.entries.indexOf(entry); }
+
+  function applyEntryStates() {
+    state.entries.forEach(function (entry, i) {
+      var active = i === state.layout.selected;
+      var hover = i === state.layout.hover;
+      entry.cardEl.classList.toggle('is-active', active);
+      entry.cardEl.classList.toggle('is-hover', hover && !active);
+      entry.cardEl.classList.toggle('is-expanded', active);
+      entry.cardEl.setAttribute('aria-expanded', active ? 'true' : 'false');
+      entry.pinEl.classList.toggle('is-active', active || hover);
+      if (entry.listEl) entry.listEl.classList.toggle('is-active', active || hover);
+    });
+    if (!state.layout.fallback) positionExpandedCard();
+  }
+
+  function setHover(entry) {
+    if (state.tour.active) return;
+    state.layout.hover = indexOfEntry(entry);
+    applyEntryStates();
+    updateConnectors();
+  }
+
+  function clearHover(entry) {
+    if (state.tour.active) return;
+    if (state.layout.hover === indexOfEntry(entry)) {
+      state.layout.hover = -1;
+      applyEntryStates();
+      updateConnectors();
+    }
+  }
+
+  function selectEntry(entry, force) {
+    if (state.tour.active) return;
+    var i = indexOfEntry(entry);
+    if (i < 0) return;
+    if (!force && state.layout.selected === i) state.layout.selected = -1;
+    else state.layout.selected = i;
+    applyEntryStates();
+    if (state.layout.fallback) syncFallback();
+    updateConnectors();
+  }
+
+  function clearSelection() {
+    if (state.layout.selected === -1 && state.layout.hover === -1) return;
+    state.layout.selected = -1;
+    state.layout.hover = -1;
+    applyEntryStates();
+    if (state.layout.fallback) syncFallback();
+    if (state.annotationMode) updateConnectors();
+  }
+
+  /* ---------- prototype interaction hooks ---------- */
+
+  function onAppClickCapture(ev) {
+    if (!state.annotationMode) return;
+    if (state.tour.active) {
+      handleTourAction('click', ev);
+      return;
+    }
+    var hit = -1;
+    for (var i = 0; i < state.entries.length; i++) {
+      var t = state.entries[i].targetEl;
+      if (t && t.isConnected && (t === ev.target || t.contains(ev.target))) {
+        hit = i;
+        break;
+      }
+    }
+    if (hit >= 0) selectEntry(state.entries[hit], true);
+    else clearSelection();
+  }
+
+  function findEntryForNode(node) {
+    for (var i = state.entries.length - 1; i >= 0; i--) {
+      var t = state.entries[i].targetEl;
+      if (t && t.isConnected && (t === node || t.contains(node))) return state.entries[i];
+    }
+    return null;
+  }
+
+  function onAppMouseOver(ev) {
+    if (!state.annotationMode || state.tour.active) return;
+    var entry = findEntryForNode(ev.target);
+    var idx = entry ? indexOfEntry(entry) : -1;
+    if (idx === state.layout.hover) return;
+    state.layout.hover = idx;
+    applyEntryStates();
+    updateConnectors();
+  }
+
+  function onAppMouseLeave() {
+    if (!state.annotationMode || state.tour.active) return;
+    if (state.layout.hover === -1) return;
+    state.layout.hover = -1;
+    applyEntryStates();
+    updateConnectors();
+  }
+
+  function onAppInputEvent(ev) {
+    if (!state.annotationMode || !state.tour.active) return;
+    handleTourAction(ev.type, ev);
+  }
+
+  /* ---------- step walkthrough ---------- */
+
+  function startTour() {
+    if (!state.inited || !state.annotationMode || !tourSteps.length || state.tour.active) return;
+    closeIndex();
+    clearSelection();
+    state.tour.active = true;
+    state.tour.complete = false;
+    state.tour.index = 0;
+    state.tour.targetEl = null;
+    el.overlay.classList.add('proto-ui-touring');
+    el.tourPanel.hidden = false;
+    el.tourBtn.disabled = true;
+    el.hl.hidden = true;
+    showTourStep(0);
+  }
+
+  function showTourStep(i) {
+    if (i < 0) i = 0;
+    if (i >= tourSteps.length) {
+      state.tour.index = tourSteps.length;
+      state.tour.complete = true;
+      state.tour.targetEl = null;
+      el.hl.hidden = true;
+      renderTourPanel();
+      syncTourReserve();
+      layoutTourFrame();
+      updateConnectors();
+      return;
+    }
+    state.tour.index = i;
+    state.tour.complete = false;
+    var step = tourSteps[i] || {};
+    if (step.view && state.views.length && step.view !== state.currentView && findView(step.view)) {
+      showView(step.view);
+    }
+
+    var target = null;
+    if (step.target) {
+      target = resolveInActiveView(step.target);
+      if (!target) {
+        warnOnce('tour-' + i, 'tour step ' + (i + 1) + ' target not found: ' + step.target);
+      }
+    }
+    state.tour.targetEl = target || null;
+
+    if (target && target.scrollIntoView) {
+      try { target.scrollIntoView({ block: 'center', inline: 'center' }); } catch (err) { /* ignore */ }
+    }
+    renderTourPanel();
+    syncTourReserve();
+    layoutTourFrame();
+    updateConnectors();
+  }
+
+  function makeTourBtn(act, label, extraClass) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'proto-ui-btn' + (extraClass ? ' ' + extraClass : '');
+    b.setAttribute('data-tour', act);
+    b.textContent = label;
+    return b;
+  }
+
+  function renderTourPanel() {
+    var panel = el.tourPanel;
+    panel.innerHTML = '';
+
+    if (state.tour.complete) {
+      var head0 = document.createElement('div');
+      head0.className = 'proto-ui-tour-head';
+      var step0 = document.createElement('span');
+      step0.className = 'proto-ui-tour-step';
+      step0.textContent = L.completed;
+      head0.appendChild(step0);
+      var title0 = document.createElement('div');
+      title0.className = 'proto-ui-tour-title';
+      title0.textContent = L.tourDone;
+      var body0 = document.createElement('div');
+      body0.className = 'proto-ui-tour-body';
+      body0.textContent = L.tourDoneBody;
+      var actions0 = document.createElement('div');
+      actions0.className = 'proto-ui-tour-actions';
+      actions0.appendChild(makeTourBtn('restart', L.restart, ''));
+      actions0.appendChild(makeTourBtn('exit', L.exitTour, ''));
+      panel.appendChild(head0);
+      panel.appendChild(title0);
+      panel.appendChild(body0);
+      panel.appendChild(actions0);
+      return;
+    }
+
+    var step = tourSteps[state.tour.index] || {};
+    var total = tourSteps.length;
+
+    var head = document.createElement('div');
+    head.className = 'proto-ui-tour-head';
+    var label = document.createElement('span');
+    label.className = 'proto-ui-tour-step';
+    label.textContent = L.step + (state.tour.index + 1) + ' / ' + total;
+    var hint = document.createElement('span');
+    hint.className = 'proto-ui-tour-hint';
+    if (!state.tour.targetEl) {
+      hint.textContent = L.missingTarget;
+    } else if ((step.advanceOn || 'click') === 'manual') {
+      hint.textContent = L.manualHint;
+    } else {
+      hint.textContent = L.autoHint;
+    }
+    head.appendChild(label);
+    head.appendChild(hint);
+
+    var title = document.createElement('div');
+    title.className = 'proto-ui-tour-title';
+    title.textContent = step.title || (L.step + (state.tour.index + 1));
+
+    var body = document.createElement('div');
+    body.className = 'proto-ui-tour-body';
+    body.textContent = step.body || '';
+    if (!step.body) body.hidden = true;
+
+    var actions = document.createElement('div');
+    actions.className = 'proto-ui-tour-actions';
+    var prev = makeTourBtn('prev', L.prev, '');
+    if (state.tour.index === 0) prev.disabled = true;
+    actions.appendChild(prev);
+    actions.appendChild(makeTourBtn('next', state.tour.index === total - 1 ? L.finish : L.next, 'proto-ui-btn-primary'));
+    actions.appendChild(makeTourBtn('exit', L.exitTour, ''));
+
+    panel.appendChild(head);
+    panel.appendChild(title);
+    panel.appendChild(body);
+    panel.appendChild(actions);
+  }
+
+  function onTourPanelClick(ev) {
+    var btn = ev.target.closest ? ev.target.closest('[data-tour]') : null;
+    if (!btn) return;
+    var act = btn.getAttribute('data-tour');
+    if (act === 'prev') showTourStep(state.tour.index - 1);
+    else if (act === 'next') showTourStep(state.tour.index + 1);
+    else if (act === 'restart') showTourStep(0);
+    else if (act === 'exit') exitTour();
+  }
+
+  function handleTourAction(type, ev) {
+    if (!state.tour.active || state.tour.complete) return;
+    var step = tourSteps[state.tour.index];
+    if (!step) return;
+    var advanceOn = step.advanceOn || 'click';
+    if (advanceOn === 'manual' || advanceOn !== type) return;
+    var target = state.tour.targetEl;
+    if (!target || !target.isConnected) return;
+    var t = ev.target;
+    var related = target === t || target.contains(t) || (t && t.contains && t.contains(target));
+    if (!related) return;
+    var expected = state.tour.index;
+    window.setTimeout(function () {
+      if (!state.tour.active || state.tour.complete) return;
+      if (state.tour.index !== expected) return;
+      showTourStep(expected + 1);
+    }, 0);
+  }
+
+  function exitTour(skipRefresh) {
+    if (!state.tour.active) return;
+    state.tour.active = false;
+    state.tour.complete = false;
+    state.tour.targetEl = null;
+    state.tour.index = 0;
+    el.overlay.classList.remove('proto-ui-touring');
+    el.tourPanel.hidden = true;
+    el.tourBtn.disabled = false;
+    el.hl.hidden = true;
+    el.hl.classList.remove('proto-ui-hl-tour');
+    el.overlay.style.removeProperty('--proto-tour-reserve');
+    if (!skipRefresh) {
+      refreshAnnotations();
+      updateConnectors();
+    }
+  }
+
+  /* ---------- keyboard ---------- */
+
+  function onKeyDown(ev) {
+    if (ev.altKey && ev.shiftKey && (ev.key === 'A' || ev.key === 'a' || ev.code === 'KeyA')) {
+      if (isEditable(ev.target)) return;
+      ev.preventDefault();
+      if (state.annotationMode) exitAnnotation();
+      else enterAnnotation();
+      return;
+    }
+    if (ev.key === 'Escape' || ev.key === 'Esc') {
+      if (!state.annotationMode) return;
+      if (isEditable(ev.target) && !state.tour.active) return;
+      if (state.tour.active) { exitTour(); return; }
+      if (!el.index.hidden) { closeIndex(); return; }
+      if (state.layout.selected !== -1) { clearSelection(); return; }
+      exitAnnotation();
+    }
+  }
+
+  /* ---------- public API & bootstrap ---------- */
+
+  window.ProtoUI = {
+    __protoUi: true,
+    show: function (id) { showView(id); },
+    getView: function () { return state.currentView; },
+    enterAnnotations: enterAnnotation,
+    exitAnnotations: exitAnnotation,
+    startTour: function () {
+      if (!state.annotationMode) enterAnnotation();
+      startTour();
+    }
+  };
+
+  if (document.getElementById('proto-app')) {
+    init();
+  } else if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
+
+</script>
+<script>
+(function () {
+  'use strict';
+  var app = document.getElementById('proto-app');
+  function $(sel, root) { return (root || app).querySelector(sel); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || app).querySelectorAll(sel)); }
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (ch) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+    });
+  }
+  function icon(name, cls) {
+    return '<svg class="ico ' + (cls || '') + '" aria-hidden="true"><use href="#i-' + name + '"/></svg>';
+  }
+
+  /* ---------- 数据 ---------- */
+  var ROLE_META = {
+    parser: { label: '解析', icon: 'scan' },
+    producer: { label: '产物', icon: 'presentation' },
+    viewer: { label: '阅读', icon: 'eye' }
+  };
+
+  function initialPlugins() {
+    return [
+      {
+        id: 'docling', name: 'Docling 解析器', version: '0.2.4', role: 'parser', ready: true,
+        caps: ['OCR', '版式分析', '表格', '脚注识别'], supports: '.pdf、.docx',
+        api: '宿主接口 1 · 清单格式 1',
+        path: 'D:\\ardea-plugins\\parser-docling\\plugin.json',
+        desc: '解析扫描版 PDF 与复杂版式文档，保留标题层级、表格与脚注。',
+        lastUsed: '昨天 21:14 · 解析《思考，快与慢》',
+        check: '自检通过 · 0.4 秒 · 运行环境与模型可用，握手正常。'
+      },
+      {
+        id: 'mineru', name: 'MinerU 解析器', version: '0.1.0', role: 'parser', ready: false,
+        caps: ['OCR', '版式分析', '表格'], supports: '.pdf',
+        api: '宿主接口 1 · 清单格式 1',
+        path: 'D:\\ardea-plugins\\parser-mineru\\plugin.json',
+        desc: '把扫描版 PDF 与复杂版式文档解析为 Ardea 的结构化文档。',
+        lastUsed: '尚未使用',
+        error: {
+          title: '缺少模型文件',
+          body: '无法启动解析：MinerU 需要本机模型文件，当前未找到 layout 与 OCR 模型。请按插件说明完成模型准备后，点击「运行自检」重试。',
+          code: 'model_missing · 检查清单与握手正常'
+        },
+        check: '自检未通过：仍缺少模型文件（layout、ocr）。完成模型准备后再试。',
+        checkOk: false
+      },
+      {
+        id: 'producer-pptx', name: 'PPT 生成', version: '1.1.0', role: 'producer', ready: true,
+        caps: ['生成 .pptx'], supports: 'slide-deck@1', supportsLabel: '接受内容包',
+        api: '宿主接口 1 · 清单格式 1',
+        path: 'D:\\ardea-plugins\\producer-pptx\\plugin.json',
+        desc: '把已核对的内容包排版为 PowerPoint 文件，不改写引文与结论。',
+        lastUsed: '今天 10:32 · 生成《系统 1 与系统 2：阅读提纲》',
+        check: '自检通过 · 0.3 秒 · 运行环境可用，握手正常。'
+      },
+      {
+        id: 'viewer-pptx', name: 'PPT 阅读器', version: '0.4.2', role: 'viewer', ready: true,
+        caps: ['内嵌预览', '页面缩放'], supports: '.pptx',
+        api: '宿主接口 1 · 清单格式 1',
+        path: 'D:\\ardea-plugins\\viewer-pptx\\plugin.json',
+        desc: '在产出页面内嵌渲染 PPTX 页面，按需启动、闲置退出。',
+        lastUsed: '今天 10:35 · 预览《系统 1 与系统 2：阅读提纲》',
+        check: '自检通过 · 0.3 秒 · 渲染组件可用，握手正常。'
+      }
+    ];
+  }
+
+  var SAMPLES = {
+    rapidocr: {
+      id: 'rapidocr', name: 'RapidOCR 解析器', version: '0.1.0', role: 'parser',
+      caps: ['OCR', '表格'], supports: '.pdf、.png、.jpg',
+      path: 'D:\\ardea-plugins\\parser-rapidocr\\plugin.json',
+      desc: '使用本机 RapidOCR 引擎识别扫描版 PDF 与图片中的文字。'
+    },
+    viewer: {
+      id: 'viewer-pptx', name: 'PPT 阅读器', version: '0.4.2', role: 'viewer',
+      caps: ['内嵌预览', '页面缩放'], supports: '.pptx',
+      path: 'D:\\ardea-plugins\\viewer-pptx\\plugin.json',
+      desc: '在产出页面内嵌渲染 PPTX 页面，按需启动、闲置退出。'
+    }
+  };
+
+  var DECK = {
+    slides: [
+      {
+        kind: 'cover', eyebrow: '思考，快与慢 · 第 1–3 章',
+        title: '系统 1 与系统 2 的分工',
+        subtitle: '双过程理论如何解释直觉、判断与偏差',
+        meta: '认知与决策研究 · 阅读提纲 · 2026-12-18'
+      },
+      {
+        kind: 'content', eyebrow: '双过程理论', title: '两种系统，各有所长',
+        bullets: [
+          { lead: '系统 1', text: '快速、自动、持续运行，负责直觉与即时判断。' },
+          { lead: '系统 2', text: '缓慢、费力、需要注意力，负责计算与审慎推理。' },
+          { lead: '分工', text: '二者并非好坏之分，而是协同与监督的关系。' }
+        ],
+        cite: '[^a_8f31c29b] · 《思考，快与慢》p.24'
+      },
+      {
+        kind: 'content', eyebrow: '判断的捷径', title: '认知放松与偏见',
+        bullets: [
+          { lead: '认知放松', text: '熟悉感与重复让人更容易相信信息。' },
+          { lead: '系统性偏差', text: '可得性、锚定与代表性会扭曲判断。' },
+          { lead: '情境提示', text: '识别触发偏差的线索，能降低部分错误。' }
+        ],
+        cite: '[^a_44d01e7c] · 《思考，快与慢》p.86'
+      },
+      {
+        kind: 'content', eyebrow: '从判断到选择', title: '损失厌恶与框架效应',
+        bullets: [
+          { lead: '损失厌恶', text: '同等大小的损失，感受强于收益。' },
+          { lead: '框架效应', text: '同一事实的不同表述，会改变选择。' },
+          { lead: '阅读提示', text: '先确认问题表述，再检视自己的直觉反应。' }
+        ],
+        cite: '[^a_91b27fd0] · 《思考，快与慢》p.142'
+      },
+      {
+        kind: 'content', eyebrow: '回到阅读', title: '把双过程理论用起来',
+        bullets: [
+          { lead: '重要判断', text: '为系统 2 留出时间与注意力。' },
+          { lead: '日常决策', text: '记录第一反应，再寻找反例与基准率。' },
+          { lead: '跨书对照', text: '与《噪声》中的判断分歧问题互读。' }
+        ],
+        cite: '[^a_7d02c41e] · 《思考，快与慢》p.203'
+      }
+    ]
+  };
+
+  var state = {
+    plugins: initialPlugins(),
+    selectedId: 'docling',
+    addContext: 'default',
+    addReturnView: 'plugins-default',
+    addPathOverride: null,
+    addCandidate: null,
+    lastInvalidPath: '',
+    lastAddError: null,
+    outputFilter: 'all',
+    slideIndex: 0,
+    zoom: 1,
+    selfCheckTimer: null,
+    selfCheckTarget: null,
+    modalTrigger: null,
+    modalOnConfirm: null
+  };
+
+  function hasPlugin(id) {
+    return state.plugins.some(function (p) { return p.id === id; });
+  }
+  function currentPlugin() {
+    return state.plugins.find(function (p) { return p.id === state.selectedId; }) || state.plugins[0] || null;
+  }
+
+  /* ---------- 设置左侧分类 ---------- */
+  var CATEGORIES = [
+    ['general', '通用与外观', 'sliders'],
+    ['models', '模型与向量', 'cpu'],
+    ['build', '构建与检索', 'health'],
+    ['schema', 'Schema 与提示词', 'layers'],
+    ['plugins', '解析器与插件', 'plug'],
+    ['outputs', '产出与导出', 'download'],
+    ['api', 'API 与 MCP', 'terminal']
+  ];
+  function renderRails() {
+    $$('[data-settings-rail]').forEach(function (rail) {
+      rail.innerHTML = CATEGORIES.map(function (c) {
+        var active = c[0] === 'plugins';
+        return '<button type="button" class="cat-btn' + (active ? ' is-active' : '') + '" data-cat="' + c[0] + '"' +
+          (active ? ' aria-current="page"' : '') + ' title="' + esc(c[1]) + '">' + icon(c[2]) +
+          '<span class="cat-label">' + esc(c[1]) + '</span></button>';
+      }).join('');
+    });
+  }
+
+  /* ---------- 轻提示与模态框 ---------- */
+  function showToast(message) {
+    var region = $('#toastRegion');
+    while (region.children.length >= 3) region.removeChild(region.firstElementChild);
+    var el = document.createElement('div');
+    el.className = 'toast';
+    el.textContent = message;
+    region.appendChild(el);
+    window.setTimeout(function () {
+      if (el.parentNode) el.parentNode.removeChild(el);
+    }, 3200);
+  }
+
+  function openModal(opts) {
+    state.modalTrigger = document.activeElement;
+    state.modalOnConfirm = opts.onConfirm || null;
+    $('#modalTitle').textContent = opts.title;
+    $('#modalBody').innerHTML = opts.bodyHTML || '';
+    var confirm = $('#modalConfirm');
+    var cancel = $('#modalCancel');
+    confirm.textContent = opts.confirmLabel || '确认';
+    confirm.className = 'btn ' + (opts.danger ? 'danger' : 'primary');
+    cancel.hidden = !!opts.hideCancel;
+    cancel.textContent = opts.cancelLabel || '取消';
+    $('#modalRoot').hidden = false;
+    $('#modalCard').focus();
+    window.setTimeout(function () {
+      var target = (opts.danger ? cancel : confirm);
+      if (target && !target.hidden) target.focus();
+    }, 0);
+  }
+  function closeModal() {
+    var root = $('#modalRoot');
+    if (root.hidden) return;
+    root.hidden = true;
+    state.modalOnConfirm = null;
+    var trig = state.modalTrigger;
+    state.modalTrigger = null;
+    if (trig && trig.isConnected && typeof trig.focus === 'function') {
+      try { trig.focus(); } catch (e) { /* ignore */ }
+    }
+  }
+  $('#modalConfirm').addEventListener('click', function () {
+    var fn = state.modalOnConfirm;
+    closeModal();
+    if (fn) fn();
+  });
+  $('#modalCancel').addEventListener('click', closeModal);
+  $('[data-modal-close]').addEventListener('click', closeModal);
+  document.addEventListener('keydown', function (ev) {
+    var root = $('#modalRoot');
+    if (root.hidden) return;
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      closeModal();
+      return;
+    }
+    if (ev.key === 'Tab') {
+      var focusables = $$('button:not([hidden]):not(:disabled), input:not([disabled]), [href]', root).filter(function (el) {
+        return el.offsetParent !== null;
+      });
+      if (!focusables.length) return;
+      var first = focusables[0], last = focusables[focusables.length - 1];
+      var active = document.activeElement;
+      if (ev.shiftKey && (active === first || active === $('#modalCard'))) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && active === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }
+  });
+
+  /* ---------- 插件列表与详情 ---------- */
+  function renderPluginList() {
+    var wrap = $('#pluginGroups');
+    if (!wrap) return;
+    var readyCount = 0, attentionCount = 0;
+    state.plugins.forEach(function (p) { if (p.ready) readyCount++; else attentionCount++; });
+    var totalEl = $('#pluginTotal'), readyEl = $('#pluginReady'), attnEl = $('#pluginAttention');
+    if (totalEl) totalEl.textContent = String(state.plugins.length);
+    if (readyEl) readyEl.textContent = String(readyCount);
+    if (attnEl) attnEl.textContent = String(attentionCount);
+    var attnWrap = $('#pluginAttentionWrap');
+    if (attnWrap) attnWrap.hidden = attentionCount === 0;
+
+    wrap.innerHTML = '';
+    ['parser', 'producer', 'viewer'].forEach(function (role) {
+      var items = state.plugins.filter(function (p) { return p.role === role; });
+      if (!items.length) return;
+      var label = document.createElement('div');
+      label.className = 'group-label';
+      label.textContent = ROLE_META[role].label + ' · ' + items.length;
+      wrap.appendChild(label);
+      items.forEach(function (p) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'plugin-row' + (p.id === state.selectedId ? ' is-selected' : '');
+        btn.setAttribute('data-plugin-row', p.id);
+        btn.setAttribute('aria-pressed', p.id === state.selectedId ? 'true' : 'false');
+        var shortMeta = p.ready ? p.caps.slice(0, 3).join('、') : (p.error ? p.error.title : '不可用');
+        btn.innerHTML =
+          '<span class="p-icon">' + icon(ROLE_META[p.role].icon) + '</span>' +
+          '<span class="p-main"><span class="p-name">' + esc(p.name) + '</span>' +
+          '<span class="p-meta">v' + esc(p.version) + ' · ' + esc(shortMeta) + '</span></span>' +
+          '<span class="status-text ' + (p.ready ? 'ready' : 'bad') + '"><i class="dot ' + (p.ready ? 'green' : 'red') + '"></i>' + (p.ready ? '就绪' : '不可用') + '</span>';
+        btn.addEventListener('click', function () {
+          state.selectedId = p.id;
+          clearSelfCheck();
+          renderPluginList();
+          renderDetail();
+        });
+        wrap.appendChild(btn);
+      });
+    });
+  }
+
+  function clearSelfCheck() {
+    if (state.selfCheckTimer) {
+      window.clearTimeout(state.selfCheckTimer);
+      state.selfCheckTimer = null;
+    }
+    state.selfCheckTarget = null;
+    var res = $('#selfCheckResult');
+    var btn = $('#selfCheckBtn');
+    var lbl = $('#selfCheckLabel');
+    if (res) { res.hidden = true; res.innerHTML = ''; res.className = 'check-result'; }
+    if (btn) btn.disabled = false;
+    if (lbl) lbl.textContent = '运行自检';
+  }
+
+  function renderDetail() {
+    var p = currentPlugin();
+    if (!p) return;
+    var meta = ROLE_META[p.role];
+    $('#detailIcon').innerHTML = icon(meta.icon, 'lg');
+    $('#detailName').textContent = p.name;
+    var status = $('#detailStatus');
+    status.className = 'pill ' + (p.ready ? 'ready' : 'bad');
+    status.innerHTML = '<i class="dot ' + (p.ready ? 'green' : 'red') + '"></i>' + (p.ready ? '就绪' : '不可用');
+    $('#detailId').textContent = p.id + ' · v' + p.version + ' · ' + meta.label;
+    $('#detailDesc').textContent = p.desc;
+
+    var errBox = $('#detailError');
+    if (p.error) {
+      errBox.hidden = false;
+      $('#detailErrorTitle').textContent = p.error.title;
+      $('#detailErrorBody').textContent = p.error.body;
+      $('#detailErrorCode').textContent = p.error.code || '';
+    } else {
+      errBox.hidden = true;
+    }
+
+    var supportsLabel = p.supportsLabel || '支持文件';
+    var cacheId = p.id;
+    var rows = [
+      { label: '角色', value: meta.label },
+      { label: '接口版本', value: p.api },
+      { label: supportsLabel, value: p.supports },
+      { label: '声明能力', html: '<span class="tags">' + p.caps.map(function (c) { return '<span class="tag">' + esc(c) + '</span>'; }).join('') + '</span>' },
+      { label: '清单路径', value: p.path, wide: true, mono: true },
+      { label: '最近使用', value: p.lastUsed, wide: true },
+      { label: '缓存与数据', value: '库级缓存 .ardea/plugin-data/' + cacheId + ' 可随时清理；模型与运行环境由插件自行管理，不随书库清理。', wide: true }
+    ];
+    $('#detailGrid').innerHTML = rows.map(function (r) {
+      var cls = 'dg-item' + (r.wide ? ' wide' : '');
+      var valCls = 'dg-val' + (r.mono ? ' path mono' : '');
+      return '<div class="' + cls + '"><dt class="dg-label">' + esc(r.label) + '</dt>' +
+        '<dd class="' + valCls + '">' + (r.html ? r.html : esc(r.value)) + '</dd></div>';
+    }).join('');
+  }
+
+  function selectPlugin(id) {
+    state.selectedId = id;
+    clearSelfCheck();
+    renderPluginList();
+    renderDetail();
+  }
+
+  $('#selfCheckBtn').addEventListener('click', function () {
+    var p = currentPlugin();
+    if (!p) return;
+    var btn = $('#selfCheckBtn'), lbl = $('#selfCheckLabel'), res = $('#selfCheckResult');
+    btn.disabled = true;
+    lbl.textContent = '自检中…';
+    res.hidden = true;
+    res.innerHTML = '';
+    var targetId = p.id;
+    state.selfCheckTarget = targetId;
+    if (state.selfCheckTimer) window.clearTimeout(state.selfCheckTimer);
+    state.selfCheckTimer = window.setTimeout(function () {
+      state.selfCheckTimer = null;
+      var cur = state.plugins.find(function (x) { return x.id === state.selectedId; });
+      if (!cur || cur.id !== targetId || state.selfCheckTarget !== targetId) return;
+      state.selfCheckTarget = null;
+      btn.disabled = false;
+      lbl.textContent = '运行自检';
+      var ok = cur.checkOk !== false;
+      res.className = 'check-result ' + (ok ? 'ok' : 'fail');
+      res.innerHTML = icon(ok ? 'check' : 'alert', 'sm') + '<span>' + esc(cur.check || (ok ? '自检通过。' : '自检未通过。')) + '</span>';
+      res.hidden = false;
+    }, 720);
+  });
+
+  $('#removeBtn').addEventListener('click', function () {
+    var p = currentPlugin();
+    if (!p) return;
+    openModal({
+      title: '移除「' + p.name + '」？',
+      bodyHTML: '<p>只解除当前书库对这个插件的引用。插件目录、已解析的文档、Wiki、产物与来源记录都会保留。</p>',
+      confirmLabel: '移除插件',
+      danger: true,
+      onConfirm: function () { removePlugin(p.id); }
+    });
+  });
+
+  function removePlugin(id) {
+    var idx = state.plugins.findIndex(function (p) { return p.id === id; });
+    if (idx < 0) return;
+    var removed = state.plugins[idx];
+    state.plugins.splice(idx, 1);
+    if (state.selectedId === id) {
+      state.selectedId = state.plugins.length ? state.plugins[Math.min(idx, state.plugins.length - 1)].id : null;
+    }
+    clearSelfCheck();
+    updateOutputsMeta();
+    renderPluginList();
+    if (!state.plugins.length) {
+      ProtoUI.show('plugins-empty');
+    } else {
+      renderDetail();
+    }
+    showToast('已移除「' + removed.name + '」，已产生的内容保留');
+  }
+
+  /* ---------- 诊断 ---------- */
+  $('#diagnosticsBtn').addEventListener('click', function () {
+    var ready = state.plugins.filter(function (p) { return p.ready; });
+    var bad = state.plugins.filter(function (p) { return !p.ready; });
+    var html = '<p>只读取清单、配置与最近结果，不启动插件，也不加载模型。</p>' +
+      '<p><strong>' + state.plugins.length + ' 个插件</strong>：<span style="color:var(--green)">' + ready.length + ' 个就绪</span>' +
+      (bad.length ? '，<span style="color:var(--amber)">' + bad.length + ' 个需处理</span>' : '') + '。</p>';
+    if (bad.length) {
+      html += bad.map(function (p) {
+        return '<div class="diag-item"><i class="dot red" style="margin-top:6px"></i><span class="diag-text"><b>' + esc(p.name) + ' · ' + esc(p.error ? p.error.title : '不可用') + '</b>' +
+          esc(p.error ? p.error.body : '') + '</span></div>';
+      }).join('');
+    } else {
+      html += '<div class="diag-item"><i class="dot green" style="margin-top:6px"></i><span class="diag-text">未发现需要处理的问题。</span></div>';
+    }
+    html += '<p style="color:var(--faint);font-size:11.5px">所有已配置插件的清单格式与宿主接口版本均兼容。</p>';
+    openModal({
+      title: '插件诊断',
+      bodyHTML: html,
+      confirmLabel: '完成',
+      hideCancel: true
+    });
+  });
+
+  /* ---------- 添加插件 ---------- */
+  function sampleToPlugin(s) {
+    return {
+      id: s.id, name: s.name, version: s.version, role: s.role, ready: true,
+      caps: s.caps.slice(), supports: s.supports,
+      supportsLabel: s.role === 'producer' ? '接受内容包' : '支持文件',
+      api: '宿主接口 1 · 清单格式 1', path: s.path, desc: s.desc,
+      lastUsed: '尚未使用',
+      check: s.role === 'parser' ? '自检通过 · 0.6 秒 · OCR 引擎可用，握手正常。' : '自检通过 · 0.3 秒 · 运行环境可用，握手正常。'
+    };
+  }
+
+  function classifyManifest(rawPath) {
+    var p = String(rawPath || '').trim();
+    if (!p) {
+      return {
+        ok: false, title: '请填写插件清单文件路径',
+        body: '需要填写本机 plugin.json 文件的完整路径，才能读取插件声明。',
+        detail: '路径为空'
+      };
+    }
+    var norm = p.replace(/\//g, '\\').toLowerCase();
+    if (norm.indexOf('old-ocr') >= 0) {
+      return {
+        ok: false, title: '接口版本不兼容',
+        body: '该插件声明的宿主接口版本为 2，当前 Ardea 仅支持版本 1。请更新插件，或升级到支持该版本的 Ardea 后重试。',
+        detail: 'plugin.json · api_version: 2 · 当前宿主支持: 1'
+      };
+    }
+    if (norm.indexOf('rapidocr') >= 0) {
+      var s1 = SAMPLES.rapidocr;
+      return { ok: true, sample: s1, exists: hasPlugin(s1.id) };
+    }
+    if (norm.indexOf('viewer-pptx') >= 0) {
+      var s2 = SAMPLES.viewer;
+      return { ok: true, sample: s2, exists: hasPlugin(s2.id) };
+    }
+    if (norm.indexOf('mineru') >= 0) {
+      return {
+        ok: false, title: '此插件已在当前书库中',
+        body: '当前书库已经配置了 MinerU 解析器，无需重复添加。如需重新登记，请先从插件列表移除它。',
+        detail: 'plugin id: mineru'
+      };
+    }
+    if (norm.indexOf('docling') >= 0) {
+      return {
+        ok: false, title: '此插件已在当前书库中',
+        body: '当前书库已经配置了 Docling 解析器，无需重复添加。',
+        detail: 'plugin id: docling'
+      };
+    }
+    if (norm.indexOf('producer-pptx') >= 0) {
+      return {
+        ok: false, title: '此插件已在当前书库中',
+        body: '当前书库已经配置了 PPT 生成插件，无需重复添加。',
+        detail: 'plugin id: producer-pptx'
+      };
+    }
+    return {
+      ok: false, title: '无法读取插件清单',
+      body: '该路径不存在，或文件不是有效的 plugin.json。请检查路径是否正确，以及清单是否包含 id、version、roles 与 entrypoint。',
+      detail: '未找到有效清单：' + p
+    };
+  }
+
+  function pickAddSample() {
+    if (state.addContext === 'viewer' && !hasPlugin(SAMPLES.viewer.id)) return SAMPLES.viewer;
+    if (!hasPlugin(SAMPLES.rapidocr.id)) return SAMPLES.rapidocr;
+    if (!hasPlugin(SAMPLES.viewer.id)) return SAMPLES.viewer;
+    return SAMPLES.rapidocr;
+  }
+
+  function renderManifestPreview(c) {
+    var s = c.sample;
+    var prev = $('#manifestPreview');
+    var submit = $('#addSubmit');
+    state.addCandidate = c.exists ? null : s;
+    submit.disabled = !!c.exists;
+    var roleMeta = ROLE_META[s.role];
+    prev.innerHTML =
+      '<div class="preview-head">' +
+        '<span class="preview-ok">' + icon('check', 'sm') + '清单检查通过</span>' +
+        '<span class="preview-state mono">api_version 1 · 兼容</span>' +
+      '</div>' +
+      '<div class="preview-body">' +
+        '<span class="preview-icon">' + icon(roleMeta.icon, 'lg') + '</span>' +
+        '<div><div class="preview-name">' + esc(s.name) + '<span class="preview-ver">v' + esc(s.version) + '</span></div>' +
+        '<div class="preview-id mono">' + esc(s.id) + '</div>' +
+        '<p class="preview-desc">' + esc(s.desc) + '</p></div>' +
+      '</div>' +
+      '<dl class="preview-grid">' +
+        '<div class="pv-item"><dt class="pv-label">角色</dt><dd class="pv-val">' + roleMeta.label + '</dd></div>' +
+        '<div class="pv-item"><dt class="pv-label">支持类型</dt><dd class="pv-val">' + esc(s.supports) + '</dd></div>' +
+        '<div class="pv-item"><dt class="pv-label">声明能力</dt><dd class="pv-val"><span class="tags">' +
+          s.caps.map(function (cap) { return '<span class="tag">' + esc(cap) + '</span>'; }).join('') +
+        '</span></dd></div>' +
+        '<div class="pv-item"><dt class="pv-label">接口版本</dt><dd class="pv-val">宿主接口 1 · 清单格式 1</dd></div>' +
+        '<div class="pv-item wide"><dt class="pv-label">清单路径</dt><dd class="pv-val path mono">' + esc(s.path) + '</dd></div>' +
+      '</dl>' +
+      (c.exists ? '<div class="preview-exists">' + icon('info', 'sm') + '<span>此插件已在当前书库中，无需重复添加。</span></div>' : '');
+  }
+
+  function renderStalePreview(path) {
+    state.addCandidate = null;
+    var submit = $('#addSubmit');
+    if (submit) submit.disabled = true;
+    var prev = $('#manifestPreview');
+    if (!prev) return;
+    prev.innerHTML =
+      '<div class="preview-head"><span class="preview-state warn">路径已修改，尚未检查</span>' +
+      '<span class="preview-state mono">' + esc(path || '') + '</span></div>' +
+      '<p class="preview-note">点击「检查清单」读取插件声明并确认兼容性后，才能添加插件。</p>';
+  }
+
+  function setupAddView() {
+    var input = $('#manifestPath');
+    if (!input) return;
+    var path;
+    if (state.addPathOverride) {
+      path = state.addPathOverride;
+      state.addPathOverride = null;
+    } else {
+      path = pickAddSample().path;
+    }
+    input.value = path;
+    input.removeAttribute('aria-invalid');
+    var backText = state.addReturnView === 'outputs-viewer-missing' ? '返回产出' : '返回解析器与插件';
+    var backEl = $('#addBackText');
+    if (backEl) backEl.textContent = backText;
+    var c = classifyManifest(path);
+    if (c.ok) renderManifestPreview(c);
+    else renderStalePreview(path);
+  }
+
+  function validateAddInput() {
+    var input = $('#manifestPath');
+    var path = input.value;
+    var c = classifyManifest(path);
+    if (!c.ok) {
+      state.lastInvalidPath = path;
+      state.lastAddError = c;
+      ProtoUI.show('plugins-add-error');
+      return;
+    }
+    state.lastAddError = null;
+    renderManifestPreview(c);
+  }
+
+  function leaveAddFlow() {
+    var target = state.addReturnView || 'plugins-default';
+    state.addContext = 'default';
+    state.addReturnView = 'plugins-default';
+    state.addPathOverride = null;
+    state.lastAddError = null;
+    state.addCandidate = null;
+    if (target === 'outputs-viewer-missing' && hasPlugin('viewer-pptx')) target = 'plugins-default';
+    ProtoUI.show(target === 'plugins-default' && !state.plugins.length ? 'plugins-empty' : target);
+  }
+
+  function addSamplePlugin(sample) {
+    if (hasPlugin(sample.id)) return;
+    var p = sampleToPlugin(sample);
+    state.plugins.push(p);
+    state.selectedId = p.id;
+    state.addCandidate = null;
+    state.addContext = 'default';
+    state.addReturnView = 'plugins-default';
+    state.lastAddError = null;
+    updateOutputsMeta();
+    renderPluginList();
+    renderDetail();
+    ProtoUI.show('plugins-default');
+    showToast('已添加「' + p.name + '」');
+  }
+
+  $('#addPluginBtn').addEventListener('click', function () {
+    state.addContext = 'default';
+    state.addReturnView = 'plugins-default';
+    state.addPathOverride = null;
+    state.lastAddError = null;
+    ProtoUI.show('plugins-add');
+  });
+
+  $$('[data-proto-anno="empty-add"]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      state.addContext = 'default';
+      state.addReturnView = 'plugins-default';
+      state.addPathOverride = null;
+      state.lastAddError = null;
+      ProtoUI.show('plugins-add');
+    });
+  });
+
+  $('#missingAddViewer').addEventListener('click', function () {
+    state.addContext = 'viewer';
+    state.addReturnView = 'outputs-viewer-missing';
+    state.addPathOverride = null;
+    state.lastAddError = null;
+    ProtoUI.show('plugins-add');
+  });
+
+  $('#checkManifestBtn').addEventListener('click', validateAddInput);
+  $('#manifestPath').addEventListener('input', function () {
+    var input = $('#manifestPath');
+    state.addCandidate = null;
+    input.removeAttribute('aria-invalid');
+    renderStalePreview(input.value);
+  });
+  $('#addSubmit').addEventListener('click', function () {
+    if (!state.addCandidate) return;
+    var sample = state.addCandidate;
+    addSamplePlugin(sample);
+  });
+  $('#addCancel').addEventListener('click', leaveAddFlow);
+  $('#addBack').addEventListener('click', leaveAddFlow);
+
+  /* ---------- 添加插件错误态 ---------- */
+  var DEFAULT_ADD_ERROR = {
+    title: '接口版本不兼容',
+    body: '该插件声明的宿主接口版本为 2，当前 Ardea 仅支持版本 1。请更新插件，或升级到支持该版本的 Ardea 后重试。',
+    detail: 'plugin.json · api_version: 2 · 当前宿主支持: 1'
+  };
+
+  function fillAddError(err, path) {
+    var input = $('#manifestPathError');
+    if (input && typeof path === 'string') {
+      input.value = path;
+      input.setAttribute('aria-invalid', 'true');
+    }
+    $('#addErrorTitle').textContent = err.title;
+    $('#addErrorBody').textContent = err.body;
+    $('#addErrorDetail').textContent = err.detail || '';
+  }
+
+  function setupAddErrorView() {
+    var path = state.lastInvalidPath || 'D:\\ardea-plugins\\parser-old-ocr\\plugin.json';
+    var err = state.lastAddError || DEFAULT_ADD_ERROR;
+    fillAddError(err, path);
+  }
+
+  function validateErrorInput() {
+    var input = $('#manifestPathError');
+    var path = input.value;
+    var c = classifyManifest(path);
+    if (c.ok) {
+      state.lastAddError = null;
+      state.addPathOverride = path;
+      state.addContext = 'default';
+      ProtoUI.show('plugins-add');
+      return;
+    }
+    state.lastInvalidPath = path;
+    state.lastAddError = c;
+    fillAddError(c, path);
+  }
+
+  $('#checkManifestBtnError').addEventListener('click', validateErrorInput);
+  $('#manifestPathError').addEventListener('input', function () {
+    $('#manifestPathError').removeAttribute('aria-invalid');
+  });
+  $('#addErrorBack').addEventListener('click', function () {
+    var input = $('#manifestPathError');
+    state.addPathOverride = input.value;
+    state.lastAddError = null;
+    ProtoUI.show('plugins-add');
+  });
+  $('#addErrorCancel').addEventListener('click', leaveAddFlow);
+  $('#addErrorCancelTop').addEventListener('click', leaveAddFlow);
+
+  /* ---------- 产出与阅读 ---------- */
+  function updateOutputsMeta() {
+    var producerInstalled = hasPlugin('producer-pptx');
+    $$('[data-meta-producer]').forEach(function (el) {
+      el.textContent = producerInstalled ? '由「PPT 生成」v1.1.0 生成' : '由「PPT 生成」v1.1.0 生成 · 插件已移除';
+    });
+  }
+
+  function renderDeck() {
+    var canvas = $('#slideCanvas');
+    if (!canvas) return;
+    var total = DECK.slides.length;
+    if (state.slideIndex < 0) state.slideIndex = 0;
+    if (state.slideIndex >= total) state.slideIndex = total - 1;
+    var sl = DECK.slides[state.slideIndex];
+    var pageLabel = String(state.slideIndex + 1).padStart(2, '0') + ' / ' + String(total).padStart(2, '0');
+    var html;
+    if (sl.kind === 'cover') {
+      html = '<div class="slide-inner cover">' +
+        '<div class="s-eyebrow">' + esc(sl.eyebrow) + '</div>' +
+        '<div class="s-title">' + esc(sl.title) + '</div>' +
+        '<div class="s-rule"></div>' +
+        '<div class="s-sub">' + esc(sl.subtitle) + '</div>' +
+        '<div class="cover-meta">' + esc(sl.meta) + '</div>' +
+        '<div class="s-foot"><span class="s-cite">依据 4 条原文生成</span><span class="s-page">' + pageLabel + '</span></div>' +
+      '</div>';
+    } else {
+      html = '<div class="slide-inner">' +
+        '<div class="s-eyebrow">' + esc(sl.eyebrow) + '</div>' +
+        '<div class="s-title">' + esc(sl.title) + '</div>' +
+        '<div class="s-bullets">' + sl.bullets.map(function (b, i) {
+          return '<div class="s-bullet"><span class="s-num">' + (i + 1) + '</span><span><b>' + esc(b.lead) + '</b>　' + esc(b.text) + '</span></div>';
+        }).join('') + '</div>' +
+        '<div class="s-foot"><span class="s-cite">' + esc(sl.cite) + '</span><span class="s-page">' + pageLabel + '</span></div>' +
+      '</div>';
+    }
+    canvas.innerHTML = html;
+    var topPage = $('#viewerPageTop');
+    if (topPage) topPage.textContent = '第 ' + (state.slideIndex + 1) + ' / ' + total + ' 页';
+    var prev = $('#prevSlide'), next = $('#nextSlide');
+    if (prev) prev.disabled = state.slideIndex <= 0;
+    if (next) next.disabled = state.slideIndex >= total - 1;
+    var stage = $('.slide-stage');
+    if (stage) stage.style.setProperty('--slide-zoom', String(state.zoom));
+    var zoomLabel = $('#zoomLabel');
+    if (zoomLabel) zoomLabel.textContent = Math.round(state.zoom * 100) + '%';
+    var zo = $('#zoomOut'), zi = $('#zoomIn');
+    if (zo) zo.disabled = state.zoom <= 0.81;
+    if (zi) zi.disabled = state.zoom >= 1.39;
+  }
+
+  $('#prevSlide').addEventListener('click', function () {
+    if (state.slideIndex > 0) {
+      state.slideIndex--;
+      renderDeck();
+    }
+  });
+  $('#nextSlide').addEventListener('click', function () {
+    if (state.slideIndex < DECK.slides.length - 1) {
+      state.slideIndex++;
+      renderDeck();
+    }
+  });
+  $('#zoomOut').addEventListener('click', function () {
+    state.zoom = Math.max(0.8, Math.round((state.zoom - 0.1) * 10) / 10);
+    renderDeck();
+  });
+  $('#zoomIn').addEventListener('click', function () {
+    state.zoom = Math.min(1.4, Math.round((state.zoom + 0.1) * 10) / 10);
+    renderDeck();
+  });
+
+  $$('[data-system-open]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      showToast('已交给系统默认程序打开 presentation.pptx');
+    });
+  });
+
+  function applyFilters() {
+    $$('.outputs-layout').forEach(function (layout) {
+      var view = layout.closest('.proto-view');
+      if (!view) return;
+      $$('[data-filter]', layout).forEach(function (chip) {
+        var on = chip.getAttribute('data-filter') === state.outputFilter;
+        chip.classList.toggle('is-active', on);
+        chip.setAttribute('aria-pressed', on ? 'true' : 'false');
+      });
+      var body = $('.out-list-body', layout);
+      if (!body) return;
+      var item = $('.out-item', body);
+      var empty = $('.out-empty', body);
+      var showItem = state.outputFilter === 'all' || state.outputFilter === 'pptx';
+      if (item) item.hidden = !showItem;
+      if (empty) empty.hidden = showItem;
+    });
+  }
+
+  app.addEventListener('click', function (ev) {
+    var filterBtn = ev.target.closest ? ev.target.closest('[data-filter]') : null;
+    if (filterBtn) {
+      state.outputFilter = filterBtn.getAttribute('data-filter');
+      applyFilters();
+      return;
+    }
+    var resetBtn = ev.target.closest ? ev.target.closest('[data-filter-reset]') : null;
+    if (resetBtn) {
+      state.outputFilter = 'all';
+      applyFilters();
+    }
+  });
+
+  /* ---------- 导航与外壳 ---------- */
+  function openPluginsHome() {
+    ProtoUI.show(state.plugins.length ? 'plugins-default' : 'plugins-empty');
+  }
+
+  function showOutputs() {
+    var viewerReady = state.plugins.some(function (p) { return p.role === 'viewer' && p.ready && p.supports === '.pptx'; });
+    var target = viewerReady ? 'outputs-artifact' : 'outputs-viewer-missing';
+    state.slideIndex = 0;
+    state.zoom = 1;
+    updateOutputsMeta();
+    ProtoUI.show(target);
+  }
+
+  $$('[data-nav]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var nav = btn.getAttribute('data-nav');
+      if (nav === 'outputs') {
+        showOutputs();
+      } else {
+        showToast('原型未包含「' + (btn.getAttribute('data-nav-label') || '此') + '」页面，仅演示插件与产出阅读流程。');
+      }
+    });
+  });
+  $$('[data-boundary]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      showToast('原型未包含「' + btn.getAttribute('data-boundary') + '」页面，仅演示插件与产出阅读流程。');
+    });
+  });
+  $('#settingsNav').addEventListener('click', openPluginsHome);
+  $('#themeToggle').addEventListener('click', function () {
+    var dark = app.classList.toggle('dark');
+    var use = $('#themeIconUse');
+    if (use) use.setAttribute('href', dark ? '#i-sun' : '#i-moon');
+    var btn = $('#themeToggle');
+    var label = dark ? '切换浅色主题' : '切换深色主题';
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('title', label);
+  });
+  app.addEventListener('click', function (ev) {
+    var cat = ev.target.closest ? ev.target.closest('.cat-btn') : null;
+    if (!cat) return;
+    if (cat.getAttribute('data-cat') === 'plugins') {
+      var view = ProtoUI.getView();
+      if (view === 'plugins-add' || view === 'plugins-add-error') openPluginsHome();
+      return;
+    }
+    showToast('本原型仅包含「解析器与插件」设置页。');
+  });
+
+  function updateChrome(view) {
+    var crumb = $('#crumbText');
+    if (crumb) {
+      if (view === 'outputs-artifact' || view === 'outputs-viewer-missing') crumb.textContent = '产出';
+      else if (view === 'plugins-add' || view === 'plugins-add-error') crumb.textContent = '设置 / 解析器与插件 / 添加插件';
+      else crumb.textContent = '设置 / 解析器与插件';
+    }
+    var isOutputs = view === 'outputs-artifact' || view === 'outputs-viewer-missing';
+    $$('[data-nav]').forEach(function (btn) {
+      btn.classList.toggle('is-active', isOutputs && btn.getAttribute('data-nav') === 'outputs');
+    });
+    var settings = $('#settingsNav');
+    if (settings) settings.classList.toggle('is-active', !isOutputs);
+  }
+
+  document.addEventListener('protoviewchange', function (ev) {
+    var view = ev.detail && ev.detail.view;
+    if (!view) return;
+    closeModal();
+    updateChrome(view);
+    if (view === 'plugins-add') {
+      setupAddView();
+    } else {
+      state.addCandidate = null;
+    }
+    if (view === 'plugins-add-error') setupAddErrorView();
+    if (view === 'plugins-default') {
+      clearSelfCheck();
+      renderPluginList();
+      renderDetail();
+    }
+    if (view === 'outputs-artifact' || view === 'outputs-viewer-missing') {
+      updateOutputsMeta();
+      applyFilters();
+      if (view === 'outputs-artifact') renderDeck();
+    }
+  });
+
+  /* ---------- 初始化 ---------- */
+  renderRails();
+  renderPluginList();
+  renderDetail();
+  renderDeck();
+  updateOutputsMeta();
+  applyFilters();
+  updateChrome('plugins-default');
+})();
+</script>
+</body>
+</html>
