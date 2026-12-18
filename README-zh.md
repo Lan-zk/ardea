@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/brand/ardea.svg" alt="Ardea Logo" width="96" />
   <h1>Ardea</h1>
-  <p><strong>本地优先（Local-first）的个人藏书知识引擎：原典逐字溯源 + 人类主权 LLM-Wiki。</strong></p>
+  <p><strong>本地优先的个人藏书知识库：把电子书整理成可持续演进的个人 Wiki，每条观点都能直接定位回原书段落，你亲手写的笔记永远不会被覆盖。</strong></p>
 
   <p>
     <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27+" />
@@ -16,65 +16,65 @@
   </p>
 
   <p>
-    <a href="#为什么需要-ardea">为什么需要 Ardea</a> ·
-    <a href="#核心特性">核心特性</a> ·
-    <a href="#内核架构">内核架构</a> ·
+    <a href="#为什么用-ardea">为什么用 Ardea</a> ·
+    <a href="#核心功能">核心功能</a> ·
+    <a href="#整体架构">整体架构</a> ·
     <a href="#快速上手">快速上手</a> ·
-    <a href="#cli-与-mcp-参考">CLI 与 MCP</a> ·
-    <a href="#文档导航">文档导航</a>
+    <a href="#命令与-mcp-工具">命令与 MCP</a> ·
+    <a href="#更多文档">更多文档</a>
   </p>
 
   <p>
-    <img src="docs/images/hero-banner.png" alt="Ardea — 从个人藏书到可逐字溯源的知识维基" width="880" />
+    <img src="docs/images/hero-banner.png" alt="Ardea — 把个人藏书整理成可核对原文的个人 Wiki" width="880" />
   </p>
 </div>
 
 ---
 
-**Ardea**（苍鹭属学名 *Ardea*）是一个面向深度阅读者、研究者与写作者的开源、本地优先个人藏书知识引擎。导入个人电子书（**EPUB、PDF、Markdown、TXT**）后，它会自动构建一套持续生长的**分层知识地图与主题 LLM-Wiki**，并从程序契约层保证：**Wiki 与问答中的每条论断都能逐字回投回原书精确段落与上下文窗口。**
+**Ardea**（取自苍鹭属的学名 *Ardea*）是一款开源、本地优先的个人藏书知识引擎，适合深度阅读者、研究者和写作者使用。把你的电子书（**EPUB、PDF、Markdown、TXT**）导进来，Ardea 会帮你持续整理出一套**多级知识地图与主题 Wiki**；同时，系统会逐字核对每一条引用，确保 Wiki 和问答里的每句结论，都能直接打开原书对应的段落和前后文。
 
 ---
 
-## 为什么需要 Ardea？
+## 为什么用 Ardea？
 
-绝大多数开源 RAG 框架或“Chat with PDF”工具面向的是瞬时文档检索，而不是需要长期沉淀、跨书综合与人工共治的个人知识库：
+大多数 RAG 框架或“Chat with PDF”工具，都是为了“临时搜一下文档”设计的，并不适合需要长期积累、跨书对照、反复编辑的个人书库：
 
-| 维度 | 传统切块 RAG 工具 | Ardea |
+| 对比项 | 常见的切块 RAG 工具 | Ardea |
 | :--- | :--- | :--- |
-| **真相来源（Source of Truth）** | 隐含在向量库或服务端黑盒状态中 | **明文文件为真相**：原书 CAS、Doc-IR、卡片/锚点 JSONL 与 `wiki/*.md`；`.ardea/` 衍生索引可随时一键重建 |
-| **引文可信度** | 依赖 Prompt 编号 `[1]` 或 chunk ID 拼接 | **程序级逐字回投**：所有锚点具备 `active` / `needs_review` / `orphaned` 三态，覆盖正文块与脚注并校验原文匹配 |
-| **立场与归因** | 容易把“作者批驳/转述”压扁成作者本人观点 | **显式立场归因**（`endorse` / `refute` / `report` / `ironic`），配合高风险归因窗口与反事实立场倒置审计 |
-| **人类编辑主权** | 重新生成直接覆盖人工笔记与结构 | **人类主权合并**：支持页面锁定、章节/导言接管与人工编号脚注保护，增量构建与问答写回绝不静默覆盖 |
-| **运行时与依赖** | 依赖庞大的 Python / Docker 或外部数据库集群 | **纯 Go 零 CGO 单二进制**（内置 `SQLite + Bleve + HNSW`），支持按需解析插件与原生 GPU 桌面端（`viva`） |
+| **数据保存方式** | 藏在向量数据库或服务端黑盒里，迁移和备份麻烦 | **普通文件为主，索引随时重建**：原书归档、解析中间文件和 Markdown Wiki 全部以本地文件保存；`.ardea/` 里的索引删掉也能一键重建 |
+| **引用是否可靠** | 多靠提示词拼 `[1]` 编号，或按切块 ID 粗略猜测 | **逐字核对原文**：每条引文都会与原书正文和脚注逐字比对，重解析时如原文有变动，会自动标为待核查，而不是悄悄指错地方 |
+| **区分作者立场** | 容易把作者批驳或转述的观点，直接当成作者本人的主张 | **明确标注立场**：区分作者是在赞同、反驳、转述还是反讽，结合上下文做二次检查，尽量避免把立场说反 |
+| **保护手动编辑** | 重新生成内容时，很容易覆盖掉自己改过的笔记 | **你的笔记归你掌控**：支持锁定整页、手写章节与脚注；后续自动更新和问答保存都会绕开你改过的内容，不会覆盖 |
+| **部署与依赖** | 往往需要整套 Python 环境、Docker 或外部数据库服务 | **单个 Go 可执行文件，零外部服务**：内置 `SQLite`、`Bleve` 和 `HNSW`，无需 CGO；复杂 PDF 可按需接解析插件，另配有原生 GPU 桌面端（`viva`） |
 
 ---
 
-## 核心特性
+## 核心功能
 
-- **零 Token 导入与混合检索**：导入 Markdown、TXT、EPUB 与原生 PDF 无需任何大模型 Token，即可通过 **SQLite + Bleve（`gse` + CJK Bigram）+ HNSW** 混合召回（RRF）与 `ardea read` 归因窗口精读原典。
-- **四阶段知识编译流水线（`S1`–`S4`）**：
-  - `S1` 抽取带逐字引文与向量的结构化节卡片（支持断点续传）。
-  - `S2` 概念归并，支持 `curation/merges.yaml` 同名异义词拆分与多义项两两互斥。
-  - `S3` 基于 Louvain 聚类构建多级主题树，并基于磁盘真实页面维护 `wiki/index.md`。
-  - `S4` 仅喂入 `AnchorActive` 活跃证据编译来源页、概念页与主题页；超容大概念自动按语义子维度拆分为 Hub + 子页（`_d1`、`_d2`…），拒绝有损压缩。
-- **抗漂移三态锚点生命周期**：重解析书籍时通过三级迁移管线追踪锚点（仅逐字完全一致保持 `active`，位置/文本漂移保留原引文并标为 `needs_review` 给出候选，缺失则降级 `orphaned`），覆盖正文与脚注。
-- **人类编辑主权保护**：支持 `locked: true` 锁页、任意导言/章节人工接管以及手写编号脚注（`[^1]`），构建、单页重编与 `query --save` 均原样保留人工成果。
-- **书目隔离问答与反事实审计**：`query` 支持 `--book` 严格书目隔离，仅从检索证据上下文授权锚点，自动隔离无效或越界引用（`【待核实：原引用无效】`），并按完整 Wiki 章节单元供证不截断正文；`lint --deep --counterfactual` 专门排查立场倒置与隐性缺陷。
-- **崩溃安全与单写入者互斥**：进程内通道 + 跨进程 OS 文件锁（`.ardea.lock`），`reindex` 采用唯一 staging 目录原子交换与启动自动恢复，删除支持幂等墓碑与失败回滚，API 密钥隔离于 `.ardea.credentials.toml`（`0600`）且切换端点自动清除环境变量继承。
-- **开放生态与多端形态**：内置 **HTTP/SSE 本地 API**、**MCP Server**（5 个标准工具）、**Obsidian / 离线 HTML 导出**、可选 **Docling** 复杂 PDF 插件，以及基于 [`vivaui/viva`](https://github.com/vivaui/viva) 的跨平台原生 GPU 桌面端。
+- **零 Token 导入，装好就能搜**：导入 Markdown、TXT、EPUB 和文字版 PDF 完全不调用大模型，不花任何额度。导入后就能直接用关键词或语义混合检索（内置 `SQLite`、`Bleve` 中文分词与 `HNSW` 向量检索），随时用 `ardea read` 查看原书对应段落的前后文与脚注。
+- **四步整理成书库 Wiki（`S1`–`S4`）**：
+  - `S1` 按章节提炼结构化摘录卡片，保留原句并生成向量（中断后可继续，不必从头重跑）。
+  - `S2` 合并同义概念，并支持通过 `curation/merges.yaml` 拆分同名不同义的词条，避免混为一谈。
+  - `S3` 自动聚类（Louvain）生成多级主题目录，并按本地实际存在的页面更新 `wiki/index.md`。
+  - `S4` 仅基于核实有效的引文，生成书目页、概念页与主题页；内容较长的大概念会自动拆出专题子页（`_d1`、`_d2`…），而不是硬压缩丢掉细节。
+- **重新解析也不丢引用**：以后换更好的解析器重解析同一本书时，Ardea 会自动比对新旧原文——正文未变的引用直接续上（`active`）；排版或 OCR 略有变动的会保留原句并标出候选位置等你确认（`needs_review`）；确实找不到的会明确标为失效（`orphaned`），正文和脚注都能覆盖到。
+- **放心修改 Wiki，不怕被覆盖**：在页面头部加上 `locked: true` 即可锁住整页，也可以在任意页面直接改写导言、小节或手写脚注（`[^1]`）。无论后续增量构建、重编单页还是把问答保存进 Wiki，都会原样保留你手写的部分。
+- **限定书目问答与书库体检**：提问时可用 `--book` 把回答范围锁在指定几本书里，给模型提供完整的 Wiki 章节上下文而不是粗暴截断；回答中查无实据或超出范围的引用会被标出（`【待核实：原引用无效】`）。运行 `lint --deep --counterfactual` 还能排查死链、过期页面，以及可能把作者立场写反的段落。
+- **本地可靠与密钥隔离**：通过文件锁（`.ardea.lock`）避免多进程同时写入冲突；重建索引先在临时目录完成再切换，异常退出后启动会自动恢复；删书支持断点续删。API 密钥单独存放在权限受限的 `.ardea.credentials.toml`（`0600`）中，切换接口地址时会自动清理旧密钥绑定，防止误发。
+- **开放接口与多端协作**：内置本地 **HTTP/SSE 接口**和 **MCP Server**（提供 5 个书库工具，方便接入外部 AI 客户端）；支持一键导出为 **Obsidian 笔记库**或**离线 HTML 站点**；扫描版或多栏学术 PDF 可按需接入 **Docling** 插件；另外提供基于 [`vivaui/viva`](https://github.com/vivaui/viva) 的跨平台原生 GPU 桌面端。
 
 ---
 
-## 内核架构
+## 整体架构
 
-Ardea 坚持 **“文件为真相、数据库为缓存”** 的双层存储分离设计：
+Ardea 把**原始文件与笔记**和**本地搜索索引**彻底分开存放：
 
 <div align="center">
-  <img src="docs/images/architecture.png" alt="Ardea 内核架构图" width="880" />
+  <img src="docs/images/architecture.png" alt="Ardea 架构图" width="880" />
 </div>
 
-- **权威真值层（Plain Files，可备份 / 可纳入 Git）**：原书 CAS（`sources/sha256/`）、规范化文档 IR（`build/doc-ir/`）、节卡片（`build/cards/`）、锚点真值（`build/anchors/`）、概念地图（`build/map.json`）与人机共治 Wiki（`wiki/**/*.md`）。
-- **可重建衍生索引层（`.ardea/`，可随时通过 `ardea reindex` 重建）**：`SQLite`（书目、块、带触发器约束的三态锚点、仅 `AnchorActive` 正式回链、任务状态）、`Bleve`（`gse` + CJK Bigram + 消歧感知概念索引）与 `HNSW`（含内容摘要 `.manifest.json` 与 5 元向量血缘校验）。
+- **核心文件层（纯文本与原文件，方便备份和 Git 管理）**：按内容哈希保存的原书（`sources/sha256/`）、解析后的结构化文档（`build/doc-ir/`）、章节卡片（`build/cards/`）、引文记录（`build/anchors/`）、知识地图（`build/map.json`）以及 Markdown Wiki 页面（`wiki/**/*.md`）。
+- **本地索引层（`.ardea/`，删掉后运行 `ardea reindex` 即可一键重建）**：`SQLite`（书目、段落、引文状态、反向链接与任务进度）、`Bleve`（全文检索，支持中文分词与消歧词条）以及 `HNSW`（向量检索，记录模型与维度信息，防止换模型后向量混用）。
 
 <details>
 <summary>可编辑 Mermaid 架构图</summary>
@@ -85,29 +85,29 @@ flowchart TB
         CLI["CLI (cmd/ardea)"]
         HTTP["HTTP / Unix Socket + SSE (internal/api)"]
         MCP["MCP Server (internal/mcp)"]
-        UI["桌面端 UI (cmd/ardea-desktop)"]
+        UI["桌面端 (cmd/ardea-desktop)"]
         UI --> HTTP
     end
 
-    subgraph Control["2. 控制与溯源层"]
-        SVC["Service 协调器 (internal/service)\nAddBook / RemoveBook / Search / Read / Reindex"]
-        LIB["Library & 单写入者锁 (internal/library)\n.ardea.lock (进程内+OS Flock/LockFileEx)\nCAS 原典归档 / 凭据隔离"]
-        PARSER["多格式解析器 (internal/parser)\nEPUB / PDF / MD / TXT / Stdio 插件"]
-        ANCHOR["原典锚点 (internal/anchor)\n逐字回投 / 三态迁移"]
-        WIKI["人工主权 (internal/wiki)\n锁页 / 人工章节合并"]
+    subgraph Control["2. 核心服务与原文核对"]
+        SVC["服务调度 (internal/service)\n导入 / 删书 / 检索 / 精读 / 重建索引"]
+        LIB["书库与并发保护 (internal/library)\n文件锁 (.ardea.lock) · 原书归档 · 密钥隔离"]
+        PARSER["文档解析 (internal/parser)\nEPUB / PDF / MD / TXT / 外部解析插件"]
+        ANCHOR["引文定位 (internal/anchor)\n逐字比对 / 重解析迁移"]
+        WIKI["手写笔记保护 (internal/wiki)\n页面锁定 / 增量合并"]
         SVC --> LIB
     end
 
-    subgraph Engine["3. 知识编译与问答引擎 (internal/pipeline)"]
-        S1["S1 节卡片与向量化"] --> S2["S2 概念归并与消歧"] --> S3["S3 主题地图与磁盘真值首页"] --> S4["S4 仅活跃证据 Wiki 编译"]
-        QUERY["范围隔离问答 (query.go)\n完整 Wiki 证据单元 + 卡片 + 归因窗口"]
-        LINT["质量审计 (lint.go)\n静态 / Deep / 反事实立场检查"]
-        LLM["模型与预算底座 (internal/llm)\n真实模型门禁 / 同源凭据 / v2 缓存"]
+    subgraph Engine["3. 知识整理与问答引擎 (internal/pipeline)"]
+        S1["S1 章节摘录与向量化"] --> S2["S2 概念合并与消歧"] --> S3["S3 主题聚类与目录更新"] --> S4["S4 生成与更新 Wiki"]
+        QUERY["范围限定问答 (query.go)\n完整 Wiki 章节 + 摘录卡片 + 原文上下文"]
+        LINT["书库体检 (lint.go)\n引文核对 / 死链排查 / 立场复核"]
+        LLM["模型调用与预算控制 (internal/llm)\n真实模型校验 / 密钥隔离 / 请求缓存"]
     end
 
     subgraph Storage["4. 双层存储"]
-        Truth["权威真值层（明文文件）\nsources/sha256 · build/{doc-ir,cards,anchors,map.json} · wiki/*.md"]
-        Derived["衍生索引层（.ardea/，可一键重建）\nSQLite + 触发器 · Bleve (gse+Bigram) · HNSW + SHA256 Manifest"]
+        Truth["核心文件层（纯文本与原文件）\nsources/sha256 · build/{doc-ir,cards,anchors,map.json} · wiki/*.md"]
+        Derived["本地索引层（.ardea/，可随时重建）\nSQLite · Bleve 中文全文索引 · HNSW 向量索引"]
         Truth -. "ardea reindex" .-> Derived
     end
 
@@ -122,61 +122,61 @@ flowchart TB
 
 ## 快速上手
 
-### 环境要求
+### 运行环境
 
-- **Go 1.27+**（核心 CLI 支持 `CGO_ENABLED=0` 静态交叉编译）
-- 执行 `build`、`query`、`lint --deep` 与语义检索时需配置可用的 OpenAI 兼容 **Chat + Embedding** 模型。
-  *（零 Token 导入 `add`、`books`、`read`、`export` 与词法检索 `--mode lexical` 可完全离线运行。）*
+- **Go 1.27+**（核心 CLI 支持 `CGO_ENABLED=0` 静态编译）
+- 使用 `build`、`query`、`lint --deep` 或语义检索时，需要配置兼容 OpenAI 接口的 **Chat + Embedding** 模型。
+  *（导入书籍 `add`、查看书目 `books`、精读原文 `read`、导出 `export` 以及关键词检索 `--mode lexical` 均不消耗模型额度，可完全离线使用。）*
 
-### 1. 编译并初始化书库
+### 1. 编译并创建书库
 
 ```bash
-# 编译纯 Go 单二进制（零 CGO）
+# 编译单个纯 Go 可执行文件（无需 CGO）
 CGO_ENABLED=0 go build -o bin/ardea ./cmd/ardea
 
-# 初始化独立个人书库目录
+# 初始化一个独立的个人书库目录
 ./bin/ardea init ./my-library
 ```
 
-### 2. 零 Token 导入书籍与离线检索
+### 2. 零 Token 导入书籍并离线搜索
 
 ```bash
 # 导入 EPUB、PDF、Markdown 或 TXT
 ./bin/ardea -L ./my-library add /path/to/book1.epub /path/to/book2.pdf
 
-# 查看书目、词法检索与精读原文归因窗口
+# 查看书目、关键词检索、精读原书对应段落与前后文
 ./bin/ardea -L ./my-library books ls
 ./bin/ardea -L ./my-library search --mode lexical "恩典"
 ./bin/ardea -L ./my-library read <anchor_id_or_book:seq>
 ```
 
-### 3. 配置模型并构建 LLM-Wiki
+### 3. 配置模型，生成个人 Wiki
 
-在 `my-library/ardea.toml` 中配置 `[llm]` 与 `[embedding]`（真实密钥请写入 `0600` 权限的 `my-library/.ardea.credentials.toml` 或使用环境变量，也可从 Magpie 一键导入）：
+在 `my-library/ardea.toml` 中配置 `[llm]` 与 `[embedding]`；真实密钥请放在权限为 `0600` 的 `my-library/.ardea.credentials.toml` 或环境变量中，也可以直接从 Magpie 导入：
 
 ```bash
-# 查看脱敏配置并测试模型连通性
+# 查看配置（自动隐藏密钥）并测试模型连通性
 ./bin/ardea -L ./my-library config show
 ./bin/ardea -L ./my-library config test
 
-# 预演 Token 与费用预算
+# 先预估 Token 用量与费用
 ./bin/ardea -L ./my-library build --mode preview --dry-run
 
-# 执行带硬预算上限的完整 S1–S4 构建
+# 设置费用上限，运行完整构建（S1–S4）
 ./bin/ardea -L ./my-library build --mode full --budget 2.0
 
-# 查看知识地图与已生成 Wiki 页面
+# 查看主题地图和已生成的 Wiki 页面
 ./bin/ardea -L ./my-library map --depth 2
 ./bin/ardea -L ./my-library wiki ls
 ```
 
-### 4. 溯源问答、体检、服务与导出
+### 4. 问答、书库体检、本地服务与导出
 
 ```bash
-# 限定书目问答并沉淀至 wiki/syntheses/
+# 限定在指定书籍内提问，并将回答保存进 wiki/syntheses/
 ./bin/ardea -L ./my-library query --book <book_id> --save "grace-and-freedom" "恩典与自由的关系是什么？"
 
-# 运行静态、深度与反事实立场倒置体检
+# 检查引文、死链以及可能写反作者立场的内容
 ./bin/ardea -L ./my-library lint
 ./bin/ardea -L ./my-library lint --deep --counterfactual
 
@@ -184,25 +184,25 @@ CGO_ENABLED=0 go build -o bin/ardea ./cmd/ardea
 ./bin/ardea -L ./my-library serve --addr 127.0.0.1:7331
 ./bin/ardea -L ./my-library mcp
 
-# 导出为 Obsidian 仓库或独立离线 HTML 站点
+# 导出为 Obsidian 笔记库或独立离线 HTML 站点
 ./bin/ardea -L ./my-library export --format obsidian --out ./vault-out
 ./bin/ardea -L ./my-library export --format html --out ./site-out
 
-# 从明文真值层原子重建全部衍生索引（.ardea/）
+# 根据本地文件重新生成全部索引（.ardea/）
 ./bin/ardea -L ./my-library reindex
 ```
 
-### 可选：原生 GPU 桌面端与复杂 PDF 插件
+### 可选：原生桌面端与复杂 PDF 插件
 
 ```bash
 # 启动基于 vivaui/viva 的原生 GPU 桌面端
 go run ./cmd/ardea-desktop -L ./my-library
 
-# 一键打包 macOS Dev 应用并链接 ~/.local/bin/ardea
+# 打包 macOS Dev 应用并链接 ~/.local/bin/ardea
 bash scripts/install_dev_app.sh
 ```
 
-如需解析扫描版或复杂多栏学术 PDF，可按需启用 Docling 子进程插件，详见 [plugins/parser-docling/README.md](plugins/parser-docling/README.md)。
+如果需要解析扫描版或复杂多栏学术 PDF，可按需启用 Docling 插件，详见 [plugins/parser-docling/README.md](plugins/parser-docling/README.md)。
 
 ---
 
@@ -210,41 +210,41 @@ bash scripts/install_dev_app.sh
 
 ```text
 my-library/
-├── ardea.toml                # 无明文密钥的书库、模型、检索与构建配置
-├── .ardea.credentials.toml   # 隔离存放的 API Key（0600 权限，不入库）
-├── .ardea.lock               # 跨进程单写入者 OS 锁文件（不入库）
-├── sources/sha256/           # 基于内容哈希的原书 CAS 归档
-├── build/                    # 明文中间真值（doc-ir、cards、anchors、map.json）
-├── wiki/                     # 人机共治 Markdown Wiki（index.md、concepts/、sources/...）
-├── schema/                   # 页面类型、提示词与 Wiki 编译规则
-├── curation/                 # 人工策展：aliases.yaml、merges.yaml（消歧）、pins.yaml
-└── .ardea/                   # 可一键重建的衍生索引（meta.sqlite、bleve/、vectors.hnsw）
+├── ardea.toml                # 书库、模型、检索与构建配置（不含明文密钥）
+├── .ardea.credentials.toml   # 单独存放的 API 密钥（0600 权限，默认忽略不入库）
+├── .ardea.lock               # 防止多进程同时写入的锁文件（默认忽略不入库）
+├── sources/sha256/           # 按内容哈希保存的原书文件
+├── build/                    # 解析与构建产物（文档结构、章节卡片、引文记录、知识地图）
+├── wiki/                     # 生成的 Wiki 页面与个人笔记（index.md、concepts/、sources/...）
+├── schema/                   # 页面模板、提示词与生成规则
+├── curation/                 # 手动整理的规则：aliases.yaml、merges.yaml（消歧）、pins.yaml
+└── .ardea/                   # 本地搜索与元数据索引（可删除后通过 reindex 重建）
 ```
 
 ---
 
-## CLI 与 MCP 参考
+## 命令与 MCP 工具
 
 <details>
 <summary>CLI 子命令一览（cmd/ardea）</summary>
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `init [dir]` | 初始化独立的 Ardea 书库目录 |
-| `add <path...>` | 原书 CAS 归档并零 Token 解析入库（支持 `--reparse`、`--parser`） |
-| `books ls \| rm <book_id>` | 查看已入库书籍或幂等删除书目及其衍生索引 |
-| `search <query>` | 执行 `lexical` / `semantic` / `hybrid` RRF 检索（`--book`、`--genre`、`--limit`） |
-| `read <ref>` | 按 `anchor_id`、`book_id:seq` 或 `block_id` 精读原文归因窗口与脚注 |
-| `build` | 运行 S1–S4 知识构建流水线（`--mode full\|preview`、`--budget`、`--dry-run`、`--force`） |
-| `map` | 展示多级主题与概念地图 |
-| `wiki ls \| rebuild <slug>` | 列出 Wiki 页面或按需重编指定页面（自动标记 `OnDemand` 保留） |
-| `query <question>` | 基于 Wiki、卡片与归因窗口的溯源问答（`--book`、`--save`） |
-| `lint` | 检查引文、死链、过期页面与立场倒置（`--deep`、`--counterfactual`） |
-| `reindex` | 从明文真值层原子重建 `.ardea/`（`SQLite + Bleve + HNSW`） |
-| `serve` | 启动本地 HTTP / Unix Socket API 与 SSE 进度流服务 |
-| `mcp` | 启动面向外部 Agent 的 stdio MCP Server |
-| `export` | 导出为 Obsidian Markdown 或单页离线 HTML |
-| `config show \| import-magpie \| test` | 查看脱敏配置、从 Magpie 导入端点或探测模型连通性 |
+| `init [dir]` | 初始化一个新的独立书库目录 |
+| `add <path...>` | 归档原书并零 Token 解析入库（支持 `--reparse`、`--parser`） |
+| `books ls \| rm <book_id>` | 查看书库里的书籍，或安全删除某本书及其关联数据 |
+| `search <query>` | 执行关键词（`lexical`）、语义（`semantic`）或混合（`hybrid`）检索（`--book`、`--genre`、`--limit`） |
+| `read <ref>` | 按 `anchor_id`、`book_id:seq` 或 `block_id` 查看原书对应段落、前后文与脚注 |
+| `build` | 运行四阶段构建流程（`--mode full\|preview`、`--budget`、`--dry-run`、`--force`） |
+| `map` | 查看多级主题与概念地图 |
+| `wiki ls \| rebuild <slug>` | 列出 Wiki 页面，或单独重编某一页（手动重编页会自动保留） |
+| `query <question>` | 结合 Wiki、摘录卡片与原文上下文进行问答（`--book`、`--save`） |
+| `lint` | 检查失效引用、死链、过期页面与立场偏差（`--deep`、`--counterfactual`） |
+| `reindex` | 根据本地文件重新构建 `.ardea/` 里的全部索引（`SQLite + Bleve + HNSW`） |
+| `serve` | 启动本地 HTTP / Unix Socket 接口与 SSE 进度推送服务 |
+| `mcp` | 启动供外部 AI 客户端接入的 stdio MCP 服务 |
+| `export` | 导出为 Obsidian 笔记库或独立离线 HTML 站点 |
+| `config show \| import-magpie \| test` | 查看脱敏配置、从 Magpie 导入模型配置，或测试接口连通性 |
 
 </details>
 
@@ -253,25 +253,25 @@ my-library/
 
 | 工具名 | 用途 |
 | :--- | :--- |
-| `search_library` | 混合 / 词法 / 语义检索书库 |
-| `get_knowledge_map` | 获取多级主题与概念地图 |
-| `read_wiki_page` | 按 slug 读取已编译 Wiki 页面 |
-| `read_anchor_window` | 读取原典逐字段落、前后上下文、脚注与反链 |
-| `query_library` | 执行带引文校验与可选 `--book` 隔离的溯源问答 |
+| `search_library` | 在书库中执行混合、关键词或语义检索 |
+| `get_knowledge_map` | 获取多级主题与概念目录树 |
+| `read_wiki_page` | 按 slug 读取指定 Wiki 页面 |
+| `read_anchor_window` | 读取原书逐字段落、前后文、脚注及反向引用 |
+| `query_library` | 执行带引文核对的问答，支持按书目限定范围 |
 
 </details>
 
 ---
 
-## 工程契约与本地验证
+## 设计原则与本地测试
 
-所有核心不变量均沉淀在 [docs/architecture/contracts.md](docs/architecture/contracts.md)：
+Ardea 在设计上坚持几条底线，详细规范见 [docs/architecture/contracts.md](docs/architecture/contracts.md)：
 
-- **禁止静默降级**：生产构建与语义检索必须使用真实 Chat 与 Embedding 模型；本地哈希向量仅用于离线单测或显式 `ARDEA_ALLOW_LOCAL_EMBED=1`。
-- **禁止编造引用或脑补空白**：未通过逐字回投的引文不得标为 `active`；未检索/未覆盖的内容明确提示库中空白。
-- **书目与凭据严格隔离**：`--book` 限定同时约束模型上下文与最终引文回填；切换 `provider` 或 `base_url` 时自动清除旧密钥与环境变量绑定。
+- **不拿假结果凑数**：正式构建和语义检索必须连接真实的大模型与 Embedding 服务；本地哈希向量只用于离线单元测试，或调试时显式开启 `ARDEA_ALLOW_LOCAL_EMBED=1`。
+- **不编造引用，也不替原书补白**：没能和原书逐字对上的引文不会当作有效引用；书库里没收录或没覆盖到的内容会直接说明，而不是让模型凭空发挥。
+- **书目范围与密钥严格分开**：使用 `--book` 限定书目时，无论模型输入还是最终引用回填都不会越界到其他书；切换模型服务商或接口地址时，会自动清理旧的密钥与环境变量绑定。
 
-本地运行全量测试与竞态检测：
+在本地运行核心测试与竞态检查：
 
 ```bash
 CGO_ENABLED=0 go test -count=1 ./cmd/ardea ./internal/...
@@ -280,13 +280,13 @@ go test -race -count=1 ./internal/anchor ./internal/api ./internal/export ./inte
 
 ---
 
-## 文档导航
+## 更多文档
 
-- **正式架构设计规范（v1.1）**：[docs/architecture/design.md](docs/architecture/design.md)
-- **核心工程契约**：[docs/architecture/contracts.md](docs/architecture/contracts.md)
-- **Schema 与人工主权指南**：[docs/guides/schema-customization.md](docs/guides/schema-customization.md)
-- **任务规划与路线图**：[docs/plan/implementation-plan.md](docs/plan/implementation-plan.md)
-- **开源 RAG / 知识库项目深度调研**：[docs/research/repos/README.md](docs/research/repos/README.md)
-- **外部 Agent Skill**：[skills/ardea/SKILL.md](skills/ardea/SKILL.md)
-- **Docling PDF 插件说明**：[plugins/parser-docling/README.md](plugins/parser-docling/README.md)
-- **文档总索引**：[docs/README.md](docs/README.md)
+- **架构设计文档（v1.1）**：[docs/architecture/design.md](docs/architecture/design.md)
+- **核心行为约定**：[docs/architecture/contracts.md](docs/architecture/contracts.md)
+- **页面模板与手写笔记保护指南**：[docs/guides/schema-customization.md](docs/guides/schema-customization.md)
+- **开发规划与路线图**：[docs/plan/implementation-plan.md](docs/plan/implementation-plan.md)
+- **开源 RAG / 知识库项目调研笔记**：[docs/research/repos/README.md](docs/research/repos/README.md)
+- **外部 Agent Skill 说明**：[skills/ardea/SKILL.md](skills/ardea/SKILL.md)
+- **Docling PDF 解析插件**：[plugins/parser-docling/README.md](plugins/parser-docling/README.md)
+- **全部文档索引**：[docs/README.md](docs/README.md)
