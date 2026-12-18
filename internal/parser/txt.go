@@ -25,7 +25,9 @@ func (p TXTParser) Parse(ctx context.Context, o ParseOptions) (*model.CanonicalD
 	var lines []string
 	flush := func() {
 		if len(lines) > 0 {
-			addBlock(d, model.BlockParagraph, strings.Join(lines, "\n"), 0, "")
+			for _, chunk := range splitLongTXTBlock(strings.Join(lines, "\n"), 4000) {
+				addBlock(d, model.BlockParagraph, chunk, 0, "")
+			}
 			lines = nil
 		}
 	}
@@ -47,4 +49,31 @@ func (p TXTParser) Parse(ctx context.Context, o ParseOptions) (*model.CanonicalD
 	}
 	flush()
 	return finish(d, o), nil
+}
+
+func splitLongTXTBlock(text string, maxRunes int) []string {
+	r := []rune(text)
+	if len(r) <= maxRunes {
+		return []string{text}
+	}
+	var out []string
+	for len(r) > maxRunes {
+		cut := maxRunes
+		for i := maxRunes - 1; i >= maxRunes/2; i-- {
+			switch r[i] {
+			case '\n', '。', '！', '？', '.', '!', '?':
+				cut = i + 1
+				goto emit
+			}
+		}
+	emit:
+		if part := strings.TrimSpace(string(r[:cut])); part != "" {
+			out = append(out, part)
+		}
+		r = r[cut:]
+	}
+	if part := strings.TrimSpace(string(r)); part != "" {
+		out = append(out, part)
+	}
+	return out
 }

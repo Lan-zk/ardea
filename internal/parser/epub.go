@@ -181,10 +181,11 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 			return fmt.Errorf("EPUB total decompressed size exceeds %d bytes", maxEPUBTotalBytes)
 		}
 		capBytes := min(maxEPUBEntryBytes, rem)
-		limited := &io.LimitedReader{R: r, N: capBytes}
+		limited := &io.LimitedReader{R: r, N: capBytes + 1}
 		err = xml.NewDecoder(limited).Decode(v)
-		readTotal += capBytes - limited.N
-		if limited.N == 0 {
+		readBytes := (capBytes + 1) - limited.N
+		readTotal += readBytes
+		if readBytes > capBytes {
 			return fmt.Errorf("EPUB XML resource too large: %s", file)
 		}
 		return err
@@ -214,6 +215,8 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 	}
 	d.Book.Language = pkg.Language
 	files := map[string]string{}
+	mediaByID := map[string]string{}
+	navFiles := map[string]bool{}
 	roots := map[string]*html.Node{}
 	heads := map[string]outline{}
 	targets := map[string]bool{}
@@ -224,7 +227,11 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 		}
 		file := epubTarget(opf, item.Href)
 		files[item.ID] = file
+		mediaByID[item.ID] = item.Media
 		nav := strings.Contains(" "+item.Properties+" ", " nav ") || item.Media == "application/x-dtbncx+xml" || path.Ext(file) == ".ncx"
+		if nav {
+			navFiles[file] = true
+		}
 		if !nav && !strings.Contains(item.Media, "html") && !strings.HasSuffix(file, "html") && path.Ext(file) != ".htm" {
 			continue
 		}
@@ -238,14 +245,15 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 			return nil, fmt.Errorf("EPUB total decompressed size exceeds %d bytes", maxEPUBTotalBytes)
 		}
 		capBytes := min(maxEPUBEntryBytes, rem)
-		limited := &io.LimitedReader{R: r, N: capBytes}
+		limited := &io.LimitedReader{R: r, N: capBytes + 1}
 		root, err := html.Parse(limited)
 		r.Close()
-		readTotal += capBytes - limited.N
+		readBytes := (capBytes + 1) - limited.N
+		readTotal += readBytes
 		if err != nil {
 			return nil, err
 		}
-		if limited.N == 0 {
+		if readBytes > capBytes {
 			return nil, fmt.Errorf("EPUB resource too large: %s", file)
 		}
 		if nav {
@@ -285,6 +293,9 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 			if file == "" {
 				return nil, fmt.Errorf("missing spine item %q", ref.ID)
 			}
+			if !navFiles[file] {
+				d.Warnings = append(d.Warnings, fmt.Sprintf("skipped unsupported EPUB spine item %q (%s, media=%s)", ref.ID, file, mediaByID[ref.ID]))
+			}
 			continue
 		}
 		if h, ok := heads[file]; ok {
@@ -310,7 +321,16 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 			default:
 				if (n.Data == "div" || n.Data == "td" || n.Data == "th") && hasOnlyInlineOrTextChildren(n) {
 					if raw := epubBodyText(n, skip); raw != "" {
-						addBlock(d, model.BlockParagraph, raw, 0, "")
+						b := addBlock(d, model.BlockParagraph, raw, 0, "")
+						for link := range n.Descendants() {
+							if link.Data != "a" {
+								continue
+							}
+							key := epubTarget(file, attr(link, "href"))
+							if note := notes[key]; note != "" {
+								b.FootnoteRefs = append(b.FootnoteRefs, model.FootnoteRef{Label: epubText(link), FootnoteID: note})
+							}
+						}
 					}
 					return
 				}

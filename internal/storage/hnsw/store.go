@@ -4,6 +4,9 @@ package hnsw
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,11 +24,42 @@ import (
 
 // Store wraps a pure-Go HNSW graph with string keys and sidecar metadata persistence.
 type Store struct {
-	mu    sync.RWMutex
-	path  string
-	graph *hnswlib.Graph[string]
-	meta  map[string]map[string]string
-	prov  storage.VectorSpaceMeta
+	mu         sync.RWMutex
+	path       string
+	graph      *hnswlib.Graph[string]
+	meta       map[string]map[string]string
+	prov       storage.VectorSpaceMeta
+	generation int64
+}
+
+type storeManifest struct {
+	Generation  int64                   `json:"generation"`
+	Count       int                     `json:"count"`
+	Dim         int                     `json:"dim"`
+	IDsSHA256   string                  `json:"ids_sha256,omitempty"`
+	DataSHA256  string                  `json:"data_sha256,omitempty"`
+	MetaSHA256  string                  `json:"meta_sha256,omitempty"`
+	SpaceSHA256 string                  `json:"space_sha256,omitempty"`
+	Provenance  storage.VectorSpaceMeta `json:"provenance,omitempty"`
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func hashIDSet(meta map[string]map[string]string) string {
+	ids := make([]string, 0, len(meta))
+	for id := range meta {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	h := sha256.New()
+	for _, id := range ids {
+		h.Write([]byte(id))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func metaPath(path string) string {
@@ -34,6 +68,10 @@ func metaPath(path string) string {
 
 func spacePath(path string) string {
 	return path + ".space.json"
+}
+
+func manifestPath(path string) string {
+	return path + ".manifest.json"
 }
 
 // NewMemoryStore creates an in-memory HNSW index for ephemeral nearest-neighbor search (no disk I/O).
@@ -64,18 +102,19 @@ func Open(path string) (*Store, error) {
 	info, err := os.Stat(path)
 	switch {
 	case err == nil && info.Size() > 0:
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, fmt.Errorf("hnsw: open graph: %w", err)
+		graphBytes, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return nil, fmt.Errorf("hnsw: read graph: %w", readErr)
 		}
-		importErr := s.graph.Import(bufio.NewReader(f))
-		_ = f.Close()
-		if importErr != nil {
+		if importErr := s.graph.Import(bytes.NewReader(graphBytes)); importErr != nil {
 			return nil, fmt.Errorf("hnsw: import graph: %w", importErr)
 		}
+		actualGraphHash := sha256Hex(graphBytes)
+		var actualMetaHash string
 		data, err := os.ReadFile(metaPath(path))
 		switch {
 		case err == nil:
+			actualMetaHash = sha256Hex(data)
 			if err := json.Unmarshal(data, &s.meta); err != nil {
 				return nil, fmt.Errorf("hnsw: decode metadata: %w", err)
 			}
@@ -89,12 +128,58 @@ func Open(path string) (*Store, error) {
 		case err != nil:
 			return nil, fmt.Errorf("hnsw: read metadata: %w", err)
 		}
+		if len(s.meta) != s.graph.Len() {
+			return nil, fmt.Errorf("hnsw: graph/meta count mismatch (graph=%d meta=%d): run 'ardea reindex'", s.graph.Len(), len(s.meta))
+		}
+		for id := range s.meta {
+			if _, ok := s.graph.Lookup(id); !ok {
+				return nil, fmt.Errorf("hnsw: metadata id %q missing from graph: run 'ardea reindex'", id)
+			}
+		}
+		var actualSpaceHash string
 		if spData, spErr := os.ReadFile(spacePath(path)); spErr == nil && len(spData) > 0 {
+			actualSpaceHash = sha256Hex(spData)
 			if err := json.Unmarshal(spData, &s.prov); err != nil {
 				return nil, fmt.Errorf("hnsw: decode vector space provenance: %w", err)
 			}
+			if s.prov.Dim > 0 && s.graph.Len() > 0 && s.graph.Dims() != s.prov.Dim {
+				return nil, fmt.Errorf("hnsw: vector space dim mismatch (space=%d graph=%d): run 'ardea reindex'", s.prov.Dim, s.graph.Dims())
+			}
 		} else if spErr != nil && !errors.Is(spErr, os.ErrNotExist) {
 			return nil, fmt.Errorf("hnsw: read vector space provenance: %w", spErr)
+		}
+		if mfData, mfErr := os.ReadFile(manifestPath(path)); mfErr == nil && len(mfData) > 0 {
+			var mf storeManifest
+			if err := json.Unmarshal(mfData, &mf); err != nil {
+				return nil, fmt.Errorf("hnsw: decode manifest: %w", err)
+			}
+			if mf.Count != s.graph.Len() || mf.Count != len(s.meta) {
+				return nil, fmt.Errorf("hnsw: manifest count mismatch (manifest=%d graph=%d meta=%d): run 'ardea reindex'", mf.Count, s.graph.Len(), len(s.meta))
+			}
+			if mf.Dim > 0 && s.graph.Len() > 0 && s.graph.Dims() != mf.Dim {
+				return nil, fmt.Errorf("hnsw: manifest dim mismatch (manifest=%d graph=%d): run 'ardea reindex'", mf.Dim, s.graph.Dims())
+			}
+			if mf.DataSHA256 != "" && mf.DataSHA256 != actualGraphHash {
+				return nil, fmt.Errorf("hnsw: manifest graph digest mismatch: run 'ardea reindex'")
+			}
+			if mf.MetaSHA256 != "" && mf.MetaSHA256 != actualMetaHash {
+				return nil, fmt.Errorf("hnsw: manifest metadata digest mismatch: run 'ardea reindex'")
+			}
+			if mf.IDsSHA256 != "" && mf.IDsSHA256 != hashIDSet(s.meta) {
+				return nil, fmt.Errorf("hnsw: manifest id-set mismatch: run 'ardea reindex'")
+			}
+			if mf.DataSHA256 != "" && mf.SpaceSHA256 != actualSpaceHash {
+				return nil, fmt.Errorf("hnsw: manifest space provenance digest mismatch: run 'ardea reindex'")
+			}
+			if s.prov != (storage.VectorSpaceMeta{}) && mf.Provenance != (storage.VectorSpaceMeta{}) && s.prov != mf.Provenance {
+				return nil, fmt.Errorf("hnsw: manifest provenance mismatch with space sidecar: run 'ardea reindex'")
+			}
+			if s.prov == (storage.VectorSpaceMeta{}) && mf.Provenance != (storage.VectorSpaceMeta{}) {
+				s.prov = mf.Provenance
+			}
+			s.generation = mf.Generation
+		} else if mfErr != nil && !errors.Is(mfErr, os.ErrNotExist) {
+			return nil, fmt.Errorf("hnsw: read manifest: %w", mfErr)
 		}
 	case err != nil && !errors.Is(err, os.ErrNotExist):
 		return nil, fmt.Errorf("hnsw: stat graph: %w", err)
@@ -357,17 +442,31 @@ func (s *Store) Search(query []float32, topK int, filterBookIDs []string) ([]sto
 
 // Save atomically persists the HNSW graph and its metadata sidecar.
 func (s *Store) Save() error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.graph == nil {
 		return errors.New("hnsw: store is not open")
 	}
+	if len(s.meta) != s.graph.Len() {
+		return fmt.Errorf("hnsw: graph/meta count mismatch (%d != %d)", s.graph.Len(), len(s.meta))
+	}
+	for id := range s.meta {
+		if _, ok := s.graph.Lookup(id); !ok {
+			return fmt.Errorf("hnsw: metadata id %q missing from graph", id)
+		}
+	}
+	var graphBuf bytes.Buffer
+	if err := s.graph.Export(&graphBuf); err != nil {
+		return fmt.Errorf("hnsw: export graph: %w", err)
+	}
+	graphBytes := graphBuf.Bytes()
 	metaBytes, err := json.Marshal(s.meta)
 	if err != nil {
 		return fmt.Errorf("hnsw: marshal metadata: %w", err)
 	}
 	if err := writeFileAtomic(s.path, func(w io.Writer) error {
-		return s.graph.Export(w)
+		_, err := w.Write(graphBytes)
+		return err
 	}); err != nil {
 		return fmt.Errorf("hnsw: save graph: %w", err)
 	}
@@ -377,17 +476,45 @@ func (s *Store) Save() error {
 	}); err != nil {
 		return fmt.Errorf("hnsw: save metadata: %w", err)
 	}
+	var spaceHash string
 	if s.prov != (storage.VectorSpaceMeta{}) {
 		provBytes, err := json.Marshal(s.prov)
 		if err != nil {
 			return fmt.Errorf("hnsw: marshal vector space provenance: %w", err)
 		}
+		spaceHash = sha256Hex(provBytes)
 		if err := writeFileAtomic(spacePath(s.path), func(w io.Writer) error {
 			_, err := w.Write(provBytes)
 			return err
 		}); err != nil {
 			return fmt.Errorf("hnsw: save vector space provenance: %w", err)
 		}
+	} else if err := os.Remove(spacePath(s.path)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("hnsw: remove stale vector space provenance: %w", err)
+	}
+	s.generation++
+	mf := storeManifest{
+		Generation:  s.generation,
+		Count:       s.graph.Len(),
+		Dim:         s.graph.Dims(),
+		IDsSHA256:   hashIDSet(s.meta),
+		DataSHA256:  sha256Hex(graphBytes),
+		MetaSHA256:  sha256Hex(metaBytes),
+		SpaceSHA256: spaceHash,
+		Provenance:  s.prov,
+	}
+	if mf.Dim == 0 {
+		mf.Dim = s.prov.Dim
+	}
+	mfBytes, err := json.Marshal(mf)
+	if err != nil {
+		return fmt.Errorf("hnsw: marshal manifest: %w", err)
+	}
+	if err := writeFileAtomic(manifestPath(s.path), func(w io.Writer) error {
+		_, err := w.Write(mfBytes)
+		return err
+	}); err != nil {
+		return fmt.Errorf("hnsw: save manifest: %w", err)
 	}
 	return nil
 }

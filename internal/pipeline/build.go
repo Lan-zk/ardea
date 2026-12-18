@@ -61,13 +61,14 @@ func NewEngine(lib *library.Library, meta storage.MetaStore, lex storage.Lexical
 
 type build struct {
 	*Engine
-	opts        BuildOptions
-	result      *BuildResult
-	ledger      *llm.BudgetTracker
-	start       float64
-	llmSem      chan struct{}
-	s4Mu        sync.Mutex
-	activeSlugs map[string]bool
+	opts                 BuildOptions
+	result               *BuildResult
+	ledger               *llm.BudgetTracker
+	providerTracksBudget bool
+	start                float64
+	llmSem               chan struct{}
+	s4Mu                 sync.Mutex
+	activeSlugs          map[string]bool
 }
 
 func (e *Engine) newBuild(opts BuildOptions) *build {
@@ -77,12 +78,29 @@ func (e *Engine) newBuild(opts BuildOptions) *build {
 	if opts.Concurrency <= 0 {
 		opts.Concurrency = max(1, e.Lib.Config.LLM.MaxConcurrency)
 	}
+	limit := opts.BudgetUSD
+	if limit <= 0 && e.Budget != nil && e.Budget.LimitUSD() > 0 {
+		limit = e.Budget.LimitUSD()
+	}
+	if limit <= 0 && e.Lib != nil && e.Lib.Config.Build.DefaultBudget > 0 {
+		limit = e.Lib.Config.Build.DefaultBudget
+	}
 	b := &build{
 		Engine: e,
 		opts:   opts,
 		result: &BuildResult{},
-		ledger: llm.NewBudgetTracker(opts.BudgetUSD),
+		ledger: llm.NewBudgetTracker(limit),
 		llmSem: make(chan struct{}, max(1, opts.Concurrency)),
+	}
+	if e.Provider != nil {
+		if rebind, ok := e.Provider.(interface {
+			WithBudget(*llm.BudgetTracker) llm.ModelProvider
+		}); ok {
+			cp := *e
+			cp.Provider = rebind.WithBudget(b.ledger)
+			b.Engine = &cp
+			b.providerTracksBudget = true
+		}
 	}
 	if e.Budget != nil {
 		b.start = e.Budget.Spent()
@@ -91,11 +109,47 @@ func (e *Engine) newBuild(opts BuildOptions) *build {
 }
 
 func (b *build) spent() float64 {
+	if b.providerTracksBudget {
+		return b.ledger.Spent()
+	}
 	// Service.Open gives the provider and engine the same cumulative tracker.
 	if b.Budget != nil && b.Budget.Spent() > b.start {
 		return b.Budget.Spent() - b.start
 	}
 	return b.ledger.Spent()
+}
+
+func (e *Engine) requireRealModels() error {
+	cp, ok := e.Provider.(*llm.CompositeProvider)
+	if !ok {
+		return nil
+	}
+	if cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
+		return errors.New("build requires a configured real embedding model (local/none is disabled; configure [embedding] in ardea.toml)")
+	}
+	if !cp.UseLocal {
+		if id, ok := e.Provider.(interface{ EmbedIdentity() (string, string, string) }); ok {
+			_, _, mdl := id.EmbedIdentity()
+			if strings.TrimSpace(mdl) == "" {
+				return errors.New("build requires a configured embedding model in [embedding]")
+			}
+		}
+	}
+	if cp.Chat == nil {
+		return errors.New("build requires a configured chat/reasoning model in [llm]")
+	}
+	if e.Lib != nil {
+		if strings.EqualFold(strings.TrimSpace(e.Lib.Config.LLM.Provider), "none") {
+			return errors.New("build requires a configured chat/reasoning model (llm.provider=none is disabled)")
+		}
+		if strings.TrimSpace(e.Lib.Config.LLM.FastModel) == "" && strings.TrimSpace(e.Lib.Config.LLM.StrongModel) == "" && strings.TrimSpace(cp.ChatModel) == "" {
+			return errors.New("build requires fast_model or strong_model in [llm]")
+		}
+		if oa, ok := cp.Chat.(*llm.OpenAIProvider); ok && strings.TrimSpace(oa.BaseURL()) == "" {
+			return errors.New("build requires a configured chat base_url in [llm]")
+		}
+	}
+	return nil
 }
 
 func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult, error) {
@@ -109,8 +163,15 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 		return nil, fmt.Errorf("unknown build mode %q", opts.Mode)
 	}
 	if !opts.DryRun {
-		if cp, ok := e.Provider.(*llm.CompositeProvider); ok && cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
-			return nil, errors.New("build requires a configured real embedding model (local/none is disabled; configure [embedding] in ardea.toml)")
+		if err := e.requireRealModels(); err != nil {
+			return nil, err
+		}
+		if e.Lib != nil {
+			unlock, err := library.AcquireLock(ctx, e.Lib.Root)
+			if err != nil {
+				return nil, err
+			}
+			defer unlock()
 		}
 	}
 	b := e.newBuild(opts)
@@ -288,17 +349,21 @@ func (b *build) chatWithRole(ctx context.Context, role llmRole, file, format, in
 			{Role: "user", Content: input},
 		},
 	}
-	estimate := llm.EstimateCost(name, llm.EstimateTokens(prompt+format+input)+16, limit)
-	resID, err := b.ledger.Reserve(estimate)
-	if err != nil {
-		return "", err
-	}
+	var resID uint64
 	recorded := false
-	defer func() {
-		if !recorded {
-			b.ledger.ReleaseReservation(resID)
+	if !b.providerTracksBudget {
+		estimate := llm.EstimateCost(name, llm.EstimateTokens(prompt+format+input)+16, limit)
+		var err error
+		resID, err = b.ledger.Reserve(estimate)
+		if err != nil {
+			return "", err
 		}
-	}()
+		defer func() {
+			if !recorded {
+				b.ledger.ReleaseReservation(resID)
+			}
+		}()
+	}
 	if b.llmSem != nil {
 		select {
 		case b.llmSem <- struct{}{}:
@@ -308,6 +373,7 @@ func (b *build) chatWithRole(ctx context.Context, role llmRole, file, format, in
 		}
 	}
 	var resp *llm.ChatResponse
+	var err error
 	if target == nil {
 		resp, err = b.Provider.ChatText(ctx, req)
 	} else {
@@ -316,9 +382,11 @@ func (b *build) chatWithRole(ctx context.Context, role llmRole, file, format, in
 	if err != nil {
 		return "", err
 	}
-	recorded = true
-	if err = b.ledger.RecordReservation(resID, resp.CostUSD); err != nil {
-		return "", err
+	if !b.providerTracksBudget {
+		recorded = true
+		if err = b.ledger.RecordReservation(resID, resp.CostUSD); err != nil {
+			return "", err
+		}
 	}
 	return resp.Content, nil
 }
@@ -335,7 +403,7 @@ func (b *build) embed(ctx context.Context, texts []string) ([][]float32, error) 
 	var cost float64
 	var resID uint64
 	recorded := false
-	if b.paidEmbedding() {
+	if b.paidEmbedding() && !b.providerTracksBudget {
 		cost = llm.EstimateCost(b.Lib.Config.Embedding.Model, llm.EstimateTokens(strings.Join(inputs, " ")), 0)
 		var err error
 		resID, err = b.ledger.Reserve(cost)
@@ -349,7 +417,7 @@ func (b *build) embed(ctx context.Context, texts []string) ([][]float32, error) 
 		}()
 	}
 	vecs, err := b.Provider.Embed(ctx, inputs)
-	if b.paidEmbedding() && err == nil {
+	if b.paidEmbedding() && !b.providerTracksBudget && err == nil {
 		recorded = true
 		err = b.ledger.RecordReservation(resID, cost)
 	}

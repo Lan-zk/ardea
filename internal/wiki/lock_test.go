@@ -101,4 +101,56 @@ func TestHasHumanEdits(t *testing.T) {
 	if !wiki.HasHumanEdits(addedSec) {
 		t.Fatal("human-added section should report HasHumanEdits")
 	}
+
+	// Human-added preamble on a machine page that originally had NO preamble.
+	noPreRaw, err := wiki.RenderPage(model.WikiFrontmatter{Title: "NoPre", Slug: "np", PageType: "concept"}, "## 概述\n\n机器正文。\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	withHumanPre := strings.Replace(noPreRaw, "## 概述", "人工新增导言。\n\n## 概述", 1)
+	pageWithPre, err := wiki.ParsePage("concepts/np.md", withHumanPre)
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, human := wiki.MergePreservingHumanSections(pageWithPre, "机器生成导言。\n\n## 概述\n\n新机器正文。\n")
+	if !strings.Contains(merged, "人工新增导言。") || strings.Contains(merged, "机器生成导言。") || len(human) == 0 {
+		t.Fatalf("human-added preamble not preserved: merged=%q human=%v", merged, human)
+	}
+
+	// Human-added H2 with same heading as newly generated H2 survives 2 consecutive rebuilds.
+	withHumanSec := noPreRaw + "\n## 争议与反思\n\n人工独创内容。\n"
+	pSec, err := wiki.ParsePage("concepts/np.md", withHumanSec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	genSameHeading := "## 概述\n\n机器正文2。\n\n## 争议与反思\n\n机器同标题正文。\n"
+	merged1, human1 := wiki.MergePreservingHumanSections(pSec, genSameHeading)
+	if !strings.Contains(merged1, "人工独创内容。") || strings.Contains(merged1, "机器同标题正文。") || len(human1) == 0 {
+		t.Fatalf("first rebuild dropped human H2: %q", merged1)
+	}
+	// Simulate second rebuild where section_hashes were recomputed by RenderPage and human markers restored.
+	rendered2, err := wiki.RenderPage(pSec.Frontmatter, merged1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := wiki.ParsePage("concepts/np.md", rendered2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range human1 {
+		p2.Frontmatter.SectionHashes[h] = "human"
+	}
+	merged2, _ := wiki.MergePreservingHumanSections(p2, genSameHeading)
+	if !strings.Contains(merged2, "人工独创内容。") || strings.Contains(merged2, "机器同标题正文。") {
+		t.Fatalf("second rebuild dropped human H2: %q", merged2)
+	}
+
+	// Hand-authored page with empty SectionHashes is protected.
+	handAuthored, err := wiki.ParsePage("concepts/hand.md", "---\ntitle: Hand\nslug: hand\npage_type: concept\n---\n\n手工导言。\n\n## 手工节\n\n内容。\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !wiki.HasHumanEdits(handAuthored) {
+		t.Fatal("hand-authored page with empty section_hashes must be protected")
+	}
 }

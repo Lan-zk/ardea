@@ -23,6 +23,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/Lan-zk/ardea/internal/configimport"
+	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/pipeline"
@@ -187,7 +188,7 @@ func (s *Server) Handler() http.Handler {
 	svc := s.svc
 	route := func(pattern string, fn func(*http.Request) (any, error)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == "POST" || r.Method == "PUT" {
+			if r.Method == "POST" || r.Method == "PUT" || r.Method == "DELETE" {
 				if !s.writer.TryLock() {
 					fail(w, 409, "library is busy")
 					return
@@ -342,7 +343,7 @@ func (s *Server) Handler() http.Handler {
 				return
 			}
 			h.Set("Access-Control-Allow-Origin", origin)
-			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 			h.Set("Access-Control-Allow-Headers", "Content-Type")
 		}
 		if r.Method == "OPTIONS" {
@@ -434,6 +435,11 @@ func (s *Server) editWiki(r *http.Request) (any, error) {
 	if page.Slug != old.Slug {
 		return nil, invalid("cannot change page slug")
 	}
+	unlock, err := library.AcquireLock(r.Context(), lib.Root)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if err := replace(lib.WikiDir(), page.RelPath, []byte(page.RawMarkdown)); err != nil {
 		return nil, err
 	}
@@ -480,17 +486,32 @@ func (s *Server) updateConfig(r *http.Request) (any, error) {
 	if stored.Embedding.APIKey != "" {
 		embedKey = stored.Embedding.APIKey
 	}
-	oldLLMProv, oldLLMBase := cfg.LLM.Provider, cfg.LLM.BaseURL
-	oldEmbProv, oldEmbBase := cfg.Embedding.Provider, cfg.Embedding.BaseURL
-	cfg.LLM.APIKey, cfg.Embedding.APIKey = llmKey, embedKey
+	oldLLMProv, oldLLMBase, oldLLMEnv := cfg.LLM.Provider, cfg.LLM.BaseURL, cfg.LLM.APIKeyEnv
+	oldEmbProv, oldEmbBase, oldEmbEnv := cfg.Embedding.Provider, cfg.Embedding.BaseURL, cfg.Embedding.APIKeyEnv
+	cfg.LLM.APIKey, cfg.Embedding.APIKey = "", ""
+	cfg.LLM.APIKeyEnv, cfg.Embedding.APIKeyEnv = "", ""
 	if err = decode(r, &cfg); err != nil {
 		return nil, err
 	}
-	if cfg.LLM.APIKey == "" && cfg.LLM.Provider == oldLLMProv && strings.TrimRight(cfg.LLM.BaseURL, "/") == strings.TrimRight(oldLLMBase, "/") {
-		cfg.LLM.APIKey = llmKey
+	if sameProviderEndpoint(oldLLMProv, oldLLMBase, cfg.LLM.Provider, cfg.LLM.BaseURL) {
+		if cfg.LLM.APIKey == "" && cfg.LLM.APIKeyEnv == "" {
+			cfg.LLM.APIKey = llmKey
+			cfg.LLM.APIKeyEnv = oldLLMEnv
+		} else if cfg.LLM.APIKey == "" && cfg.LLM.APIKeyEnv == oldLLMEnv {
+			cfg.LLM.APIKey = llmKey
+		}
+	} else if oldLLMEnv != "" && cfg.LLM.APIKeyEnv == oldLLMEnv {
+		cfg.LLM.APIKeyEnv = ""
 	}
-	if cfg.Embedding.APIKey == "" && cfg.Embedding.Provider == oldEmbProv && strings.TrimRight(cfg.Embedding.BaseURL, "/") == strings.TrimRight(oldEmbBase, "/") {
-		cfg.Embedding.APIKey = embedKey
+	if sameProviderEndpoint(oldEmbProv, oldEmbBase, cfg.Embedding.Provider, cfg.Embedding.BaseURL) {
+		if cfg.Embedding.APIKey == "" && cfg.Embedding.APIKeyEnv == "" {
+			cfg.Embedding.APIKey = embedKey
+			cfg.Embedding.APIKeyEnv = oldEmbEnv
+		} else if cfg.Embedding.APIKey == "" && cfg.Embedding.APIKeyEnv == oldEmbEnv {
+			cfg.Embedding.APIKey = embedKey
+		}
+	} else if oldEmbEnv != "" && cfg.Embedding.APIKeyEnv == oldEmbEnv {
+		cfg.Embedding.APIKeyEnv = ""
 	}
 	if err = configimport.SaveConfigAtomic(lib.Root, cfg); err != nil {
 		return nil, err
@@ -499,6 +520,28 @@ func (s *Server) updateConfig(r *http.Request) (any, error) {
 		return nil, err
 	}
 	return publicConfig(s.svc.Lib.Config), nil
+}
+
+func sameProviderEndpoint(oldProv, oldBase, newProv, newBase string) bool {
+	if !strings.EqualFold(strings.TrimSpace(oldProv), strings.TrimSpace(newProv)) {
+		return false
+	}
+	return normalizeEndpointURL(oldBase) == normalizeEndpointURL(newBase)
+}
+
+func normalizeEndpointURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return trimmed
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.Path = strings.TrimRight(u.Path, "/")
+	return strings.TrimRight(u.String(), "/")
 }
 
 func (s *Server) discoverMagpie(r *http.Request) (any, error) {
@@ -529,9 +572,35 @@ func (s *Server) importMagpie(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	cfg := s.svc.Lib.Config
-	if cfg.Embedding.APIKeyEnv != "" && cfg.Embedding.APIKey == os.Getenv(cfg.Embedding.APIKeyEnv) {
-		cfg.Embedding.APIKey = ""
+	// Load disk config + credentials directly so environment secrets are not persisted into credentials file.
+	diskData, err := os.ReadFile(filepath.Join(s.svc.Lib.Root, "ardea.toml"))
+	if err != nil {
+		return nil, err
+	}
+	var cfg model.LibraryConfig
+	if err := toml.Unmarshal(diskData, &cfg); err != nil {
+		return nil, err
+	}
+	if credData, credErr := os.ReadFile(filepath.Join(s.svc.Lib.Root, ".ardea.credentials.toml")); credErr == nil {
+		var creds struct {
+			LLM struct {
+				APIKey string `toml:"api_key"`
+			} `toml:"llm"`
+			Embedding struct {
+				APIKey string `toml:"api_key"`
+			} `toml:"embedding"`
+		}
+		if err := toml.Unmarshal(credData, &creds); err != nil {
+			return nil, err
+		}
+		if creds.LLM.APIKey != "" {
+			cfg.LLM.APIKey = creds.LLM.APIKey
+		}
+		if creds.Embedding.APIKey != "" {
+			cfg.Embedding.APIKey = creds.Embedding.APIKey
+		}
+	} else if !errors.Is(credErr, os.ErrNotExist) {
+		return nil, credErr
 	}
 	configimport.ApplyMagpieSource(&cfg, src, req.FastModel, req.StrongModel)
 	if err := configimport.SaveConfigAtomic(s.svc.Lib.Root, cfg); err != nil {
@@ -661,8 +730,10 @@ func (s *Server) runBuild(b *stream, job model.Job, opts pipeline.BuildOptions) 
 	defer s.writer.Unlock()
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
+	var progMu sync.Mutex
 	var saveErr error
 	opts.ProgressFn = func(stage string, done, total int, msg string) {
+		progMu.Lock()
 		job.DoneItems, job.TotalItems, job.UpdatedAt = done, total, time.Now().UTC()
 		if saveErr == nil {
 			saveErr = s.svc.Meta.UpsertJob(ctx, &job)
@@ -670,6 +741,7 @@ func (s *Server) runBuild(b *stream, job model.Job, opts pipeline.BuildOptions) 
 				cancel()
 			}
 		}
+		progMu.Unlock()
 		b.publish("progress", map[string]any{"job_id": job.JobID, "stage": stage, "done": done, "total": total, "message": msg})
 	}
 	result, err := s.engine().RunBuild(ctx, opts)

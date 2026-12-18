@@ -314,6 +314,15 @@ func readYAMLIfExists(path string, target any) error {
 	return nil
 }
 
+// DefaultIndexTemplate returns the embedded initial wiki/index.md template.
+func DefaultIndexTemplate() string {
+	data, err := defaultTemplates.ReadFile("templates/wiki/index.md")
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
 // SQLitePath returns the path to .ardea/meta.sqlite.
 func (l *Library) SQLitePath() string {
 	return filepath.Join(l.Root, ".ardea", "meta.sqlite")

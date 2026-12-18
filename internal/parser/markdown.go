@@ -59,6 +59,26 @@ func (p MarkdownParser) Parse(ctx context.Context, o ParseOptions) (*model.Canon
 			kind, level = model.BlockHeading, v.Level
 		case *ast.Blockquote:
 			kind = model.BlockQuote
+		case *ast.FencedCodeBlock:
+			var code strings.Builder
+			for i := 0; i < v.Lines().Len(); i++ {
+				seg := v.Lines().At(i)
+				code.Write(seg.Value(src))
+			}
+			if raw := strings.TrimSpace(code.String()); raw != "" {
+				addBlock(d, model.BlockParagraph, raw, 0, "")
+			}
+			return ast.WalkSkipChildren, nil
+		case *ast.CodeBlock:
+			var code strings.Builder
+			for i := 0; i < v.Lines().Len(); i++ {
+				seg := v.Lines().At(i)
+				code.Write(seg.Value(src))
+			}
+			if raw := strings.TrimSpace(code.String()); raw != "" {
+				addBlock(d, model.BlockParagraph, raw, 0, "")
+			}
+			return ast.WalkSkipChildren, nil
 		case *ast.Paragraph, *ast.TextBlock:
 		default:
 			return ast.WalkContinue, nil

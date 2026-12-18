@@ -71,7 +71,7 @@ func (e *Engine) auditStance(ctx context.Context, id, line, auditModel string, w
 	if err != nil {
 		return "", err
 	}
-	if a == nil || a.Status == model.AnchorOrphaned {
+	if a == nil || a.Status != model.AnchorActive {
 		return "", nil
 	}
 	win, err := e.Meta.GetAttributionWindow(ctx, a.BlockID, window)

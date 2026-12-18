@@ -6,53 +6,57 @@
 
 ## 1. 锚点生命周期契约（Anchor Lifecycle）
 
-1. **三态模型**：`AnchorStatus` 严格限定为 `active`、`needs_review`、`orphaned`。
+1. **三态模型与数据库约束**：`AnchorStatus` 严格限定为 `active`、`needs_review`、`orphaned`；SQLite `anchors.status` 施加 `CHECK` 约束与触发器（`trg_anchors_status_insert` / `trg_anchors_status_update`，覆盖历史旧库），写入与状态更新入口校验枚举合法性。
+   - **回链（Backlinks）统一口径**：`SyncWikiPage` 与 `Reindex`（`reloadWikiLinks`）均**仅对 `AnchorActive` 建立正式 `backlinks`**；`needs_review`、`orphaned` 与缺失锚点跳过不建正式回链。
 2. **禁止静默篡改原典引文**：
-   - `anchor.MigrateAnchors` 在跨修订版本重绑时，**仅 Tier 1（原文逐字精确回投）** 可直接更新 `BlockID/SectionID/NormOffsetHint` 并维持 `active`。
-   - **Tier 2/3（OCR 漂移、断行/重排等文本差异）** 禁止覆盖原始 `Exact`/`Prefix`/`Suffix` 并标为 `active`；必须保持原始引文不变，将状态置为 `needs_review`，并将新版本候选填入 `CandidateBlockID` / `CandidateExact` / `CandidatePrefix` / `CandidateSuffix` 与 `MigrationNote`。
+   - `anchor.MigrateAnchors` 在跨修订版本重绑时，**仅 Tier 1 且逐字相等（`cand.exact == old.Exact`）** 可直接更新位置并维持 `active`。
+   - Tier 1 归一化漂移（如空白/Unicode 差异导致原始文本变化）以及 **Tier 2/3（OCR 漂移、断行/重排等文本差异）** 禁止覆盖原始 `Exact`/`Prefix`/`Suffix` 并标为 `active`；必须保持原始引文不变，将状态置为 `needs_review`，并将新版本候选填入 `CandidateBlockID` / `CandidateExact` / `CandidatePrefix` / `CandidateSuffix` 与 `MigrationNote`。
    - 低于迁移阈值时置为 `orphaned` 并保留原引文。
-3. **重索引校验（Reindex）**：
-   - `Service.Reindex` 对 `active` 锚点使用 `anchor.VerifyQuoteInBlock(doc, a)` 验证 `Exact` 仍可在对应块中逐字回投；失败时降级为 `orphaned`，不得保留失效 `active` 锚点。
+3. **正文与脚注全链路一致**：
+   - `MintAnchor`、`MigrateAnchors` 与 `VerifyQuoteInBlock` 统一覆盖正文块（`doc.Blocks`）与脚注块（`doc.Footnotes`）；`GetAttributionWindow` 对脚注通过 `RefByBlockID` 找回正文引用上下文。
+4. **重索引校验（Reindex）**：
+   - `Service.Reindex` 先将空状态归一化为 `AnchorActive`（并拒绝非法枚举），随后对 `active` 锚点校验修订版本、块存在性及 `anchor.VerifyQuoteInBlock(doc, a)`；任一失败均**保留记录并明确降级为 `orphaned`**，不得静默丢弃。
 
 ---
 
 ## 2. 向量空间与缓存契约（Vector Space & Cache Provenance）
 
-1. **VectorSpaceMeta 血缘校验**：
+1. **VectorSpaceMeta 血缘与快照提交**：
    - `storage.VectorIndex` 记录 `VectorSpaceMeta{Provider, BaseURL, Model, InputVersion, Dim}`（当前 `EmbedInputVersion = "v2"`）。
-   - `hnsw.Store` 在 Unix 与 Windows 实现中均持久化 `.space.json`，在 `Upsert` 与 `SetProvenance` 时对维度与向量空间一致性进行校验。
-   - `Service.VerifyVectorSpace()` 在检索前校验当前配置的 Embedding 模型与索引血缘；不一致时快速失败并提示执行 `ardea reindex`。
-2. **真实模型强制门禁**：
-   - 正式构建、语义检索、`query` 语义召回与 `Reindex` 向量重建（当存在待向量化卡片时）禁止静默回退到本地确定性哈希向量（仅当显式设置 `ARDEA_ALLOW_LOCAL_EMBED=1` 或离线单元测试时允许）。
+   - `hnsw.Store` 在 Unix 与 Windows 实现中均持久化 `.space.json` 与提交清单 `.manifest.json`（校验 `Count`、`Dim`、`IDsSHA256`、`DataSHA256`、`MetaSHA256`、`SpaceSHA256` 及非空 `Provenance` 跨文件一致性），且在持锁状态下完成原子提交；Windows 端在加载、写入与检索阶段均严格校验向量维度。
+   - 共享函数 `storage.VerifyVectorSpace` 在 `Search`、`Query`、`S1` 与 `RebuildPage` 统一执行：非空索引缺少**完整**血缘（`Provider`、`BaseURL`、`Model`、`InputVersion`、`Dim`）或模型/维度/端点不匹配时快速失败并提示执行 `ardea reindex`，禁止在生成向量前提前写入血缘或为未知旧索引直接补贴当前模型身份。
+2. **真实模型强制门禁与凭据隔离**：
+   - 正式构建、语义检索、`query` 语义召回、单页重编 `RebuildPage` 与 `Reindex` 向量重建（当存在待向量化卡片时）禁止静默回退到本地确定性哈希向量（仅当显式设置 `ARDEA_ALLOW_LOCAL_EMBED=1` 或离线单元测试时允许）。
+   - API 切换 `provider` 或 `base_url` 且未显式提供 `api_key` 时**同时清除旧密钥及其环境变量绑定（`APIKeyEnv`）**，禁止跨服务继承或经 `ReloadConfig` 重新加载；`allowCredentialForBase` 严格要求同源（相同 `scheme`、`hostname` 与有效端口），跨端口或跨主机备用地址不得携带主端点密钥。
 3. **长文本切分与缓存隔离**：
-   - `BuildSectionEmbedInput` 保留最高 `32000` 字符（runes）上下文，由 `llm.OpenAIProvider.Embed` 按 `maxInputRunes`（默认 `4000`，`qwen3-embedding` 为 `1400`）分块编码后做 L2 归一化均值池化。
-   - `internal/llm/cache.go` 使用 `cacheFormatVersion = "v2"`，并按 `BaseURL`、`Model`、`MaxInputRunes` 隔离缓存键。
+   - `BuildSectionEmbedInput` 保留最高 `32000` 字符（runes）上下文，由 `llm.OpenAIProvider.Embed` 按 `maxInputRunes`（默认 `4000`，`qwen3-embedding` 为 `1400`）分块编码并校验响应索引与维度一致性后做 L2 归一化均值池化。
+   - `internal/llm/cache.go` 使用 `cacheFormatVersion = "v2"`，并按实际服务端点 `BaseURL`、`Model`、`MaxInputRunes` 隔离缓存键。
 
 ---
 
 ## 3. 人类编辑主权契约（Human Ownership）
 
-1. **统一判定**：`wiki.HasHumanEdits(page)` 为全仓库唯一判定标准——页面 `locked: true`、任意 `section_hashes` 值为 `"human"`、存在无基准哈希的新增章节、或导言/章节当前哈希偏离存储基线时，均视为人工接管。
-2. **段落级保护与归档隔离**：
-   - `wiki.MergePreservingHumanSections` 在重编时保留所有人工接管段落与导言。
+1. **统一判定**：`IsPreambleHumanOwned` 与 `IsSectionHumanOwned` 为全仓库唯一判定标准，同时驱动 `wiki.HasHumanEdits(page)` 与 `wiki.MergePreservingHumanSections`——页面 `locked: true`、任意 `section_hashes` 值为 `"human"`、无基线哈希的非空导言/章节、或导言/章节当前哈希偏离存储基线时，均视为人工接管并原样保留。
+2. **人工脚注与归档隔离**：
+   - `ExpandNumberedCitations` 与 `BackfillNumberedMarkdown` 仅剥离 frontmatter 映射确认属于机器的编号脚注，保留用户手写编号脚注且自动避让编号。
    - 自动清理或 `RemoveBook` 仅归档无人工编辑的机器页面至 `wiki/.archive/`；`Reindex` 与 `Lint` 自动跳过 `.archive/`。
 
 ---
 
 ## 4. 认识论与引文防幻觉契约（Epistemic & Grounding Verification）
 
-1. **高风险声明上下文窗口**：`S4` 在编译含 `refute`、`ironic`、`report` 或非作者 `Proposer` 的高风险断言时，通过 `GetAttributionWindow` 注入 `evidence_contexts` 供模型核对立场归属。
-2. **增量修补引用校验**：`S4` 在执行 `s4_patch.md` 前先通过 `anchor.ExpandNumberedCitations` 展开旧编号脚注，以便校验 `allowedAnchors`；若检测到 `removed_anchors`（已有引用失效或被删除），自动退回 `s4_compile.md` 全量重编，防止失去支撑的旧论断滞留。
+1. **高风险声明上下文窗口与活跃证据过滤**：`S4` 在进入模型前即过滤非 `AnchorActive` 断言，并在编译含 `refute`、`ironic`、`report` 或非作者 `Proposer` 的高风险断言时，通过 `GetAttributionWindow` 注入 `evidence_contexts`（对超限或不可用窗口通过 `evidence_contexts_omitted_anchors` 显式点名）。
+2. **基于数据库真实状态的增量回退**：`S4` 通过数据库核验 `dbActiveAnchors`（仅 `AnchorActive`）计算 `removed_anchors` 与页面指纹；在 `s4_patch.md` 前先通过 `anchor.ExpandNumberedCitations` 展开旧编号脚注，若检测到 `removed_anchors` 自动退回 `s4_compile.md` 全量重编。
 3. **非法锚点隔离（Quarantine）**：
-   - `quarantineInvalidAnchors` 在发现未经授权或不存在的锚点标签时将其剥离；若同一断言行仍保留至少 1 个合法锚点则安静剥离，若剥离后已无任何有效锚点则追加 `【待核实：原引用无效】` 隔离标记（由 `ardea lint` 以 `quarantined_claim` 告警提示）。
-4. **Query 检索与覆盖透明度**：
-   - `Query` 支持 `--book` 书目过滤、概念别名扩展（从 `Meta.ListConcepts` 匹配 `Canonical` 与 `Aliases`），并在提示词中注入覆盖率摘要（已抽取节数 / 总节数）及三通道 rune 预算（Wiki `4500`、卡片 `4500`、原典归因窗口 `6000`）。
+   - `quarantineInvalidAnchors` 在 `S4` 与 `Query` 中均以最终注入模型的有效锚点为白名单（白名单为空时不跳过隔离），剥离未经授权或已失效的锚点标签；若剥离后已无任何有效锚点则追加 `【待核实：原引用无效】` 隔离标记（含表格数据行；由 `ardea lint` 以 `quarantined_claim` 告警提示）。
+4. **Query 检索隔离与覆盖透明度**：
+   - `Query` 支持 `--book` 书目过滤（限定 `book_ids` 时排除跨书概念/主题页并校验证据归属），仅从**检索到的证据上下文**（不含用户问题文本）提取白名单，按 `NormalizeCitationTags` -> `quarantineInvalidAnchors` -> `BackfillMarkdown` 严格校验 `allowedAnchors`、`AnchorActive` 与 `BookIDs`；Wiki 上下文按完整 `Section` 证据单元切分，不截断正文段落。
 
 ---
 
 ## 5. 概念消歧与按需编译契约（Disambiguation & On-Demand Compilation）
 
-1. **同名异义拆分**：`curation/merges.yaml` 支持 `disambiguate` 规则（按上下文关键词将多义词拆分为独立概念节点，并自动加入互斥约束避免 S2 重新合并）。
+1. **同名异义拆分与全链路一致**：`curation/merges.yaml` 支持 `disambiguate` 规则（按上下文关键词将多义词拆分为独立概念节点，并对 2 个及 3+ 个义项生成两两互斥约束避免 S2 合并）；`MapTree.CardConcepts` 在 S2/S3/S4/`RebuildPage` 与 `Lint` 之间共享同一消歧结果。
 2. **自动页数上限与按需绕过**：
    - `ardea.toml` 的 `[build].max_auto_concept_pages` 控制自动生成的概念页上限（默认 `24`）。
    - `schema/wiki.toml` 的 `pinned_pages` 与显式单页重编 `ardea wiki rebuild <slug>`（`RebuildPage`）绕过该上限。
@@ -62,7 +66,10 @@
 
 ## 6. 书目生命周期与解析安全契约（Book Lifecycle & Parser Guards）
 
-1. **全链路删除**：`Service.RemoveBook`（CLI `ardea books rm <book_id>` / API `DELETE /api/v1/books/{id}`）同步清理 SQLite、Bleve、HNSW、`build/cards`、`build/anchors`、`build/doc-ir`、活跃修订映射、`sources/sha256`（当无其他书共享该哈希时）以及非人工编辑的 `wiki/sources/<book_id>.md`。
+1. **幂等全链路删除与库级锁**：
+   - `Service.RemoveBook`（CLI `ardea books rm <book_id>` / API `DELETE /api/v1/books/{id}`）先持久化删除意图 `build/tombstones/<book_id>.json` 以支持失败后幂等重试并防止 `Reindex` 复活已删书籍（`Reindex` 对墓碑书籍仅跳过不删除权威 Doc-IR；若用户重新导入同一书籍，`AddBook` 先清理残留墓碑与衍生产物再重新索引）；同步清理 SQLite、Bleve、HNSW、`build/cards`、`build/anchors`、`build/doc-ir`、活跃修订映射、`build/map.json`（含 SQLite `concepts`）、`sources/sha256`（仅在确认无其他书共享时）以及非人工编辑的 `wiki/sources/<book_id>.md` 与子页 `wiki/sources/<book_id>_d*.md`。
+   - `AddBook`、`RemoveBook`、`Reindex`、`RunBuild`、`RebuildPage`、`Query --save` 与 Wiki 编辑 API 共享进程内互斥通道与跨进程 OS 文件锁 `.ardea.lock`（解锁时不删除锁文件，崩溃自动释放）；`Service.Open` 启动时自动恢复中断的 `.ardea.old` / `.ardea.staging-*` 交换，`Reindex` 失败回滚后自动重开可用存储句柄。
+   - Obsidian 导出遇到索引缺失的锚点时标注 `[原典引用缺失]`（不臆断原因）而不中断导出。
 2. **解析器资源上限**：
    - EPUB 解析强制限制 Zip 条目数（`<= 4096`）、单条目解压上限（`64 MiB`）、总解压上限（`256 MiB`）与高压缩比炸弹防护。
    - 外部 stdio 插件限制标准输出与 `doc_ir_path` 文件体积（`<= 256 MiB`）。

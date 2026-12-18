@@ -169,6 +169,28 @@ func SplitSections(body string) (preamble string, sections []SectionBlock) {
 	return preamble, sections
 }
 
+// IsPreambleHumanOwned reports whether a non-empty preamble lacks a matching machine baseline hash.
+func IsPreambleHumanOwned(existing *model.WikiPage, preamble string) bool {
+	if existing == nil || strings.TrimSpace(preamble) == "" {
+		return false
+	}
+	stored := existing.Frontmatter.SectionHashes[preambleHashKey]
+	return stored == "" || stored == "human" || HashText(preamble) != stored
+}
+
+// IsSectionHumanOwned reports whether a section lacks a matching machine baseline hash.
+func IsSectionHumanOwned(existing *model.WikiPage, heading string, occ int, body string) bool {
+	if existing == nil {
+		return false
+	}
+	key := sectionHashKey(heading, occ)
+	stored := existing.Frontmatter.SectionHashes[key]
+	if stored == "" && occ > 0 {
+		stored = existing.Frontmatter.SectionHashes[heading]
+	}
+	return stored == "" || stored == "human" || HashText(body) != stored
+}
+
 // HasHumanEdits reports whether existing contains a locked flag, any section/preamble
 // marked "human", or any section/preamble whose current hash differs from its stored machine hash.
 func HasHumanEdits(existing *model.WikiPage) bool {
@@ -184,22 +206,14 @@ func HasHumanEdits(existing *model.WikiPage) bool {
 		}
 	}
 	oldPre, oldSecs := SplitSections(existing.Body)
-	if oldPre != "" {
-		storedPre := existing.Frontmatter.SectionHashes[preambleHashKey]
-		if storedPre == "human" || (storedPre != "" && HashText(oldPre) != storedPre) {
-			return true
-		}
+	if IsPreambleHumanOwned(existing, oldPre) {
+		return true
 	}
 	seen := make(map[string]int, len(oldSecs))
 	for _, s := range oldSecs {
 		occ := seen[s.Heading]
 		seen[s.Heading] = occ + 1
-		key := sectionHashKey(s.Heading, occ)
-		stored := existing.Frontmatter.SectionHashes[key]
-		if stored == "" && occ > 0 {
-			stored = existing.Frontmatter.SectionHashes[s.Heading]
-		}
-		if stored == "" || stored == "human" || HashText(s.Body) != stored {
+		if IsSectionHumanOwned(existing, s.Heading, occ, s.Body) {
 			return true
 		}
 	}
@@ -231,12 +245,9 @@ func MergePreservingHumanSections(existing *model.WikiPage, generatedBody string
 
 	genPre, genSecs := SplitSections(generatedBody)
 	outPre := genPre
-	if oldPre != "" {
-		storedPreHash := existing.Frontmatter.SectionHashes[preambleHashKey]
-		if (storedPreHash != "" && HashText(oldPre) != storedPreHash) || (storedPreHash == "" && genPre == "") {
-			outPre = oldPre
-			humanOwned = append(humanOwned, preambleHashKey)
-		}
+	if IsPreambleHumanOwned(existing, oldPre) {
+		outPre = oldPre
+		humanOwned = append(humanOwned, preambleHashKey)
 	}
 
 	genByKey := make(map[string]bool, len(genSecs))
@@ -247,30 +258,23 @@ func MergePreservingHumanSections(existing *model.WikiPage, generatedBody string
 		genSeen[gs.Heading] = occ + 1
 		key := sectionHashKey(gs.Heading, occ)
 		genByKey[key] = true
-		if oldSec, existed := oldByKey[key]; existed {
-			storedHash := existing.Frontmatter.SectionHashes[key]
-			if storedHash == "" && occ > 0 {
-				storedHash = existing.Frontmatter.SectionHashes[gs.Heading]
-			}
-			curHash := HashText(oldSec.Body)
-			if storedHash != "" && curHash != storedHash {
-				humanOwned = append(humanOwned, key)
-				outSecs = append(outSecs, oldSec)
-				continue
-			}
+		if oldSec, existed := oldByKey[key]; existed && IsSectionHumanOwned(existing, gs.Heading, occ, oldSec.Body) {
+			humanOwned = append(humanOwned, key)
+			outSecs = append(outSecs, oldSec)
+			continue
 		}
 		outSecs = append(outSecs, gs)
 	}
 
 	// Preserve any human-added custom H2 sections that were not in the generated template.
+	oldOcc := make(map[string]int, len(oldSecs))
 	for i, oldSec := range oldSecs {
+		occ := oldOcc[oldSec.Heading]
+		oldOcc[oldSec.Heading] = occ + 1
 		key := oldKeys[i]
-		if !genByKey[key] {
-			storedHash := existing.Frontmatter.SectionHashes[key]
-			if storedHash == "" || HashText(oldSec.Body) != storedHash {
-				humanOwned = append(humanOwned, key)
-				outSecs = append(outSecs, oldSec)
-			}
+		if !genByKey[key] && IsSectionHumanOwned(existing, oldSec.Heading, occ, oldSec.Body) {
+			humanOwned = append(humanOwned, key)
+			outSecs = append(outSecs, oldSec)
 		}
 	}
 

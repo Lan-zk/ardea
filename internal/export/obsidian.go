@@ -2,6 +2,8 @@ package export
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,17 +45,31 @@ func prepare(ctx context.Context, meta storage.MetaStore, body string) (string, 
 		}
 		a, err := meta.GetAnchor(ctx, id)
 		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				notes = append(notes, note{id, "[原典引用缺失]", "索引中未找到该原典锚点记录（所属书籍可能已被移除，或索引尚未同步）"})
+				body = strings.ReplaceAll(body, "{{quote:"+id+"}}", "[^"+id+"]")
+				continue
+			}
 			return "", nil, fmt.Errorf("anchor %s: %w", id, err)
 		}
 		if a == nil {
-			return "", nil, fmt.Errorf("unknown anchor %s", id)
+			notes = append(notes, note{id, "[原典引用缺失]", "索引中未找到该原典锚点记录（所属书籍可能已被移除，或索引尚未同步）"})
+			body = strings.ReplaceAll(body, "{{quote:"+id+"}}", "[^"+id+"]")
+			continue
 		}
 		b, err := meta.GetBook(ctx, a.BookID)
 		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				notes = append(notes, note{id, "[原典书目缺失]", a.Exact})
+				body = strings.ReplaceAll(body, "{{quote:"+id+"}}", "[^"+id+"]")
+				continue
+			}
 			return "", nil, fmt.Errorf("book %s: %w", a.BookID, err)
 		}
 		if b == nil {
-			return "", nil, fmt.Errorf("unknown book %s", a.BookID)
+			notes = append(notes, note{id, "[原典书目缺失]", a.Exact})
+			body = strings.ReplaceAll(body, "{{quote:"+id+"}}", "[^"+id+"]")
+			continue
 		}
 		source := fmt.Sprintf("%s%s", b.Author, anchor.FormatBookTitle(b.Title))
 		if a.Status == model.AnchorOrphaned {

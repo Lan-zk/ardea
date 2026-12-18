@@ -1,6 +1,7 @@
 package hnsw
 
 import (
+	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
@@ -301,5 +302,35 @@ func TestHasAndProvenanceMismatch(t *testing.T) {
 		InputVersion: "v2",
 	}); err == nil {
 		t.Fatal("expected model mismatch error on non-empty store")
+	}
+	_ = reopened.Close()
+
+	// Tamper manifest provenance to differ from .space.json -> Open must reject!
+	mfBytes, err := os.ReadFile(manifestPath(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mf storeManifest
+	if err := json.Unmarshal(mfBytes, &mf); err != nil {
+		t.Fatal(err)
+	}
+	mf.Provenance.Model = "tampered-model"
+	badMF, _ := json.Marshal(mf)
+	if err := os.WriteFile(manifestPath(path), badMF, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err == nil {
+		t.Fatal("expected Open to reject manifest vs space provenance mismatch")
+	}
+
+	// Restore valid manifest, then tamper .space.json -> digest check must reject!
+	if err := os.WriteFile(manifestPath(path), mfBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(spacePath(path), []byte(`{"provider":"openai","base_url":"https://api.example.com/v1","model":"tampered","input_version":"v2","dim":3}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); err == nil {
+		t.Fatal("expected Open to reject tampered .space.json digest")
 	}
 }

@@ -126,15 +126,17 @@ func VerifyQuoteInBlock(doc *model.CanonicalDocument, a model.Anchor) bool {
 	if normQ == "" {
 		return false
 	}
-	for _, b := range doc.Blocks {
-		if a.BlockID != "" && b.BlockID != a.BlockID {
-			continue
-		}
-		if a.BlockID == "" && a.SectionID != "" && b.SectionID != a.SectionID {
-			continue
-		}
-		if off, raw := projectQuote(b, normQ); off >= 0 && raw == a.Exact {
-			return true
+	for _, list := range [][]model.Block{doc.Blocks, doc.Footnotes} {
+		for _, b := range list {
+			if a.BlockID != "" && b.BlockID != a.BlockID {
+				continue
+			}
+			if a.BlockID == "" && a.SectionID != "" && b.SectionID != a.SectionID {
+				continue
+			}
+			if off, raw := projectQuote(b, normQ); off >= 0 && raw == a.Exact {
+				return true
+			}
 		}
 	}
 	return false

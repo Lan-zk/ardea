@@ -40,7 +40,7 @@ func MigrateAnchors(oldAnchors []model.Anchor, newDoc *model.CanonicalDocument) 
 		if cand, tier := mc.find(old); cand != nil {
 			a := old
 			a.RevisionID = revID
-			if tier == 1 {
+			if tier == 1 && cand.exact == old.Exact {
 				a.SectionID = cand.sectionID
 				a.BlockID = cand.blockID
 				a.SectionPath = cand.sectionPath
@@ -59,13 +59,18 @@ func MigrateAnchors(oldAnchors []model.Anchor, newDoc *model.CanonicalDocument) 
 				stats.ReboundTier1++
 				continue
 			}
-			// Tier 2/3 text drift: never overwrite original Exact or silently mark active.
+			// Tier 1 normalized drift (raw text differs) or Tier 2/3 text drift:
+			// never overwrite original Exact or silently mark active.
 			a.Status = model.AnchorNeedsReview
 			a.CandidateBlockID = cand.blockID
 			a.CandidateExact = cand.exact
 			a.CandidatePrefix = cand.prefix
 			a.CandidateSuffix = cand.suffix
-			a.MigrationNote = fmt.Sprintf("tier%d candidate (score=%.2f)", tier, cand.score)
+			if tier == 1 {
+				a.MigrationNote = "tier1 normalized drift (raw text differs)"
+			} else {
+				a.MigrationNote = fmt.Sprintf("tier%d candidate (score=%.2f)", tier, cand.score)
+			}
 			migrated = append(migrated, a)
 			stats.NeedsReview++
 			switch tier {
@@ -109,8 +114,7 @@ func newMigrateContext(doc *model.CanonicalDocument) *migrateContext {
 	for _, s := range doc.Sections {
 		mc.sections[s.SectionID] = s
 	}
-	for i := range doc.Blocks {
-		b := &doc.Blocks[i]
+	appendBlock := func(b *model.Block) {
 		norm, spans := b.NormText, b.NormToRaw
 		if norm == "" {
 			norm, spans = Normalize(b.RawText)
@@ -120,8 +124,14 @@ func newMigrateContext(doc *model.CanonicalDocument) *migrateContext {
 			}
 		}
 		mc.blocks = append(mc.blocks, migrateBlock{
-			index: i, block: b, norm: norm, runes: []rune(norm), spans: spans,
+			index: len(mc.blocks), block: b, norm: norm, runes: []rune(norm), spans: spans,
 		})
+	}
+	for i := range doc.Blocks {
+		appendBlock(&doc.Blocks[i])
+	}
+	for i := range doc.Footnotes {
+		appendBlock(&doc.Footnotes[i])
 	}
 	builders := map[string]*strings.Builder{}
 	for i := range mc.blocks {

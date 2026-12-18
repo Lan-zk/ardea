@@ -265,4 +265,38 @@ func TestEPUBZipEntryLimitAndPDFPageRange(t *testing.T) {
 	if _, err := (EPUBParser{}).Parse(context.Background(), ParseOptions{SourcePath: epubPath}); err == nil || !strings.Contains(err.Error(), "too many zip entries") {
 		t.Fatalf("expected too many zip entries error, got %v", err)
 	}
+
+	// Unsupported non-nav spine resource produces a warning instead of silent skip.
+	warnPath := filepath.Join(t.TempDir(), "warn.epub")
+	wf, err := os.Create(warnPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wzw := zip.NewWriter(wf)
+	writeZip := func(name, body string) {
+		w, werr := wzw.Create(name)
+		if werr != nil {
+			t.Fatal(werr)
+		}
+		_, _ = w.Write([]byte(body))
+	}
+	writeZip("META-INF/container.xml", `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`)
+	writeZip("OEBPS/content.opf", `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Warn</dc:title></metadata><manifest><item id="c1" href="chap1.xhtml" media-type="application/xhtml+xml"/><item id="img1" href="cover.png" media-type="image/png"/></manifest><spine><itemref idref="c1"/><itemref idref="img1"/></spine></package>`)
+	writeZip("OEBPS/chap1.xhtml", `<html><body><p>Hello EPUB.</p></body></html>`)
+	writeZip("OEBPS/cover.png", `png`)
+	_ = wzw.Close()
+	_ = wf.Close()
+	doc, err := (EPUBParser{}).Parse(context.Background(), ParseOptions{BookID: "b_epub", RevisionID: "r1", SourcePath: warnPath})
+	if err != nil {
+		t.Fatalf("EPUB parse failed: %v", err)
+	}
+	var sawSpineWarn bool
+	for _, w := range doc.Warnings {
+		if strings.Contains(w, "skipped unsupported EPUB spine item") && strings.Contains(w, "img1") {
+			sawSpineWarn = true
+		}
+	}
+	if !sawSpineWarn {
+		t.Fatalf("expected warning for unsupported spine item, got %v", doc.Warnings)
+	}
 }

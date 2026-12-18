@@ -56,3 +56,32 @@ func TestBackfillCleansBackticksTruncatedIDsAndInnerQuotes(t *testing.T) {
 		t.Fatalf("expected inner quotes normalized to single quotes:\n%s", out)
 	}
 }
+
+func TestExpandAndBackfillPreservesHumanNumberedFootnotes(t *testing.T) {
+	id := "a_0f5540f9a356ec00517663c7e20d8bdf"
+	lookup := func(k string) (*model.Anchor, *model.Book, error) {
+		if k == id {
+			return &model.Anchor{AnchorID: id, Exact: "原典引文"}, &model.Book{Title: "测试书"}, nil
+		}
+		return nil, nil, nil
+	}
+	// [^1] is human-authored; [^2] was machine-owned.
+	body := "人工观点[^1]，机器观点[^2]。\n\n[^1]: 人工注脚说明\n[^2]: 《测试书》: \"原典引文\"\n"
+	expanded := ExpandNumberedCitations(body, map[string]string{"2": id})
+	if !strings.Contains(expanded, "[^1]: 人工注脚说明") {
+		t.Fatalf("human footnote stripped by ExpandNumberedCitations:\n%s", expanded)
+	}
+	if !strings.Contains(expanded, "[^"+id+"]") {
+		t.Fatalf("machine citation not expanded:\n%s", expanded)
+	}
+	filled, anchorMap, _, err := BackfillNumberedMarkdown(expanded, lookup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(filled, "[^1]: 人工注脚说明") {
+		t.Fatalf("human footnote stripped by BackfillNumberedMarkdown:\n%s", filled)
+	}
+	if anchorMap["2"] != id || anchorMap["1"] != "" {
+		t.Fatalf("machine citation collided with human [^1]: anchorMap=%v", anchorMap)
+	}
+}

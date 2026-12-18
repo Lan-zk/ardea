@@ -450,8 +450,11 @@ func TestProviderEmbedBatchingAndCache(t *testing.T) {
 		t.Fatalf("len(vecs) = %d, want %d", len(vecs), len(texts))
 	}
 	for i, vec := range vecs {
-		if len(vec) != 2 || vec[0] != float32(len(texts[i])) || vec[1] != float32(texts[i][0]) {
-			t.Fatalf("vecs[%d] = %v, want [%d %d]", i, vec, len(texts[i]), texts[i][0])
+		want0 := float64(len(texts[i]))
+		want1 := float64(texts[i][0])
+		norm := math.Sqrt(want0*want0 + want1*want1)
+		if len(vec) != 2 || math.Abs(float64(vec[0])-want0/norm) > 1e-5 || math.Abs(float64(vec[1])-want1/norm) > 1e-5 {
+			t.Fatalf("vecs[%d] = %v, want normalized [%v %v]", i, vec, want0/norm, want1/norm)
 		}
 	}
 	if mock.embedCalls != 3 {
@@ -505,7 +508,11 @@ func TestProviderEmbedBatchingAndCache(t *testing.T) {
 	if len(mock.embedBatches[3]) != 1 || mock.embedBatches[3][0] != "new" {
 		t.Fatalf("partial batch = %v, want [new]", mock.embedBatches[3])
 	}
-	if vecs3[0][0] != 1 || vecs3[0][1] != 'a' || vecs3[2][0] != 2 || vecs3[2][1] != 'b' || vecs3[1][0] != 3 || vecs3[1][1] != 'n' {
+	checkNormVec := func(v []float32, raw0, raw1 float64) bool {
+		norm := math.Sqrt(raw0*raw0 + raw1*raw1)
+		return len(v) == 2 && math.Abs(float64(v[0])-raw0/norm) <= 1e-5 && math.Abs(float64(v[1])-raw1/norm) <= 1e-5
+	}
+	if !checkNormVec(vecs3[0], 1, 'a') || !checkNormVec(vecs3[2], 2, 'b') || !checkNormVec(vecs3[1], 3, 'n') {
 		t.Fatalf("partial vecs = %v", vecs3)
 	}
 }
@@ -605,5 +612,16 @@ func TestCacheVersionV2AndEmbedIdentity(t *testing.T) {
 	cProv, cURL, cMdl := comp.EmbedIdentity()
 	if cProv != prov || cURL != baseURL || cMdl != mdl {
 		t.Fatalf("CompositeProvider.EmbedIdentity mismatch: %q %q %q", cProv, cURL, cMdl)
+	}
+
+	// Strict origin credential isolation: different port or scheme must not inherit key.
+	if allowCredentialForBase("http://localhost:8080/v1", "http://localhost:9090/v1") {
+		t.Fatal("must not share credential across different ports on localhost")
+	}
+	if allowCredentialForBase("https://api.example.com/v1", "http://api.example.com/v1") {
+		t.Fatal("must not share credential across different schemes")
+	}
+	if !allowCredentialForBase("https://api.example.com/v1", "https://api.example.com:443/v1") {
+		t.Fatal("expected default HTTPS port 443 to match")
 	}
 }

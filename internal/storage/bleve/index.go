@@ -298,8 +298,35 @@ type Index struct {
 	idx  blevev2.Index
 	path string
 
-	mu         sync.RWMutex
-	aliasToIDs map[string][]string
+	mu              sync.RWMutex
+	aliasToIDs      map[string][]string
+	sectionConcepts map[string][]string
+	disambigRules   []model.ConceptDisambiguateRule
+}
+
+// SetSectionConcepts records explicit S3 section->concept assignments for disambiguation-aware indexing.
+func (ix *Index) SetSectionConcepts(sectionConcepts map[string][]string) {
+	if ix == nil {
+		return
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.sectionConcepts = make(map[string][]string, len(sectionConcepts))
+	for secID, ids := range sectionConcepts {
+		cp := make([]string, len(ids))
+		copy(cp, ids)
+		ix.sectionConcepts[secID] = cp
+	}
+}
+
+// SetDisambiguateRules records curation disambiguate rules for context-sensitive concept tagging.
+func (ix *Index) SetDisambiguateRules(rules []model.ConceptDisambiguateRule) {
+	if ix == nil {
+		return
+	}
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.disambigRules = append([]model.ConceptDisambiguateRule(nil), rules...)
 }
 
 func buildMapping() (*mapping.IndexMappingImpl, error) {
@@ -502,6 +529,75 @@ func (ix *Index) IndexDocument(ctx context.Context, doc *model.CanonicalDocument
 	batch := ix.idx.NewBatch()
 	book := doc.Book
 
+	ix.mu.RLock()
+	secConcepts := ix.sectionConcepts
+	disambigRules := ix.disambigRules
+	ix.mu.RUnlock()
+
+	homonymSenseIDs := make(map[string]bool)
+	for _, rule := range disambigRules {
+		for _, sense := range rule.Senses {
+			if slug := strings.TrimSpace(sense.Slug); slug != "" {
+				homonymSenseIDs[slug] = true
+				homonymSenseIDs["c_"+strings.ToLower(strings.ReplaceAll(slug, " ", "_"))] = true
+			}
+		}
+	}
+	conceptIDsForText := func(sectionID, text string) []string {
+		norm := normalizeForMatch(text)
+		matched := matchesConceptEntries(norm, entries)
+		if explicit, hasExplicit := secConcepts[sectionID]; hasExplicit {
+			set := make(map[string]struct{}, len(matched)+len(explicit))
+			for _, id := range matched {
+				if !homonymSenseIDs[id] {
+					set[id] = struct{}{}
+				}
+			}
+			for _, id := range explicit {
+				set[id] = struct{}{}
+			}
+			return sortedSet(set)
+		}
+		if len(disambigRules) == 0 {
+			return matched
+		}
+		set := make(map[string]struct{}, len(matched))
+		for _, id := range matched {
+			if !homonymSenseIDs[id] {
+				set[id] = struct{}{}
+			}
+		}
+		lower := strings.ToLower(text)
+		for _, rule := range disambigRules {
+			term := strings.TrimSpace(rule.Term)
+			if term == "" || !containsTermNorm(norm, normalizeForMatch(term)) {
+				continue
+			}
+			bestSlug := ""
+			bestHits := 0
+			for _, sense := range rule.Senses {
+				hits := 0
+				for _, kw := range sense.Context {
+					if kw = strings.TrimSpace(kw); kw != "" && strings.Contains(lower, strings.ToLower(kw)) {
+						hits++
+					}
+				}
+				if hits > bestHits {
+					bestHits = hits
+					bestSlug = strings.TrimSpace(sense.Slug)
+				}
+			}
+			if bestSlug != "" {
+				for _, id := range matched {
+					if id == bestSlug || id == "c_"+strings.ToLower(strings.ReplaceAll(bestSlug, " ", "_")) {
+						set[id] = struct{}{}
+					}
+				}
+			}
+		}
+		return sortedSet(set)
+	}
+
 	for _, section := range doc.Sections {
 		if strings.TrimSpace(section.SectionID) == "" {
 			continue
@@ -518,7 +614,7 @@ func (ix *Index) IndexDocument(ctx context.Context, doc *model.CanonicalDocument
 			SectionPath: append([]string(nil), section.HeadingPath...),
 			TextSeg:     text,
 			TextBi:      text,
-			ConceptIDs:  matchesConceptEntries(normalizeForMatch(text), entries),
+			ConceptIDs:  conceptIDsForText(section.SectionID, text),
 		}
 		if err := batch.Index(rec.DocID, rec); err != nil {
 			return fmt.Errorf("bleve: index section %s: %w", rec.DocID, err)
@@ -546,7 +642,7 @@ func (ix *Index) IndexDocument(ctx context.Context, doc *model.CanonicalDocument
 			SectionPath: path,
 			TextSeg:     text,
 			TextBi:      text,
-			ConceptIDs:  matchesConceptEntries(normalizeForMatch(text), entries),
+			ConceptIDs:  conceptIDsForText(block.SectionID, text),
 		}
 		if err := batch.Index(rec.DocID, rec); err != nil {
 			return fmt.Errorf("bleve: index block %s: %w", rec.DocID, err)

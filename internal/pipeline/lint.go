@@ -179,7 +179,11 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 					if err != nil {
 						return nil, err
 					}
-					groups = pageCards(cards, concepts)
+					var cardConcepts map[string][]string
+					if tree, mErr := e.LoadMap(ctx); mErr == nil && tree != nil {
+						cardConcepts = tree.CardConcepts
+					}
+					groups = pageCardsWithMap(cards, concepts, loadDisambiguateRules(e.Lib), cardConcepts)
 				}
 				_, hash, err := cardHashes(groups[p.Slug])
 				if err != nil {
@@ -339,8 +343,23 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 	}
 
 	if e.Meta != nil && e.Lib != nil {
-		if entries, dErr := os.ReadDir(filepath.Dir(e.Lib.CardsPath(""))); dErr == nil && len(entries) > 0 {
-			if allCards, cErr := e.readCards(ctx); cErr == nil {
+		cardsDir := filepath.Dir(e.Lib.CardsPath(""))
+		entries, dErr := os.ReadDir(cardsDir)
+		if dErr != nil && !os.IsNotExist(dErr) {
+			addIssue(LintIssue{
+				Severity: "warning", Kind: "card_read_error",
+				File:    filepath.Join("build", "cards"),
+				Message: fmt.Sprintf("读取节卡片目录失败：%v", dErr),
+			})
+		} else if dErr == nil && len(entries) > 0 {
+			allCards, cErr := e.readCards(ctx)
+			if cErr != nil {
+				addIssue(LintIssue{
+					Severity: "warning", Kind: "card_read_error",
+					File:    filepath.Join("build", "cards"),
+					Message: fmt.Sprintf("读取节卡片失败：%v", cErr),
+				})
+			} else {
 			for _, card := range allCards {
 				for _, cl := range card.Claims {
 					if cl.VerificationStatus == model.ClaimUnverifiedAnchor ||

@@ -246,3 +246,45 @@ func TestDoclingPluginStdio(t *testing.T) {
 		t.Fatal("plugin should advertise/support .pdf")
 	}
 }
+
+func TestMigrateTier1RawDriftEntersNeedsReviewAndFootnoteParity(t *testing.T) {
+	oldDoc := makeDoc("book", "r1", "Chapter One", "a b and other words.")
+	old, err := anchor.MintAnchor(oldDoc, "r1_s0001", "a b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newDoc := makeDoc("book", "r2", "Chapter One", "ab and other words.")
+	migrated, stats := anchor.MigrateAnchors([]model.Anchor{*old}, newDoc)
+	if len(migrated) != 1 || stats.NeedsReview != 1 || stats.ReboundTier1 != 0 {
+		t.Fatalf("expected Tier 1 raw drift to enter needs_review, got migrated=%+v stats=%+v", migrated, stats)
+	}
+	if migrated[0].Status != model.AnchorNeedsReview || migrated[0].Exact != "a b" || migrated[0].CandidateExact != "ab" {
+		t.Fatalf("unexpected Tier 1 drift result: %+v", migrated[0])
+	}
+
+	// Footnote anchor parity: MintAnchor -> VerifyQuoteInBlock -> MigrateAnchors.
+	fnDoc := makeDoc("book", "r1", "Chapter Footnote", "Body paragraph referencing note.")
+	fnBlock := model.Block{
+		BlockID:      "r1_fn000001",
+		BookID:       "book",
+		RevisionID:   "r1",
+		SectionID:    "r1_s0001",
+		Seq:          1,
+		Kind:         model.BlockFootnote,
+		RawText:      "Author footnote verbatim evidence.",
+		RefByBlockID: "r1_blk000001",
+	}
+	fnBlock.NormText, fnBlock.NormToRaw = anchor.Normalize(fnBlock.RawText)
+	fnDoc.Footnotes = []model.Block{fnBlock}
+	fnAnchor, err := anchor.MintAnchor(fnDoc, "r1_s0001", "Author footnote verbatim evidence.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !anchor.VerifyQuoteInBlock(fnDoc, *fnAnchor) {
+		t.Fatal("VerifyQuoteInBlock failed for footnote anchor")
+	}
+	fnMig, fnStats := anchor.MigrateAnchors([]model.Anchor{*fnAnchor}, fnDoc)
+	if len(fnMig) != 1 || fnStats.ReboundTier1 != 1 || fnMig[0].Status != model.AnchorActive {
+		t.Fatalf("footnote migration failed: %+v stats=%+v", fnMig, fnStats)
+	}
+}

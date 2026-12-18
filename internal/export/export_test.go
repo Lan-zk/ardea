@@ -2,6 +2,7 @@ package export
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -124,4 +125,34 @@ func TestExportProtectsSourceAndRejectsUnsafeSlug(t *testing.T) {
 	if _, err := ExportHTML(t.Context(), lib, testStore{}, t.TempDir()); err == nil {
 		t.Fatal("accepted unsafe slug")
 	}
+}
+
+func TestExportObsidianSurvivesRemovedBookAnchor(t *testing.T) {
+	lib := fixture(t)
+	// Add a page citing an anchor that returns sql.ErrNoRows (removed book).
+	p := filepath.Join(lib.WikiDir(), "concepts", "removed_ref.md")
+	if err := os.WriteFile(p, []byte("---\ntitle: RemovedRef\nslug: removed_ref\npage_type: concept\n---\n\nClaim [^a_deadbeef].\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	res, err := ExportObsidian(t.Context(), lib, missingAnchorStore{testStore{}}, out)
+	if err != nil {
+		t.Fatalf("ExportObsidian should annotate missing anchor instead of failing: %v", err)
+	}
+	if res.PagesExported < 3 {
+		t.Fatalf("expected all pages exported, got %+v", res)
+	}
+	data := readOutput(t, filepath.Join(out, "concepts", "removed_ref.md"))
+	if !strings.Contains(data, "[原典引用缺失]") {
+		t.Fatalf("expected missing anchor marker in exported page:\n%s", data)
+	}
+}
+
+type missingAnchorStore struct{ testStore }
+
+func (missingAnchorStore) GetAnchor(ctx context.Context, id string) (*model.Anchor, error) {
+	if id == "a_deadbeef" {
+		return nil, sql.ErrNoRows
+	}
+	return (testStore{}).GetAnchor(ctx, id)
 }

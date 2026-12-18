@@ -295,3 +295,65 @@ func TestDocumentConflictsPreserveExistingBook(t *testing.T) {
 	equal(t, w.Before, d.Blocks[:2])
 	equal(t, w.After, d.Blocks[3:])
 }
+
+func TestFootnoteAttributionWindowAndAnchorStatusConstraint(t *testing.T) {
+	ctx := t.Context()
+	s := openTest(t, filepath.Join(t.TempDir(), "fn.sqlite"))
+	defer s.Close()
+
+	doc := document()
+	doc.Blocks[2].FootnoteRefs = []model.FootnoteRef{{Label: "1", FootnoteID: "fn1"}}
+	doc.Footnotes = []model.Block{
+		{
+			BlockID:      "fn1",
+			BookID:       doc.Book.BookID,
+			RevisionID:   doc.Revision.RevisionID,
+			SectionID:    "s2",
+			Seq:          1, // footnote seq=1, but referred by block "c" (seq=3)
+			Kind:         model.BlockFootnote,
+			RawText:      "Footnote evidence text",
+			RefByBlockID: "c",
+		},
+	}
+	check(t, s.UpsertDocument(ctx, doc))
+
+	w, err := s.GetAttributionWindow(ctx, "fn1", 1)
+	check(t, err)
+	if w.Target.BlockID != "fn1" {
+		t.Fatalf("expected target fn1, got %s", w.Target.BlockID)
+	}
+	if len(w.Before) == 0 || w.Before[len(w.Before)-1].BlockID != "c" {
+		t.Fatalf("expected referring body block 'c' in w.Before, got %+v", w.Before)
+	}
+
+	err = s.SaveAnchors(ctx, []model.Anchor{{
+		AnchorID: "a_bad",
+		BookID:   doc.Book.BookID,
+		Status:   model.AnchorStatus("bogus"),
+	}})
+	if err == nil {
+		t.Fatal("expected SaveAnchors to reject invalid status")
+	}
+	if err := s.UpdateAnchorStatus(ctx, "a_bad", model.AnchorStatus("bogus")); err == nil {
+		t.Fatal("expected UpdateAnchorStatus to reject invalid status")
+	}
+
+	// Legacy anchors table without CHECK constraint still enforces valid status via triggers after Open.
+	legacyPath := filepath.Join(t.TempDir(), "legacy.sqlite")
+	rawDB, err := openSQLiteDB(legacyPath)
+	check(t, err)
+	_, err = rawDB.Exec(`CREATE TABLE anchors (
+		anchor_id TEXT PRIMARY KEY, book_id TEXT, revision_id TEXT, section_id TEXT, block_id TEXT,
+		section_path_json TEXT, page_label TEXT, exact TEXT, prefix TEXT, suffix TEXT,
+		norm_offset_hint INTEGER, status TEXT, created_at DATETIME
+	);`)
+	check(t, err)
+	check(t, rawDB.Close())
+
+	legacyStore, err := Open(legacyPath)
+	check(t, err)
+	defer legacyStore.Close()
+	if _, err := legacyStore.db.Exec(`INSERT INTO anchors (anchor_id, book_id, status) VALUES ('a_leg', 'b1', 'bogus')`); err == nil {
+		t.Fatal("expected trigger on legacy anchors table to reject bogus status")
+	}
+}

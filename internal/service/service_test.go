@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Lan-zk/ardea/internal/library"
@@ -15,6 +17,7 @@ import (
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/service"
 	"github.com/Lan-zk/ardea/internal/storage"
+	"github.com/Lan-zk/ardea/internal/storage/hnsw"
 	"github.com/Lan-zk/ardea/internal/wiki"
 )
 
@@ -160,6 +163,11 @@ func TestHybridRRFAndChannelIsolation(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	exp := svc.ExpectedVectorSpace()
+	exp.Dim = len(vecs[0])
+	if err := svc.Vector.SetProvenance(exp); err != nil {
+		t.Fatal(err)
+	}
 
 	// Channel isolation: semantic finds "隐喻" (no keyword overlap) while lexical does not
 	lexHits, err := svc.Search(ctx, storage.SearchQuery{Query: "隐喻", Mode: storage.SearchLexical})
@@ -271,5 +279,236 @@ func TestRemoveBookVerifyVectorSpaceAndReindexArchive(t *testing.T) {
 	}
 	if svc.Vector.Len() != 0 {
 		t.Fatalf("expected vectors deleted, got %d", svc.Vector.Len())
+	}
+
+	// VerifyVectorSpace rejects non-empty store lacking provenance metadata.
+	if err := svc.Vector.Upsert("orphan_vec", []float32{1, 0, 0}, map[string]string{"book_id": "x"}); err == nil {
+		// Force a fresh store without provenance to simulate legacy index.
+	}
+	rawVecDir := t.TempDir()
+	rawVec, err := hnsw.Open(filepath.Join(rawVecDir, "vectors.hnsw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rawVec.Upsert("v1", []float32{1, 0, 0}, map[string]string{"book_id": "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rawVec.Save(); err != nil {
+		t.Fatal(err)
+	}
+	_ = rawVec.Close()
+	// Remove .space.json and .manifest.json to simulate a legacy un-provenanced non-empty store.
+	_ = os.Remove(filepath.Join(rawVecDir, "vectors.hnsw.space.json"))
+	_ = os.Remove(filepath.Join(rawVecDir, "vectors.hnsw.manifest.json"))
+	legacyVec, err := hnsw.Open(filepath.Join(rawVecDir, "vectors.hnsw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacyVec.Close()
+	if err := storage.VerifyVectorSpace(legacyVec, storage.VectorSpaceMeta{Model: "text-embedding-3-small"}); err == nil || !strings.Contains(err.Error(), "provenance metadata") {
+		t.Fatalf("expected un-provenanced non-empty store rejection, got %v", err)
+	}
+}
+
+func TestLibraryLockTombstonesReimportAndEmptyAnchorReindex(t *testing.T) {
+	ctx := t.Context()
+	libDir := filepath.Join(t.TempDir(), "lib")
+	if _, err := library.Init(libDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Concurrent library.AcquireLock serializes goroutines and never leaks lock.
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			unlock, err := library.AcquireLock(ctx, libDir)
+			if err != nil {
+				t.Errorf("AcquireLock: %v", err)
+				return
+			}
+			cur := active.Add(1)
+			for {
+				prev := maxActive.Load()
+				if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			active.Add(-1)
+			unlock()
+		}()
+	}
+	wg.Wait()
+	if maxActive.Load() != 1 {
+		t.Fatalf("expected max 1 concurrent holder, got %d", maxActive.Load())
+	}
+
+	// 2. Partial provenance rejection (only Dim set).
+	vecDir := t.TempDir()
+	vec, err := hnsw.Open(filepath.Join(vecDir, "vectors.hnsw"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vec.Upsert("v1", []float32{1, 0}, map[string]string{"book_id": "b1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := storage.VerifyVectorSpace(vec, storage.VectorSpaceMeta{Model: "m"}); err == nil || !strings.Contains(err.Error(), "complete provenance") {
+		t.Fatalf("expected partial provenance rejection, got %v", err)
+	}
+	_ = vec.Close()
+
+	// 3. Interrupted RemoveBook tombstone -> re-import same file -> Reindex preserves new import.
+	svc, err := service.Open(libDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	src := filepath.Join(t.TempDir(), "book.md")
+	if err := os.WriteFile(src, []byte("# Title\n\nVerbatim evidence text.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	added, err := svc.AddBook(ctx, src, service.AddOptions{Title: "Book"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tbDir := filepath.Join(libDir, "build", "tombstones")
+	if err := os.MkdirAll(tbDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tbDir, added.BookID+".json"), []byte(`{"book_id":"`+added.BookID+`","title":"Book"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddBook(ctx, src, service.AddOptions{Title: "Book", Reparse: true}); err != nil {
+		t.Fatalf("re-import after interrupted tombstone failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tbDir, added.BookID+".json")); !os.IsNotExist(err) {
+		t.Fatalf("expected stale tombstone to be cleared on re-import")
+	}
+	reidx, err := svc.Reindex(ctx)
+	if err != nil || reidx.BooksIndexed != 1 {
+		t.Fatalf("expected Reindex to keep re-imported book, got %+v err=%v", reidx, err)
+	}
+
+	// 4. Empty-status anchor with bad quote is downgraded to orphaned on Reindex.
+	secs, err := svc.Meta.ListSections(ctx, added.BookID, "")
+	if err != nil || len(secs) == 0 {
+		t.Fatalf("ListSections: %v", err)
+	}
+	blks, err := svc.Meta.ListSectionBlocks(ctx, secs[0].SectionID)
+	if err != nil || len(blks) == 0 {
+		t.Fatalf("ListSectionBlocks: %v", err)
+	}
+	anchorsPath := filepath.Join(libDir, "build", "anchors", added.BookID+".jsonl")
+	if err := os.MkdirAll(filepath.Dir(anchorsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	emptyStatusAnchor := model.Anchor{
+		AnchorID:   "a_1111222233334444",
+		BookID:     added.BookID,
+		RevisionID: "", // matches
+		SectionID:  secs[0].SectionID,
+		BlockID:    blks[0].BlockID,
+		Exact:      "nonexistent verbatim quote",
+		Status:     "",
+	}
+	b, _ := json.Marshal(emptyStatusAnchor)
+	if err := os.WriteFile(anchorsPath, append(b, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Reindex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	gotAnchor, err := svc.Meta.GetAnchor(ctx, emptyStatusAnchor.AnchorID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAnchor.Status != model.AnchorOrphaned {
+		t.Fatalf("expected empty-status anchor with bad quote to become orphaned, got %q", gotAnchor.Status)
+	}
+
+	// 5. SyncWikiPage and Reindex both index ONLY AnchorActive backlinks (skipping needs_review and orphaned).
+	nrAnchor := model.Anchor{
+		AnchorID: "a_2222333344445555", BookID: added.BookID, SectionID: secs[0].SectionID,
+		BlockID: blks[0].BlockID, Exact: blks[0].RawText, Status: model.AnchorNeedsReview,
+	}
+	actAnchor := model.Anchor{
+		AnchorID: "a_3333444455556666", BookID: added.BookID, SectionID: secs[0].SectionID,
+		BlockID: blks[0].BlockID, Exact: blks[0].RawText, Status: model.AnchorActive,
+	}
+	var anchorsBuf []byte
+	for _, a := range []model.Anchor{emptyStatusAnchor, nrAnchor, actAnchor} {
+		line, _ := json.Marshal(a)
+		anchorsBuf = append(anchorsBuf, append(line, '\n')...)
+	}
+	if err := os.WriteFile(anchorsPath, anchorsBuf, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wikiTestPath := filepath.Join(libDir, "wiki", "concepts", "c_backlink_test.md")
+	if err := os.MkdirAll(filepath.Dir(wikiTestPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wikiRaw := "---\ntitle: BLTest\nslug: c_backlink_test\npage_type: concept\n---\n\nActive [^a_3333444455556666] NR [^a_2222333344445555] Orphan [^a_1111222233334444].\n"
+	if err := os.WriteFile(wikiTestPath, []byte(wikiRaw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Reindex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if bls, err := svc.Meta.ListBacklinksForAnchor(ctx, nrAnchor.AnchorID); err != nil || len(bls) != 0 {
+		t.Fatalf("expected 0 backlinks for needs_review anchor, got %+v err=%v", bls, err)
+	}
+	if bls, err := svc.Meta.ListBacklinksForAnchor(ctx, emptyStatusAnchor.AnchorID); err != nil || len(bls) != 0 {
+		t.Fatalf("expected 0 backlinks for orphaned anchor, got %+v err=%v", bls, err)
+	}
+	if bls, err := svc.Meta.ListBacklinksForAnchor(ctx, actAnchor.AnchorID); err != nil || len(bls) != 1 {
+		t.Fatalf("expected 1 backlink for active anchor, got %+v err=%v", bls, err)
+	}
+
+	// 6. Corrupted tombstone JSON fails Reindex instead of being silently ignored.
+	corruptTB := filepath.Join(tbDir, "corrupt.json")
+	if err := os.WriteFile(corruptTB, []byte(`{bad json`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Reindex(ctx); err == nil {
+		t.Fatal("expected Reindex to fail on corrupted tombstone")
+	}
+	_ = os.Remove(corruptTB)
+
+	// 7. RemoveBook prunes legacy map.json (without CardConcepts) and clears SQLite concepts when 0 books remain.
+	legacyMap := map[string]any{
+		"topics":   []map[string]any{{"topic_id": "t_1", "title": "T1", "concept_ids": []string{"c_1"}}},
+		"concepts": []map[string]any{{"concept_id": "c_1", "canonical": "Title", "kind": "concept"}},
+	}
+	mapBytes, _ := json.Marshal(legacyMap)
+	if err := os.WriteFile(filepath.Join(libDir, "build", "map.json"), mapBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Meta.ReplaceConcepts(ctx, []model.Concept{{ConceptID: "c_1", Canonical: "Title"}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RemoveBook(ctx, added.BookID); err != nil {
+		t.Fatal(err)
+	}
+	if conceptsLeft, err := svc.Meta.ListConcepts(ctx); err != nil || len(conceptsLeft) != 0 {
+		t.Fatalf("expected 0 SQLite concepts after last book removal, got %+v err=%v", conceptsLeft, err)
+	}
+
+	// 8. service.Open restores .ardea.old when .ardea is missing (interrupted Reindex swap recovery).
+	_ = svc.Close()
+	ardeaDir := filepath.Join(libDir, ".ardea")
+	oldDir := filepath.Join(libDir, ".ardea.old")
+	if err := os.Rename(ardeaDir, oldDir); err != nil {
+		t.Fatal(err)
+	}
+	recoveredSvc, err := service.Open(libDir)
+	if err != nil {
+		t.Fatalf("expected service.Open to recover .ardea.old, got %v", err)
+	}
+	_ = recoveredSvc.Close()
+	if _, err := os.Stat(filepath.Join(ardeaDir, "meta.sqlite")); err != nil {
+		t.Fatalf("expected restored .ardea/meta.sqlite: %v", err)
 	}
 }

@@ -415,3 +415,138 @@ func TestUnixSocket(t *testing.T) {
 		t.Fatalf("socket still exists: %v", err)
 	}
 }
+
+func TestConfigCredentialIsolationAndDeleteLockCORS(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "ardea-review-synthetic-marker")
+	ctx := t.Context()
+	root := t.TempDir()
+	_, err := library.Init(root)
+	check(t, err)
+
+	var oldHits, newHits int
+	var newSawAuth string
+	oldSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oldHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer oldSrv.Close()
+	newSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		newHits++
+		newSawAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer newSrv.Close()
+
+	svc, err := service.Open(root)
+	check(t, err)
+	defer svc.Close()
+
+	h := api.NewServer(svc).Handler()
+	// 1. Set initial LLM base_url + secret api_key.
+	body1, _ := json.Marshal(map[string]any{
+		"llm": map[string]any{
+			"provider":     "openai",
+			"base_url":     oldSrv.URL + "/v1",
+			"fast_model":   "m1",
+			"strong_model": "m1",
+			"api_key":      "secret-old-key",
+		},
+	})
+	req1 := httptest.NewRequest("PUT", "/api/v1/config", bytes.NewReader(body1))
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != 200 {
+		t.Fatalf("PUT config 1 failed: %d %s", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. Switch base_url WITHOUT sending api_key: old key must be cleared, not inherited!
+	body2, _ := json.Marshal(map[string]any{
+		"llm": map[string]any{
+			"provider":     "openai",
+			"base_url":     newSrv.URL + "/v1",
+			"fast_model":   "m1",
+			"strong_model": "m1",
+		},
+	})
+	req2 := httptest.NewRequest("PUT", "/api/v1/config", bytes.NewReader(body2))
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != 200 {
+		t.Fatalf("PUT config 2 failed: %d %s", rec2.Code, rec2.Body.String())
+	}
+	if svc.Lib.Config.LLM.APIKey != "" {
+		t.Fatalf("expected old APIKey cleared on base_url change (len=%d)", len(svc.Lib.Config.LLM.APIKey))
+	}
+	if svc.Lib.Config.LLM.APIKeyEnv != "" {
+		t.Fatalf("expected old APIKeyEnv cleared on base_url change, got %q", svc.Lib.Config.LLM.APIKeyEnv)
+	}
+	testReq := httptest.NewRequest("POST", "/api/v1/config/test", nil)
+	testRec := httptest.NewRecorder()
+	h.ServeHTTP(testRec, testReq)
+	if newHits == 0 {
+		t.Fatal("expected testConfig to hit newSrv")
+	}
+	if newSawAuth != "" {
+		t.Fatalf("old credential leaked to new base_url (auth len=%d)", len(newSawAuth))
+	}
+	_ = oldHits
+	_ = ctx
+
+	// 3. CORS preflight advertises DELETE.
+	optReq := httptest.NewRequest("OPTIONS", "/api/v1/books/b1", nil)
+	optReq.Header.Set("Origin", "http://localhost:5173")
+	optRec := httptest.NewRecorder()
+	h.ServeHTTP(optRec, optReq)
+	if !strings.Contains(optRec.Header().Get("Access-Control-Allow-Methods"), "DELETE") {
+		t.Fatalf("expected DELETE in Allow-Methods, got %q", optRec.Header().Get("Access-Control-Allow-Methods"))
+	}
+
+	// 4. Concurrent DELETE returns 409 while a build holds the writer lock.
+	gate := make(chan struct{})
+	released := make(chan struct{})
+	blockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-gate:
+		default:
+			close(gate)
+		}
+		<-released
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{}"}}],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer blockSrv.Close()
+
+	// Import one book and trigger a build that blocks in provider, then test DELETE -> 409.
+	bookPath := filepath.Join(t.TempDir(), "b.md")
+	check(t, os.WriteFile(bookPath, []byte("# Title\n\nBody.\n"), 0o644))
+	added, err := svc.AddBook(ctx, bookPath, service.AddOptions{Title: "LockTest"})
+	check(t, err)
+	svc.Provider = llm.NewOpenAIProvider(llm.OpenAIConfig{
+		BaseURL:        blockSrv.URL + "/v1",
+		ChatModel:      "m1",
+		EmbeddingModel: "e1",
+	})
+	buildReq := httptest.NewRequest("POST", "/api/v1/build", strings.NewReader(`{"mode":"preview"}`))
+	buildRec := httptest.NewRecorder()
+	h.ServeHTTP(buildRec, buildReq)
+	if buildRec.Code != http.StatusAccepted {
+		close(released)
+		t.Fatalf("expected 202 for build, got %d %s", buildRec.Code, buildRec.Body.String())
+	}
+	var buildResp map[string]string
+	check(t, json.Unmarshal(buildRec.Body.Bytes(), &buildResp))
+	<-gate
+	delReq := httptest.NewRequest("DELETE", "/api/v1/books/"+added.BookID, nil)
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	close(released)
+	// Drain the build job SSE stream so background goroutines finish before svc.Close() runs.
+	evReq := httptest.NewRequest("GET", "/api/v1/jobs/"+buildResp["job_id"]+"/events", nil)
+	evRec := httptest.NewRecorder()
+	h.ServeHTTP(evRec, evReq)
+	if delRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict during active build, got %d %s", delRec.Code, delRec.Body.String())
+	}
+}

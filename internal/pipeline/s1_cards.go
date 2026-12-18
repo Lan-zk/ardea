@@ -62,12 +62,13 @@ var s1CardSchema = map[string]any{
 }
 
 type sectionTask struct {
-	doc       *model.CanonicalDocument
-	sec       model.Section
-	text      string
-	cards     map[string]model.SectionCard
-	done      bool
-	embedOnly bool
+	doc          *model.CanonicalDocument
+	sec          model.Section
+	text         string
+	cards        map[string]model.SectionCard
+	existingCard model.SectionCard
+	done         bool
+	embedOnly    bool
 }
 
 func (t sectionTask) key() string { return t.doc.Revision.RevisionID + ":" + t.sec.SectionID }
@@ -193,6 +194,7 @@ func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]se
 			if t.done && b.Vector != nil && !b.Vector.Has(sec.SectionID) && !model.IsNonContentSection(sec.HeadingPath, sec.Title, len(existingCard.Claims)) {
 				t.done = false
 				t.embedOnly = true
+				t.existingCard = existingCard
 			}
 			tasks = append(tasks, t)
 		}
@@ -234,9 +236,13 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	vectorsUpdated := 0
-	if b.Vector != nil && b.Provider != nil {
-		if meta := vectorSpaceFromProvider(b.Provider); meta.Model != "" && b.Vector.Len() > 0 {
-			if err := b.Vector.SetProvenance(meta); err != nil {
+	if b.Vector != nil && b.Provider != nil && b.Vector.Len() > 0 {
+		meta, idErr := resolveVectorSpaceFromProvider(ctx, b.Provider)
+		if idErr != nil {
+			return idErr
+		}
+		if meta.Model != "" {
+			if err := storage.VerifyVectorSpace(b.Vector, meta); err != nil {
 				return err
 			}
 		}
@@ -273,12 +279,24 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 		} else if len(t.sec.BlockIDs) > 0 {
 			meta["block_id"] = t.sec.BlockIDs[0]
 		}
-		if !model.IsNonContentSection(t.sec.HeadingPath, t.sec.Title, len(c.Claims)) {
+		if !model.IsNonContentSection(t.sec.HeadingPath, t.sec.Title, len(c.Claims)) && b.Vector != nil {
+			if prov, idErr := resolveVectorSpaceFromProvider(work, b.Provider); idErr != nil {
+				return idErr
+			} else if prov.Model != "" {
+				prov.Dim = len(v)
+				if b.Vector.Len() == 0 {
+					if err := b.Vector.SetProvenance(prov); err != nil {
+						return err
+					}
+				} else if err := storage.VerifyVectorSpace(b.Vector, prov); err != nil {
+					return err
+				}
+			}
 			if err := b.Vector.Upsert(c.SectionID, v, meta); err != nil {
 				return err
 			}
 		}
-		if (b.result.CardsCreated+1)%25 == 0 {
+		if b.Vector != nil && (b.result.CardsCreated+1)%25 == 0 {
 			if err := b.Vector.Save(); err != nil {
 				return err
 			}
@@ -311,7 +329,7 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 					return
 				}
 				if t.embedOnly {
-					existingCard := t.cards[t.sec.SectionID]
+					existingCard := t.existingCard
 					embedInput := model.BuildSectionEmbedInput(t.doc.Book.Title, t.sec.HeadingPath, existingCard.Summary, existingCard.Claims, t.text)
 					vecs, err := b.embed(work, []string{embedInput})
 					if err == nil {
@@ -323,7 +341,19 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 						}
 						mu.Lock()
 						if err = work.Err(); err == nil {
-							err = b.Vector.Upsert(existingCard.SectionID, vecs[0], meta)
+							if prov, idErr := resolveVectorSpaceFromProvider(work, b.Provider); idErr != nil {
+								err = idErr
+							} else if prov.Model != "" {
+								prov.Dim = len(vecs[0])
+								if b.Vector.Len() == 0 {
+									err = b.Vector.SetProvenance(prov)
+								} else {
+									err = storage.VerifyVectorSpace(b.Vector, prov)
+								}
+							}
+							if err == nil {
+								err = b.Vector.Upsert(existingCard.SectionID, vecs[0], meta)
+							}
 							if err == nil {
 								err = b.Meta.MarkJobItem(work, model.JobItem{JobID: job.JobID, ItemKey: t.key(), Status: model.JobCompleted, UpdatedAt: time.Now().UTC()})
 							}
@@ -354,8 +384,12 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 	}
 	wg.Wait()
 	setProv := func() error {
-		if b.Vector != nil && b.Provider != nil {
-			if meta := vectorSpaceFromProvider(b.Provider); meta.Model != "" {
+		if b.Vector != nil && b.Provider != nil && b.Vector.Len() > 0 {
+			meta, idErr := resolveVectorSpaceFromProvider(context.WithoutCancel(ctx), b.Provider)
+			if idErr != nil {
+				return idErr
+			}
+			if meta.Model != "" {
 				return b.Vector.SetProvenance(meta)
 			}
 		}
@@ -377,6 +411,27 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 		}
 	}
 	return nil
+}
+
+func resolveVectorSpaceFromProvider(ctx context.Context, p llm.ModelProvider) (storage.VectorSpaceMeta, error) {
+	if p == nil {
+		return storage.VectorSpaceMeta{}, nil
+	}
+	if rid, ok := p.(interface {
+		ResolveEmbedIdentity(context.Context) (string, string, string, error)
+	}); ok {
+		prov, baseURL, mdl, err := rid.ResolveEmbedIdentity(ctx)
+		if err != nil {
+			return storage.VectorSpaceMeta{}, err
+		}
+		return storage.VectorSpaceMeta{
+			Provider:     prov,
+			BaseURL:      baseURL,
+			Model:        mdl,
+			InputVersion: model.EmbedInputVersion,
+		}, nil
+	}
+	return vectorSpaceFromProvider(p), nil
 }
 
 func vectorSpaceFromProvider(p llm.ModelProvider) storage.VectorSpaceMeta {

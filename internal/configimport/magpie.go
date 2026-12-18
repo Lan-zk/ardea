@@ -319,6 +319,9 @@ func ApplyMagpieSource(cfg *model.LibraryConfig, src MagpieSource, fastModel, st
 	// unless the user already configured an embedding key.
 	if cfg.Embedding.APIKey == "" && (cfg.Embedding.Provider == "" || cfg.Embedding.Provider == "openai-compatible" || cfg.Embedding.Provider == "local") {
 		cfg.Embedding.Provider = "local"
+		cfg.Embedding.BaseURL = ""
+		cfg.Embedding.APIKey = ""
+		cfg.Embedding.APIKeyEnv = ""
 		cfg.Embedding.Model = "ardea-local-hash-v1"
 		cfg.Embedding.Dimension = 256
 	}

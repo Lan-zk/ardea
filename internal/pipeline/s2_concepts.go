@@ -226,8 +226,10 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 					senseNames = append(senseNames, slug)
 				}
 			}
-			if len(senseNames) > 1 {
-				extraBans = append(extraBans, senseNames)
+			for i := 0; i < len(senseNames); i++ {
+				for j := i + 1; j < len(senseNames); j++ {
+					extraBans = append(extraBans, []string{senseNames[i], senseNames[j]})
+				}
 			}
 		}
 	}
@@ -555,6 +557,16 @@ func cardConceptsWithRules(card model.SectionCard, lookup map[string]string, rul
 		}
 	}
 	return slices.Sorted(maps.Keys(ids))
+}
+
+func loadDisambiguateRules(lib *library.Library) []model.ConceptDisambiguateRule {
+	if lib == nil {
+		return nil
+	}
+	if _, merges, _, err := library.LoadCuration(filepath.Join(lib.Root, "curation")); err == nil && len(merges.Disambiguate) > 0 {
+		return merges.Disambiguate
+	}
+	return lib.Merges.Disambiguate
 }
 
 func matchDisambigSense(rule model.ConceptDisambiguateRule, text string) string {

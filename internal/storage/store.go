@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"fmt"
 	"sort"
 
 	"github.com/Lan-zk/ardea/internal/model"
@@ -127,6 +128,31 @@ type VectorIndex interface {
 	Has(id string) bool
 	Provenance() VectorSpaceMeta
 	SetProvenance(meta VectorSpaceMeta) error
+}
+
+// VerifyVectorSpace checks that non-empty vector indexes have complete, compatible provenance with expected.
+func VerifyVectorSpace(vec VectorIndex, expected VectorSpaceMeta) error {
+	if vec == nil || vec.Len() == 0 {
+		return nil
+	}
+	prov := vec.Provenance()
+	if prov.Provider == "" || prov.BaseURL == "" || prov.Model == "" || prov.InputVersion == "" || prov.Dim <= 0 {
+		return fmt.Errorf("vector index has %d vectors without complete provenance metadata (provider=%q base_url=%q model=%q input_version=%q dim=%d): run 'ardea reindex' to rebuild vectors",
+			vec.Len(), prov.Provider, prov.BaseURL, prov.Model, prov.InputVersion, prov.Dim)
+	}
+	if expected == (VectorSpaceMeta{}) {
+		return nil
+	}
+	if (expected.Provider != "" && prov.Provider != expected.Provider) ||
+		(expected.BaseURL != "" && prov.BaseURL != expected.BaseURL) ||
+		(expected.Model != "" && prov.Model != expected.Model) ||
+		(expected.InputVersion != "" && prov.InputVersion != expected.InputVersion) ||
+		(expected.Dim > 0 && prov.Dim != expected.Dim) {
+		return fmt.Errorf("vector space mismatch (index=%s/%s %s dim=%d, configured=%s/%s %s dim=%d): run 'ardea reindex' to rebuild vectors",
+			prov.Provider, prov.Model, prov.InputVersion, prov.Dim,
+			expected.Provider, expected.Model, expected.InputVersion, expected.Dim)
+	}
+	return nil
 }
 
 // RRFMerge combines multiple ranked hit lists using Reciprocal Rank Fusion (k=60 default)

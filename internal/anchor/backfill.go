@@ -3,6 +3,7 @@ package anchor
 import (
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -45,14 +46,20 @@ func FormatBookTitle(title string) string {
 	return "《" + title + "》"
 }
 
-// ExpandNumberedCitations strips numbered footnote definitions and restores [^n] references
-// back to [^a_...] anchor IDs using the frontmatter anchors map.
+// ExpandNumberedCitations strips machine-owned numbered footnote definitions and restores [^n]
+// references back to [^a_...] anchor IDs using the frontmatter anchors map, leaving human-authored
+// numbered footnotes untouched.
 func ExpandNumberedCitations(md string, anchors map[string]string) string {
 	norm := strings.ReplaceAll(md, "\r\n", "\n")
-	body := numberedDefinition.ReplaceAllString(norm, "")
 	if len(anchors) == 0 {
-		return body
+		return norm
 	}
+	body := numberedDefinition.ReplaceAllStringFunc(norm, func(def string) string {
+		if m := numberedRef.FindStringSubmatch(def); len(m) > 1 && anchors[m[1]] != "" {
+			return ""
+		}
+		return def
+	})
 	return numberedRef.ReplaceAllStringFunc(body, func(tok string) string {
 		m := numberedRef.FindStringSubmatch(tok)
 		if len(m) > 1 {
@@ -77,7 +84,15 @@ func BackfillNumberedMarkdown(md string, lookup func(string) (*model.Anchor, *mo
 
 func backfill(md string, numbered bool, lookup func(string) (*model.Anchor, *model.Book, error)) (string, map[string]string, []string, error) {
 	body := definition.ReplaceAllString(md, "")
-	body = numberedDefinition.ReplaceAllString(body, "")
+	reservedNums := map[int]bool{}
+	for _, m := range numberedDefinition.FindAllString(body, -1) {
+		if rm := numberedRef.FindStringSubmatch(m); len(rm) > 1 {
+			if n, err := strconv.Atoi(rm[1]); err == nil && n > 0 {
+				reservedNums[n] = true
+			}
+		}
+	}
+	nextNum := 1
 	body = sanitizeLeakedAnchors(body, numbered, lookup)
 	quotes := map[string]string{}
 	labelByID := map[string]string{}
@@ -131,7 +146,12 @@ func backfill(md string, numbered bool, lookup func(string) (*model.Anchor, *mod
 			ids = append(ids, id)
 			label := id
 			if numbered {
-				label = fmt.Sprintf("%d", len(ids))
+				for reservedNums[nextNum] {
+					nextNum++
+				}
+				label = fmt.Sprintf("%d", nextNum)
+				reservedNums[nextNum] = true
+				nextNum++
 				anchorMap[label] = id
 			}
 			labelByID[id] = label
@@ -160,6 +180,14 @@ func backfill(md string, numbered bool, lookup func(string) (*model.Anchor, *mod
 	}
 	out.WriteString(body[last:])
 	return strings.TrimRight(out.String(), "\r\n") + "\n\n" + strings.Join(defs, "\n") + "\n", anchorMap, ids, nil
+}
+
+// NormalizeCitationTags unwraps backticked citations and normalizes malformed
+// citation tags (e.g. [^a_1234abcd:extra]) to [^a_1234abcd] so downstream
+// authorization and quarantine checks see every cited anchor ID.
+func NormalizeCitationTags(md string) string {
+	md = backtickFootnote.ReplaceAllString(md, "$1")
+	return malformedCite.ReplaceAllString(md, "[^$1]")
 }
 
 func sanitizeLeakedAnchors(body string, cleanBare bool, lookup func(string) (*model.Anchor, *model.Book, error)) string {

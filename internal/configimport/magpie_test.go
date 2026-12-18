@@ -78,6 +78,7 @@ func TestDiscoverAndApplyMagpie(t *testing.T) {
 		t.Fatalf("unexpected gateway defaults: %+v", gw)
 	}
 
+	t.Setenv("OPENAI_API_KEY", "")
 	libDir := filepath.Join(t.TempDir(), "lib")
 	if _, err := library.Init(libDir); err != nil {
 		t.Fatal(err)

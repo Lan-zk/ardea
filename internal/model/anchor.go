@@ -11,6 +11,11 @@ const (
 	AnchorOrphaned    AnchorStatus = "orphaned"
 )
 
+// ValidAnchorStatus reports whether s is one of the closed three-state anchor statuses.
+func ValidAnchorStatus(s AnchorStatus) bool {
+	return s == AnchorActive || s == AnchorNeedsReview || s == AnchorOrphaned
+}
+
 // Anchor is a W3C TextQuote-style drift-resistant citation handle.
 type Anchor struct {
 	AnchorID          string       `json:"anchor_id"`

@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS blocks (
 CREATE TABLE IF NOT EXISTS anchors (
  anchor_id TEXT PRIMARY KEY, book_id TEXT, revision_id TEXT, section_id TEXT, block_id TEXT,
  section_path_json TEXT, page_label TEXT, exact TEXT, prefix TEXT, suffix TEXT,
- norm_offset_hint INTEGER, status TEXT,
+ norm_offset_hint INTEGER, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','needs_review','orphaned')),
  candidate_block_id TEXT, candidate_exact TEXT, candidate_prefix TEXT, candidate_suffix TEXT, migration_note TEXT,
  created_at DATETIME
 );
@@ -113,6 +113,18 @@ func ensureAnchorColumns(db *sql.DB) error {
 			if _, err := db.Exec(`ALTER TABLE anchors ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
 				return err
 			}
+		}
+	}
+	for _, trg := range []string{
+		`CREATE TRIGGER IF NOT EXISTS trg_anchors_status_insert BEFORE INSERT ON anchors
+		 WHEN NEW.status NOT IN ('active','needs_review','orphaned')
+		 BEGIN SELECT RAISE(ABORT, 'invalid anchor status'); END;`,
+		`CREATE TRIGGER IF NOT EXISTS trg_anchors_status_update BEFORE UPDATE ON anchors
+		 WHEN NEW.status NOT IN ('active','needs_review','orphaned')
+		 BEGIN SELECT RAISE(ABORT, 'invalid anchor status'); END;`,
+	} {
+		if _, err := db.Exec(trg); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -331,16 +343,41 @@ func (s *Store) GetAttributionWindow(ctx context.Context, id string, window int)
 		w.Target, w.Book, w.Section = *target, *book, *section
 
 		if window > 0 {
-			const neighbors = "SELECT " + blockCols + " FROM blocks WHERE book_id=? AND revision_id=? AND kind<>? AND seq "
-			args := []any{target.BookID, target.RevisionID, model.BlockFootnote, target.Seq, window}
-			w.Before, err = list(ctx, tx, scanBlock, neighbors+"< ? ORDER BY seq DESC LIMIT ?", args...)
-			if err != nil {
-				return err
-			}
-			slices.Reverse(w.Before)
-			w.After, err = list(ctx, tx, scanBlock, neighbors+"> ? ORDER BY seq LIMIT ?", args...)
-			if err != nil {
-				return err
+			if target.Kind == model.BlockFootnote {
+				if target.RefByBlockID != "" {
+					if refBlk, refErr := scanBlock(tx.QueryRowContext(ctx, blockByID, target.RefByBlockID)); refErr == nil && refBlk != nil {
+						const neighbors = "SELECT " + blockCols + " FROM blocks WHERE book_id=? AND revision_id=? AND kind<>? AND seq "
+						args := []any{refBlk.BookID, refBlk.RevisionID, model.BlockFootnote, refBlk.Seq, window}
+						w.Before, err = list(ctx, tx, scanBlock, neighbors+"< ? ORDER BY seq DESC LIMIT ?", args...)
+						if err != nil {
+							return err
+						}
+						slices.Reverse(w.Before)
+						w.Before = append(w.Before, *refBlk)
+						w.After, err = list(ctx, tx, scanBlock, neighbors+"> ? ORDER BY seq LIMIT ?", args...)
+						if err != nil {
+							return err
+						}
+					}
+				} else {
+					const secNeighbors = "SELECT " + blockCols + " FROM blocks WHERE book_id=? AND revision_id=? AND section_id=? AND kind<>? ORDER BY seq LIMIT ?"
+					w.Before, err = list(ctx, tx, scanBlock, secNeighbors, target.BookID, target.RevisionID, target.SectionID, model.BlockFootnote, window)
+					if err != nil {
+						return err
+					}
+				}
+			} else {
+				const neighbors = "SELECT " + blockCols + " FROM blocks WHERE book_id=? AND revision_id=? AND kind<>? AND seq "
+				args := []any{target.BookID, target.RevisionID, model.BlockFootnote, target.Seq, window}
+				w.Before, err = list(ctx, tx, scanBlock, neighbors+"< ? ORDER BY seq DESC LIMIT ?", args...)
+				if err != nil {
+					return err
+				}
+				slices.Reverse(w.Before)
+				w.After, err = list(ctx, tx, scanBlock, neighbors+"> ? ORDER BY seq LIMIT ?", args...)
+				if err != nil {
+					return err
+				}
 			}
 		}
 
@@ -387,6 +424,12 @@ func (s *Store) SaveAnchor(ctx context.Context, a *model.Anchor) error {
 func (s *Store) SaveAnchors(ctx context.Context, anchors []model.Anchor) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		for _, a := range anchors {
+			if a.Status == "" {
+				a.Status = model.AnchorActive
+			}
+			if !model.ValidAnchorStatus(a.Status) {
+				return fmt.Errorf("invalid anchor status %q for %s", a.Status, a.AnchorID)
+			}
 			var existingBookID string
 			if err := tx.QueryRowContext(ctx, `SELECT book_id FROM anchors WHERE anchor_id=?`, a.AnchorID).Scan(&existingBookID); err == nil {
 				if existingBookID != a.BookID {
@@ -429,6 +472,9 @@ func (s *Store) ListAnchorsByBook(ctx context.Context, id string) ([]model.Ancho
 }
 
 func (s *Store) UpdateAnchorStatus(ctx context.Context, id string, status model.AnchorStatus) error {
+	if !model.ValidAnchorStatus(status) {
+		return fmt.Errorf("invalid anchor status %q", status)
+	}
 	res, err := s.db.ExecContext(ctx, "UPDATE anchors SET status=? WHERE anchor_id=?", status, id)
 	if err != nil {
 		return err

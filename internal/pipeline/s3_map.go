@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
 )
 
@@ -27,9 +28,10 @@ type TopicCluster struct {
 }
 
 type MapTree struct {
-	Topics   []TopicCluster  `json:"topics"`
-	Concepts []model.Concept `json:"concepts"`
-	Edges    []model.Link    `json:"edges"`
+	Topics       []TopicCluster      `json:"topics"`
+	Concepts     []model.Concept     `json:"concepts"`
+	Edges        []model.Link        `json:"edges"`
+	CardConcepts map[string][]string `json:"card_concepts,omitempty"`
 }
 
 type graph []map[int]float64
@@ -144,13 +146,17 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	slices.SortFunc(cards, func(a, c model.SectionCard) int {
 		return strings.Compare(a.CardID, c.CardID)
 	})
-	tree := &MapTree{Concepts: concepts}
+	tree := &MapTree{Concepts: concepts, CardConcepts: map[string][]string{}}
 	lookup := conceptLookup(concepts)
+	rules := loadDisambiguateRules(b.Lib)
 	counts := map[[2]string]int{}
 	frequency := map[string]int{}
 	summary := map[string]string{}
 	for _, card := range cards {
-		ids := cardConceptsWithRules(card, lookup, b.Lib.Merges.Disambiguate)
+		ids := cardConceptsWithRules(card, lookup, rules)
+		if len(ids) > 0 {
+			tree.CardConcepts[card.CardID] = append(tree.CardConcepts[card.CardID], ids...)
+		}
 		for i, a := range ids {
 			frequency[a]++
 			if summary[a] == "" {
@@ -329,35 +335,22 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	if err = writeAtomic(b.mapPath(), data); err != nil {
 		return nil, err
 	}
-	specs, err := b.pages(ctx, cards, tree, "")
-	if err != nil {
-		return nil, err
+	if len(tree.CardConcepts) == 0 {
+		tree.CardConcepts = nil
 	}
 	compiled := map[string]bool{}
-	for _, p := range specs {
-		_, compiled[p.fm.Slug] = b.Lib.PageTypes[p.fm.PageType]
+	if existing, lErr := ListWikiPages(b.Lib); lErr == nil {
+		for _, p := range existing {
+			if _, ok := b.Lib.PageTypes[p.Frontmatter.PageType]; ok {
+				compiled[p.Slug] = true
+			}
+		}
 	}
 	link := func(id, title string) string {
 		if compiled[id] {
 			return fmt.Sprintf("[[%s|%s]]", id, title)
 		}
 		return title
-	}
-	sortConceptIDs := func(list []string) []string {
-		sorted := slices.Clone(list)
-		slices.SortFunc(sorted, func(a, c string) int {
-			if compiled[a] != compiled[c] {
-				if compiled[a] {
-					return -1
-				}
-				return 1
-			}
-			if diff := frequency[c] - frequency[a]; diff != 0 {
-				return diff
-			}
-			return strings.Compare(names[a], names[c])
-		})
-		return sorted
 	}
 	var compiledConcepts int
 	for _, id := range ids {
@@ -381,14 +374,14 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 		fmt.Fprintf(&index, "\n## %s（%d 个概念）\n\n%s\n", link(topic.TopicID, topic.Title), len(topic.ConceptIDs), topic.Intro)
 		if len(topic.Subtopics) <= 1 {
 			index.WriteString("\n")
-			for _, id := range sortConceptIDs(topic.ConceptIDs) {
+			for _, id := range sortCompiledFirst(topic.ConceptIDs, compiled) {
 				fmt.Fprintf(&index, "- %s\n", renderConcept(id))
 			}
 			continue
 		}
 		for _, node := range topic.Subtopics {
 			fmt.Fprintf(&index, "\n### %s（%d）\n\n", node.Title, len(node.ConceptIDs))
-			for _, id := range sortConceptIDs(node.ConceptIDs) {
+			for _, id := range sortCompiledFirst(node.ConceptIDs, compiled) {
 				fmt.Fprintf(&index, "- %s\n", renderConcept(id))
 			}
 		}
@@ -396,6 +389,9 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	old, err := readPage(b.Lib, "index.md")
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
+	}
+	if isUntouchedDefaultIndex(old) {
+		old = nil
 	}
 	if old != nil && strings.TrimSpace(old.Body) == strings.TrimSpace(index.String()) && !b.opts.ForceRebuild {
 		return tree, b.syncPage(ctx, old)
@@ -405,6 +401,105 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 		return nil, err
 	}
 	return tree, nil
+}
+
+func (b *build) refreshIndexFromDisk(ctx context.Context, tree *MapTree) error {
+	if tree == nil {
+		return nil
+	}
+	existing, err := ListWikiPages(b.Lib)
+	if err != nil {
+		return err
+	}
+	compiled := map[string]bool{}
+	for _, p := range existing {
+		if _, ok := b.Lib.PageTypes[p.Frontmatter.PageType]; ok {
+			compiled[p.Slug] = true
+		}
+	}
+	names := map[string]string{}
+	for _, c := range tree.Concepts {
+		names[c.ConceptID] = c.Canonical
+	}
+	ids := make([]string, 0, len(tree.Concepts))
+	for _, c := range tree.Concepts {
+		ids = append(ids, c.ConceptID)
+	}
+	link := func(id, title string) string {
+		if compiled[id] {
+			return fmt.Sprintf("[[%s|%s]]", id, title)
+		}
+		return title
+	}
+	renderConcept := func(id string) string {
+		if compiled[id] {
+			return link(id, names[id])
+		}
+		return names[id] + "（未生成页）"
+	}
+	var compiledConcepts int
+	for _, id := range ids {
+		if compiled[id] {
+			compiledConcepts++
+		}
+	}
+	uncompiledConcepts := len(ids) - compiledConcepts
+	var index strings.Builder
+	fmt.Fprintf(&index, "# 知识地图（%d 个概念）\n", len(ids))
+	if uncompiledConcepts > 0 {
+		fmt.Fprintf(&index, "\n> 注：当前已为 %d 个高频概念生成独立页面（带双链），其余 %d 个暂仅保留概念索引。\n", compiledConcepts, uncompiledConcepts)
+	}
+	for _, topic := range tree.Topics {
+		fmt.Fprintf(&index, "\n## %s（%d 个概念）\n\n%s\n", link(topic.TopicID, topic.Title), len(topic.ConceptIDs), topic.Intro)
+		if len(topic.Subtopics) <= 1 {
+			index.WriteString("\n")
+			for _, id := range sortCompiledFirst(topic.ConceptIDs, compiled) {
+				fmt.Fprintf(&index, "- %s\n", renderConcept(id))
+			}
+			continue
+		}
+		for _, node := range topic.Subtopics {
+			fmt.Fprintf(&index, "\n### %s（%d）\n\n", node.Title, len(node.ConceptIDs))
+			for _, id := range sortCompiledFirst(node.ConceptIDs, compiled) {
+				fmt.Fprintf(&index, "- %s\n", renderConcept(id))
+			}
+		}
+	}
+	old, err := readPage(b.Lib, "index.md")
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if isUntouchedDefaultIndex(old) {
+		old = nil
+	}
+	if old != nil && strings.TrimSpace(old.Body) == strings.TrimSpace(index.String()) {
+		return nil
+	}
+	fm := model.WikiFrontmatter{Slug: "index", Title: "知识地图", PageType: "index"}
+	return b.savePage(ctx, "index.md", old, fm, index.String(), nil)
+}
+
+func sortCompiledFirst(list []string, compiled map[string]bool) []string {
+	sorted := slices.Clone(list)
+	slices.SortStableFunc(sorted, func(a, c string) int {
+		if compiled[a] != compiled[c] {
+			if compiled[a] {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	return sorted
+}
+
+func isUntouchedDefaultIndex(old *model.WikiPage) bool {
+	if old == nil || old.Frontmatter.Locked || len(old.Frontmatter.SectionHashes) != 0 {
+		return false
+	}
+	def := strings.TrimSpace(strings.ReplaceAll(library.DefaultIndexTemplate(), "\r\n", "\n"))
+	cur := strings.TrimSpace(strings.ReplaceAll(old.RawMarkdown, "\r\n", "\n"))
+	return def != "" && cur == def
 }
 
 func (e *Engine) mapPath() string { return filepath.Join(e.Lib.Root, "build", "map.json") }

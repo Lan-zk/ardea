@@ -493,10 +493,23 @@ func TestS4HubFastSkipAndPartialProgressResilience(t *testing.T) {
 	cards2 := []model.SectionCard{{CardID: "card_1", BookID: "b1", Summary: "s1"}, {CardID: "card_2", BookID: "b1", Summary: "s2"}}
 	_, hash2, err := cardHashes(cards2)
 	check(t, err)
-	check(t, os.WriteFile(hubPath, []byte(fmt.Sprintf("---\nslug: c_hub\ntitle: 总览\npage_type: concept\nsource_cards_hash: %s\n---\n\n详见 [[c_hub_d1|子维度1]]。\n", hash2)), 0o600))
-
 	spec := pageSpec{fm: model.WikiFrontmatter{Slug: "c_hub", PageType: "concept", Title: "总览"}, cards: cards2}
-	check(t, b2.compilePage(context.Background(), spec, lib.PageTypes["concept"], nil, nil))
+	schema := lib.PageTypes["concept"]
+	fm := spec.fm
+	fm.Title = schema.TitlePrefix + fm.Title
+	fm.SourceCardsHash = hash2
+	file := schema.PromptFile
+	if file == "" {
+		file = "s4_compile.md"
+	}
+	fp := buildPageFingerprint(
+		fm, file, lib.Prompts[file], lib.Prompts["s4_patch.md"],
+		lib.Config.LLM.StrongModel, lib.Config.Library.OutputLanguage, schema.Description,
+		schema.Sections, lib.WikiRules.StanceValues, lib.WikiRules.EpistemicLabels,
+		lib.WikiRules.RequireAnchorInClaim, "", lib.WikiRules.MaxCardsPerPage, b2.opts.Mode,
+	)
+	check(t, os.WriteFile(hubPath, []byte(fmt.Sprintf("---\nslug: c_hub\ntitle: 总览\npage_type: concept\nsource_cards_hash: %s\nbuild_fingerprint: %s\n---\n\n详见 [[c_hub_d1|子维度1]]。\n", hash2, fp)), 0o600))
+	check(t, b2.compilePage(context.Background(), spec, schema, nil, nil))
 	if zeroProv.calls.Load() != 0 {
 		t.Fatalf("expected 0 provider calls on unchanged Hub fast-skip, got %d", zeroProv.calls.Load())
 	}

@@ -146,17 +146,19 @@ func (p StdioPlugin) Parse(parent context.Context, o ParseOptions) (*model.Canon
 		file = obj.Path
 	}
 	if file != "" {
-		info, err := os.Stat(file)
-		if err != nil {
-			return nil, err
+		f, openErr := os.Open(file)
+		if openErr != nil {
+			return nil, openErr
 		}
-		if info.Size() > maxPluginOutputBytes {
-			return nil, fmt.Errorf("plugin doc_ir_path exceeds max size (%d > %d)", info.Size(), maxPluginOutputBytes)
+		data, readErr := io.ReadAll(io.LimitReader(f, maxPluginOutputBytes+1))
+		_ = f.Close()
+		if readErr != nil {
+			return nil, readErr
 		}
-		result, err = os.ReadFile(file)
-		if err != nil {
-			return nil, err
+		if int64(len(data)) > maxPluginOutputBytes {
+			return nil, fmt.Errorf("plugin doc_ir_path exceeds max size (%d > %d)", len(data), maxPluginOutputBytes)
 		}
+		result = data
 	}
 	var d model.CanonicalDocument
 	if err := json.Unmarshal(result, &d); err != nil {

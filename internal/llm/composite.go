@@ -45,6 +45,27 @@ func (p *CompositeProvider) EmbedIdentity() (provider, baseURL, model string) {
 	return "", "", ""
 }
 
+// ResolveEmbedIdentity resolves fallback endpoints if needed and returns the active embedding identity.
+func (p *CompositeProvider) ResolveEmbedIdentity(ctx context.Context) (provider, baseURL, model string, err error) {
+	if p == nil {
+		return "", "", "", nil
+	}
+	if p.UseLocal && p.Local != nil {
+		return "local", "local://hash", "local-hash", nil
+	}
+	target := p.Embedder
+	if target == nil {
+		target = p.Chat
+	}
+	if rid, ok := target.(interface {
+		ResolveEmbedIdentity(context.Context) (string, string, string, error)
+	}); ok {
+		return rid.ResolveEmbedIdentity(ctx)
+	}
+	prov, baseURL, model := p.EmbedIdentity()
+	return prov, baseURL, model, nil
+}
+
 func (p *CompositeProvider) ChatText(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
 	return p.Chat.ChatText(ctx, req)
 }

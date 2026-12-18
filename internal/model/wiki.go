@@ -22,6 +22,7 @@ type WikiFrontmatter struct {
 	Concepts         []string          `yaml:"concepts,omitempty" json:"concepts,omitempty"`
 	Subpages         []string          `yaml:"subpages,omitempty" json:"subpages,omitempty"`
 	Locked           bool              `yaml:"locked" json:"locked"`
+	OnDemand         bool              `yaml:"on_demand,omitempty" json:"on_demand,omitempty"`
 	Anchors          map[string]string `yaml:"anchors,omitempty" json:"anchors,omitempty"`
 	SourceCardsHash  string            `yaml:"source_cards_hash,omitempty" json:"source_cards_hash,omitempty"`
 	SourceCardHashes []string          `yaml:"source_card_hashes,omitempty" json:"source_card_hashes,omitempty"`
