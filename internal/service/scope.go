@@ -11,6 +11,7 @@ import (
 
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/storage"
 )
 
 // ResolveScope translates a Scope into matching book IDs.
@@ -67,8 +68,12 @@ func (s *Service) effectiveClassification(ctx context.Context, bookID, legacyGen
 			if !errors.Is(err, sql.ErrNoRows) {
 				return model.BookClassification{}, err
 			}
-		} else if b != nil && (strings.TrimSpace(b.TagSource) != "" || strings.TrimSpace(b.Profile) != "" || len(model.NormalizeTags(b.Tags)) > 0) {
+		} else if b != nil && (strings.TrimSpace(b.TagSource) != "" || strings.TrimSpace(b.Profile) != "" || len(model.NormalizeTags(b.Tags)) > 0 || strings.TrimSpace(b.WorkID) != "" || b.IndexOnly) {
 			return model.BookClassification{
+				Title:            b.Title,
+				Author:           b.Author,
+				WorkID:           b.WorkID,
+				IndexOnly:        b.IndexOnly,
 				Profile:          b.Profile,
 				Tags:             b.Tags,
 				TagSource:        b.TagSource,
@@ -123,6 +128,18 @@ func (s *Service) setBookClassification(ctx context.Context, bookID string, c *m
 		rec.TagSource = model.TagSourceHuman
 		if hint := strings.TrimSpace(c.ParserHint); hint != "" {
 			rec.ParserHint = hint
+		}
+		if t := strings.TrimSpace(c.Title); t != "" {
+			rec.Title = t
+		}
+		if a := strings.TrimSpace(c.Author); a != "" {
+			rec.Author = a
+		}
+		if w := strings.TrimSpace(c.WorkID); w != "" {
+			rec.WorkID = w
+		}
+		if c.IndexOnly {
+			rec.IndexOnly = true
 		}
 	}
 	if s.Meta != nil {
@@ -217,4 +234,109 @@ func (s *Service) syncBookClassification(ctx context.Context, bookID string, c m
 	}
 	syncBleveDisambiguation(s.Lib, s.Lexical)
 	return s.Lexical.IndexDocument(ctx, doc, s.buildConceptMap(ctx))
+}
+
+// UpdateBookMetadata updates a book's curated title, author, work_id, and index_only flag.
+func (s *Service) UpdateBookMetadata(ctx context.Context, bookID, title, author, workID string, indexOnly bool) error {
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" {
+		return errors.New("empty book_id")
+	}
+	unlock, err := library.AcquireLock(ctx, s.Lib.Root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	cb, err := s.refreshCurationBooksLocked()
+	if err != nil {
+		return err
+	}
+	rec := cb.Books[bookID]
+	rec.Title = strings.TrimSpace(title)
+	rec.Author = strings.TrimSpace(author)
+	rec.WorkID = strings.TrimSpace(workID)
+	rec.IndexOnly = indexOnly
+	if rec.TagSource == "" {
+		rec.TagSource = model.TagSourceHuman
+	}
+	if s.Meta != nil {
+		if _, err := s.Meta.GetBook(ctx, bookID); err != nil {
+			return err
+		}
+	}
+	cb.Books[bookID] = rec
+	if err := library.SaveCurationBooks(s.Lib.Root, cb); err != nil {
+		return err
+	}
+	s.Lib.Books = cb
+	return s.syncBookClassification(ctx, bookID, rec)
+}
+
+// SaveShelves persists custom saved shelves in curation/taxonomy.yaml.
+func (s *Service) SaveShelves(ctx context.Context, shelves []model.ShelfDefinition) error {
+	unlock, err := library.AcquireLock(ctx, s.Lib.Root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	ct := model.CurationTaxonomy{Shelves: shelves}
+	if err := library.SaveCurationTaxonomy(s.Lib.Root, ct); err != nil {
+		return err
+	}
+	loaded, err := library.LoadCurationTaxonomy(filepath.Join(s.Lib.Root, "curation"))
+	if err != nil {
+		return err
+	}
+	s.Lib.Taxonomy = loaded
+	return nil
+}
+
+// SetPinnedPages persists the authoritative pinned Wiki slugs in curation/pins.yaml.
+func (s *Service) SetPinnedPages(ctx context.Context, slugs []string) error {
+	unlock, err := library.AcquireLock(ctx, s.Lib.Root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	_, _, pins, err := library.LoadCuration(filepath.Join(s.Lib.Root, "curation"))
+	if err != nil {
+		return err
+	}
+	pins.PinnedPages = model.NormalizeTags(slugs)
+	if err := library.SaveCurationPins(s.Lib.Root, pins); err != nil {
+		return err
+	}
+	s.Lib.Pins = pins
+	return nil
+}
+
+// ListBookStats returns per-book section, anchor, and active-revision card counts.
+func (s *Service) ListBookStats(ctx context.Context) (map[string]storage.BookStats, error) {
+	if s.Meta == nil {
+		return nil, errors.New("metadata store unavailable")
+	}
+	stats, err := s.Meta.ListBookStats(ctx)
+	if err != nil {
+		return nil, err
+	}
+	books, err := s.Meta.ListBooks(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, bk := range books {
+		st := stats[bk.BookID]
+		st.BookID = bk.BookID
+		if s.Lib != nil && bk.ActiveRevID != "" {
+			if cards, cErr := readCardsFile(s.Lib.CardsPath(bk.BookID)); cErr == nil {
+				for _, c := range cards {
+					if c.RevisionID == bk.ActiveRevID {
+						st.CardCount++
+					}
+				}
+			}
+		}
+		stats[bk.BookID] = st
+	}
+	return stats, nil
 }

@@ -377,6 +377,14 @@ func WikiTypeLabel(pageType string) string {
 		return "著作"
 	case "claim", "proposition":
 		return "命题"
+	case "source", "primary_source":
+		return "来源"
+	case "entity":
+		return "实体"
+	case "synthesis":
+		return "综合"
+	case "question":
+		return "问题"
 	case "overview", "index":
 		return "总览"
 	default:
@@ -397,6 +405,14 @@ func WikiTypeBadgeColors(tok Tokens, pageType string) (bg, fg gfx.Color) {
 		return tok.GapBg, tok.GapFg
 	case "claim", "proposition":
 		return tok.DangerBg, tok.DangerFg
+	case "source", "primary_source":
+		return tok.DirectBg, tok.DirectFg
+	case "work", "book":
+		return tok.PurpleSoft, tok.Purple
+	case "question":
+		return tok.WarnBg, tok.WarnFg
+	case "synthesis":
+		return tok.SynthBg, tok.SynthFg
 	default:
 		return tok.AccentSoft, tok.AccentText
 	}

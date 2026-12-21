@@ -105,6 +105,10 @@ func normalizeLower(values []string) []string {
 
 // BookClassification is the persisted human/AI classification for one book.
 type BookClassification struct {
+	Title            string   `yaml:"title,omitempty" json:"title,omitempty"`
+	Author           string   `yaml:"author,omitempty" json:"author,omitempty"`
+	WorkID           string   `yaml:"work_id,omitempty" json:"work_id,omitempty"`
+	IndexOnly        bool     `yaml:"index_only,omitempty" json:"index_only,omitempty"`
 	Profile          string   `yaml:"profile,omitempty" json:"profile,omitempty"`
 	Tags             []string `yaml:"tags,omitempty" json:"tags,omitempty"`
 	ParserHint       string   `yaml:"parser_hint,omitempty" json:"parser_hint,omitempty"`

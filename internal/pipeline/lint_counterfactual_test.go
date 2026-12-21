@@ -20,6 +20,7 @@ import (
 type stanceStore struct{ storage.MetaStore }
 
 func (stanceStore) ListConcepts(context.Context) ([]model.Concept, error) { return nil, nil }
+func (stanceStore) ListBooks(context.Context) ([]model.Book, error)       { return nil, nil }
 func (stanceStore) GetAnchor(_ context.Context, id string) (*model.Anchor, error) {
 	return &model.Anchor{AnchorID: id, BlockID: id, Exact: "X is true.", Status: model.AnchorActive}, nil
 }

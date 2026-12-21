@@ -24,7 +24,8 @@ const schema = `
 CREATE TABLE IF NOT EXISTS books (
  book_id TEXT PRIMARY KEY, title TEXT, author TEXT, language TEXT, genre TEXT, format TEXT,
  sha256 TEXT UNIQUE, source_path TEXT, active_rev_id TEXT, created_at DATETIME, updated_at DATETIME,
- profile TEXT NOT NULL DEFAULT '', parser_hint TEXT NOT NULL DEFAULT '', tag_source TEXT NOT NULL DEFAULT ''
+ profile TEXT NOT NULL DEFAULT '', parser_hint TEXT NOT NULL DEFAULT '', tag_source TEXT NOT NULL DEFAULT '',
+ work_id TEXT NOT NULL DEFAULT '', index_only INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS book_tags (
  book_id TEXT REFERENCES books(book_id) ON DELETE CASCADE, tag TEXT, PRIMARY KEY(book_id, tag)
@@ -91,9 +92,13 @@ func Open(dbPath string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("migrate sqlite anchors: %w", err)
 	}
-	if err = ensureColumns(db, "books", []string{"profile", "parser_hint", "tag_source"}); err != nil {
+	if err = ensureColumns(db, "books", []string{"profile", "parser_hint", "tag_source", "work_id"}); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate sqlite books: %w", err)
+	}
+	if err = ensureColumnDef(db, "books", "index_only", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate sqlite books index_only: %w", err)
 	}
 	if err = ensureColumns(db, "blocks", []string{"locations_json"}); err != nil {
 		db.Close()
@@ -130,6 +135,31 @@ func ensureColumns(db *sql.DB, table string, columns []string) error {
 		}
 	}
 	return nil
+}
+
+func ensureColumnDef(db *sql.DB, table, col, def string) error {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == col {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + def)
+	return err
 }
 
 func ensureAnchorColumns(db *sql.DB) error {
@@ -253,18 +283,24 @@ func list[T any](ctx context.Context, q queryer, scan func(scanner) (*T, error),
 	return result, rows.Err()
 }
 
-const bookCols = "book_id,title,author,language,genre,format,sha256,source_path,active_rev_id,profile,parser_hint,tag_source,created_at,updated_at"
+const bookCols = "book_id,title,author,language,genre,format,sha256,source_path,active_rev_id,profile,parser_hint,tag_source,work_id,index_only,created_at,updated_at"
 const sectionCols = "section_id,book_id,revision_id,seq,heading_path_json,title,page_start,page_end,rune_count,block_ids_json"
 const blockCols = "block_id,book_id,revision_id,section_id,seq,kind,heading_level,page_label,raw_text,norm_text,norm_to_raw_json,footnote_refs_json,ref_by_block_id,locations_json"
 
 func (s *Store) UpsertDocument(ctx context.Context, doc *model.CanonicalDocument) error {
 	b, r := doc.Book, doc.Revision
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO books (`+bookCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		indexOnlyInt := 0
+		if b.IndexOnly {
+			indexOnlyInt = 1
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO books (`+bookCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
  ON CONFLICT(book_id) DO UPDATE SET title=excluded.title,author=excluded.author,language=excluded.language,
  genre=excluded.genre,format=excluded.format,sha256=excluded.sha256,source_path=excluded.source_path,
  active_rev_id=excluded.active_rev_id,profile=excluded.profile,parser_hint=excluded.parser_hint,
- tag_source=excluded.tag_source,updated_at=excluded.updated_at`, b.BookID, b.Title, b.Author, b.Language, b.Genre, b.Format, b.SHA256, b.SourcePath, r.RevisionID, b.Profile, b.ParserHint, b.TagSource, b.CreatedAt.UTC(), b.UpdatedAt.UTC())
+ tag_source=excluded.tag_source,work_id=excluded.work_id,index_only=excluded.index_only,updated_at=excluded.updated_at`,
+			b.BookID, b.Title, b.Author, b.Language, b.Genre, b.Format, b.SHA256, b.SourcePath, r.RevisionID,
+			b.Profile, b.ParserHint, b.TagSource, strings.TrimSpace(b.WorkID), indexOnlyInt, b.CreatedAt.UTC(), b.UpdatedAt.UTC())
 		if err != nil {
 			return err
 		}
@@ -323,10 +359,12 @@ func (s *Store) UpsertDocument(ctx context.Context, doc *model.CanonicalDocument
 
 func scanBookRow(row scanner) (*model.Book, error) {
 	var v model.Book
-	err := row.Scan(&v.BookID, &v.Title, &v.Author, &v.Language, &v.Genre, &v.Format, &v.SHA256, &v.SourcePath, &v.ActiveRevID, &v.Profile, &v.ParserHint, &v.TagSource, &v.CreatedAt, &v.UpdatedAt)
+	var indexOnlyInt int
+	err := row.Scan(&v.BookID, &v.Title, &v.Author, &v.Language, &v.Genre, &v.Format, &v.SHA256, &v.SourcePath, &v.ActiveRevID, &v.Profile, &v.ParserHint, &v.TagSource, &v.WorkID, &indexOnlyInt, &v.CreatedAt, &v.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
+	v.IndexOnly = indexOnlyInt != 0
 	return &v, nil
 }
 
@@ -476,7 +514,18 @@ func (s *Store) ResolveBookIDsByScope(ctx context.Context, scope model.Scope) ([
 
 func (s *Store) UpdateBookClassification(ctx context.Context, bookID string, c model.BookClassification) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, "UPDATE books SET profile=?, parser_hint=?, tag_source=? WHERE book_id=?",
+		indexOnlyInt := 0
+		if c.IndexOnly {
+			indexOnlyInt = 1
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE books SET
+ title=CASE WHEN ?<>'' THEN ? ELSE title END,
+ author=CASE WHEN ?<>'' THEN ? ELSE author END,
+ work_id=?, index_only=?, profile=?, parser_hint=?, tag_source=?
+ WHERE book_id=?`,
+			strings.TrimSpace(c.Title), strings.TrimSpace(c.Title),
+			strings.TrimSpace(c.Author), strings.TrimSpace(c.Author),
+			strings.TrimSpace(c.WorkID), indexOnlyInt,
 			model.NormalizeProfile(c.Profile), strings.TrimSpace(c.ParserHint), strings.TrimSpace(c.TagSource), bookID)
 		if err != nil {
 			return err
@@ -540,6 +589,65 @@ func (s *Store) GetBlockByBookSeq(ctx context.Context, id string, seq int) (*mod
 
 func (s *Store) ListSectionBlocks(ctx context.Context, id string) ([]model.Block, error) {
 	return list(ctx, s.db, scanBlock, "SELECT "+blockCols+" FROM blocks WHERE section_id=? AND kind<>? ORDER BY seq", id, model.BlockFootnote)
+}
+
+func (s *Store) ListSectionFootnotes(ctx context.Context, id string) ([]model.Block, error) {
+	return list(ctx, s.db, scanBlock, "SELECT "+blockCols+" FROM blocks WHERE section_id=? AND kind=? ORDER BY seq", id, model.BlockFootnote)
+}
+
+func (s *Store) ListBookStats(ctx context.Context) (map[string]storage.BookStats, error) {
+	out := make(map[string]storage.BookStats)
+	secRows, err := s.db.QueryContext(ctx, `SELECT s.book_id, COUNT(*)
+ FROM sections s JOIN books b ON b.book_id = s.book_id AND b.active_rev_id = s.revision_id
+ GROUP BY s.book_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer secRows.Close()
+	for secRows.Next() {
+		var bookID string
+		var cnt int
+		if err := secRows.Scan(&bookID, &cnt); err != nil {
+			return nil, err
+		}
+		st := out[bookID]
+		st.BookID = bookID
+		st.SectionCount = cnt
+		out[bookID] = st
+	}
+	if err := secRows.Err(); err != nil {
+		return nil, err
+	}
+
+	ancRows, err := s.db.QueryContext(ctx, `SELECT a.book_id,
+ COUNT(*),
+ COALESCE(SUM(CASE WHEN a.status='active' THEN 1 ELSE 0 END), 0),
+ COALESCE(SUM(CASE WHEN a.status='needs_review' THEN 1 ELSE 0 END), 0),
+ COALESCE(SUM(CASE WHEN a.status='orphaned' THEN 1 ELSE 0 END), 0)
+ FROM anchors a JOIN books b ON b.book_id = a.book_id AND b.active_rev_id = a.revision_id
+ GROUP BY a.book_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer ancRows.Close()
+	for ancRows.Next() {
+		var bookID string
+		var total, active, review, orphaned int
+		if err := ancRows.Scan(&bookID, &total, &active, &review, &orphaned); err != nil {
+			return nil, err
+		}
+		st := out[bookID]
+		st.BookID = bookID
+		st.AnchorCount = total
+		st.ActiveAnchorCount = active
+		st.NeedsReviewCount = review
+		st.OrphanedCount = orphaned
+		out[bookID] = st
+	}
+	if err := ancRows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // GetAttributionWindow reads one snapshot even if another connection imports a new revision.

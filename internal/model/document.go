@@ -27,6 +27,8 @@ type Book struct {
 	SuggestedTags    []string  `json:"suggested_tags,omitempty" yaml:"suggested_tags,omitempty"`
 	SuggestedProfile string    `json:"suggested_profile,omitempty" yaml:"suggested_profile,omitempty"`
 	ParserHint       string    `json:"parser_hint,omitempty" yaml:"parser_hint,omitempty"`
+	WorkID           string    `json:"work_id,omitempty" yaml:"work_id,omitempty"`
+	IndexOnly        bool      `json:"index_only,omitempty" yaml:"index_only,omitempty"`
 	Format           string    `json:"format" yaml:"format"`
 	SHA256           string    `json:"sha256" yaml:"sha256"`
 	SourcePath       string    `json:"source_path" yaml:"source_path"`

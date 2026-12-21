@@ -27,6 +27,8 @@ type WikiFrontmatter struct {
 	SourceCardsHash  string            `yaml:"source_cards_hash,omitempty" json:"source_cards_hash,omitempty"`
 	SourceCardHashes []string          `yaml:"source_card_hashes,omitempty" json:"source_card_hashes,omitempty"`
 	BuildFingerprint string            `yaml:"build_fingerprint,omitempty" json:"build_fingerprint,omitempty"`
+	ScopeSummary     string            `yaml:"scope,omitempty" json:"scope,omitempty"`
+	ScopeBooks       []string          `yaml:"scope_books,omitempty" json:"scope_books,omitempty"`
 	SectionHashes    map[string]string `yaml:"section_hashes,omitempty" json:"section_hashes,omitempty"`
 	UpdatedAt        time.Time         `yaml:"updated_at" json:"updated_at"`
 }

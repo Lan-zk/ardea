@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Lan-zk/ardea/internal/anchor"
+	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage"
@@ -171,7 +172,7 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 		}
 		report.PagesChecked++
 		fm := p.Frontmatter
-		if e.Meta != nil && fm.SourceCardsHash != "" && !reSubpageSlug.MatchString(p.Slug) {
+		if e.Meta != nil && fm.SourceCardsHash != "" {
 			switch fm.PageType {
 			case "source", "concept", "topic", "entity", "work":
 				if groups == nil {
@@ -191,12 +192,38 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 					}
 					groups = pageCardsWithMap(cards, concepts, loadDisambiguateRules(e.Lib), cardConcepts, splits)
 				}
-				_, hash, err := cardHashes(groups[p.Slug])
-				if err != nil {
-					return nil, err
-				}
-				if hash != fm.SourceCardsHash {
-					addIssue(LintIssue{Severity: "warning", Kind: "stale_page", File: p.RelPath, Line: 1, Message: "来源卡片已变化，请重新编译页面"})
+				targetCards := groups[p.Slug]
+				if baseSlug, isSub := splitSubpageSlug(p.Slug); isSub {
+					if len(targetCards) == 0 {
+						targetCards = groups[baseSlug]
+					}
+					if len(fm.SourceCardHashes) > 0 && len(targetCards) > 0 {
+						parentHashes, _, hErr := cardHashes(targetCards)
+						if hErr == nil {
+							knownParent := map[string]bool{}
+							for _, h := range parentHashes {
+								knownParent[h] = true
+							}
+							staleSub := false
+							for _, sh := range fm.SourceCardHashes {
+								if !knownParent[sh] {
+									staleSub = true
+									break
+								}
+							}
+							if staleSub {
+								addIssue(LintIssue{Severity: "warning", Kind: "stale_page", File: p.RelPath, Line: 1, Message: "来源卡片已变化，请重新编译页面"})
+							}
+						}
+					}
+				} else {
+					_, hash, err := cardHashes(targetCards)
+					if err != nil {
+						return nil, err
+					}
+					if hash != fm.SourceCardsHash {
+						addIssue(LintIssue{Severity: "warning", Kind: "stale_page", File: p.RelPath, Line: 1, Message: "来源卡片已变化，请重新编译页面"})
+					}
 				}
 			}
 		}
@@ -208,8 +235,12 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 			trimmed := strings.TrimSpace(line)
 
 			if strings.HasPrefix(line, "## ") {
-				heading := strings.TrimSpace(strings.TrimPrefix(line, "## "))
-				inLiteralSection = strings.Contains(heading, "原文明示")
+				heading := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "## ")))
+				inLiteralSection = strings.Contains(heading, "原文明示") ||
+					strings.Contains(heading, "primary evidence") ||
+					strings.Contains(heading, "direct evidence") ||
+					strings.Contains(heading, "verbatim evidence") ||
+					strings.Contains(heading, "textual evidence")
 			}
 
 			isFootnoteDef := false
@@ -396,13 +427,66 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 			}
 		}
 	}
-	for _, pinned := range e.Lib.WikiRules.PinnedPages {
+	for _, pinned := range append(append([]string(nil), e.Lib.Pins.PinnedPages...), e.Lib.WikiRules.PinnedPages...) {
 		pinned = strings.TrimSpace(pinned)
 		if pinned != "" && !knownSlugs[pinned] {
 			addIssue(LintIssue{
 				Severity: "warning", Kind: "missing_pinned_page",
-				File:    filepath.Join("schema", "wiki.toml"),
-				Message: fmt.Sprintf("wiki.toml 指定的固定页面 %q 尚未生成", pinned),
+				File:    filepath.Join("curation", "pins.yaml"),
+				Message: fmt.Sprintf("固定页面 %q 尚未生成", pinned),
+			})
+		}
+	}
+	if e.Meta != nil {
+		if books, bErr := e.Meta.ListBooks(ctx); bErr == nil {
+			for _, bk := range books {
+				ancs, aErr := e.Meta.ListAnchorsByBook(ctx, bk.BookID)
+				if aErr != nil {
+					continue
+				}
+				for _, a := range ancs {
+					if a.Status != model.AnchorActive {
+						continue
+					}
+					if a.RevisionID != bk.ActiveRevID {
+						addIssue(LintIssue{
+							Severity: "error", Kind: "anchor_revision_mismatch",
+							File:     filepath.Join("build", "anchors", bk.BookID+".jsonl"),
+							Message:  fmt.Sprintf("活跃锚点 %s 修订 (%s) 与书目当前修订 (%s) 不一致", a.AnchorID, a.RevisionID, bk.ActiveRevID),
+							AnchorID: a.AnchorID,
+						})
+					} else if _, blkErr := e.Meta.GetBlock(ctx, a.BlockID); blkErr != nil {
+						addIssue(LintIssue{
+							Severity: "error", Kind: "anchor_missing_block",
+							File:     filepath.Join("build", "anchors", bk.BookID+".jsonl"),
+							Message:  fmt.Sprintf("活跃锚点 %s 指向不存在的块 %s", a.AnchorID, a.BlockID),
+							AnchorID: a.AnchorID,
+						})
+					}
+				}
+			}
+		}
+	}
+	if e.Lib != nil {
+		if _, _, _, cErr := library.LoadCuration(filepath.Join(e.Lib.Root, "curation")); cErr != nil {
+			addIssue(LintIssue{
+				Severity: "error", Kind: "curation_yaml_invalid",
+				File:    filepath.Join("curation"),
+				Message: fmt.Sprintf("策展配置文件校验失败：%v", cErr),
+			})
+		}
+		if _, cErr := library.LoadCurationBooks(filepath.Join(e.Lib.Root, "curation")); cErr != nil {
+			addIssue(LintIssue{
+				Severity: "error", Kind: "curation_yaml_invalid",
+				File:    filepath.Join("curation", "books.yaml"),
+				Message: fmt.Sprintf("curation/books.yaml 解析失败：%v", cErr),
+			})
+		}
+		if _, cErr := library.LoadCurationTaxonomy(filepath.Join(e.Lib.Root, "curation")); cErr != nil {
+			addIssue(LintIssue{
+				Severity: "error", Kind: "curation_yaml_invalid",
+				File:    filepath.Join("curation", "taxonomy.yaml"),
+				Message: fmt.Sprintf("curation/taxonomy.yaml 解析失败：%v", cErr),
 			})
 		}
 	}
@@ -597,8 +681,10 @@ func lintIsClaimLine(s string) bool {
 
 func conceptReferenced(c model.Concept, pages []model.WikiPage) bool {
 	for _, p := range pages {
-		if p.Slug == c.ConceptID ||
-			slices.Contains(p.Frontmatter.Concepts, c.ConceptID) ||
+		if p.RelPath == "index.md" || p.Slug == "index" || p.Slug == c.ConceptID {
+			continue
+		}
+		if slices.Contains(p.Frontmatter.Concepts, c.ConceptID) ||
 			slices.Contains(p.WikiLinks, c.ConceptID) ||
 			strings.Contains(p.Body, c.ConceptID) {
 			return true

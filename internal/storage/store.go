@@ -46,6 +46,17 @@ type SearchHit struct {
 	Source      string   `json:"source"` // lexical | semantic | hybrid
 }
 
+// BookStats holds aggregated per-book counts computed in bulk SQL.
+type BookStats struct {
+	BookID            string `json:"book_id"`
+	SectionCount      int    `json:"section_count"`
+	AnchorCount       int    `json:"anchor_count"`
+	ActiveAnchorCount int    `json:"active_anchor_count"`
+	NeedsReviewCount  int    `json:"needs_review_count"`
+	OrphanedCount     int    `json:"orphaned_count"`
+	CardCount         int    `json:"card_count"`
+}
+
 // AttributionWindow returns a target passage with surrounding context, footnotes, and backlinks.
 type AttributionWindow struct {
 	Book      model.Book       `json:"book"`
@@ -73,6 +84,8 @@ type MetaStore interface {
 	GetBlock(ctx context.Context, blockID string) (*model.Block, error)
 	GetBlockByBookSeq(ctx context.Context, bookID string, seq int) (*model.Block, error)
 	ListSectionBlocks(ctx context.Context, sectionID string) ([]model.Block, error)
+	ListSectionFootnotes(ctx context.Context, sectionID string) ([]model.Block, error)
+	ListBookStats(ctx context.Context) (map[string]BookStats, error)
 	GetAttributionWindow(ctx context.Context, blockID string, window int) (*AttributionWindow, error)
 
 	// Scope resolution and book classification
@@ -163,6 +176,11 @@ func VerifyVectorSpace(vec VectorIndex, expected VectorSpaceMeta) error {
 // RRFMerge combines multiple ranked hit lists using Reciprocal Rank Fusion (k=60 default)
 // and enforces an optional per-book diversity cap.
 func RRFMerge(lists [][]SearchHit, k, limit, maxPerBook int) []SearchHit {
+	return RRFMergeWeighted(lists, nil, k, limit, maxPerBook)
+}
+
+// RRFMergeWeighted combines multiple ranked hit lists with optional per-list weights.
+func RRFMergeWeighted(lists [][]SearchHit, weights []float64, k, limit, maxPerBook int) []SearchHit {
 	if k <= 0 {
 		k = 60
 	}
@@ -175,7 +193,11 @@ func RRFMerge(lists [][]SearchHit, k, limit, maxPerBook int) []SearchHit {
 		score float64
 	}
 	merged := make(map[string]*agg)
-	for _, list := range lists {
+	for listIdx, list := range lists {
+		w := 1.0
+		if listIdx < len(weights) && weights[listIdx] > 0 {
+			w = weights[listIdx]
+		}
 		seenInList := make(map[string]bool, len(list))
 		for rank, h := range list {
 			key := h.SectionID
@@ -195,7 +217,7 @@ func RRFMerge(lists [][]SearchHit, k, limit, maxPerBook int) []SearchHit {
 				continue
 			}
 			seenInList[key] = true
-			contrib := 1.0 / float64(k+rank+1)
+			contrib := w / float64(k+rank+1)
 			if existing, ok := merged[key]; ok {
 				existing.score += contrib
 				if existing.hit.Snippet == "" && h.Snippet != "" {

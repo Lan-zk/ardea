@@ -8,23 +8,45 @@ import (
 
 // PaletteItem represents a quick-jump command, view, book, Wiki page, or output in ⌘K.
 type PaletteItem struct {
-	Kind     string // "view" | "book" | "wiki" | "output" | "action"
+	Kind     string // "view" | "book" | "wiki" | "output" | "action" | "search"
 	ID       string
+	Query    string
 	Title    string
 	Subtitle string
 }
 
 // PaletteState holds Command Palette state.
 type PaletteState struct {
-	Open     bool
-	Query    string
-	Results  []PaletteItem
-	Selected int
+	Open      bool
+	Query     string
+	LastQuery string
+	Results   []PaletteItem
+	Selected  int
 }
 
 // RenderPalette renders the modal Command Palette overlay when Open is true.
 func RenderPalette(tok Tokens, st *PaletteState, onPick func(PaletteItem), onClose func()) {
 	filtered := FilterPalette(st.Results, st.Query)
+	if q := strings.TrimSpace(st.Query); q != "" {
+		searchItem := PaletteItem{
+			Kind:     "search",
+			ID:       "fulltext_search",
+			Query:    q,
+			Title:    "全文发现: " + q,
+			Subtitle: "检索原典段落、Wiki、书目与问答",
+		}
+		filtered = append([]PaletteItem{searchItem}, filtered...)
+	}
+	// Fast-jump stays the default action when the query matches an existing item;
+	// the top "全文发现" row becomes selected automatically when nothing matches.
+	if st.LastQuery != st.Query {
+		st.LastQuery = st.Query
+		if strings.TrimSpace(st.Query) != "" && len(filtered) > 1 {
+			st.Selected = 1
+		} else {
+			st.Selected = 0
+		}
+	}
 	if st.Selected >= len(filtered) {
 		st.Selected = 0
 	}
@@ -52,7 +74,11 @@ func RenderPalette(tok Tokens, st *PaletteState, onPick func(PaletteItem), onClo
 						bg, bd = tok.Active, tok.Border
 					}
 					v.KeyInt(i)
-					row := v.Row().Background(bg).Border(1, bd).Radius(7).PadX(10).PadY(7).Gap(8).Items(v.Center).Hit(v.ID(), item.ID).Children(func() {
+					hitLabel := item.ID
+					if item.Kind == "search" {
+						hitLabel = item.Title
+					}
+					row := v.Row().Background(bg).Border(1, bd).Radius(7).PadX(10).PadY(7).Gap(8).Items(v.Center).Hit(v.ID(), hitLabel).Children(func() {
 						Pill(paletteKindLabel(item.Kind), tok.CardAlt, tok.TextMuted)
 						v.Text(TruncateLabel(item.Title, 32)).FontSize(13).Bold().Color(tok.Text).Grow(1)
 						v.Text(TruncateLabel(item.Subtitle, 20)).FontSize(11).Color(tok.TextFaint)
@@ -112,6 +138,8 @@ func paletteKindLabel(kind string) string {
 		return "产出"
 	case "action":
 		return "操作"
+	case "search":
+		return "全文"
 	default:
 		return "视图"
 	}

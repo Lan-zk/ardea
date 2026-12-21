@@ -165,6 +165,22 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 	if _, err := workspace.MigrateLegacyWorkspace(lib.Root); err != nil {
 		return nil, err
 	}
+	if len(lib.Pins.BookMeta) > 0 || len(lib.WikiRules.PinnedPages) > 0 {
+		if unlock, lockErr := library.AcquireLock(context.Background(), lib.Root); lockErr == nil {
+			migrated, migErr := library.MigrateCuration(lib.Root)
+			unlock()
+			if migErr != nil {
+				return nil, fmt.Errorf("migrate curation: %w", migErr)
+			}
+			if migrated {
+				if relErr := lib.Reload(); relErr != nil {
+					return nil, fmt.Errorf("reload migrated curation: %w", relErr)
+				}
+			}
+		} else {
+			return nil, fmt.Errorf("lock for curation migration: %w", lockErr)
+		}
+	}
 	reg, pluginErr := cfgOpts.parserConfig.load()
 	if pluginErr != nil {
 		reg = parser.NewDefaultRegistry()
@@ -693,7 +709,11 @@ func (s *Service) Search(ctx context.Context, q storage.SearchQuery) ([]storage.
 			}
 			return lexHits, nil
 		}
-		return storage.RRFMerge([][]storage.SearchHit{lexHits, semHits}, q.RRFK, q.Limit, q.MaxPerBook), nil
+		semWeight := s.Lib.Config.Search.SemanticWeight
+		if semWeight <= 0 {
+			semWeight = 1.0
+		}
+		return storage.RRFMergeWeighted([][]storage.SearchHit{lexHits, semHits}, []float64{1.0, semWeight}, q.RRFK, q.Limit, q.MaxPerBook), nil
 	default:
 		return nil, fmt.Errorf("unsupported search mode %q", q.Mode)
 	}

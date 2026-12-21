@@ -7,18 +7,25 @@ import (
 	"strings"
 )
 
+// ReadingPosition records the last section and passage index read in a book.
+type ReadingPosition struct {
+	SectionID string `json:"section_id,omitempty"`
+	Seq       int    `json:"seq,omitempty"`
+}
+
 // DesktopState remembers the last opened library and UI preferences across Ardea Desktop launches.
 type DesktopState struct {
-	LastLibrary     string   `json:"last_library"`
-	RecentLibraries []string `json:"recent_libraries,omitempty"`
-	DarkMode        bool     `json:"dark_mode,omitempty"`
-	Density         string   `json:"density,omitempty"`
-	FontSize        float32  `json:"font_size,omitempty"`
-	LibraryViewMode string   `json:"library_view_mode,omitempty"`
-	UIFont          string   `json:"ui_font,omitempty"`
-	ReadingFont     string   `json:"reading_font,omitempty"`
-	MonoFont        string   `json:"mono_font,omitempty"`
-	LibrarySort     string   `json:"library_sort,omitempty"`
+	LastLibrary     string                     `json:"last_library"`
+	RecentLibraries []string                   `json:"recent_libraries,omitempty"`
+	DarkMode        bool                       `json:"dark_mode,omitempty"`
+	Density         string                     `json:"density,omitempty"`
+	FontSize        float32                    `json:"font_size,omitempty"`
+	LibraryViewMode string                     `json:"library_view_mode,omitempty"`
+	UIFont          string                     `json:"ui_font,omitempty"`
+	ReadingFont     string                     `json:"reading_font,omitempty"`
+	MonoFont        string                     `json:"mono_font,omitempty"`
+	LibrarySort     string                     `json:"library_sort,omitempty"`
+	BookReadingPos  map[string]ReadingPosition `json:"book_reading_pos,omitempty"`
 }
 
 // DefaultDesktopStatePath returns ~/.config/ardea/desktop.json.

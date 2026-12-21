@@ -275,7 +275,11 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 		SpentUSD:        resp.CostUSD,
 	}
 	if opts.Save {
-		if err := e.saveQueryPage(ctx, opts, question, filled, result); err != nil {
+		saveOpts := opts
+		if len(bookIDs) > 0 {
+			saveOpts.BookIDs = bookIDs
+		}
+		if err := e.saveQueryPage(ctx, saveOpts, question, filled, result); err != nil {
 			return nil, err
 		}
 	}
@@ -461,13 +465,13 @@ func (e *Engine) queryBlockIDsScoped(ctx context.Context, question string, bookI
 	if restricted && len(bookIDs) == 0 {
 		return nil, nil
 	}
-	var hitLists [][]storage.SearchHit
+	var lexHits, semHits []storage.SearchHit
 	if e.Lexical != nil {
 		hits, err := e.Lexical.Search(ctx, storage.SearchQuery{Query: question, BookIDs: bookIDs, Limit: 10})
 		if err != nil {
 			return nil, err
 		}
-		hitLists = append(hitLists, hits)
+		lexHits = hits
 	}
 	if e.Vector != nil && e.Vector.Len() > 0 && e.Provider != nil {
 		if cp, ok := e.Provider.(*llm.CompositeProvider); ok && cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
@@ -497,38 +501,47 @@ func (e *Engine) queryBlockIDsScoped(ctx context.Context, question string, bookI
 			if err != nil {
 				return nil, err
 			}
-			hitLists = append(hitLists, hits)
+			semHits = hits
 		}
 	}
-	seen := map[string]bool{}
-	var ids []string
-	add := func(id string) {
-		if id != "" && !seen[id] {
-			seen[id] = true
-			ids = append(ids, id)
-		}
-	}
-	maxLen := 0
-	for _, hits := range hitLists {
-		if len(hits) > maxLen {
-			maxLen = len(hits)
-		}
-	}
-	for i := 0; i < maxLen && len(ids) < 6; i++ {
-		for _, hits := range hitLists {
-			if i >= len(hits) {
-				continue
-			}
-			h := hits[i]
+	// Resolve section hits to their best matching block while preserving block-level diversity
+	// across distinct blocks within the same section before weighted RRF fusion.
+	resolveBlockHits := func(hits []storage.SearchHit) []storage.SearchHit {
+		out := make([]storage.SearchHit, 0, len(hits))
+		for _, h := range hits {
 			id := h.BlockID
-			// Section hits can carry a heading ID for search ranking. Pick the best matching body block.
 			if (id == "" || h.Kind == "section") && h.SectionID != "" {
 				id = e.bestBlockID(ctx, h.SectionID, question)
 			}
-			add(id)
-			if len(ids) >= 6 {
-				break
+			if id == "" {
+				continue
 			}
+			h.BlockID = id
+			h.SectionID = "" // key RRF by BlockID to preserve intra-section block diversity
+			h.DocID = id
+			out = append(out, h)
+		}
+		return out
+	}
+	semWeight := e.Lib.Config.Search.SemanticWeight
+	if semWeight <= 0 {
+		semWeight = 1.0
+	}
+	k := e.Lib.Config.Search.RRFK
+	if k <= 0 {
+		k = 60
+	}
+	fused := storage.RRFMergeWeighted(
+		[][]storage.SearchHit{resolveBlockHits(lexHits), resolveBlockHits(semHits)},
+		[]float64{1.0, semWeight},
+		k, 6, 0,
+	)
+	seen := map[string]bool{}
+	var ids []string
+	for _, h := range fused {
+		if h.BlockID != "" && !seen[h.BlockID] {
+			seen[h.BlockID] = true
+			ids = append(ids, h.BlockID)
 		}
 	}
 	return ids, nil
@@ -908,9 +921,14 @@ func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question,
 			dir = "syntheses"
 		}
 	}
+	scopeKey := queryScopeKey(opts.Scope, opts.BookIDs)
 	slug := strings.TrimSpace(opts.SaveSlug)
 	if slug == "" {
-		slug = shortID("q", question)
+		if scopeKey != "" {
+			slug = shortID("q", strings.TrimSpace(question)+"|"+scopeKey)
+		} else {
+			slug = shortID("q", question)
+		}
 	}
 	if slug == "" {
 		return errors.New("empty page slug")
@@ -946,11 +964,13 @@ func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question,
 		return err
 	}
 	fm := model.WikiFrontmatter{
-		Title:     title,
-		Slug:      slug,
-		PageType:  pageType,
-		Anchors:   anchorMap,
-		UpdatedAt: time.Now().UTC(),
+		Title:        title,
+		Slug:         slug,
+		PageType:     pageType,
+		Anchors:      anchorMap,
+		ScopeSummary: scopeKey,
+		ScopeBooks:   sortedNonEmpty(opts.BookIDs),
+		UpdatedAt:    time.Now().UTC(),
 	}
 	page, err := renderCompiledPage(rel, fm, filled, human)
 	if err != nil {
@@ -1008,4 +1028,51 @@ func appendIndexLink(wikiDir, slug, title string) error {
 	}
 	content = content[:end] + fmt.Sprintf("\n- [[%s]] %s\n", slug, title) + content[end:]
 	return writeAtomic(path, []byte(content))
+}
+
+func sortedNonEmpty(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func queryScopeKey(scope model.Scope, bookIDs []string) string {
+	s := model.NormalizeScope(scope)
+	var parts []string
+	if ids := sortedNonEmpty(append(append([]string(nil), s.BookIDs...), bookIDs...)); len(ids) > 0 {
+		parts = append(parts, "books="+strings.Join(ids, ","))
+	}
+	if len(s.TagsAll) > 0 {
+		tags := append([]string(nil), s.TagsAll...)
+		sort.Strings(tags)
+		parts = append(parts, "tags_all="+strings.Join(tags, ","))
+	}
+	if len(s.TagsAny) > 0 {
+		tags := append([]string(nil), s.TagsAny...)
+		sort.Strings(tags)
+		parts = append(parts, "tags_any="+strings.Join(tags, ","))
+	}
+	if len(s.ExcludeTags) > 0 {
+		tags := append([]string(nil), s.ExcludeTags...)
+		sort.Strings(tags)
+		parts = append(parts, "exclude="+strings.Join(tags, ","))
+	}
+	if len(s.Profiles) > 0 {
+		profs := append([]string(nil), s.Profiles...)
+		sort.Strings(profs)
+		parts = append(parts, "profiles="+strings.Join(profs, ","))
+	}
+	return strings.Join(parts, ";")
 }

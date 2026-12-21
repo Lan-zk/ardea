@@ -3890,3 +3890,674 @@ func TestFocusTagKeysUniqueBeyondTenItems(t *testing.T) {
 		t.Fatalf("expected %d unique tag chip hits, got %d (%v)", len(tags), len(seen), seen)
 	}
 }
+
+func TestWaveS2SearchDiscoveryView(t *testing.T) {
+	a, _ := setupTestDesktopApp(t)
+	d, err := app.NewDriver(a.Config(), &gfx.Canvas{})
+	if err != nil {
+		t.Fatalf("app.NewDriver: %v", err)
+	}
+	defer d.Close()
+
+	// Seed an annotation so the annotation group has a local match.
+	a.selectPassage(0, "")
+	a.addAnnotation("原典溯源批注：核对逐字回投与出处")
+
+	// Palette: non-matching query shows "全文发现" as the selected top row and opens search view.
+	a.m.palette.Open = true
+	a.m.palette.Query = "完全不存在的关键词xyz"
+	a.m.palette.Selected = 0
+	repaint(t, a, d)
+	if !hasHitLabel(d, "全文发现: 完全不存在的关键词xyz") {
+		t.Fatalf("expected top 全文发现 row in palette")
+	}
+	clickHitLabel(t, d, "全文发现: 完全不存在的关键词xyz")
+	repaint(t, a, d)
+	if a.m.active != "search" || a.m.search.Query != "完全不存在的关键词xyz" {
+		t.Fatalf("palette search row should open search view, active=%q query=%q", a.m.active, a.m.search.Query)
+	}
+	checkLayoutZero(t, d, "search-empty")
+	for _, chip := range []string{"全部", "原典段落", "Wiki", "书目", "问答与产出", "批注"} {
+		if !hasHitLabel(d, chip) {
+			t.Fatalf("search view missing filter chip %q", chip)
+		}
+	}
+
+	// Search through the search field / button.
+	a.m.search.Query = "原典溯源"
+	repaint(t, a, d)
+	clickHitLabel(t, d, "搜索")
+	repaint(t, a, d)
+	repaint(t, a, d)
+	if a.m.search.LastQuery != "原典溯源" {
+		t.Fatalf("expected last query 原典溯源, got %q", a.m.search.LastQuery)
+	}
+	kinds := map[string]views.SearchHitItem{}
+	for _, h := range a.m.search.Hits {
+		if _, ok := kinds[h.Kind]; !ok {
+			kinds[h.Kind] = h
+		}
+	}
+	for _, want := range []string{"passage", "wiki", "thread", "output", "annotation"} {
+		if _, ok := kinds[want]; !ok {
+			t.Fatalf("expected %s hit for query 原典溯源, got hits=%+v", want, a.m.search.Hits)
+		}
+	}
+
+	// Book local match.
+	book := a.m.library.Books[0]
+	a.runSearch(book.Title)
+	bookHit, ok := false, false
+	for _, h := range a.m.search.Hits {
+		if h.Kind == "book" && h.BookID == book.ID {
+			bookHit = true
+			break
+		}
+	}
+	ok = true
+	if !bookHit || !ok {
+		t.Fatalf("expected book local hit for title %q, got %+v", book.Title, a.m.search.Hits)
+	}
+
+	// Restore query and test filter chip click.
+	a.m.search.Query = "原典溯源"
+	a.runSearch("原典溯源")
+	repaint(t, a, d)
+	clickHitLabel(t, d, "Wiki")
+	repaint(t, a, d)
+	if a.m.search.Filter != "wiki" {
+		t.Fatalf("expected filter=wiki after chip click, got %q", a.m.search.Filter)
+	}
+	clickHitLabel(t, d, "全部")
+	repaint(t, a, d)
+	if a.m.search.Filter != "all" {
+		t.Fatalf("expected filter=all, got %q", a.m.search.Filter)
+	}
+
+	passage := kinds["passage"]
+	if passage.BlockID == "" || passage.BookID == "" || passage.SectionID == "" {
+		t.Fatalf("passage hit missing location fields: %+v", passage)
+	}
+	sameTitle := map[string]views.SearchHitItem{}
+	for _, h := range a.m.search.Hits {
+		if h.Kind == "passage" && h.Title == passage.Title {
+			sameTitle[h.BlockID] = h
+		}
+	}
+	historyBefore := len(a.m.navBack)
+	scrollToHitLabel(t, a, d, passage.Title)
+	repaint(t, a, d)
+	openedHit, ok := sameTitle[a.m.reader.TargetBlockID]
+	if !ok || a.m.active != "reader" || a.m.reader.BookID != openedHit.BookID || a.m.reader.SectionID != openedHit.SectionID {
+		t.Fatalf("opening passage hit failed: active=%q book=%q sec=%q target=%q candidates=%+v", a.m.active, a.m.reader.BookID, a.m.reader.SectionID, a.m.reader.TargetBlockID, sameTitle)
+	}
+	if a.m.reader.SelectedPassage < 0 || a.m.reader.SelectedPassage >= len(a.m.reader.PassageBlocks) {
+		t.Fatalf("invalid selected passage %d", a.m.reader.SelectedPassage)
+	}
+	matchedBlock := false
+	for _, blk := range a.m.reader.PassageBlocks[a.m.reader.SelectedPassage].Blocks {
+		if blk.BlockID == openedHit.BlockID || a.m.reader.PassageBlocks[a.m.reader.SelectedPassage].BlockID == openedHit.BlockID {
+			matchedBlock = true
+		}
+	}
+	if !matchedBlock {
+		t.Fatalf("passage hit block %q not selected at passage %d", openedHit.BlockID, a.m.reader.SelectedPassage)
+	}
+	if len(a.m.navBack) <= historyBefore {
+		t.Fatalf("expected opening search hit to record navigation history")
+	}
+	checkLayoutZero(t, d, "reader-from-search")
+}
+
+func TestWaveS2WikiBacklinksTOCAndTypes(t *testing.T) {
+	a, _ := setupTestDesktopApp(t)
+	wikiDir := a.svc.Lib.WikiDir()
+	_ = os.MkdirAll(filepath.Join(wikiDir, "concepts"), 0o755)
+	// Provenance links out to other; incoming links to provenance; source page is a source type.
+	prov := "---\ntitle: 原典溯源\nslug: concepts/provenance\npage_type: concept\nlocked: false\n---\n\n## 共识\n\n知识处理引擎必须保证原典溯源可靠 [^anc-demo-1]，并参见 [[concepts/other]]。\n\n## 分歧\n\n不同学者对溯源边界存在分歧，需要逐字回投。\n"
+	if err := os.WriteFile(filepath.Join(wikiDir, "concepts", "provenance.md"), []byte(prov), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	incoming := "---\ntitle: 引用溯源\nslug: concepts/incoming\npage_type: source\nlocked: false\n---\n\n参见 [[concepts/provenance]] 的定义。\n"
+	if err := os.WriteFile(filepath.Join(wikiDir, "concepts", "incoming.md"), []byte(incoming), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	other := "---\ntitle: 相邻著作\nslug: concepts/other\npage_type: work\nlocked: false\n---\n\n另一部著作的条目。\n"
+	if err := os.WriteFile(filepath.Join(wikiDir, "concepts", "other.md"), []byte(other), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.svc.Lib.PageTypes["argument"] = model.PageTypeSchema{
+		Type:        "argument",
+		TitlePrefix: "论证",
+		Directory:   "arguments",
+		Sections:    []string{"前提"},
+	}
+	a.refreshAll()
+
+	d, err := app.NewDriver(a.Config(), &gfx.Canvas{})
+	if err != nil {
+		t.Fatalf("app.NewDriver: %v", err)
+	}
+	defer d.Close()
+
+	a.openWikiPage("concepts/provenance", false)
+	repaint(t, a, d)
+	checkLayoutZero(t, d, "wiki-reading-backlinks")
+
+	incomingOK := false
+	for _, s := range a.m.wiki.Incoming {
+		if s == "concepts/incoming" {
+			incomingOK = true
+		}
+		if s == "concepts/other" {
+			t.Fatalf("outgoing link leaked into incoming: %+v", a.m.wiki.Incoming)
+		}
+	}
+	if !incomingOK {
+		t.Fatalf("expected true incoming backlink concepts/incoming, got %+v", a.m.wiki.Incoming)
+	}
+	outgoingOK := false
+	for _, s := range a.m.wiki.Outgoing {
+		if s == "concepts/other" {
+			outgoingOK = true
+		}
+	}
+	if !outgoingOK {
+		t.Fatalf("expected outgoing link concepts/other, got %+v", a.m.wiki.Outgoing)
+	}
+	if !hasSnapshotText(d, "入链 · 引用本页") || !hasSnapshotText(d, "出链 · 本页提及") {
+		t.Fatalf("expected distinct incoming/outgoing backlink section labels")
+	}
+
+	// TOC jump to the second H2.
+	if !hasHitLabel(d, "目录 · 分歧") {
+		t.Fatalf("expected TOC button for second heading")
+	}
+	clickHitLabel(t, d, "目录 · 分歧")
+	repaint(t, a, d)
+	if a.m.wiki.TOCJumpPending || a.m.wiki.LastTOCJumpY <= 0 {
+		t.Fatalf("TOC jump did not scroll to heading: pending=%v y=%v", a.m.wiki.TOCJumpPending, a.m.wiki.LastTOCJumpY)
+	}
+
+	// Type filters include work/source and dynamic custom schema types.
+	for _, chip := range []string{"著作", "来源", "论证"} {
+		if !hasHitLabel(d, chip) {
+			t.Fatalf("wiki filter chips missing %q", chip)
+		}
+	}
+	clickHitLabel(t, d, "来源")
+	repaint(t, a, d)
+	if a.m.wiki.TypeFilter != "source" {
+		t.Fatalf("expected type filter source, got %q", a.m.wiki.TypeFilter)
+	}
+	clickHitLabel(t, d, "全部")
+	repaint(t, a, d)
+
+	// Clicking incoming link navigates to that page.
+	scrollToHitLabel(t, a, d, "[[ concepts/incoming ]]")
+	repaint(t, a, d)
+	if a.m.wiki.Slug != "concepts/incoming" {
+		t.Fatalf("clicking incoming backlink did not open target page, got %q", a.m.wiki.Slug)
+	}
+
+	// Reader inspector backlinks: cite from provenance shows up for section anchor and opens wiki.
+	ctx := context.Background()
+	base, err := a.svc.Meta.GetAnchor(ctx, "anc-demo-1")
+	if err != nil || base == nil {
+		t.Fatalf("get seed anchor: %v", err)
+	}
+	a.openReaderAt(base.BookID, base.SectionID, "", base.BlockID, true)
+	a.m.inspector.Open = true
+	a.m.inspector.Tab = "backlinks"
+	repaint(t, a, d)
+	backlinkFound := false
+	for _, bl := range a.m.inspector.Backlinks {
+		if bl.Slug == "concepts/provenance" {
+			backlinkFound = true
+		}
+	}
+	if !backlinkFound {
+		t.Fatalf("expected reader inspector backlink to concepts/provenance, got %+v", a.m.inspector.Backlinks)
+	}
+	checkLayoutZero(t, d, "reader-inspector-backlinks")
+	clickHitLabel(t, d, "打开 Wiki")
+	repaint(t, a, d)
+	if a.m.active != "wiki" || a.m.wiki.Slug != "concepts/provenance" {
+		t.Fatalf("inspector backlink click did not open wiki page, active=%q slug=%q", a.m.active, a.m.wiki.Slug)
+	}
+}
+
+func TestWaveS2ReaderErgonomics(t *testing.T) {
+	a, libDir := setupTestDesktopApp(t)
+	t.Setenv("HOME", filepath.Dir(libDir))
+	bookPath := filepath.Join(filepath.Dir(libDir), "footnotes.md")
+	body := "# 第一章 溯源\n\n知识处理引擎必须保证原典溯源可靠。\n\n第二段讨论知识传承与脚注引用[^1]。\n\n[^1]: 脚注内容：逐字回投检查。\n\n# 第二章 综合\n\n第一段综合不同学者对知识问题的立场。\n\n第二段继续讨论知识锚定与分歧。\n"
+	if err := os.WriteFile(bookPath, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	res, err := a.svc.AddBook(ctx, bookPath, service.AddOptions{Title: "脚注之书"})
+	if err != nil {
+		t.Fatalf("AddBook footnotes: %v", err)
+	}
+	a.refreshAll()
+	bookID := res.BookID
+	secs, _ := a.svc.Meta.ListSections(ctx, bookID, res.RevisionID)
+	if len(secs) < 2 {
+		t.Fatalf("expected >=2 sections in footnote book, got %d", len(secs))
+	}
+	blks0, _ := a.svc.Meta.ListSectionBlocks(ctx, secs[0].SectionID)
+	_, metas0 := normalizeReaderPassagesWithMeta(blks0)
+	fns, _ := a.svc.Meta.ListSectionFootnotes(ctx, secs[0].SectionID)
+	if len(fns) != 1 {
+		t.Fatalf("expected 1 footnote in section 0, got %+v", fns)
+	}
+	if len(metas0) < 2 {
+		t.Fatalf("expected >=2 passages in section 0, got %d blocks=%+v", len(metas0), blks0)
+	}
+
+	d, err := app.NewDriver(a.Config(), &gfx.Canvas{})
+	if err != nil {
+		t.Fatalf("app.NewDriver: %v", err)
+	}
+	defer d.Close()
+
+	a.openReaderAt(bookID, secs[0].SectionID, "", "", true)
+	repaint(t, a, d)
+	checkLayoutZero(t, d, "reader-footnotes")
+	if len(a.m.reader.Footnotes) != 1 || !strings.Contains(a.m.reader.Footnotes[0].Text, "脚注内容") {
+		t.Fatalf("expected loaded chapter footnote, got %+v", a.m.reader.Footnotes)
+	}
+	if !hasSnapshotText(d, "本章脚注 (1)") || !strings.Contains(a.m.reader.Footnotes[0].Text, "脚注内容") {
+		t.Fatalf("expected footnote panel rendered with footnote text")
+	}
+	if !hasHitLabel(d, "[1]") {
+		t.Fatalf("expected clickable inline footnote marker [1] in reader")
+	}
+	clickHitLabel(t, d, "[1]")
+	repaint(t, a, d)
+	if a.m.reader.HighlightFootnoteID != a.m.reader.Footnotes[0].BlockID || a.m.reader.FootnotesCollapsed {
+		t.Fatalf("clicking [1] did not highlight footnote: id=%q collapsed=%v", a.m.reader.HighlightFootnoteID, a.m.reader.FootnotesCollapsed)
+	}
+
+	// Exact BlockID target + scroll-into-view request.
+	target := metas0[1]
+	a.openReaderAt(bookID, secs[0].SectionID, "", target.BlockID, true)
+	if a.m.reader.TargetBlockID != target.BlockID || a.m.reader.SelectedPassage != 1 || a.m.reader.ScrollPassage != 1 || !a.m.reader.ScrollToPassage {
+		t.Fatalf("target block did not map to exact passage: target=%q selected=%d scroll=%d pending=%v", a.m.reader.TargetBlockID, a.m.reader.SelectedPassage, a.m.reader.ScrollPassage, a.m.reader.ScrollToPassage)
+	}
+	repaint(t, a, d)
+	if a.m.reader.ScrollToPassage {
+		t.Fatalf("expected ScrollToPassage one-shot flag to be consumed")
+	}
+	checkLayoutZero(t, d, "reader-target-block")
+
+	// Footnote BlockID target highlights footnote rather than a body passage.
+	a.openReaderAt(bookID, secs[0].SectionID, "", fns[0].BlockID, true)
+	if a.m.reader.HighlightFootnoteID != fns[0].BlockID || a.m.reader.FootnotesCollapsed {
+		t.Fatalf("footnote target block not highlighted: highlight=%q collapsed=%v", a.m.reader.HighlightFootnoteID, a.m.reader.FootnotesCollapsed)
+	}
+	repaint(t, a, d)
+
+	// In-chapter find bar.
+	matches := views.ReaderFindMatches(a.m.reader.Passages, "知识")
+	if len(matches) < 2 {
+		t.Fatalf("expected >=2 matches for 知识, got %v passages=%+v", matches, a.m.reader.Passages)
+	}
+	a.m.reader.FindQuery = "知识"
+	repaint(t, a, d)
+	clickHitLabel(t, d, "下一处")
+	repaint(t, a, d)
+	if a.m.reader.SelectedPassage != matches[1] {
+		t.Fatalf("next match should select passage %d, got %d", matches[1], a.m.reader.SelectedPassage)
+	}
+
+	// Prev/next chapter buttons.
+	a.openReaderAt(bookID, secs[0].SectionID, "", "", true)
+	repaint(t, a, d)
+	clickHitLabel(t, d, "下一章")
+	repaint(t, a, d)
+	if a.m.reader.SectionID != secs[1].SectionID {
+		t.Fatalf("下一章 did not advance to second section, got %q want %q", a.m.reader.SectionID, secs[1].SectionID)
+	}
+	clickHitLabel(t, d, "上一章")
+	repaint(t, a, d)
+	if a.m.reader.SectionID != secs[0].SectionID {
+		t.Fatalf("上一章 did not return to first section, got %q", a.m.reader.SectionID)
+	}
+
+	// Persisted reading position per book resumes on reopen.
+	a.openReaderAt(bookID, secs[1].SectionID, "", "", true)
+	repaint(t, a, d)
+	if len(a.m.reader.Passages) >= 2 {
+		a.jumpToReaderPassage(1)
+	} else {
+		a.jumpToReaderPassage(0)
+	}
+	wantSeq := a.m.reader.SelectedPassage
+	ds, err := library.LoadDesktopState(a.m.statePath)
+	if err != nil {
+		t.Fatalf("LoadDesktopState: %v", err)
+	}
+	pos, ok := ds.BookReadingPos[bookID]
+	if !ok || pos.SectionID != secs[1].SectionID || pos.Seq != wantSeq {
+		t.Fatalf("reading position not persisted: %+v (ok=%v) want sec=%q seq=%d", pos, ok, secs[1].SectionID, wantSeq)
+	}
+	a.m.reader.BookID = ""
+	a.loadReaderBook(bookID, "", "")
+	if a.m.reader.SectionID != secs[1].SectionID || a.m.reader.SelectedPassage != wantSeq {
+		t.Fatalf("reading position not resumed: sec=%q selected=%d want sec=%q seq=%d", a.m.reader.SectionID, a.m.reader.SelectedPassage, secs[1].SectionID, wantSeq)
+	}
+	repaint(t, a, d)
+
+	// Global back/forward history via shortcuts and top bar buttons.
+	a.m.navBack = nil
+	a.m.navForward = nil
+	a.setActiveTab("library")
+	repaint(t, a, d)
+	a.openReaderAt(bookID, secs[0].SectionID, "", "", true)
+	repaint(t, a, d)
+	a.openReaderAt(bookID, secs[1].SectionID, "", "", true)
+	repaint(t, a, d)
+	if len(a.m.navBack) < 2 {
+		t.Fatalf("expected navigation history entries, got %d", len(a.m.navBack))
+	}
+	_, _ = d.ShortcutChord(v.Primary, '[')
+	repaint(t, a, d)
+	if a.m.active != "reader" || a.m.reader.SectionID != secs[0].SectionID {
+		t.Fatalf("Cmd/Ctrl+[ did not go back to first section: active=%q sec=%q", a.m.active, a.m.reader.SectionID)
+	}
+	_, _ = d.ShortcutChord(v.Primary, '[')
+	repaint(t, a, d)
+	if a.m.active != "library" {
+		t.Fatalf("second Cmd/Ctrl+[ did not return to library: active=%q", a.m.active)
+	}
+	if !hasHitLabel(d, "→") {
+		t.Fatalf("expected top bar forward nav button")
+	}
+	clickHitLabel(t, d, "→")
+	repaint(t, a, d)
+	if a.m.active != "reader" || a.m.reader.SectionID != secs[0].SectionID {
+		t.Fatalf("top-bar forward did not restore reader section: active=%q sec=%q", a.m.active, a.m.reader.SectionID)
+	}
+	_, _ = d.ShortcutChord(v.Primary, ']')
+	repaint(t, a, d)
+	if a.m.active != "reader" || a.m.reader.SectionID != secs[1].SectionID {
+		t.Fatalf("Cmd/Ctrl+] did not go forward to second section: active=%q sec=%q", a.m.active, a.m.reader.SectionID)
+	}
+}
+
+func TestWaveS2LibraryDossierShelvesAndHealthReview(t *testing.T) {
+	a, libDir := setupTestDesktopApp(t)
+	ctx := context.Background()
+	bookPath := filepath.Join(filepath.Dir(libDir), "extra.md")
+	extraBody := "# 第一章 伦理\n\n伦理判断需要区分规则与德性。\n\n# 第二章 制度\n\n制度设计需要制衡与责任。\n"
+	if err := os.WriteFile(bookPath, []byte(extraBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extra, err := a.svc.AddBook(ctx, bookPath, service.AddOptions{Title: "伦理学导论"})
+	if err != nil {
+		t.Fatalf("AddBook extra: %v", err)
+	}
+	a.refreshAll()
+
+	d, err := app.NewDriver(a.Config(), &gfx.Canvas{})
+	if err != nil {
+		t.Fatalf("app.NewDriver: %v", err)
+	}
+	defer d.Close()
+
+	// Library uses real ListBookStats coverage instead of fake binary percent.
+	a.setActiveTab("library")
+	a.m.library.ViewMode = "shelf"
+	a.m.library.FocusBarCollapsed = false
+	a.m.library.ClassBookID = ""
+	repaint(t, a, d)
+	checkLayoutZero(t, d, "library-stats")
+	stats, err := a.svc.ListBookStats(ctx)
+	if err != nil {
+		t.Fatalf("ListBookStats: %v", err)
+	}
+	card := wave4bFindBookCard(a.m.library.Books, extra.BookID)
+	if card == nil || card.Sections != stats[extra.BookID].SectionCount || card.CardCount != stats[extra.BookID].CardCount {
+		t.Fatalf("library card stats mismatch: card=%+v stats=%+v", card, stats[extra.BookID])
+	}
+	cov := fmt.Sprintf("提取 %d/%d 章", card.CardCount, card.Sections)
+	if !hasSnapshotText(d, cov) {
+		t.Fatalf("expected real extraction coverage %q on library view", cov)
+	}
+
+	// Focus bar collapse / expand.
+	if !hasHitLabel(d, "收起筛选") {
+		t.Fatalf("expected 收起筛选 toggle")
+	}
+	clickHitLabel(t, d, "收起筛选")
+	repaint(t, a, d)
+	if !a.m.library.FocusBarCollapsed || hasHitLabel(d, "未分类") {
+		t.Fatalf("focus bar collapse failed: collapsed=%v", a.m.library.FocusBarCollapsed)
+	}
+	clickHitLabel(t, d, "展开筛选")
+	repaint(t, a, d)
+	if a.m.library.FocusBarCollapsed || !hasHitLabel(d, "未分类") {
+		t.Fatalf("focus bar expand failed")
+	}
+
+	// Shelf CRUD via UI.
+	clickHitLabel(t, d, "新建书架")
+	repaint(t, a, d)
+	a.m.library.ShelfName = "伦理学书架"
+	a.m.library.ShelfTagsAll = "伦理"
+	a.m.library.ShelfProfiles = model.ProfileAcademic
+	repaint(t, a, d)
+	scrollToHitLabel(t, a, d, "保存书架")
+	repaint(t, a, d)
+	if len(a.m.library.Shelves) != 1 || a.m.library.Shelves[0].Name != "伦理学书架" {
+		t.Fatalf("shelf create failed: %+v", a.m.library.Shelves)
+	}
+	tax, err := library.LoadCurationTaxonomy(filepath.Join(libDir, "curation"))
+	if err != nil || len(tax.Shelves) != 1 || tax.Shelves[0].Name != "伦理学书架" {
+		t.Fatalf("shelf not persisted: %+v err=%v", tax, err)
+	}
+	// Open editor, edit existing shelf, save.
+	scrollToHitLabel(t, a, d, "新建书架")
+	repaint(t, a, d)
+	scrollToHitLabel(t, a, d, "编辑")
+	repaint(t, a, d)
+	a.m.library.ShelfName = "德性伦理学"
+	repaint(t, a, d)
+	scrollToHitLabel(t, a, d, "保存书架")
+	repaint(t, a, d)
+	if len(a.m.library.Shelves) != 1 || a.m.library.Shelves[0].Name != "德性伦理学" {
+		t.Fatalf("shelf edit failed: %+v", a.m.library.Shelves)
+	}
+	// Delete shelf.
+	scrollToHitLabel(t, a, d, "新建书架")
+	repaint(t, a, d)
+	scrollToHitLabel(t, a, d, "删除")
+	repaint(t, a, d)
+	if len(a.m.library.Shelves) != 0 {
+		t.Fatalf("shelf delete failed: %+v", a.m.library.Shelves)
+	}
+
+	// Book dossier fields: edit title/author/workID/indexOnly and persist.
+	a.selectLibraryBook(extra.BookID)
+	repaint(t, a, d)
+	checkLayoutZero(t, d, "library-dossier")
+	if !hasSnapshotText(d, "书籍分类与档案") {
+		t.Fatalf("expected book dossier editor")
+	}
+	if a.m.library.ClassTitle == "" || a.m.library.ClassAuthor != "" || a.m.library.ClassWorkID != "" {
+		// author/workID may be empty; only ClassTitle must reflect card.
+		if a.m.library.ClassTitle == "" {
+			t.Fatalf("dossier did not load title: %+v", a.m.library)
+		}
+	}
+	a.m.library.ClassTitle = "伦理学与德性"
+	a.m.library.ClassAuthor = "亚里士多德"
+	a.m.library.ClassWorkID = "work-ethics"
+	a.m.library.ClassIndexOnly = true
+	repaint(t, a, d)
+	scrollToHitLabel(t, a, d, "保存分类")
+	repaint(t, a, d)
+	card = wave4bFindBookCard(a.m.library.Books, extra.BookID)
+	if card == nil || card.Title != "伦理学与德性" || card.Author != "亚里士多德" || card.WorkID != "work-ethics" || !card.IndexOnly {
+		t.Fatalf("dossier save not reflected in card: %+v", card)
+	}
+	// Toggle IndexOnly off with metadata present.
+	a.selectLibraryBook(extra.BookID)
+	a.m.library.ClassIndexOnly = false
+	repaint(t, a, d)
+	scrollToHitLabel(t, a, d, "保存分类")
+	repaint(t, a, d)
+	card = wave4bFindBookCard(a.m.library.Books, extra.BookID)
+	if card == nil || card.IndexOnly {
+		t.Fatalf("IndexOnly toggle off failed: %+v", card)
+	}
+
+	// Manual reparse button.
+	a.selectLibraryBook(extra.BookID)
+	repaint(t, a, d)
+	scrollToHitLabel(t, a, d, "重新解析")
+	repaint(t, a, d)
+	if !strings.Contains(a.m.library.ClassStatus, "重新解析") {
+		t.Fatalf("reparse status not updated: %q", a.m.library.ClassStatus)
+	}
+
+	// Delete book with inline confirmation.
+	a.selectLibraryBook(extra.BookID)
+	repaint(t, a, d)
+	scrollToHitLabel(t, a, d, "删除书籍")
+	repaint(t, a, d)
+	if !hasSnapshotText(d, "确认删除此书及其索引？") {
+		t.Fatalf("expected inline delete confirmation")
+	}
+	scrollToHitLabel(t, a, d, "确认删除")
+	repaint(t, a, d)
+	if wave4bFindBookCard(a.m.library.Books, extra.BookID) != nil {
+		t.Fatalf("book still present after confirmed delete")
+	}
+	if list, _ := a.svc.Meta.ListBooks(ctx); len(list) != 1 {
+		t.Fatalf("expected 1 book after delete, got %d", len(list))
+	}
+
+	// Health: lint issue with BOTH Slug and Anchor renders both actions.
+	seedList, _ := a.svc.Meta.ListBooks(ctx)
+	seedID := ""
+	if len(seedList) > 0 {
+		seedID = seedList[0].BookID
+	}
+	base, err := a.svc.Meta.GetAnchor(ctx, "anc-demo-1")
+	if err != nil || base == nil {
+		t.Fatalf("get seed anchor: %v", err)
+	}
+	a.m.health.LintIssues = []views.LintIssueItem{{
+		Kind:    "needs_review",
+		Target:  "concepts/provenance",
+		Message: "同时定位 Wiki 与引文",
+		Slug:    "concepts/provenance",
+		Anchor:  "anc-demo-1",
+	}}
+	a.activateTab("health")
+	repaint(t, a, d)
+	checkLayoutZero(t, d, "health-lint-dual")
+	if !hasHitLabel(d, "打开 Wiki") || !hasHitLabel(d, "核对引文") {
+		t.Fatalf("lint issue with Slug+Anchor must render both actions")
+	}
+	a.m.health.LintIssues = nil
+
+	// Needs-review review queue: jump, accept, reject.
+	mkReview := func(id, candBlock, candExact string) model.Anchor {
+		return model.Anchor{
+			AnchorID:         id,
+			BookID:           base.BookID,
+			RevisionID:       base.RevisionID,
+			SectionID:        "old-section",
+			BlockID:          "old-block",
+			Exact:            "旧摘录",
+			Status:           model.AnchorNeedsReview,
+			CandidateBlockID: candBlock,
+			CandidateExact:   candExact,
+			MigrationNote:    "review",
+			CreatedAt:        time.Now().UTC(),
+		}
+	}
+	candBlock := base.BlockID
+	if blks, err := a.svc.Meta.ListSectionBlocks(ctx, base.SectionID); err == nil {
+		for _, b := range blks {
+			if strings.Contains(b.RawText, base.Exact) {
+				candBlock = b.BlockID
+				break
+			}
+		}
+	}
+	reviewA := mkReview("anc-s2-review-a", candBlock, base.Exact)
+	if err := a.svc.Meta.SaveAnchor(ctx, &reviewA); err != nil {
+		t.Fatalf("SaveAnchor reviewA: %v", err)
+	}
+	writeAnchorRecords(t, libDir, base.BookID, reviewA)
+	a.m.health.ReviewItems = nil
+	a.m.health.CurationItems = nil
+	a.m.active = "library"
+	repaint(t, a, d)
+	a.activateTab("health")
+	repaint(t, a, d)
+	if len(a.m.health.ReviewItems) != 1 || a.m.health.ReviewItems[0].AnchorID != reviewA.AnchorID {
+		t.Fatalf("review queue not populated: %+v", a.m.health.ReviewItems)
+	}
+	checkLayoutZero(t, d, "health-review-queue")
+	if !hasHitLabel(d, "接受") || !hasHitLabel(d, "拒绝") || !hasHitLabel(d, "跳转精读") {
+		t.Fatalf("review queue missing actions")
+	}
+	scrollToHitLabel(t, a, d, "跳转精读")
+	repaint(t, a, d)
+	if a.m.active != "reader" || a.m.reader.BookID != base.BookID || a.m.reader.TargetBlockID != candBlock {
+		t.Fatalf("review jump did not open reader at candidate block: active=%q book=%q target=%q want=%q", a.m.active, a.m.reader.BookID, a.m.reader.TargetBlockID, candBlock)
+	}
+	a.activateTab("health")
+	repaint(t, a, d)
+	if len(a.m.health.ReviewItems) != 1 {
+		t.Fatalf("review item should remain until resolved: %+v", a.m.health.ReviewItems)
+	}
+	scrollToHitLabel(t, a, d, "接受")
+	repaint(t, a, d)
+	gotA, err := a.svc.Meta.GetAnchor(ctx, reviewA.AnchorID)
+	if err != nil || gotA.Status != model.AnchorActive {
+		t.Fatalf("accept action did not activate anchor: %+v err=%v status=%q", gotA, err, a.m.status)
+	}
+	if len(a.m.health.ReviewItems) != 0 {
+		t.Fatalf("accepted item should leave review queue: %+v", a.m.health.ReviewItems)
+	}
+
+	reviewB := mkReview("anc-s2-review-b", strings.Repeat("x", 4), "candidate")
+	if err := a.svc.Meta.SaveAnchor(ctx, &reviewB); err != nil {
+		t.Fatalf("SaveAnchor reviewB: %v", err)
+	}
+	writeAnchorRecords(t, libDir, base.BookID, reviewB)
+	a.m.health.ReviewItems = nil
+	a.refreshHealthQueues()
+	a.activateTab("health")
+	a.m.active = "health"
+	repaint(t, a, d)
+	if len(a.m.health.ReviewItems) != 1 {
+		t.Fatalf("second review item not queued: %+v", a.m.health.ReviewItems)
+	}
+	scrollToHitLabel(t, a, d, "拒绝")
+	repaint(t, a, d)
+	gotB, err := a.svc.Meta.GetAnchor(ctx, reviewB.AnchorID)
+	if err != nil || gotB.Status != model.AnchorOrphaned {
+		t.Fatalf("reject action did not orphan anchor: %+v err=%v", gotB, err)
+	}
+	a.m.health.LintIssues = nil
+
+	// Curation merge/alias review list.
+	if err := a.svc.AddCurationMerge(ctx, "原典溯源", "出处校验"); err != nil {
+		t.Fatalf("AddCurationMerge: %v", err)
+	}
+	a.refreshCurationItems(a.svc.Lib)
+	repaint(t, a, d)
+	checkLayoutZero(t, d, "health-curation")
+	if !hasSnapshotText(d, "别名与合并审校") || !hasSnapshotText(d, "强制合并为同一概念") || len(a.m.health.CurationItems) == 0 {
+		t.Fatalf("expected curation review list with force_merge rule, got %+v", a.m.health.CurationItems)
+	}
+	_ = seedID
+}

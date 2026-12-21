@@ -206,6 +206,14 @@ func (s *MarkdownBlockState) ensureLayout(canvas *gfx.Canvas, width float32) {
 // Height is the document height of the last layout.
 func (s *MarkdownBlockState) Height() float32 { return s.view.Height() }
 
+// SourceOffsetY maps a byte offset in the rendered Markdown source to a Y offset in the view.
+func (s *MarkdownBlockState) SourceOffsetY(offset int) (float32, bool) {
+	if !s.laidOut || s.source == "" {
+		return 0, false
+	}
+	return s.view.YAtSource(s.source, offset)
+}
+
 func (s *MarkdownBlockState) setup() {
 	if s.init {
 		return

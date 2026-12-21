@@ -59,7 +59,11 @@ func (e *Engine) RebuildPage(ctx context.Context, slug string) error {
 	}
 	tree, err := e.LoadMap(ctx)
 	if err != nil {
-		return err
+		if errors.Is(err, os.ErrNotExist) {
+			tree = &MapTree{}
+		} else {
+			return err
+		}
 	}
 	cards, err := e.readCards(ctx)
 	if err != nil {
@@ -292,13 +296,36 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 		}
 	}
 	rules := loadDisambiguateRules(b.Lib)
+	// Exclude index_only books from S4 auto-concept/topic clustering & compilation.
+	indexOnlyBooks := map[string]bool{}
+	for _, book := range books {
+		if b.Lib != nil && b.Lib.Classification(book.BookID, book.Genre).IndexOnly {
+			indexOnlyBooks[book.BookID] = true
+		} else if book.IndexOnly {
+			indexOnlyBooks[book.BookID] = true
+		}
+	}
+	nonIndexCards := cards
+	if len(indexOnlyBooks) > 0 {
+		nonIndexCards = slices.DeleteFunc(slices.Clone(cards), func(c model.SectionCard) bool {
+			return indexOnlyBooks[c.BookID]
+		})
+	}
 	groups := pageCardsWithMap(cards, tree.Concepts, rules, tree.CardConcepts, tree.DomainSplits)
+	nonIndexGroups := groups
+	if len(indexOnlyBooks) > 0 {
+		nonIndexGroups = pageCardsWithMap(nonIndexCards, tree.Concepts, rules, tree.CardConcepts, tree.DomainSplits)
+	}
 	var out []pageSpec
 	for _, book := range books {
+		if indexOnlyBooks[book.BookID] {
+			continue
+		}
 		if group := groups[book.BookID]; len(group) > 0 {
 			out = append(out, pageSpec{fm: model.WikiFrontmatter{Slug: book.BookID, PageType: "source", Title: book.Title}, cards: group})
 		}
 	}
+	groups = nonIndexGroups
 	concepts := slices.Clone(tree.Concepts)
 	direct := map[string]int{}
 	hasDirect := false
@@ -310,6 +337,11 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 		}
 	}
 	pinned := map[string]bool{}
+	for _, p := range b.Lib.Pins.PinnedPages {
+		if p = strings.TrimSpace(p); p != "" {
+			pinned[p] = true
+		}
+	}
 	for _, p := range b.Lib.WikiRules.PinnedPages {
 		if p = strings.TrimSpace(p); p != "" {
 			pinned[p] = true
@@ -465,13 +497,25 @@ func selectBalancedConcepts(concepts []model.Concept, limit int, pinned map[stri
 	return out
 }
 
-// Prefer underrepresented books, breaking ties by unseen author stances.
+// Prefer underrepresented works, breaking ties by unseen author stances.
+// Note: before Wave S3 paratext/zone attribution lands, unknown-zone chapters
+// participate here only for coarse sampling budget balancing, not consensus claims.
 func sample(cards []model.SectionCard, limit int) []model.SectionCard {
+	return sampleWithWorkIDs(cards, limit, nil)
+}
+
+func sampleWithWorkIDs(cards []model.SectionCard, limit int, workIDByBook map[string]string) []model.SectionCard {
 	if limit <= 0 || len(cards) <= limit {
 		return cards
 	}
+	workKey := func(bookID string) string {
+		if w := strings.TrimSpace(workIDByBook[bookID]); w != "" {
+			return "work:" + w
+		}
+		return bookID
+	}
 	remaining := slices.Clone(cards)
-	books := map[string]int{}
+	works := map[string]int{}
 	seen := map[model.AuthorStance]bool{}
 	var out []model.SectionCard
 	for len(out) < limit {
@@ -483,18 +527,39 @@ func sample(cards []model.SectionCard, limit int) []model.SectionCard {
 					fresh[claim.AuthorStance] = true
 				}
 			}
-			count, lowest := books[c.BookID], books[remaining[best].BookID]
+			count, lowest := works[workKey(c.BookID)], works[workKey(remaining[best].BookID)]
 			if count < lowest || (count == lowest && len(fresh) > gain) {
 				best, gain = i, len(fresh)
 			}
 		}
 		c := remaining[best]
 		out = append(out, c)
-		books[c.BookID]++
+		works[workKey(c.BookID)]++
 		for _, claim := range c.Claims {
 			seen[claim.AuthorStance] = true
 		}
 		remaining = slices.Delete(remaining, best, best+1)
+	}
+	return out
+}
+
+func (b *build) workIDMap(ctx context.Context) map[string]string {
+	out := map[string]string{}
+	if b.Meta != nil {
+		if books, err := b.Meta.ListBooks(ctx); err == nil {
+			for _, bk := range books {
+				if w := strings.TrimSpace(bk.WorkID); w != "" {
+					out[bk.BookID] = w
+				}
+			}
+		}
+	}
+	if b.Lib != nil {
+		for id, cls := range b.Lib.Books.Books {
+			if w := strings.TrimSpace(cls.WorkID); w != "" {
+				out[id] = w
+			}
+		}
 	}
 	return out
 }
@@ -614,6 +679,11 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 		active := maps.Clone(b.activeSlugs)
 		b.s4Mu.Unlock()
 		pinnedSet := map[string]bool{}
+		for _, ps := range b.Lib.Pins.PinnedPages {
+			if ps = strings.TrimSpace(ps); ps != "" {
+				pinnedSet[ps] = true
+			}
+		}
 		for _, ps := range b.Lib.WikiRules.PinnedPages {
 			if ps = strings.TrimSpace(ps); ps != "" {
 				pinnedSet[ps] = true
@@ -941,7 +1011,8 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 			links = append(links, hubSubpages...)
 		}
 	}
-	p.cards = sample(allCards, maxCards)
+	workIDs := b.workIDMap(ctx)
+	p.cards = sampleWithWorkIDs(allCards, maxCards, workIDs)
 	var existing string
 	var removedAnchors []string
 	var removedCardsCount int
@@ -983,7 +1054,7 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 				}
 			}
 			if len(changed) > 0 {
-				inputs = sample(changed, maxCards)
+				inputs = sampleWithWorkIDs(changed, maxCards, workIDs)
 			} else {
 				inputs = p.cards
 			}

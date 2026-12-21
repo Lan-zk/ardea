@@ -258,6 +258,9 @@ func selected(sections []model.Section, mode string) []model.Section {
 func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]sectionTask, error) {
 	var tasks []sectionTask
 	for _, doc := range docs {
+		if doc.Book.IndexOnly {
+			continue
+		}
 		existing, err := loadCards(b.Lib.CardsPath(doc.Book.BookID))
 		if err != nil {
 			return nil, err

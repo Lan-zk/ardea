@@ -284,6 +284,20 @@ func (a *App) draw() {
 			a.activateTab(key)
 		}
 	}
+	if v.Shortcut(v.Primary, "[") {
+		a.goBack()
+	}
+	if v.Shortcut(v.Primary, "]") {
+		a.goForward()
+	}
+	if a.m.active == "reader" {
+		if v.Shortcut(v.Alt, "up") {
+			a.openAdjacentChapter(-1)
+		}
+		if v.Shortcut(v.Alt, "down") {
+			a.openAdjacentChapter(1)
+		}
+	}
 
 	tok := a.m.tok
 
@@ -320,8 +334,7 @@ func (a *App) draw() {
 									a.jumpToAnchorInReader(anchorID)
 								},
 								OnOpenWiki: func(slug string) {
-									a.selectWikiPage(slug)
-									a.activateTab("wiki")
+									a.openWikiPage(slug, true)
 								},
 								OnAddAnnotation: func(note string) {
 									a.addAnnotation(note)
@@ -361,9 +374,24 @@ func (a *App) draw() {
 }
 
 func (a *App) activateTab(key string) {
+	if key == "" || key == a.m.active {
+		a.setActiveTab(key)
+		return
+	}
+	if !a.m.navRestoring {
+		a.pushNav(a.captureNav())
+	}
+	a.setActiveTab(key)
+}
+
+// setActiveTab switches the active tab without touching back/forward history.
+func (a *App) setActiveTab(key string) {
 	a.m.active = key
 	if !viewSupportsInspector(key) {
 		a.m.inspector.Open = false
+	}
+	if key == "health" && len(a.m.health.ReviewItems) == 0 && len(a.m.health.CurationItems) == 0 {
+		a.refreshHealthQueues()
 	}
 	for _, t := range a.m.openTabs {
 		if t == key {
@@ -371,6 +399,17 @@ func (a *App) activateTab(key string) {
 		}
 	}
 	a.m.openTabs = append(a.m.openTabs, key)
+}
+
+func (a *App) refreshHealthQueues() {
+	if a.svc == nil || a.svc.Meta == nil || a.svc.Lib == nil {
+		return
+	}
+	ctx := context.Background()
+	books, _ := a.svc.Meta.ListBooks(ctx)
+	stats, _ := a.svc.ListBookStats(ctx)
+	a.refreshReviewQueues(ctx, books, stats)
+	a.refreshCurationItems(a.svc.Lib)
 }
 
 func viewSupportsInspector(key string) bool {
@@ -434,6 +473,8 @@ func tabIcon(key string) gfx.Icon {
 		return views.IconBook
 	case "thread":
 		return views.IconSparkles
+	case "search":
+		return views.IconSearch
 	case "settings":
 		return views.IconSettings
 	default:
@@ -480,6 +521,8 @@ func (a *App) tabDisplayTitle(key string) string {
 		return views.TruncateLabel(a.m.thread.Title, 12)
 	case "onboarding":
 		return "初始化向导"
+	case "search":
+		return "搜索"
 	case "settings":
 		return "设置"
 	default:
@@ -503,6 +546,16 @@ func (a *App) drawTopTabsBar(tok views.Tokens) {
 			if v.Button("").Icon(views.IconSidebarLeft).IconOnly().Small().Ghost().Tooltip("展开侧栏 (" + views.ShortcutHint(views.ActionToggleSidebar) + ")").Clicked() {
 				a.m.sidebarOpen = true
 			}
+		}
+		v.Key("nav-back")
+		backBtn := v.Button("←").XSmall().Ghost().Tooltip("后退 (⌘/Ctrl+[)").Disabled(len(a.m.navBack) == 0)
+		if backBtn.Clicked() && len(a.m.navBack) > 0 {
+			a.goBack()
+		}
+		v.Key("nav-forward")
+		fwdBtn := v.Button("→").XSmall().Ghost().Tooltip("前进 (⌘/Ctrl+])").Disabled(len(a.m.navForward) == 0)
+		if fwdBtn.Clicked() && len(a.m.navForward) > 0 {
+			a.goForward()
 		}
 		visibleTabs := visibleTabSlice(a.m.openTabs, a.m.active, 5)
 		hiddenTabs := len(a.m.openTabs) - len(visibleTabs)
@@ -713,17 +766,7 @@ func (a *App) drawSidebar(tok views.Tokens) {
 									}
 								})
 								if tRow.Clicked() {
-									a.m.thread.ThreadID = thread.ID
-									a.m.thread.Title = thread.Title
-									a.m.thread.Messages = thread.Messages
-									a.m.thread.SelectedBookID = ""
-									a.m.thread.Busy = false
-									a.m.thread.BusyNote = ""
-									a.m.thread.OutOfScopeHints = nil
-									if len(thread.BookIDs) > 0 {
-										a.m.thread.SelectedBookID = thread.BookIDs[0]
-									}
-									a.activateTab("thread")
+									a.openThreadByID(thread.ID, true)
 								}
 							}
 						}
@@ -786,16 +829,29 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 	a.m.library.OCR = a.ocr
 	a.m.reader.OCR = a.ocr
 	switch a.m.active {
+	case "search":
+		views.RenderSearch(tok, &a.m.search, views.SearchActions{
+			OnSearch: func(query string) {
+				a.runSearch(query)
+			},
+			OnOpenHit: func(hit views.SearchHitItem) {
+				a.openSearchHit(hit)
+			},
+			OnClearScope: func() {
+				a.clearFocusScope()
+				a.runSearch(a.m.search.Query)
+			},
+		})
 	case "wiki":
 		views.RenderWiki(tok, &a.m.wiki, views.WikiActions{
 			OnSelectPage: func(slug string) {
-				a.selectWikiPage(slug)
+				a.openWikiPage(slug, true)
 			},
 			OnSelectCite: func(anchorID string) {
 				a.inspectAnchor(anchorID)
 			},
 			OnOpenWikiLink: func(slug string) {
-				a.selectWikiPage(slug)
+				a.openWikiPage(slug, true)
 			},
 			OnChangeMode: func(mode string) {
 				a.m.wiki.Mode = mode
@@ -837,8 +893,7 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 				a.m.mapState.SelectedSlug = slug
 			},
 			OnOpenWiki: func(slug string) {
-				a.selectWikiPage(slug)
-				a.activateTab("wiki")
+				a.openWikiPage(slug, true)
 			},
 			OnAskNode: func(slug, title string) {
 				a.startNewThread()
@@ -896,18 +951,32 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 				a.runLintAsync()
 			},
 			OnOpenWiki: func(slug string) {
-				a.selectWikiPage(slug)
-				a.activateTab("wiki")
+				a.openWikiPage(slug, true)
 			},
 			OnOpenAnchor: func(anchorID string) {
 				a.inspectAnchor(anchorID)
+			},
+			OnResolveReview: func(anchorID string, accept bool) {
+				a.resolveReviewAnchor(anchorID, accept)
+			},
+			OnJumpReview: func(anchorID string) {
+				a.jumpToReviewAnchor(anchorID)
 			},
 		})
 
 	case "reader":
 		views.RenderReader(tok, &a.m.reader, views.ReaderActions{
 			OnSelectChapter: func(sectionID string) {
-				a.loadReaderBook(a.m.reader.BookID, sectionID, "")
+				a.openReaderAt(a.m.reader.BookID, sectionID, "", "", true)
+			},
+			OnPrevChapter: func() {
+				a.openAdjacentChapter(-1)
+			},
+			OnNextChapter: func() {
+				a.openAdjacentChapter(1)
+			},
+			OnJumpPassage: func(index int) {
+				a.jumpToReaderPassage(index)
 			},
 			OnWindowChange: func(delta int) {
 				w := a.m.reader.Window + delta
@@ -966,12 +1035,10 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 				a.inspectAnchor(anchorID)
 			},
 			OnOpenWikiLink: func(slug string) {
-				a.selectWikiPage(slug)
-				a.activateTab("wiki")
+				a.openWikiPage(slug, true)
 			},
 			OnOpenOutput: func(outputID string) {
-				a.m.outputs.SelectedID = outputID
-				a.activateTab("outputs")
+				a.openOutputByID(outputID, true)
 			},
 			OnSaveToWiki: func(msg views.ThreadMessage) {
 				a.saveMessageToWiki(msg)
@@ -1125,8 +1192,7 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 				a.switchLibrary(dir)
 			},
 			OnReadBook: func(bookID string) {
-				a.loadReaderBook(bookID, "", "")
-				a.activateTab("reader")
+				a.openReaderAt(bookID, "", "", "", true)
 			},
 			OnAskBook: func(bookID string) {
 				a.startNewThreadForBook(bookID)
@@ -1154,8 +1220,23 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnClearFocus: func() {
 				a.clearFocusScope()
 			},
+			OnToggleFocusBar: func() {
+				a.m.library.FocusBarCollapsed = !a.m.library.FocusBarCollapsed
+			},
+			OnSaveShelf: func(def model.ShelfDefinition) {
+				a.saveShelf(def)
+			},
+			OnDeleteShelf: func(id string) {
+				a.deleteShelf(id)
+			},
 			OnSaveClassification: func(bookID string, c model.BookClassification) {
 				a.saveBookClassification(bookID, c)
+			},
+			OnDeleteBook: func(bookID string) {
+				a.deleteLibraryBook(bookID)
+			},
+			OnReparseBook: func(bookID string) {
+				a.reparseLibraryBook(bookID)
 			},
 			OnStartBookOCR: func(bookID string) {
 				a.startBookOCR(bookID)
@@ -1312,9 +1393,8 @@ func (a *App) confirmAnchor(anchorID string) {
 		a.m.toasts.Show("确认失败", err.Error(), v.ToastError)
 		return
 	}
+	a.refreshAll()
 	a.inspectAnchor(anchorID)
-	a.loadWikiDirectory()
-	a.rebuildPaletteResults()
 	status := model.AnchorActive
 	if updated != nil && updated.Status != "" {
 		status = updated.Status
@@ -1334,15 +1414,26 @@ func (a *App) rejectAnchor(anchorID string) {
 		a.m.toasts.Show("拒绝失败", err.Error(), v.ToastError)
 		return
 	}
+	a.refreshAll()
 	a.inspectAnchor(anchorID)
-	a.loadWikiDirectory()
-	a.rebuildPaletteResults()
 	status := model.AnchorOrphaned
 	if updated != nil && updated.Status != "" {
 		status = updated.Status
 	}
 	a.m.status = fmt.Sprintf("锚点 %s 已标记失锚：状态 %s", anchorID, status)
 	a.m.toasts.Show("已标记失锚", "状态已更新为 "+string(status), v.ToastSuccess)
+}
+
+func (a *App) resolveReviewAnchor(anchorID string, accept bool) {
+	if accept {
+		a.confirmAnchor(anchorID)
+	} else {
+		a.rejectAnchor(anchorID)
+	}
+}
+
+func (a *App) jumpToReviewAnchor(anchorID string) {
+	a.jumpToAnchorInReader(anchorID)
 }
 
 func (a *App) persistBookAnnotations(bookID string, all []views.Annotation) error {
@@ -1494,6 +1585,7 @@ func (a *App) selectPassage(index int, selectedText string) {
 	a.m.inspector.SelectedQuote = quote
 	a.m.inspector.SelectedPassageNum = index + 1
 	a.updateReaderPageTarget()
+	a.persistReaderPosition(r.BookID, r.SectionID, index)
 	if quote != "" {
 		a.m.status = fmt.Sprintf("已选定第 %d 段，可直接保存原典锚定批注", index+1)
 	}
@@ -3943,12 +4035,56 @@ func (a *App) jumpToAnchorInReader(anchorID string) {
 	if err != nil || anc == nil {
 		return
 	}
-	secID := ""
-	if blk, err := a.svc.Meta.GetBlock(ctx, anc.BlockID); err == nil && blk != nil {
-		secID = blk.SectionID
+	secID := anc.SectionID
+	highlight := anc.Exact
+	targetBlockID := anc.BlockID
+	if anc.Status == model.AnchorNeedsReview && strings.TrimSpace(anc.CandidateBlockID) != "" {
+		if cand, cErr := a.svc.Meta.GetBlock(ctx, anc.CandidateBlockID); cErr == nil && cand != nil {
+			secID = cand.SectionID
+			targetBlockID = cand.BlockID
+			if strings.TrimSpace(anc.CandidateExact) != "" {
+				highlight = anc.CandidateExact
+			}
+		}
 	}
-	a.loadReaderBook(anc.BookID, secID, anc.Exact)
-	a.activateTab("reader")
+	if secID == "" {
+		if blk, bErr := a.svc.Meta.GetBlock(ctx, targetBlockID); bErr == nil && blk != nil {
+			secID = blk.SectionID
+		}
+	}
+	a.openReaderAt(anc.BookID, secID, highlight, targetBlockID, true)
+}
+
+func (a *App) openAdjacentChapter(delta int) {
+	r := &a.m.reader
+	if strings.TrimSpace(r.BookID) == "" || len(r.Chapters) == 0 {
+		return
+	}
+	idx := -1
+	for i, ch := range r.Chapters {
+		if ch.SectionID == r.SectionID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		idx = 0
+	}
+	next := idx + delta
+	if next < 0 || next >= len(r.Chapters) {
+		return
+	}
+	a.openReaderAt(r.BookID, r.Chapters[next].SectionID, "", "", true)
+}
+
+func (a *App) jumpToReaderPassage(index int) {
+	r := &a.m.reader
+	if index < 0 || index >= len(r.Passages) {
+		return
+	}
+	a.selectPassage(index, "")
+	r.ScrollPassage = index
+	r.ScrollToPassage = true
 }
 
 func (a *App) applyMagpie(idx int) {
@@ -4182,17 +4318,16 @@ func (a *App) exportKnowledgeAsync(kind string) {
 func (a *App) runPaletteItem(it views.PaletteItem) {
 	a.m.palette.Open = false
 	switch it.Kind {
+	case "search":
+		a.openSearchView(orDefaultStr(it.Query, a.m.palette.Query))
 	case "view":
 		a.activateTab(it.ID)
 	case "book":
-		a.loadReaderBook(it.ID, "", "")
-		a.activateTab("reader")
+		a.openReaderAt(it.ID, "", "", "", true)
 	case "wiki":
-		a.selectWikiPage(it.ID)
-		a.activateTab("wiki")
+		a.openWikiPage(it.ID, true)
 	case "output":
-		a.m.outputs.SelectedID = it.ID
-		a.activateTab("outputs")
+		a.openOutputByID(it.ID, true)
 	case "action":
 		if it.ID == "toggle_theme" {
 			a.m.settings.DarkMode = !a.m.settings.DarkMode

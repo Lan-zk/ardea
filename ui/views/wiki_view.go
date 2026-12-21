@@ -1,6 +1,7 @@
 package views
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -26,22 +27,41 @@ type WikiParagraph struct {
 	Cites   []string
 }
 
+// WikiTypeFilter is one page-type chip in the Wiki directory.
+type WikiTypeFilter struct {
+	Key   string
+	Label string
+}
+
+// WikiHeading is one H2 heading used by the in-page TOC.
+type WikiHeading struct {
+	Title  string
+	Offset int
+}
+
 // WikiViewState holds the state of the standalone 2-column Obsidian/Waitforit Wiki knowledge base.
 type WikiViewState struct {
 	FilterQuery string
-	TypeFilter  string // "all" | "concept" | "topic" | "person" | "place" | "event" | "claim"
+	TypeFilter  string // "all" | "concept" | "topic" | "person" | "place" | "event" | "claim" | custom
 	Items       []WikiItem
 
-	Slug       string
-	Title      string
-	PageType   string
-	Status     string
-	Locked     bool
-	Preview    bool
-	Markdown   string
-	AnchorMap  map[string]string
-	Paragraphs []WikiParagraph
-	Backlinks  []string
+	Slug              string
+	Title             string
+	PageType          string
+	Status            string
+	Locked            bool
+	Preview           bool
+	Markdown          string
+	AnchorMap         map[string]string
+	Paragraphs        []WikiParagraph
+	Backlinks         []string
+	Incoming          []string // true incoming backlinks: pages linking to this page
+	Outgoing          []string // outgoing wikilinks mentioned by this page
+	CustomTypeFilters []WikiTypeFilter
+
+	TOCJumpPending bool
+	TOCJumpOffset  int
+	LastTOCJumpY   float32
 
 	Mode       string // "read" | "split" | "source"
 	Editing    bool
@@ -66,17 +86,16 @@ type WikiActions struct {
 	OnAskAboutPage func(slug string)
 }
 
-var wikiTypeFilters = []struct {
-	Key   string
-	Label string
-}{
+var wikiTypeFilters = []WikiTypeFilter{
 	{"all", "全部"},
 	{"topic", "主题"},
 	{"concept", "概念"},
 	{"person", "人物"},
 	{"place", "地点"},
 	{"event", "事件"},
+	{"work", "著作"},
 	{"claim", "命题"},
+	{"source", "来源"},
 }
 
 var wikiEditorModes = []struct {
@@ -118,6 +137,9 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 		st.Editing = st.Mode != "read"
 	}
 	filtered := filterWikiItems(st.Items, st.FilterQuery, st.TypeFilter)
+	typeFilters := make([]WikiTypeFilter, 0, len(wikiTypeFilters)+len(st.CustomTypeFilters))
+	typeFilters = append(typeFilters, wikiTypeFilters...)
+	typeFilters = append(typeFilters, st.CustomTypeFilters...)
 
 	openWiki := act.OnOpenWikiLink
 	if openWiki == nil {
@@ -129,7 +151,7 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 		v.Column().Width(256).Shrink(0).Background(tok.Bg).Pad(12).Gap(8).FillHeight().Children(func() {
 			v.TextField(&st.FilterQuery, "", "筛选 Wiki...")
 			v.Flow().Gap(4).Children(func() {
-				for _, tf := range wikiTypeFilters {
+				for _, tf := range typeFilters {
 					item := tf
 					active := st.TypeFilter == item.Key
 					bg := tok.Bg
@@ -189,6 +211,11 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 		})
 
 		v.Row().Width(1).FillHeight().Background(tok.Border)
+
+		if st.Mode == "read" {
+			renderWikiReading(tok, st, act, openWiki)
+			return
+		}
 
 		// Right Waitforit/Obsidian reading & editing stage.
 		v.Scroll().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
@@ -369,6 +396,199 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 			})
 		})
 	})
+}
+
+func renderWikiReading(tok Tokens, st *WikiViewState, act WikiActions, openWiki func(string)) {
+	if strings.TrimSpace(st.Slug) == "" {
+		v.Scroll().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
+			v.Column().FillWidth().Items(v.Center).Children(func() {
+				v.Column().PadX(36).PadY(26).Gap(16).MaxWidth(760).FillWidth().Children(func() {
+					EmptyState(tok, IconWiki, "选择左侧任意 Wiki 条目开始阅读",
+						"Wiki 区分概念、主题、人物、地点、事件与命题；每个段落都标注原典引文，点击引文编号可在右侧伴读检视器核对原文与各书立场。", nil)
+				})
+			})
+		})
+		return
+	}
+	articleMD := wikiArticleMarkdown(st)
+	renderedSource, _ := PreprocessArdeaMarkdownWithMap(articleMD, st.AnchorMap)
+	headings := extractWikiHeadings(renderedSource)
+	paneMaxW := float32(760)
+
+	v.Column().Grow(1).FillHeight().Background(tok.Bg).Items(v.Center).Children(func() {
+		v.Column().PadX(36).PadY(18).Gap(12).MaxWidth(paneMaxW).FillWidth().Grow(1).FillHeight().Children(func() {
+			tBg, tFg := WikiTypeBadgeColors(tok, st.PageType)
+			lockLabel := "锁定"
+			if st.Locked {
+				lockLabel = "解锁"
+			}
+			v.Wrap(orDefault(st.Title, st.Slug)).FontSize(26).Bold().Color(tok.Text)
+			v.Flow().Gap(6).Children(func() {
+				Pill(WikiTypeLabel(st.PageType), tBg, tFg)
+				if st.Locked {
+					Pill("人工节保护", tok.DirectBg, tok.DirectFg)
+				}
+				if st.Preview {
+					Pill("预览编译", tok.WarnBg, tok.WarnFg)
+				}
+				if st.Status == "needs_review" {
+					Pill("含待复核引文", tok.DangerBg, tok.DangerFg)
+				}
+			})
+			v.Flow().Gap(8).Children(func() {
+				v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(7).Pad(2).Gap(2).Shrink(0).Children(func() {
+					for _, md := range wikiEditorModes {
+						modeItem := md
+						if segBtn(tok, modeItem.Label, st.Mode == modeItem.Key) {
+							if st.Mode != modeItem.Key {
+								st.Mode = modeItem.Key
+								st.Editing = modeItem.Key != "read"
+								if st.Editing && strings.TrimSpace(st.EditBody) == "" {
+									st.EditBody = wikiArticleMarkdown(st)
+								}
+								if act.OnChangeMode != nil {
+									act.OnChangeMode(modeItem.Key)
+								}
+							}
+						}
+					}
+				})
+				if v.Button("围绕提问").Small().Secondary().Clicked() && act.OnAskAboutPage != nil {
+					act.OnAskAboutPage(st.Slug)
+				}
+				if v.Button("重编").Icon(IconRefresh).Small().Outline().Clicked() && act.OnRebuildPage != nil {
+					act.OnRebuildPage(st.Slug)
+				}
+				if v.Button(lockLabel).Small().Ghost().Clicked() && act.OnToggleLock != nil {
+					act.OnToggleLock()
+				}
+			})
+			if len(headings) > 0 {
+				v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).PadX(10).PadY(7).Gap(5).Children(func() {
+					v.Row().Gap(6).Items(v.Center).Children(func() {
+						v.Text("目录").FontSize(11).Bold().Color(tok.TextMuted).Grow(1)
+						v.Text(fmt.Sprintf("%d 个小节", len(headings))).FontSize(10.5).Color(tok.TextFaint)
+					})
+					v.Flow().Gap(5).Children(func() {
+						for hi, h := range headings {
+							hh := h
+							v.Key("wiki-toc:" + strconv.Itoa(hi))
+							btn := v.Button(TruncateLabel(hh.Title, 20)).XSmall().Ghost().Hit(v.ID(), "目录 · "+hh.Title)
+							if btn.Clicked() {
+								st.TOCJumpPending = true
+								st.TOCJumpOffset = hh.Offset
+							}
+						}
+					})
+				})
+			}
+			v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+
+			articleScroll := v.Scroll().Grow(1).FillWidth().Children(func() {
+				v.Column().PadX(0).PadY(4).Gap(16).FillWidth().Children(func() {
+					RenderMarkdownBlock(tok, &st.ArticleMD, "Wiki 正文", orDefault(articleMD, "暂无正文内容。"), MarkdownBlockOpts{
+						AnchorMap: st.AnchorMap,
+						OnClickCite: func(id string) {
+							st.ActiveCite = id
+							if act.OnSelectCite != nil {
+								act.OnSelectCite(id)
+							}
+						},
+						OnClickWiki: openWiki,
+					})
+
+					cites := st.ArticleMD.Cites
+					if len(cites) == 0 {
+						for _, p := range st.Paragraphs {
+							cites = append(cites, p.Cites...)
+						}
+					}
+					if len(cites) > 0 {
+						v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+						v.Row().Gap(8).Items(v.Center).Children(func() {
+							v.Text("原典引文").FontSize(11.5).Bold().Color(tok.TextMuted)
+							v.Flow().Gap(6).Grow(1).Children(func() {
+								seen := map[string]bool{}
+								for ci, cid := range cites {
+									if cid == "" || seen[cid] {
+										continue
+									}
+									seen[cid] = true
+									anchorID := cid
+									active := st.ActiveCite == anchorID
+									if CiteChip(tok, "cite:"+anchorID+strconv.Itoa(ci), anchorID, active) {
+										st.ActiveCite = anchorID
+										if act.OnSelectCite != nil {
+											act.OnSelectCite(anchorID)
+										}
+									}
+								}
+							})
+						})
+					}
+
+					renderWikiBacklinkSections(tok, st, openWiki)
+				})
+			})
+			if st.TOCJumpPending {
+				if y, ok := st.ArticleMD.SourceOffsetY(st.TOCJumpOffset); ok {
+					if y < 0 {
+						y = 0
+					}
+					articleScroll.ScrollState().ScrollTo(y)
+					st.LastTOCJumpY = y
+				}
+				st.TOCJumpPending = false
+			}
+		})
+	})
+}
+
+func renderWikiBacklinkSections(tok Tokens, st *WikiViewState, openWiki func(string)) {
+	if len(st.Incoming) > 0 {
+		v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).PadX(14).PadY(10).Gap(6).Children(func() {
+			v.Text("入链 · 引用本页").FontSize(11.5).Bold().Color(tok.TextMuted)
+			v.Flow().Gap(6).Children(func() {
+				for bi, bl := range st.Incoming {
+					target := bl
+					v.Key("inlink:" + strconv.Itoa(bi))
+					if v.Button("[[ "+TruncateLabel(target, 20)+" ]]").Small().Ghost().Clicked() && openWiki != nil {
+						openWiki(target)
+					}
+				}
+			})
+		})
+	}
+	if len(st.Outgoing) > 0 {
+		v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).PadX(14).PadY(10).Gap(6).Children(func() {
+			v.Text("出链 · 本页提及").FontSize(11.5).Bold().Color(tok.TextMuted)
+			v.Flow().Gap(6).Children(func() {
+				for bi, bl := range st.Outgoing {
+					target := bl
+					v.Key("outlink:" + strconv.Itoa(bi))
+					if v.Button("[[ "+TruncateLabel(target, 20)+" ]]").Small().Ghost().Clicked() && openWiki != nil {
+						openWiki(target)
+					}
+				}
+			})
+		})
+	}
+}
+
+func extractWikiHeadings(src string) []WikiHeading {
+	var out []WikiHeading
+	offset := 0
+	for _, line := range strings.SplitAfter(src, "\n") {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\n"))
+		if strings.HasPrefix(trimmed, "## ") {
+			title := strings.TrimSpace(strings.TrimPrefix(trimmed, "## "))
+			if title != "" {
+				out = append(out, WikiHeading{Title: title, Offset: offset + strings.Index(line, "## ")})
+			}
+		}
+		offset += len(line)
+	}
+	return out
 }
 
 func wikiArticleMarkdown(st *WikiViewState) string {

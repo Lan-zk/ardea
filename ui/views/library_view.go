@@ -17,10 +17,14 @@ type BookCard struct {
 	ID               string
 	Title            string
 	Author           string
+	WorkID           string
+	IndexOnly        bool
 	Format           string
 	Lang             string
 	Sections         int
+	CardCount        int
 	WikiCount        int
+	NeedsReviewCount int
 	Indexed          bool
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
@@ -75,8 +79,24 @@ type LibraryViewState struct {
 	FocusActive  bool
 	FocusBookIDs []string
 
-	// Book classification editor.
+	// Focus bar collapse + Shelf CRUD editor.
+	FocusBarCollapsed bool
+	ShelfEditorOpen   bool
+	ShelfEditID       string
+	ShelfName         string
+	ShelfTagsAll      string
+	ShelfTagsAny      string
+	ShelfExcludeTags  string
+	ShelfProfiles     string
+	ShelfStatus       string
+
+	// Book classification & dossier editor.
 	ClassBookID           string
+	ClassTitle            string
+	ClassAuthor           string
+	ClassWorkID           string
+	ClassIndexOnly        bool
+	ClassConfirmDelete    bool
 	ClassTags             []string
 	ClassTagInput         string
 	ClassProfile          string
@@ -108,7 +128,12 @@ type LibraryActions struct {
 	OnCreateLib          func(name, dir string)
 	OnFocusScope         func(scope model.Scope, label string)
 	OnClearFocus         func()
+	OnToggleFocusBar     func()
+	OnSaveShelf          func(def model.ShelfDefinition)
+	OnDeleteShelf        func(id string)
 	OnSaveClassification func(bookID string, c model.BookClassification)
+	OnDeleteBook         func(bookID string)
+	OnReparseBook        func(bookID string)
 	OnStartBookOCR       func(bookID string)
 	OnAdoptBookOCR       func()
 	OnCancelBookOCR      func()
@@ -295,10 +320,7 @@ func RenderLibrary(tok Tokens, st *LibraryViewState, act LibraryActions) {
 					for i, b := range filtered {
 						book := b
 						cs := BookCoverStyleFor(book.ID)
-						pct := "0%"
-						if book.Indexed {
-							pct = "100%"
-						}
+						covText := bookCoverageText(book)
 						v.KeyInt(i)
 						v.Row().Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(12).PadY(10).Gap(12).Items(v.Center).Children(func() {
 							v.Row().Background(cs.Bg).Radius(5).PadX(8).PadY(5).Children(func() {
@@ -314,7 +336,10 @@ func RenderLibrary(tok Tokens, st *LibraryViewState, act LibraryActions) {
 										Pill("有建议标签", tok.WarnBg, tok.WarnFg)
 									}
 								})
-								meta := TruncateLabel(orDefault(book.Author, "未知作者"), 28) + " · " + fmt.Sprintf("%d 章节 · 索引 %s", book.Sections, pct)
+								meta := TruncateLabel(orDefault(book.Author, "未知作者"), 28) + " · " + fmt.Sprintf("%d 章节 · %s", book.Sections, covText)
+								if book.NeedsReviewCount > 0 {
+									meta += fmt.Sprintf(" · 待复核 %d", book.NeedsReviewCount)
+								}
 								if !book.CreatedAt.IsZero() {
 									meta += " · 导入 " + book.CreatedAt.Format("2006-01-02")
 								}
@@ -354,11 +379,16 @@ func RenderLibrary(tok Tokens, st *LibraryViewState, act LibraryActions) {
 				for i, b := range filtered {
 					book := b
 					cs := BookCoverStyleByIndex(book.ID, i)
-					pctText := "0%"
-					pctFrac := float32(0.06)
-					if book.Indexed {
-						pctText = "100%"
-						pctFrac = 1.0
+					covText := bookCoverageText(book)
+					pctFrac := float32(0)
+					if book.Sections > 0 {
+						pctFrac = float32(book.CardCount) / float32(book.Sections)
+						if pctFrac > 1 {
+							pctFrac = 1
+						}
+						if pctFrac < 0 {
+							pctFrac = 0
+						}
 					}
 					hasSuggestions := len(book.SuggestedTags) > 0 || strings.TrimSpace(book.SuggestedProfile) != ""
 					v.Key("book:" + book.ID)
@@ -397,7 +427,10 @@ func RenderLibrary(tok Tokens, st *LibraryViewState, act LibraryActions) {
 						}
 
 						v.Column().Gap(6).Children(func() {
-							sub := "索引 " + pctText
+							sub := covText
+							if book.NeedsReviewCount > 0 {
+								sub += fmt.Sprintf(" · 待复核 %d", book.NeedsReviewCount)
+							}
 							if !book.CreatedAt.IsZero() {
 								sub += " · " + book.CreatedAt.Format("01-02")
 							}
@@ -530,6 +563,11 @@ func modeBtn(label string, active bool) bool {
 		b = b.Ghost()
 	}
 	return b.Clicked()
+}
+
+// bookCoverageText renders real S1 card extraction coverage from ListBookStats.
+func bookCoverageText(book BookCard) string {
+	return fmt.Sprintf("提取 %d/%d 章", book.CardCount, book.Sections)
 }
 
 // SortBooks returns a deterministically sorted copy of books according to sortBy.
@@ -709,7 +747,17 @@ func renderLibraryFocusBar(tok Tokens, st *LibraryViewState, scoped []BookCard, 
 			}
 			v.Spacer()
 			v.Text("同步收窄 知识地图 · Wiki · 问答").FontSize(11).Color(tok.TextFaint)
+			toggleLabel := "收起筛选"
+			if st.FocusBarCollapsed {
+				toggleLabel = "展开筛选"
+			}
+			if v.Button(toggleLabel).XSmall().Ghost().Clicked() {
+				st.FocusBarCollapsed = !st.FocusBarCollapsed
+			}
 		})
+		if st.FocusBarCollapsed {
+			return
+		}
 
 		tags := BuildTagTree(st.Books)
 		if len(tags) > 0 {
@@ -760,6 +808,18 @@ func renderLibraryFocusBar(tok Tokens, st *LibraryViewState, scoped []BookCard, 
 					act.OnFocusScope(sh.Scope, orDefault(sh.Name, sh.ID))
 				}
 			}
+			if v.Button("新建书架").XSmall().Outline().Clicked() {
+				st.ShelfEditorOpen = !st.ShelfEditorOpen
+				if st.ShelfEditorOpen {
+					st.ShelfEditID = ""
+					st.ShelfName = ""
+					st.ShelfTagsAll = ""
+					st.ShelfTagsAny = ""
+					st.ShelfExcludeTags = ""
+					st.ShelfProfiles = ""
+					st.ShelfStatus = ""
+				}
+			}
 			uncat := uncategorizedBookIDs(st.Books)
 			active := st.FocusActive && st.FocusLabel == "未分类"
 			bg, fg, bd := tok.Bg, tok.TextMuted, tok.BorderSub
@@ -779,6 +839,87 @@ func renderLibraryFocusBar(tok Tokens, st *LibraryViewState, scoped []BookCard, 
 				act.OnFocusScope(model.Scope{BookIDs: ids}, "未分类")
 			}
 		})
+		if st.ShelfEditorOpen {
+			renderShelfEditor(tok, st, act)
+		}
+	})
+}
+
+func splitCommaList(raw string) []string {
+	var out []string
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '，' }) {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func renderShelfEditor(tok Tokens, st *LibraryViewState, act LibraryActions) {
+	v.Key("shelf-editor")
+	v.Column().Background(tok.Surface).Border(1, tok.Border).Radius(8).PadX(10).PadY(8).Gap(6).Children(func() {
+		v.Row().Gap(6).Items(v.Center).Children(func() {
+			title := "新建书架"
+			if st.ShelfEditID != "" {
+				title = "编辑书架"
+			}
+			v.Text(title).FontSize(11.5).Bold().Color(tok.Text)
+			v.Text("标签与画像用逗号分隔；留空表示不限").FontSize(10.5).Color(tok.TextFaint)
+			v.Spacer()
+			if strings.TrimSpace(st.ShelfStatus) != "" {
+				v.Text(st.ShelfStatus).FontSize(10.5).Color(tok.TextMuted)
+			}
+		})
+		v.Row().Gap(6).Items(v.Center).Children(func() {
+			v.TextField(&st.ShelfName, "书架名称", "书架名称").Width(140)
+			v.TextField(&st.ShelfTagsAll, "全部标签", "全部标签（如 哲学/伦理）").Grow(1)
+			v.TextField(&st.ShelfTagsAny, "任一标签", "任一标签").Grow(1)
+		})
+		v.Row().Gap(6).Items(v.Center).Children(func() {
+			v.TextField(&st.ShelfProfiles, "画像", "画像 (academic, fiction)").Width(170)
+			v.TextField(&st.ShelfExcludeTags, "排除标签", "排除标签").Grow(1)
+			if v.Button("保存书架").Small().Clicked() && act.OnSaveShelf != nil {
+				def := model.ShelfDefinition{
+					ID:          st.ShelfEditID,
+					Name:        strings.TrimSpace(st.ShelfName),
+					TagsAll:     splitCommaList(st.ShelfTagsAll),
+					TagsAny:     splitCommaList(st.ShelfTagsAny),
+					ExcludeTags: splitCommaList(st.ShelfExcludeTags),
+					Profiles:    splitCommaList(st.ShelfProfiles),
+				}
+				if def.Name != "" {
+					act.OnSaveShelf(def)
+				}
+			}
+			if v.Button("取消").XSmall().Ghost().Clicked() {
+				st.ShelfEditorOpen = false
+				st.ShelfStatus = ""
+			}
+		})
+		if len(st.Shelves) > 0 {
+			v.Flow().Gap(5).Items(v.Center).Children(func() {
+				v.Text("已有书架").FontSize(10.5).Color(tok.TextFaint)
+				for si, sh := range st.Shelves {
+					shelf := sh
+					v.Key("shelf-manage:" + strconv.Itoa(si))
+					v.Row().Background(tok.Card).Border(1, tok.BorderSub).Radius(5).PadSides(8, 2, 4, 8).Gap(4).Items(v.Center).Children(func() {
+						v.Text(orDefault(shelf.Name, shelf.ID)).FontSize(11).Color(tok.Text)
+						if v.Button("编辑").XSmall().Ghost().Clicked() {
+							st.ShelfEditID = shelf.ID
+							st.ShelfName = shelf.Name
+							st.ShelfTagsAll = strings.Join(shelf.Scope.TagsAll, ", ")
+							st.ShelfTagsAny = strings.Join(shelf.Scope.TagsAny, ", ")
+							st.ShelfExcludeTags = strings.Join(shelf.Scope.ExcludeTags, ", ")
+							st.ShelfProfiles = strings.Join(shelf.Scope.Profiles, ", ")
+							st.ShelfStatus = ""
+						}
+						if v.Button("删除").XSmall().Ghost().Clicked() && act.OnDeleteShelf != nil {
+							act.OnDeleteShelf(shelf.ID)
+						}
+					})
+				}
+			})
+		}
 	})
 }
 
@@ -812,7 +953,7 @@ func renderClassificationEditor(tok Tokens, st *LibraryViewState, book *BookCard
 	v.Key("class-editor")
 	v.Column().Background(tok.Surface).Border(1, tok.Accent).Radius(10).PadX(14).PadY(11).Gap(8).Children(func() {
 		v.Row().Gap(8).Items(v.Center).Children(func() {
-			v.Text("书籍分类").FontSize(12.5).Bold().Color(tok.Text)
+			v.Text("书籍分类与档案").FontSize(12.5).Bold().Color(tok.Text)
 			v.Text(FormatBookTitle(TruncateLabel(book.Title, 32))).FontSize(12).Color(tok.TextMuted).Grow(1).Ellipsis()
 			if st.ClassTagSource == model.TagSourceHuman {
 				Pill("人工确认 · human", tok.DirectBg, tok.DirectFg)
@@ -823,6 +964,16 @@ func renderClassificationEditor(tok Tokens, st *LibraryViewState, book *BookCard
 				st.ClassBookID = ""
 				st.ClassStatus = ""
 			}
+		})
+		v.Row().Gap(8).Items(v.Center).Children(func() {
+			v.Text("书名").FontSize(11).Color(tok.TextFaint)
+			v.TextField(&st.ClassTitle, "书名", "书名").Grow(1)
+			v.Text("作者").FontSize(11).Color(tok.TextFaint)
+			v.TextField(&st.ClassAuthor, "作者", "作者").Width(150)
+			v.TextField(&st.ClassWorkID, "作品ID", "WorkID（同名作品归并）").Width(190)
+		})
+		v.Row().Gap(8).Items(v.Center).Children(func() {
+			v.Switch(&st.ClassIndexOnly, "仅索引 (IndexOnly，不参与正文精读)")
 		})
 		v.Flow().Gap(6).Items(v.Center).Children(func() {
 			v.Text("标签").FontSize(11).Color(tok.TextFaint)
@@ -882,8 +1033,12 @@ func renderClassificationEditor(tok Tokens, st *LibraryViewState, book *BookCard
 					}
 					if act.OnSaveClassification != nil {
 						act.OnSaveClassification(st.ClassBookID, model.BookClassification{
-							Profile: st.ClassProfile,
-							Tags:    st.ClassTags,
+							Title:     st.ClassTitle,
+							Author:    st.ClassAuthor,
+							WorkID:    st.ClassWorkID,
+							IndexOnly: st.ClassIndexOnly,
+							Profile:   st.ClassProfile,
+							Tags:      st.ClassTags,
 						})
 					}
 				}
@@ -892,12 +1047,31 @@ func renderClassificationEditor(tok Tokens, st *LibraryViewState, book *BookCard
 		v.Row().Gap(8).Items(v.Center).Children(func() {
 			if v.Button("保存分类").Icon(IconCheck).Small().Clicked() && act.OnSaveClassification != nil {
 				act.OnSaveClassification(st.ClassBookID, model.BookClassification{
-					Profile: st.ClassProfile,
-					Tags:    st.ClassTags,
+					Title:     st.ClassTitle,
+					Author:    st.ClassAuthor,
+					WorkID:    st.ClassWorkID,
+					IndexOnly: st.ClassIndexOnly,
+					Profile:   st.ClassProfile,
+					Tags:      st.ClassTags,
 				})
 			}
+			if v.Button("重新解析").Small().Outline().Clicked() && act.OnReparseBook != nil {
+				act.OnReparseBook(st.ClassBookID)
+			}
 			if strings.TrimSpace(st.ClassStatus) != "" {
-				v.Text(st.ClassStatus).FontSize(11.5).Color(tok.TextMuted)
+				v.Text(st.ClassStatus).FontSize(11.5).Color(tok.TextMuted).Grow(1).Ellipsis()
+			}
+			v.Spacer()
+			if st.ClassConfirmDelete {
+				v.Text("确认删除此书及其索引？").FontSize(11.5).Color(tok.DangerFg)
+				if v.Button("确认删除").Small().Danger().Clicked() && act.OnDeleteBook != nil {
+					act.OnDeleteBook(st.ClassBookID)
+				}
+				if v.Button("取消删除").Small().Ghost().Clicked() {
+					st.ClassConfirmDelete = false
+				}
+			} else if v.Button("删除书籍").Small().DangerOutline().Clicked() {
+				st.ClassConfirmDelete = true
 			}
 		})
 	})

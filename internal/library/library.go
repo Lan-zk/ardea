@@ -330,6 +330,9 @@ func SaveCurationBooks(root string, cb model.CurationBooks) error {
 		cb.Books = make(map[string]model.BookClassification)
 	}
 	for id, c := range cb.Books {
+		c.Title = strings.TrimSpace(c.Title)
+		c.Author = strings.TrimSpace(c.Author)
+		c.WorkID = strings.TrimSpace(c.WorkID)
 		c.Profile = model.NormalizeProfile(c.Profile)
 		c.Tags = model.NormalizeTags(c.Tags)
 		c.SuggestedProfile = model.NormalizeProfile(c.SuggestedProfile)
@@ -371,6 +374,9 @@ func SaveCurationTaxonomy(root string, ct model.CurationTaxonomy) error {
 func (l *Library) Classification(bookID, legacyGenre string) model.BookClassification {
 	if l != nil {
 		if c, ok := l.Books.Books[bookID]; ok {
+			c.Title = strings.TrimSpace(c.Title)
+			c.Author = strings.TrimSpace(c.Author)
+			c.WorkID = strings.TrimSpace(c.WorkID)
 			c.Profile = model.NormalizeProfile(c.Profile)
 			c.Tags = model.NormalizeTags(c.Tags)
 			c.SuggestedProfile = model.NormalizeProfile(c.SuggestedProfile)
@@ -393,17 +399,126 @@ func (l *Library) Classification(bookID, legacyGenre string) model.BookClassific
 	return model.BookClassification{Tags: []string{genre}}
 }
 
-// ApplyBookClassification overlays c onto b's classification fields.
+// ApplyBookClassification overlays c onto b's classification and override fields.
 func ApplyBookClassification(b *model.Book, c model.BookClassification) {
 	if b == nil {
 		return
 	}
+	if t := strings.TrimSpace(c.Title); t != "" {
+		b.Title = t
+	}
+	if a := strings.TrimSpace(c.Author); a != "" {
+		b.Author = a
+	}
+	b.WorkID = strings.TrimSpace(c.WorkID)
+	b.IndexOnly = c.IndexOnly
 	b.Profile = c.Profile
 	b.Tags = append([]string(nil), c.Tags...)
 	b.TagSource = c.TagSource
 	b.SuggestedTags = append([]string(nil), c.SuggestedTags...)
 	b.SuggestedProfile = c.SuggestedProfile
 	b.ParserHint = c.ParserHint
+}
+
+// SaveCurationPins normalizes and atomically writes curation/pins.yaml.
+func SaveCurationPins(root string, pins model.CurationPins) error {
+	pins.PinnedPages = model.NormalizeTags(pins.PinnedPages)
+	pins.HiddenNodes = model.NormalizeTags(pins.HiddenNodes)
+	if pins.BookMeta == nil {
+		pins.BookMeta = make(map[string]model.BookOverride)
+	}
+	raw, err := yaml.Marshal(pins)
+	if err != nil {
+		return fmt.Errorf("marshal curation pins: %w", err)
+	}
+	return writeFileAtomic(filepath.Join(root, "curation", "pins.yaml"), raw, 0o644)
+}
+
+// MigrateCuration performs an idempotent one-time migration consolidating:
+// 1. legacy curation/pins.yaml book_overrides -> curation/books.yaml
+// 2. legacy schema/wiki.toml pinned_pages -> curation/pins.yaml
+func MigrateCuration(root string) (bool, error) {
+	curationDir := filepath.Join(root, "curation")
+	_, _, pins, err := LoadCuration(curationDir)
+	if err != nil {
+		return false, err
+	}
+	books, err := LoadCurationBooks(curationDir)
+	if err != nil {
+		return false, err
+	}
+	wikiPath := filepath.Join(root, "schema", "wiki.toml")
+	wikiCfg, wikiErr := LoadSchemaWiki(wikiPath)
+	if wikiErr != nil && !os.IsNotExist(wikiErr) {
+		return false, wikiErr
+	}
+
+	changedBooks := false
+	changedPins := false
+	changedWiki := false
+
+	if len(pins.BookMeta) > 0 {
+		for bookID, ov := range pins.BookMeta {
+			cur, exists := books.Books[bookID]
+			if ovTitle := strings.TrimSpace(ov.Title); ovTitle != "" {
+				if exists && cur.Title != "" && cur.Title != ovTitle {
+					return false, fmt.Errorf("curation migration conflict for %s title: books.yaml=%q vs pins.yaml=%q", bookID, cur.Title, ovTitle)
+				}
+				cur.Title = ovTitle
+			}
+			if ovAuthor := strings.TrimSpace(ov.Author); ovAuthor != "" {
+				if exists && cur.Author != "" && cur.Author != ovAuthor {
+					return false, fmt.Errorf("curation migration conflict for %s author: books.yaml=%q vs pins.yaml=%q", bookID, cur.Author, ovAuthor)
+				}
+				cur.Author = ovAuthor
+			}
+			if ovGenre := strings.TrimSpace(ov.Genre); ovGenre != "" {
+				if model.IsKnownProfile(ovGenre) {
+					normProf := model.NormalizeProfile(ovGenre)
+					if exists && cur.Profile != "" && cur.Profile != normProf {
+						return false, fmt.Errorf("curation migration conflict for %s profile: books.yaml=%q vs pins.yaml=%q", bookID, cur.Profile, normProf)
+					}
+					if cur.Profile == "" {
+						cur.Profile = normProf
+					}
+				} else if len(cur.Tags) == 0 {
+					cur.Tags = []string{ovGenre}
+				}
+			}
+			if cur.TagSource == "" {
+				cur.TagSource = model.TagSourceHuman
+			}
+			books.Books[bookID] = cur
+			changedBooks = true
+		}
+		pins.BookMeta = make(map[string]model.BookOverride)
+		changedPins = true
+	}
+
+	if wikiErr == nil && len(wikiCfg.PinnedPages) > 0 {
+		merged := model.NormalizeTags(append(append([]string(nil), pins.PinnedPages...), wikiCfg.PinnedPages...))
+		pins.PinnedPages = merged
+		wikiCfg.PinnedPages = nil
+		changedPins = true
+		changedWiki = true
+	}
+
+	if changedBooks {
+		if err := SaveCurationBooks(root, books); err != nil {
+			return false, err
+		}
+	}
+	if changedPins {
+		if err := SaveCurationPins(root, pins); err != nil {
+			return false, err
+		}
+	}
+	if changedWiki {
+		if err := SaveSchemaWiki(root, wikiCfg); err != nil {
+			return false, err
+		}
+	}
+	return changedBooks || changedPins || changedWiki, nil
 }
 
 // MergeAISuggestedClassification writes AI suggestions into current while

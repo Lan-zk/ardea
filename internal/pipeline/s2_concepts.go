@@ -449,6 +449,11 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	bans := append(slices.Clone(merges.DoNotMerge), extraBans...)
 	g := groups{parent: map[string]string{}, bans: bans}
 	classes := b.bookClassifications(ctx)
+	if len(classes) > 0 {
+		cards = slices.DeleteFunc(cards, func(c model.SectionCard) bool {
+			return classes[c.BookID].IndexOnly
+		})
+	}
 	// Inferred mentions are not independent evidence for blocking cross-book aliases.
 	for id, c := range classes {
 		if c.TagSource == model.TagSourceAISuggested {
@@ -610,6 +615,11 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	docs, err := b.documents(ctx, nil)
 	if err != nil {
 		return nil, nil, err
+	}
+	if len(classes) > 0 {
+		docs = slices.DeleteFunc(docs, func(d *model.CanonicalDocument) bool {
+			return d == nil || classes[d.Book.BookID].IndexOnly
+		})
 	}
 	inline := bilingualPairs(docs, cards, kinds, g)
 	s2Schema := map[string]any{
