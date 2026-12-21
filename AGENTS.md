@@ -23,6 +23,15 @@
 
 ## 4. 安全与仓库卫生
 
-- **凭据隔离**：API Key 只能写入 `.ardea.credentials.toml`（权限 `0600`），`ardea.toml` 保持无明文密钥。
+- **凭据隔离**：书库大模型与 Embedding API Key 只能写入书库 `<library>/.ardea.credentials.toml`（权限 `0600`），`ardea.toml` 保持无明文密钥；插件自身敏感凭据（`secret` 类型配置）必须独立隔离存放在宿主受控的本机存储目录（Unix `0600` / Windows 用户私有 ACL）中，仅在受权执行时通过任务私有 `0600` 临时文件 `ARDEA_PLUGIN_SETTINGS_FILE` 注入对应插件，严禁写入 `ardea.toml`、`plugins.toml`、日志或 HTTP 接口响应。
 - **严禁入库内容**：绝不将任何真实 API Key、私有内网/Tailscale IP、用户个人电子书或 `./test-lib/` 写入 Git 跟踪文件、代码默认值或测试用例。
 - **Git 操作边界**：除非用户明确要求，否则不要执行 `git push`。
+
+## 5. 多 Agent 协作与任务委派
+
+后续开发与验证任务由主控 Agent 根据任务复杂度与模型专长自主统筹委派，无需重复向用户确认：
+
+- **Claude Code（`opencode-go/deepseek-v4.1-flash`，`effort=max`）**：适合规范明确的多文件实现、UI 视图重构、测试补全与常规功能落地。
+- **Codex（`gpt-6.3-astra`，`effort=low` 或 `medium`）**：适合高安全边界、跨平台锁与并发事务、文件系统隔离、底层不变量修复及只读对抗评审。
+- **内置 Gemini 子代理 / 主控直写**：适合调研检索、文档沉淀、轻量并行子任务与跨阶段集成验收。
+- **委派纪律**：并行派发时必须划清文件所有权避免写冲突；所有外部委派产出必须由主控通过 `go test` / `go build` 实测验收，不盲信汇报。
