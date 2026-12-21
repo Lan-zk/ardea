@@ -1,5 +1,7 @@
 # Ardea desktop and Viva v0.6.0
 
+> 历史基线记录：本文基于早期 Viva `v0.6.0` 撰写；当前项目不锁定旧版本、默认跟进最新 Viva（具体版本以 `go.mod` 为准）。文末的 macOS `runtime.LockOSThread()` 机制说明仍然有效。
+
 ## Versioned API
 
 The local building-with-viva guide describes a separate flex package and a ui.Tree identity registry. The downloaded v0.6.0 module has no flex directory. The release's examples/guides/hello uses ui.NewPage with a ui.C declaration function. Page.Config installs immediate-mode painting and input routing. The underlying view is private. ui.Tree is a tree widget.

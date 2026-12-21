@@ -10,7 +10,7 @@
 ## 2. 技术栈与依赖红线
 
 - **核心语言**：纯 Go（`CGO_ENABLED=0` 可交叉编译 CLI 与后台核心）；**禁止使用 Rust** 作为核心语言。
-- **桌面端 UI**：基于 `github.com/vivaui/viva`（当前锁定 `v0.6.0`；macOS 构建需 CGO 与 `init()` 中 `runtime.LockOSThread()`）。
+- **桌面端 UI**：基于 `github.com/vivaui/viva`（不锁定旧版本，默认跟进最新版本，具体版本以 `go.mod` 为准；macOS 构建需 CGO 与 `init()` 中 `runtime.LockOSThread()`）。
 - **开源协议**：默认 Go 依赖必须保持宽松许可证（MIT / BSD / Apache-2.0），严禁引入 GPL/AGPL 传染性依赖。
 
 ## 3. 模型与检索契约
@@ -25,13 +25,17 @@
 
 - **凭据隔离**：书库大模型与 Embedding API Key 只能写入书库 `<library>/.ardea.credentials.toml`（权限 `0600`），`ardea.toml` 保持无明文密钥；插件自身敏感凭据（`secret` 类型配置）必须独立隔离存放在宿主受控的本机存储目录（Unix `0600` / Windows 用户私有 ACL）中，仅在受权执行时通过任务私有 `0600` 临时文件 `ARDEA_PLUGIN_SETTINGS_FILE` 注入对应插件，严禁写入 `ardea.toml`、`plugins.toml`、日志或 HTTP 接口响应。
 - **严禁入库内容**：绝不将任何真实 API Key、私有内网/Tailscale IP、用户个人电子书或 `./test-lib/` 写入 Git 跟踪文件、代码默认值或测试用例。
-- **Git 操作边界**：除非用户明确要求，否则不要执行 `git push`。
+- **Git 操作边界**：允许按需自主提交与 `git push`；禁止对 `main` 执行强制推送（`--force`）。
 
-## 5. 多 Agent 协作与任务委派
+## 5. 多 Agent 协作与动态调度
 
-后续开发与验证任务由主控 Agent 根据任务复杂度与模型专长自主统筹委派，无需重复向用户确认：
+主控 Agent（Mac 侧）对最终交付质量、进度与验收负**终责**——你是项目的管理者而非机械派单器。下方能力池是可调度的资源选项而非僵化流程，每个任务都应由你动态评估后自主决策，无需反复向用户确认：
 
-- **Claude Code（`opencode-go/deepseek-v4.1-flash`，`effort=max`）**：适合规范明确的多文件实现、UI 视图重构、测试补全与常规功能落地。
-- **Codex（`gpt-6.3-astra`，`effort=low` 或 `medium`）**：适合高安全边界、跨平台锁与并发事务、文件系统隔离、底层不变量修复及只读对抗评审。
-- **内置 Gemini 子代理 / 主控直写**：适合调研检索、文档沉淀、轻量并行子任务与跨阶段集成验收。
-- **委派纪律**：并行派发时必须划清文件所有权避免写冲突；所有外部委派产出必须由主控通过 `go test` / `go build` 实测验收，不盲信汇报。
+- **动态派单原则**：按任务体量、上下文耦合度、跨机同步开销、平台依赖、风险等级与节点可用性动态决策。小改动、强依赖当前本地上下文、需要高频交互调试、涉及 macOS 桌面端（`viva` CGO 编译/UI 实测），或跨机同步成本高于直接实现的任务，由主控直接完成；能拆成清晰边界且工作量足以摊薄同步开销的子任务，再按专长委派或划清文件所有权后并行推进。
+- **可调度资源池**：
+  - **远端 `win` Claude Code（Orca 跨机编排：`--agent claude --model custom/deepseek-flash --effort max`）**：高性价比的纯 Go 核心开发主力，适合边界清晰的多文件实现、重构与测试补全。派发时从 `orca host list` 选取 `kind: "environment"` 的 `win` 环境 ID（避免与同名 SSH 目标混淆）并动态查询其 `ardea` `repoId`。
+  - **本机 Claude Code（`opencode-go/deepseek-v4.1-flash`，`effort=max`）**：适合需要本地环境/低延迟上下文，或远端 `win` 不可用时的实现任务。
+  - **Codex（`gpt-6.3-astra`，`effort=low` 或 `medium`）**：适合高安全边界、跨平台锁与并发事务、文件系统隔离、底层不变量修复及独立对抗评审。
+  - **内置 Gemini 子代理 / 主控直写**：适合调研检索、架构设计、文档沉淀、轻量并行子任务、macOS 桌面端集成与全链路验收。
+- **果断兜底与接管**：委派不等于甩手。一旦出现远端离线/超时、Worker 卡死、理解跑偏、反复返工、产出质量不达标或中途发现改由本机更划算等情况，主控必须立即介入，按性价比自主选择纠偏重派、切换执行方或**亲自顶上接管收尾**，确保交付闭环，不因下级掉链子而阻塞或交付残次品。
+- **跨机同步与验收底线**：向 `win` 派发前，Mac 侧先将基线提交并推送至临时任务分支（如 `task/<slug>`），在 spec 中注明基线分支/commit 与回推分支（严禁包含本机独有路径、书库凭据、API Key 或个人电子书内容）；`win` Worker 在独立 worktree 开发并回推后，Mac 侧 `git fetch` 拉回，所有外部与远端产出必须经主控实测 `make check`（涉及跨平台或依赖变更时追加 `make check-cross`）验收通过后再合入 `main`，不盲信汇报。
