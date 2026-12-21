@@ -2,10 +2,8 @@ package service
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -91,34 +89,7 @@ func (s *Service) PreflightQuery(ctx context.Context, scope model.Scope, questio
 // VerifyQueryRef checks whether a workspace-private QueryRef still resolves verbatim
 // against the active revision of its source book.
 func (s *Service) VerifyQueryRef(ctx context.Context, ref workspace.QueryRef) (status string, bookTitle string, err error) {
-	if s.Meta == nil {
-		return "orphaned", "", errors.New("metadata store unavailable")
-	}
-	bk, err := s.Meta.GetBook(ctx, ref.BookID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "source_removed", "", nil
-		}
-		return "orphaned", "", err
-	}
-	bookTitle = bk.Title
-	if bk.ActiveRevID != ref.RevisionID {
-		return "needs_review", bookTitle, nil
-	}
-	blk, err := s.Meta.GetBlock(ctx, ref.BlockID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return "orphaned", bookTitle, nil
-		}
-		return "orphaned", bookTitle, err
-	}
-	if ref.RawStart < 0 || ref.RawEnd > len(blk.RawText) || ref.RawStart >= ref.RawEnd {
-		return "needs_review", bookTitle, nil
-	}
-	if blk.RawText[ref.RawStart:ref.RawEnd] != ref.Exact {
-		return "needs_review", bookTitle, nil
-	}
-	return "active", bookTitle, nil
+	return storage.VerifyQueryRefSpan(ctx, s.Meta, ref.BookID, ref.RevisionID, ref.BlockID, ref.Exact, ref.RawStart, ref.RawEnd)
 }
 
 // PromoteQueryRefsAndSaveNote promotes workspace-private qref_* citations into durable
@@ -133,6 +104,15 @@ func (s *Service) PromoteQueryRefsAndSaveNote(ctx context.Context, threadID, msg
 	}
 	defer unlock()
 
+	// Phase 1: Validate all referenced qrefs and read existing anchor files strictly before writing anything.
+	type preparedPromotion struct {
+		qrefID string
+		anchor model.Anchor
+	}
+	var promotions []preparedPromotion
+	byBook := map[string][]model.Anchor{}
+	seenBookOrder := []string{}
+	docCache := map[string]*model.CanonicalDocument{}
 	replacedMD := markdown
 	for _, ref := range refs {
 		if ref.QRefID == "" || !strings.Contains(replacedMD, ref.QRefID) {
@@ -142,38 +122,68 @@ func (s *Service) PromoteQueryRefsAndSaveNote(ctx context.Context, threadID, msg
 		if err != nil {
 			return nil, fmt.Errorf("promote %s: source book missing: %w", ref.QRefID, err)
 		}
-		doc, err := readDocument(s.Lib.DocIRPath(bk.BookID, bk.ActiveRevID))
-		if err != nil {
-			return nil, fmt.Errorf("promote %s: load doc-ir: %w", ref.QRefID, err)
-		}
-		if bk.ActiveRevID != ref.RevisionID {
+		if ref.RevisionID == "" || bk.ActiveRevID != ref.RevisionID {
 			return nil, fmt.Errorf("promote %s: source revision changed (%s -> %s)", ref.QRefID, ref.RevisionID, bk.ActiveRevID)
+		}
+		doc := docCache[bk.BookID]
+		if doc == nil {
+			doc, err = readDocument(s.Lib.DocIRPath(bk.BookID, bk.ActiveRevID))
+			if err != nil {
+				return nil, fmt.Errorf("promote %s: load doc-ir: %w", ref.QRefID, err)
+			}
+			docCache[bk.BookID] = doc
 		}
 		a, err := anchor.MintAnchorAt(doc, ref.BlockID, ref.RawStart, ref.RawEnd)
 		if err != nil {
 			return nil, fmt.Errorf("promote %s: %w", ref.QRefID, err)
 		}
-		if a.Exact != ref.Exact {
+		if ref.Exact == "" || a.Exact != ref.Exact {
 			return nil, fmt.Errorf("promote %s: quote mismatch", ref.QRefID)
 		}
-		if err := s.Meta.SaveAnchor(ctx, a); err != nil {
-			return nil, err
+		if _, loaded := byBook[bk.BookID]; !loaded {
+			existing, _, loadErr := s.loadAnchorRecords(bk.BookID)
+			if loadErr != nil {
+				return nil, fmt.Errorf("promote %s: load existing anchors: %w", ref.QRefID, loadErr)
+			}
+			byBook[bk.BookID] = existing
+			seenBookOrder = append(seenBookOrder, bk.BookID)
 		}
-		existing, _, _ := s.loadAnchorRecords(bk.BookID)
+		promotions = append(promotions, preparedPromotion{qrefID: ref.QRefID, anchor: *a})
+		replacedMD = strings.ReplaceAll(replacedMD, ref.QRefID, a.AnchorID)
+	}
+
+	rel := "notes/thread-" + msgID + ".md"
+	if existing, done, err := s.checkExistingThreadNoteLocked(rel, replacedMD); err != nil {
+		return nil, err
+	} else if done {
+		return existing, nil
+	}
+
+	// Phase 2: Persist deduplicated anchors atomically per book and into SQLite.
+	var toSaveSQLite []model.Anchor
+	for _, p := range promotions {
+		existing := byBook[p.anchor.BookID]
 		found := false
 		for _, ea := range existing {
-			if ea.AnchorID == a.AnchorID {
+			if ea.AnchorID == p.anchor.AnchorID {
 				found = true
 				break
 			}
 		}
 		if !found {
-			existing = append(existing, *a)
-			if err := persistBookAnchors(s.Lib, bk.BookID, existing); err != nil {
-				return nil, err
-			}
+			byBook[p.anchor.BookID] = append(existing, p.anchor)
 		}
-		replacedMD = strings.ReplaceAll(replacedMD, ref.QRefID, a.AnchorID)
+		toSaveSQLite = append(toSaveSQLite, p.anchor)
+	}
+	for _, bookID := range seenBookOrder {
+		if err := persistBookAnchors(s.Lib, bookID, byBook[bookID]); err != nil {
+			return nil, err
+		}
+	}
+	if len(toSaveSQLite) > 0 {
+		if err := s.Meta.SaveAnchors(ctx, toSaveSQLite); err != nil {
+			return nil, err
+		}
 	}
 
 	fm := model.WikiFrontmatter{
@@ -187,7 +197,5 @@ func (s *Service) PromoteQueryRefsAndSaveNote(ctx context.Context, threadID, msg
 	if err != nil {
 		return nil, err
 	}
-	return s.writeWikiPage(ctx, "notes/"+fm.Slug+".md", rendered)
+	return s.writeWikiPage(ctx, rel, rendered)
 }
-
-var _ = os.ErrNotExist

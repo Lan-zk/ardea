@@ -655,9 +655,11 @@ func (s *Service) Search(ctx context.Context, q storage.SearchQuery) ([]storage.
 	}
 
 	lexQuery := q
-	if s.Lib != nil && len(s.Lib.Taxonomy.Relations) > 0 && strings.TrimSpace(q.Query) != "" {
-		if extra := model.ExpandNarrowerTerms(s.Lib.Taxonomy.Relations, q.Query, 8); len(extra) > 0 {
-			lexQuery.Query = q.Query + " " + strings.Join(extra, " ")
+	if s.Lib != nil && strings.TrimSpace(q.Query) != "" {
+		if rels := s.Lib.GetTaxonomy().Relations; len(rels) > 0 {
+			if extra := model.ExpandNarrowerTerms(rels, q.Query, 8); len(extra) > 0 {
+				lexQuery.Query = q.Query + " " + strings.Join(extra, " ")
+			}
 		}
 	}
 
@@ -1092,6 +1094,9 @@ func (s *Service) pruneMapAfterBookRemoval(ctx context.Context) error {
 			return cErr
 		}
 		for _, c := range cards {
+			if c.BookID == "" {
+				c.BookID = bk.BookID
+			}
 			liveCards[c.CardID] = true
 			allLiveCards = append(allLiveCards, c)
 		}
@@ -1156,7 +1161,53 @@ func (s *Service) pruneMapAfterBookRemoval(ctx context.Context) error {
 		}
 	}
 	tree.Concepts = keptConcepts
-	maps.DeleteFunc(tree.ConceptTagCounts, func(id string, _ map[string]int) bool { return !liveConceptIDs[id] })
+	hasBookTags := false
+	bookTags := make(map[string][]string, len(remainingBooks))
+	for _, bk := range remainingBooks {
+		tags := s.Lib.Classification(bk.BookID, bk.Genre).Tags
+		bookTags[bk.BookID] = tags
+		if len(tags) > 0 {
+			hasBookTags = true
+		}
+	}
+	conceptTagBooks := map[string]map[string]map[string]bool{}
+	if hasBookTags {
+		for _, card := range allLiveCards {
+			tags := bookTags[card.BookID]
+			if len(tags) == 0 {
+				continue
+			}
+			for _, cid := range tree.CardConcepts[card.CardID] {
+				if !liveConceptIDs[cid] {
+					continue
+				}
+				for _, tag := range tags {
+					if conceptTagBooks[cid] == nil {
+						conceptTagBooks[cid] = map[string]map[string]bool{}
+					}
+					if conceptTagBooks[cid][tag] == nil {
+						conceptTagBooks[cid][tag] = map[string]bool{}
+					}
+					conceptTagBooks[cid][tag][card.BookID] = true
+				}
+			}
+		}
+		newConceptTagCounts := map[string]map[string]int{}
+		for cid, byTag := range conceptTagBooks {
+			counts := map[string]int{}
+			for tag, bks := range byTag {
+				if len(bks) > 0 {
+					counts[tag] = len(bks)
+				}
+			}
+			if len(counts) > 0 {
+				newConceptTagCounts[cid] = counts
+			}
+		}
+		tree.ConceptTagCounts = newConceptTagCounts
+	} else {
+		maps.DeleteFunc(tree.ConceptTagCounts, func(id string, _ map[string]int) bool { return !liveConceptIDs[id] })
+	}
 	liveNames := map[string]bool{}
 	for _, c := range keptConcepts {
 		liveNames[c.Canonical] = true
@@ -1183,6 +1234,28 @@ func (s *Service) pruneMapAfterBookRemoval(ctx context.Context) error {
 			continue
 		}
 		t.ConceptIDs = keptIDs
+		if hasBookTags {
+			topicBooks := map[string]map[string]bool{}
+			for _, cid := range keptIDs {
+				for tag, bks := range conceptTagBooks[cid] {
+					if topicBooks[tag] == nil {
+						topicBooks[tag] = map[string]bool{}
+					}
+					for bid := range bks {
+						topicBooks[tag][bid] = true
+					}
+				}
+			}
+			if len(topicBooks) > 0 {
+				tCounts := map[string]int{}
+				for tag, bks := range topicBooks {
+					tCounts[tag] = len(bks)
+				}
+				t.TagCounts = tCounts
+			} else {
+				t.TagCounts = nil
+			}
+		}
 		for i := range t.Subtopics {
 			var subIDs []string
 			for _, cid := range t.Subtopics[i].ConceptIDs {

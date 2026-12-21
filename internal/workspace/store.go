@@ -630,7 +630,7 @@ func LoadPinboard(libRoot string) (Pinboard, error) {
 	return pb, nil
 }
 
-// SavePinboard atomically persists workspace/pinboard.json with optimistic concurrency.
+// SavePinboard atomically persists workspace/pinboard.json with optimistic concurrency under a workspace lock.
 func SavePinboard(libRoot string, pb *Pinboard) error {
 	if pb == nil {
 		return fmt.Errorf("workspace: nil pinboard")
@@ -638,6 +638,12 @@ func SavePinboard(libRoot string, pb *Pinboard) error {
 	if err := validateRoot(libRoot); err != nil {
 		return err
 	}
+	unlock, err := library.AcquireLockPath(context.Background(), filepath.Join(libRoot, workspaceDirName, ".pinboard.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
 	p := pinboardPath(libRoot)
 	diskVer, exists, err := existingVersion(p)
 	if err != nil {

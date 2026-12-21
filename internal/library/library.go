@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/pelletier/go-toml/v2"
 	"gopkg.in/yaml.v3"
@@ -21,6 +22,7 @@ var validSchemaTypeRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 // Library represents an opened Ardea library directory on disk.
 type Library struct {
 	Root      string
+	mu        sync.RWMutex
 	Config    model.LibraryConfig
 	WikiRules model.SchemaWikiConfig
 	PageTypes map[string]model.PageTypeSchema
@@ -30,6 +32,30 @@ type Library struct {
 	Pins      model.CurationPins
 	Books     model.CurationBooks
 	Taxonomy  model.CurationTaxonomy
+}
+
+// GetTaxonomy returns a thread-safe cloned snapshot of Library.Taxonomy.
+func (l *Library) GetTaxonomy() model.CurationTaxonomy {
+	if l == nil {
+		return model.CurationTaxonomy{}
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	out := model.CurationTaxonomy{
+		Shelves:   append([]model.ShelfDefinition(nil), l.Taxonomy.Shelves...),
+		Relations: append([]model.ConceptRelation(nil), l.Taxonomy.Relations...),
+	}
+	return out
+}
+
+// SetTaxonomy updates Library.Taxonomy under write lock.
+func (l *Library) SetTaxonomy(ct model.CurationTaxonomy) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.Taxonomy = ct
 }
 
 // InitResult summarizes files and directories initialized by ardea init.
@@ -507,8 +533,8 @@ func MigrateCuration(root string) (bool, error) {
 					if cur.Profile == "" {
 						cur.Profile = normProf
 					}
-				} else if len(cur.Tags) == 0 {
-					cur.Tags = []string{ovGenre}
+				} else {
+					cur.Tags = model.NormalizeTags(append(cur.Tags, ovGenre))
 				}
 			}
 			if cur.TagSource == "" {

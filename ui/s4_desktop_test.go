@@ -662,3 +662,110 @@ func TestWaveS4MultiViewKnowledgeMapAndRelations(t *testing.T) {
 		t.Fatalf("open book from works map failed: active=%q book=%q", a.m.active, a.m.reader.BookID)
 	}
 }
+
+func TestHardeningWaveUIReviewFixes(t *testing.T) {
+	a, _ := setupTestDesktopApp(t)
+	ctx := context.Background()
+	book1 := a.m.library.Books[0].ID
+	book2 := s4AddBook(t, a, "对照书二", "# 第一节\n\n对照书二段落。\n", "", []string{"哲学"})
+	s4WriteWiki(t, a, "concepts/page_a", "页面甲", "## 正文\n\n页面甲原文。\n")
+	s4WriteWiki(t, a, "concepts/page_b", "页面乙", "## 正文\n\n页面乙原文。\n")
+	s4AddThread(t, a, "th-hardening", "并发对话", "问题")
+	a.refreshAll()
+
+	// P0-03: Unsaved Wiki draft preserved across wikilink re-entry & closeTabKey guard.
+	a.openWikiPage("page_a", false)
+	a.m.wiki.Editing = true
+	a.m.wiki.EditBody = "未保存的草稿内容"
+	a.openWikiPage("page_b", false)
+	a.openWikiPage("page_a", false)
+	if !a.m.wiki.Editing || a.m.wiki.EditBody != "未保存的草稿内容" {
+		t.Fatalf("P0-03: expected wiki draft preserved on re-entry, got editing=%v body=%q", a.m.wiki.Editing, a.m.wiki.EditBody)
+	}
+	tabsBefore := len(a.m.openTabs)
+	a.closeTabKey("wiki:page_a")
+	if len(a.m.openTabs) != tabsBefore {
+		t.Fatalf("P0-03: expected dirty wiki tab close to be blocked")
+	}
+	a.m.wiki.Editing = false
+	a.m.wiki.EditBody = a.m.wiki.Markdown
+	// P2-11: Closing active clean tab must not re-create deleted snapshot.
+	a.closeTabKey("wiki:page_a")
+	if _, exists := a.m.wikiTabs["wiki:page_a"]; exists {
+		t.Fatalf("P2-11: expected closed active wiki tab snapshot to stay deleted")
+	}
+
+	// P1-13: Adding a human relation does not flip sibling ai_suggested edges to human.
+	if err := a.svc.SaveConceptRelations(ctx, []model.ConceptRelation{
+		{Subject: "恩典", Narrower: []string{"AI未确认词"}, Source: model.TagSourceAISuggested},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	a.addConceptRelation("恩典", "人工确认词", "narrower")
+	rels := a.svc.Lib.GetTaxonomy().Relations
+	var sawHuman, sawAI bool
+	for _, r := range rels {
+		if r.Subject != "恩典" {
+			continue
+		}
+		if r.Source == model.TagSourceHuman && len(r.Narrower) == 1 && r.Narrower[0] == "人工确认词" {
+			sawHuman = true
+		}
+		if r.Source == model.TagSourceAISuggested && len(r.Narrower) == 1 && r.Narrower[0] == "AI未确认词" {
+			sawAI = true
+		}
+	}
+	if !sawHuman || !sawAI {
+		t.Fatalf("P1-13: expected separate human and ai_suggested records, got %+v", rels)
+	}
+
+	// P2-09 + P2-12: Reader tab switch syncs Inspector; toggleReaderCompare auto-collapses Inspector & TOC.
+	secs1 := s4BookSections(t, a, book1)
+	secs2 := s4BookSections(t, a, book2)
+	a.openReaderAt(book1, secs1[0].SectionID, "", "", false)
+	a.m.reader.SelectionQuote = "书甲选段"
+	a.m.inspector.SelectedQuote = "书甲选段"
+	a.openReaderAt(book2, secs2[0].SectionID, "", "", false)
+	a.m.reader.SelectionQuote = "书乙选段"
+	a.m.inspector.SelectedQuote = "书乙选段"
+	a.setActiveTab("reader:" + book1)
+	if a.m.inspector.SelectedQuote != "书甲选段" {
+		t.Fatalf("P2-09: expected Inspector SelectedQuote=书甲选段 after tab switch, got %q", a.m.inspector.SelectedQuote)
+	}
+	a.m.inspector.Open = true
+	a.m.reader.TOCCollapsed = false
+	a.toggleReaderCompare()
+	if !a.m.reader.CompareOpen || a.m.inspector.Open || !a.m.reader.TOCCollapsed {
+		t.Fatalf("P2-12: expected CompareOpen=true with Inspector closed and TOCCollapsed=true, got compare=%v insp=%v tocCollapsed=%v",
+			a.m.reader.CompareOpen, a.m.inspector.Open, a.m.reader.TOCCollapsed)
+	}
+
+	// P2-10: Reopening active/cached thread preserves Busy, SelectedEvidence, and Input draft.
+	a.openThreadByID("th-hardening", false)
+	a.m.thread.Busy = true
+	a.m.thread.Input = "未发送草稿"
+	a.m.thread.SelectedEvidence = []views.QueryRef{{QRefID: "qref_keep", BookID: book1}}
+	a.setActiveTab("library")
+	a.openThreadByID("th-hardening", false)
+	if !a.m.thread.Busy || a.m.thread.Input != "未发送草稿" || len(a.m.thread.SelectedEvidence) != 1 {
+		t.Fatalf("P2-10: expected thread Busy/Input/SelectedEvidence preserved, got busy=%v input=%q ev=%+v",
+			a.m.thread.Busy, a.m.thread.Input, a.m.thread.SelectedEvidence)
+	}
+
+	// P3-01: Outputs view with 0 citations renders neutral badge instead of "全部 active".
+	cfg := a.Config()
+	cfg.Width, cfg.Height = 1080, 680
+	d, err := app.NewDriver(cfg, &gfx.Canvas{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	a.m.active = "outputs"
+	a.m.outputs.Items = []views.OutputDoc{{ID: "out-empty", Kind: "md", Title: "无引用产出", Markdown: "纯文本"}}
+	a.m.outputs.SelectedID = "out-empty"
+	a.m.outputs.Verify = &views.OutputVerifyState{OutputID: "out-empty", Valid: true, Items: nil}
+	repaint(t, a, d)
+	if strings.Contains(strings.Join(hitLabels(d), " "), "全部 active") {
+		t.Fatalf("P3-01: zero-citation output should not show 全部 active")
+	}
+}

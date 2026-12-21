@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -63,12 +64,36 @@ func (s *Service) SaveThreadNoteToWiki(ctx context.Context, threadID, msgID, tit
 		return nil, err
 	}
 	defer unlock()
+	rel := "notes/thread-" + msgID + ".md"
+	if existing, done, err := s.checkExistingThreadNoteLocked(rel, markdown); err != nil {
+		return nil, err
+	} else if done {
+		return existing, nil
+	}
 	fm := model.WikiFrontmatter{Title: title, Slug: "thread-" + msgID, PageType: "note", Locked: true, UpdatedAt: time.Now().UTC()}
 	rendered, err := wiki.RenderHumanEditedPage(nil, fm, markdown)
 	if err != nil {
 		return nil, err
 	}
-	return s.writeWikiPage(ctx, "notes/"+fm.Slug+".md", rendered)
+	return s.writeWikiPage(ctx, rel, rendered)
+}
+
+func (s *Service) checkExistingThreadNoteLocked(rel, incomingBody string) (*model.WikiPage, bool, error) {
+	data, err := os.ReadFile(filepath.Join(s.Lib.WikiDir(), filepath.FromSlash(rel)))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	existing, pErr := wiki.ParsePage(rel, string(data))
+	if pErr != nil {
+		return nil, false, fmt.Errorf("existing note %s cannot be parsed cleanly: %w", rel, pErr)
+	}
+	if strings.TrimSpace(existing.Body) == strings.TrimSpace(incomingBody) {
+		return existing, true, nil
+	}
+	return nil, false, fmt.Errorf("wiki note %q already exists with different content; refusing to overwrite human edits", existing.Slug)
 }
 
 // The caller holds the library lock through both file replacement and backlink sync.

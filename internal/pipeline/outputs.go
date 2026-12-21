@@ -53,34 +53,16 @@ func VerifyOutputCitations(ctx context.Context, meta storage.MetaStore, doc work
 			continue
 		}
 		seen[ref.QRefID] = true
-		if meta == nil {
-			return nil, errors.New("citation metadata unavailable")
+		st, _, vErr := VerifyQueryRefInMeta(ctx, meta, ref)
+		if vErr != nil {
+			return nil, vErr
 		}
 		item := CitationVerification{
 			AnchorID:  ref.QRefID,
-			Status:    "active",
+			Status:    st,
 			BookID:    ref.BookID,
 			PageLabel: ref.PageLabel,
 			Exact:     ref.Exact,
-		}
-		bk, err := meta.GetBook(ctx, ref.BookID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
-		if err != nil || bk == nil {
-			item.Status = "source_removed"
-		} else if ref.RevisionID != "" && bk.ActiveRevID != ref.RevisionID {
-			item.Status = "needs_review"
-		} else {
-			blk, bErr := meta.GetBlock(ctx, ref.BlockID)
-			if bErr != nil && !errors.Is(bErr, sql.ErrNoRows) {
-				return nil, bErr
-			}
-			if bErr != nil || blk == nil {
-				item.Status = "orphaned"
-			} else if ref.RawStart < 0 || ref.RawEnd > len(blk.RawText) || ref.RawStart >= ref.RawEnd || blk.RawText[ref.RawStart:ref.RawEnd] != ref.Exact {
-				item.Status = "needs_review"
-			}
 		}
 		report.Items = append(report.Items, item)
 		report.Valid = report.Valid && item.Status == "active"
@@ -173,7 +155,30 @@ func (e *Engine) GenerateStructuredOutput(ctx context.Context, opts StructuredOu
 			doc.Cites = append(doc.Cites, id)
 		}
 	}
+	restricted := len(opts.BookIDs) > 0 || !opts.Scope.IsEmpty()
+	var scopedIDs []string
+	if !opts.Scope.IsEmpty() {
+		if e.Meta == nil {
+			return nil, errors.New("citation scope requires metadata")
+		}
+		var err error
+		scopedIDs, err = e.Meta.ResolveBookIDsByScope(ctx, model.NormalizeScope(opts.Scope))
+		if err != nil {
+			return nil, err
+		}
+	}
+	inScopeBook := func(bookID string) bool {
+		if len(opts.BookIDs) > 0 && !slices.Contains(opts.BookIDs, bookID) {
+			return false
+		}
+		if !opts.Scope.IsEmpty() && !slices.Contains(scopedIDs, bookID) {
+			return false
+		}
+		return true
+	}
+
 	var evidence []CitationVerification
+	seenEvidence := map[string]bool{}
 	verifiedQRefs := map[string]workspace.QueryRef{}
 	if len(opts.SelectedEvidence) > 0 {
 		if e.Meta == nil {
@@ -188,13 +193,7 @@ func (e *Engine) GenerateStructuredOutput(ctx context.Context, opts StructuredOu
 			if err != nil || w == nil {
 				continue
 			}
-			if ref.BookID != "" && w.Book.BookID != ref.BookID {
-				continue
-			}
-			if ref.RevisionID != "" && w.Book.ActiveRevID != "" && w.Book.ActiveRevID != ref.RevisionID {
-				continue
-			}
-			if strings.TrimSpace(ref.Exact) != "" && !strings.Contains(w.Target.RawText, ref.Exact) {
+			if restricted && !inScopeBook(w.Book.BookID) {
 				continue
 			}
 			norm := ref
@@ -208,12 +207,17 @@ func (e *Engine) GenerateStructuredOutput(ctx context.Context, opts StructuredOu
 				norm.Exact = w.Target.RawText
 				norm.RawStart = 0
 				norm.RawEnd = len(w.Target.RawText)
-			}
-			if norm.RawEnd <= norm.RawStart {
-				if idx := strings.Index(w.Target.RawText, norm.Exact); idx >= 0 {
-					norm.RawStart = idx
-					norm.RawEnd = idx + len(norm.Exact)
+			} else if norm.RawStart == 0 && norm.RawEnd == 0 {
+				if strings.Count(w.Target.RawText, norm.Exact) == 1 {
+					if idx := strings.Index(w.Target.RawText, norm.Exact); idx >= 0 {
+						norm.RawStart = idx
+						norm.RawEnd = idx + len(norm.Exact)
+					}
 				}
+			}
+			st, _, vErr := VerifyQueryRefInMeta(ctx, e.Meta, norm)
+			if vErr != nil || st != "active" {
+				continue
 			}
 			if len(norm.SectionPath) == 0 {
 				norm.SectionPath = append([]string(nil), w.Section.HeadingPath...)
@@ -230,6 +234,7 @@ func (e *Engine) GenerateStructuredOutput(ctx context.Context, opts StructuredOu
 			verifiedQRefs[norm.QRefID] = norm
 			allowed[norm.QRefID] = true
 			doc.QueryRefs = append(doc.QueryRefs, norm)
+			seenEvidence[norm.QRefID] = true
 			evidence = append(evidence, CitationVerification{
 				AnchorID:  norm.QRefID,
 				Status:    "active",
@@ -246,29 +251,23 @@ func (e *Engine) GenerateStructuredOutput(ctx context.Context, opts StructuredOu
 			opts.Answer = "## 所选证据摘录\n\n" + strings.Join(synthLines, "\n")
 		}
 	}
-	restricted := len(opts.BookIDs) > 0 || !opts.Scope.IsEmpty()
 	if restricted && e.Meta == nil && len(doc.Cites) > 0 {
 		return nil, errors.New("citation scope requires metadata")
 	}
-	if e.Meta != nil && (e.Provider != nil || restricted) {
-		report, err := VerifyOutputCitations(ctx, e.Meta, *doc)
+	if e.Meta != nil && (e.Provider != nil || restricted) && len(doc.Cites) > 0 {
+		citesOnly := *doc
+		citesOnly.QueryRefs = nil
+		report, err := VerifyOutputCitations(ctx, e.Meta, citesOnly)
 		if err != nil {
 			return nil, err
 		}
-		var scoped []string
-		if !opts.Scope.IsEmpty() {
-			scoped, err = e.Meta.ResolveBookIDsByScope(ctx, model.NormalizeScope(opts.Scope))
-			if err != nil {
-				return nil, err
-			}
-		}
 		for _, item := range report.Items {
-			if (len(opts.BookIDs) > 0 && !slices.Contains(opts.BookIDs, item.BookID)) ||
-				(!opts.Scope.IsEmpty() && !slices.Contains(scoped, item.BookID)) {
+			if restricted && !inScopeBook(item.BookID) {
 				delete(allowed, item.AnchorID)
 				continue
 			}
-			if item.Status == "active" {
+			if item.Status == "active" && !seenEvidence[item.AnchorID] {
+				seenEvidence[item.AnchorID] = true
 				evidence = append(evidence, item)
 			}
 		}
@@ -387,7 +386,7 @@ func (d outputDraft) apply(doc *workspace.OutputDoc, allowed map[string]bool) bo
 	}
 	doc.Summary = clean(d.Summary)
 	doc.Cites = slices.DeleteFunc(doc.Cites, func(id string) bool { return !used[id] })
-	if len(doc.QueryRefs) > 0 && len(used) > 0 {
+	if len(doc.QueryRefs) > 0 {
 		doc.QueryRefs = slices.DeleteFunc(doc.QueryRefs, func(ref workspace.QueryRef) bool { return !used[ref.QRefID] })
 	}
 	return true

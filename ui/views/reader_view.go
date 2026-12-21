@@ -55,6 +55,7 @@ type ReaderViewState struct {
 	RevisionID    string
 	SectionID     string
 	SectionTitle  string
+	TOCCollapsed  bool
 	Window        int
 	Highlight     string
 	TargetBlockID string
@@ -220,45 +221,50 @@ func RenderReader(tok Tokens, st *ReaderViewState, act ReaderActions) {
 	}
 
 	v.Row().Grow(1).FillHeight().Children(func() {
-		v.Column().Width(224).Shrink(0).Background(tok.Bg).Pad(12).Gap(8).FillHeight().Children(func() {
-			v.Row().Items(v.Center).Children(func() {
-				v.Text("目录").FontSize(13).Bold().Color(tok.Text).Grow(1)
-				if v.Button("书架").Small().Ghost().Clicked() && act.OnBackToLibrary != nil {
-					act.OnBackToLibrary()
-				}
-			})
-			v.Text(TruncateLabel(orDefault(st.BookTitle, "未选择书籍"), 24)).FontSize(12).Bold().Color(tok.TextMuted)
-			v.Row().Height(1).FillWidth().Background(tok.BorderSub)
-			v.Scroll().Grow(1).Children(func() {
-				v.Column().Gap(2).Children(func() {
-					if len(st.Chapters) == 0 {
-						v.Text("暂无章节目录").FontSize(12).Color(tok.TextMuted)
-						return
+		if !st.TOCCollapsed {
+			v.Column().Width(224).Shrink(0).Background(tok.Bg).Pad(12).Gap(8).FillHeight().Children(func() {
+				v.Row().Items(v.Center).Children(func() {
+					v.Text("目录").FontSize(13).Bold().Color(tok.Text).Grow(1)
+					if v.Button("收起").Small().Ghost().Clicked() {
+						st.TOCCollapsed = true
 					}
-					for _, ch := range st.Chapters {
-						item := ch
-						selected := item.SectionID == st.SectionID
-						bg, fg := tok.Bg, tok.TextMuted
-						if selected {
-							bg, fg = tok.Active, tok.Text
-						}
-						v.Key("ch:" + item.SectionID)
-						title := orDefault(item.Title, item.SectionID)
-						row := v.Row().Background(bg).Radius(6).PadX(8).PadY(6).Hit(v.ID(), title).Children(func() {
-							t := v.Text(TruncateLabel(title, 22)).FontSize(12).Color(fg)
-							if selected {
-								t.Bold()
-							}
-						})
-						if row.Clicked() && act.OnSelectChapter != nil {
-							act.OnSelectChapter(item.SectionID)
-						}
+					if v.Button("书架").Small().Ghost().Clicked() && act.OnBackToLibrary != nil {
+						act.OnBackToLibrary()
 					}
 				})
+				v.Text(TruncateLabel(orDefault(st.BookTitle, "未选择书籍"), 24)).FontSize(12).Bold().Color(tok.TextMuted)
+				v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+				v.Scroll().Grow(1).Children(func() {
+					v.Column().Gap(2).Children(func() {
+						if len(st.Chapters) == 0 {
+							v.Text("暂无章节目录").FontSize(12).Color(tok.TextMuted)
+							return
+						}
+						for _, ch := range st.Chapters {
+							item := ch
+							selected := item.SectionID == st.SectionID
+							bg, fg := tok.Bg, tok.TextMuted
+							if selected {
+								bg, fg = tok.Active, tok.Text
+							}
+							v.Key("ch:" + item.SectionID)
+							title := orDefault(item.Title, item.SectionID)
+							row := v.Row().Background(bg).Radius(6).PadX(8).PadY(6).Hit(v.ID(), title).Children(func() {
+								t := v.Text(TruncateLabel(title, 22)).FontSize(12).Color(fg)
+								if selected {
+									t.Bold()
+								}
+							})
+							if row.Clicked() && act.OnSelectChapter != nil {
+								act.OnSelectChapter(item.SectionID)
+							}
+						}
+					})
+				})
 			})
-		})
 
-		v.Row().Width(1).FillHeight().Background(tok.Border)
+			v.Row().Width(1).FillHeight().Background(tok.Border)
+		}
 
 		if st.CompareOpen {
 			if st.CompareSplit.Ratio <= 0 && st.CompareSplit.Pos <= 0 {
@@ -286,6 +292,11 @@ func renderReaderPrimary(tok Tokens, st *ReaderViewState, act ReaderActions, com
 	}
 	v.Column().Background(tok.Bg).PadX(padX).PadY(22).Gap(12).Grow(1).FillHeight().Children(func() {
 		v.Row().Gap(8).Items(v.Center).Children(func() {
+			if st.TOCCollapsed {
+				if v.Button("目录").Small().Outline().Shrink(0).Clicked() {
+					st.TOCCollapsed = false
+				}
+			}
 			v.Column().Gap(2).Grow(1).Shrink(1).Children(func() {
 				v.Text(TruncateLabel(orDefault(st.BookTitle, "原典精读器"), 36)).FontSize(19).Bold().Color(tok.Text).Ellipsis()
 				v.Text(TruncateLabel(orDefault(st.SectionTitle, st.SectionID), 48)).FontSize(12).Color(tok.TextMuted).Ellipsis()

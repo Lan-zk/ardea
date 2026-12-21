@@ -27,7 +27,7 @@ func TestEPUBMultiCreatorsAndContributors(t *testing.T) {
 		}
 	}
 	writeZip("META-INF/container.xml", `<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`)
-	writeZip("OEBPS/content.opf", `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Multi Creator</dc:title><dc:creator>Alice</dc:creator><dc:creator>Bob</dc:creator><dc:contributor>Carol (Translator)</dc:contributor></metadata><manifest><item id="c1" href="chap1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>`)
+	writeZip("OEBPS/content.opf", `<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0"><metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Multi Creator</dc:title><dc:creator>Alice</dc:creator><dc:creator>Bob</dc:creator><dc:creator role="trl">Dave</dc:creator><dc:contributor>Carol (Translator)</dc:contributor></metadata><manifest><item id="c1" href="chap1.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="c1"/></spine></package>`)
 	writeZip("OEBPS/chap1.xhtml", `<html><body><h1>译者序</h1><p>正文内容。</p></body></html>`)
 	if err := zw.Close(); err != nil {
 		t.Fatal(err)
@@ -41,13 +41,16 @@ func TestEPUBMultiCreatorsAndContributors(t *testing.T) {
 		t.Fatalf("parse epub: %v", err)
 	}
 	if doc.Book.Author != "Alice, Bob" {
-		t.Fatalf("expected joined authors Alice, Bob, got %q", doc.Book.Author)
+		t.Fatalf("expected joined authors Alice, Bob (excluding creator role=trl), got %q", doc.Book.Author)
 	}
-	if len(doc.Book.Contributors) != 3 {
-		t.Fatalf("expected 3 contributors, got %+v", doc.Book.Contributors)
+	if len(doc.Book.Contributors) != 4 {
+		t.Fatalf("expected 4 contributors, got %+v", doc.Book.Contributors)
 	}
-	if doc.Book.Contributors[2].Name != "Carol (Translator)" || doc.Book.Contributors[2].Role != "contributor" {
-		t.Fatalf("unexpected 3rd contributor: %+v", doc.Book.Contributors[2])
+	if doc.Book.Contributors[2].Name != "Dave" || doc.Book.Contributors[2].Role != "translator" {
+		t.Fatalf("expected Dave as translator, got %+v", doc.Book.Contributors[2])
+	}
+	if doc.Book.Contributors[3].Name != "Carol (Translator)" || doc.Book.Contributors[3].Role != "contributor" {
+		t.Fatalf("unexpected 4th contributor: %+v", doc.Book.Contributors[3])
 	}
 }
 
@@ -67,6 +70,10 @@ func TestClassifySectionZone(t *testing.T) {
 		{"附录", "back_matter", ""},
 		{"参考文献", "bibliography", ""},
 		{"索引", "index", ""},
+		{"Index", "index", ""},
+		{"数据库索引优化", "body", ""},
+		{"References in Go", "body", ""},
+		{"Copyright Law", "body", ""},
 		{"第一章 论礼物", "body", ""},
 	}
 	for _, tc := range cases {
@@ -77,5 +84,13 @@ func TestClassifySectionZone(t *testing.T) {
 		if who != tc.wantContri {
 			t.Errorf("%s: got contributor %q, want %q", tc.title, who, tc.wantContri)
 		}
+	}
+	// Multiple translators -> contributor should be empty to avoid arbitrary attribution.
+	twoTrans := []model.Contributor{
+		{Name: "张译者", Role: "translator"},
+		{Name: "李译者", Role: "translator"},
+	}
+	if _, who, _ := ClassifySectionZone([]string{"译者序"}, "译者序", twoTrans); who != "" {
+		t.Fatalf("expected empty contributor when 2 translators exist, got %q", who)
 	}
 }

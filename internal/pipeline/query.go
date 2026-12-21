@@ -1,6 +1,8 @@
 package pipeline
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -69,9 +71,6 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	if window <= 0 {
 		window = 1
 	}
-	if len(opts.SelectedEvidence) > 0 {
-		return e.querySelectedEvidence(ctx, question, opts, window)
-	}
 
 	terms := queryTerms(question)
 	bookIDs := make([]string, 0, len(opts.BookIDs))
@@ -107,6 +106,9 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 			}
 			bookIDs = merged
 		}
+	}
+	if len(opts.SelectedEvidence) > 0 {
+		return e.querySelectedEvidence(ctx, question, opts, window, bookIDs, restricted)
 	}
 	allCards, err := e.readCards(ctx)
 	if err != nil && !os.IsNotExist(err) {
@@ -146,14 +148,16 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 			}
 		}
 	}
-	if e.Lib != nil && len(e.Lib.Taxonomy.Relations) > 0 {
-		if skosExtra := model.ExpandNarrowerTerms(e.Lib.Taxonomy.Relations, question, 8); len(skosExtra) > 0 {
-			for _, term := range skosExtra {
-				if f := fold(term); f != "" && !containsString(terms, f) {
-					terms = append(terms, f)
+	if e.Lib != nil {
+		if rels := e.Lib.GetTaxonomy().Relations; len(rels) > 0 {
+			if skosExtra := model.ExpandNarrowerTerms(rels, question, 8); len(skosExtra) > 0 {
+				for _, term := range skosExtra {
+					if f := fold(term); f != "" && !containsString(terms, f) {
+						terms = append(terms, f)
+					}
 				}
+				lexicalQuery += " " + strings.Join(skosExtra, " ")
 			}
-			lexicalQuery += " " + strings.Join(skosExtra, " ")
 		}
 	}
 	var wikiSections []string
@@ -304,7 +308,7 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 		if len(bookIDs) > 0 {
 			saveOpts.BookIDs = bookIDs
 		}
-		if err := e.saveQueryPage(ctx, saveOpts, question, filled, result); err != nil {
+		if err := e.saveQueryPage(ctx, saveOpts, question, filled, result, allowedAnchors); err != nil {
 			return nil, err
 		}
 	}
@@ -939,7 +943,7 @@ func (e *Engine) probeOutOfScope(ctx context.Context, allCards []model.SectionCa
 	return []string{fmt.Sprintf("当前筛选范围内未充分覆盖；全库其他分类（如%s）另有 %d 本书提及相关内容。", strings.Join(labels, "、"), len(matched))}
 }
 
-func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question, body string, result *QueryResult) error {
+func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question, body string, result *QueryResult, allowedQueryAnchors ...map[string]bool) error {
 	if e.Lib != nil {
 		unlock, err := library.AcquireLock(ctx, e.Lib.Root)
 		if err != nil {
@@ -991,18 +995,44 @@ func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question,
 	if old != nil && len(old.Frontmatter.Anchors) > 0 {
 		merged = anchor.ExpandNumberedCitations(merged, old.Frontmatter.Anchors)
 	}
+	allowedSaveAnchors := map[string]bool{}
+	if len(allowedQueryAnchors) > 0 && allowedQueryAnchors[0] != nil {
+		for id := range allowedQueryAnchors[0] {
+			allowedSaveAnchors[id] = true
+		}
+	} else {
+		for _, id := range result.CitedAnchorIDs {
+			allowedSaveAnchors[id] = true
+		}
+	}
+	if old != nil {
+		for _, id := range wiki.ExtractAnchorIDsWithMap(old.Body, old.Frontmatter.Anchors) {
+			allowedSaveAnchors[id] = true
+		}
+	}
 	if len(result.QueryRefs) > 0 && e.Meta != nil {
 		docCache := map[string]*model.CanonicalDocument{}
+		type prep struct {
+			qrefID string
+			anchor model.Anchor
+		}
+		var preps []prep
+		byBook := map[string][]model.Anchor{}
+		var bookOrder []string
 		for _, ref := range result.QueryRefs {
 			if ref.QRefID == "" || !strings.Contains(merged, ref.QRefID) {
 				continue
 			}
+			st, _, vErr := VerifyQueryRefInMeta(ctx, e.Meta, ref)
+			if vErr != nil {
+				return fmt.Errorf("promote %s: %w", ref.QRefID, vErr)
+			}
+			if st != "active" {
+				return fmt.Errorf("promote %s: ref status %s", ref.QRefID, st)
+			}
 			bk, bErr := e.Meta.GetBook(ctx, ref.BookID)
 			if bErr != nil {
 				return fmt.Errorf("promote %s: source book missing: %w", ref.QRefID, bErr)
-			}
-			if ref.RevisionID != "" && bk.ActiveRevID != ref.RevisionID {
-				return fmt.Errorf("promote %s: source revision changed (%s -> %s)", ref.QRefID, ref.RevisionID, bk.ActiveRevID)
 			}
 			doc := e.loadDocIRForQRef(bk.BookID, bk.ActiveRevID, docCache)
 			if doc == nil {
@@ -1015,16 +1045,48 @@ func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question,
 			if ref.Exact != "" && a.Exact != ref.Exact {
 				return fmt.Errorf("promote %s: quote mismatch", ref.QRefID)
 			}
-			if err := e.Meta.SaveAnchor(ctx, a); err != nil {
+			if _, loaded := byBook[bk.BookID]; !loaded {
+				existing, lErr := loadBookAnchorsStrict(filepath.Join(e.Lib.Root, "build", "anchors", bk.BookID+".jsonl"))
+				if lErr != nil {
+					return fmt.Errorf("promote %s: load existing anchors: %w", ref.QRefID, lErr)
+				}
+				byBook[bk.BookID] = existing
+				bookOrder = append(bookOrder, bk.BookID)
+			}
+			preps = append(preps, prep{qrefID: ref.QRefID, anchor: *a})
+		}
+		var sqliteBatch []model.Anchor
+		for _, p := range preps {
+			existing := byBook[p.anchor.BookID]
+			found := false
+			for _, ea := range existing {
+				if ea.AnchorID == p.anchor.AnchorID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				byBook[p.anchor.BookID] = append(existing, p.anchor)
+			}
+			sqliteBatch = append(sqliteBatch, p.anchor)
+			allowedSaveAnchors[p.anchor.AnchorID] = true
+			merged = strings.ReplaceAll(merged, p.qrefID, p.anchor.AnchorID)
+		}
+		for _, bookID := range bookOrder {
+			if err := writeBookAnchorsJSONL(filepath.Join(e.Lib.Root, "build", "anchors", bookID+".jsonl"), byBook[bookID]); err != nil {
 				return err
 			}
-			if err := appendBookAnchorJSONL(e.Lib.Root, bk.BookID, *a); err != nil {
+		}
+		if len(sqliteBatch) > 0 {
+			if err := e.Meta.SaveAnchors(ctx, sqliteBatch); err != nil {
 				return err
 			}
-			merged = strings.ReplaceAll(merged, ref.QRefID, a.AnchorID)
 		}
 	}
 	filled, anchorMap, _, err := anchor.BackfillNumberedMarkdown(merged, func(id string) (*model.Anchor, *model.Book, error) {
+		if !allowedSaveAnchors[id] {
+			return nil, nil, fmt.Errorf("unauthorized citation %s", id)
+		}
 		a, err := e.activeAnchor(ctx, id)
 		if err != nil {
 			return nil, nil, err
@@ -1255,7 +1317,10 @@ func quarantineInvalidQRefs(body string, allowed map[string]workspace.QueryRef) 
 	return out.String()
 }
 
+var reQRefDefinition = regexp.MustCompile(`(?m)^\[\^qref_[\w-]+\]:[^\n]*(?:\n    [^\n]*)*(?:\n|$)`)
+
 func finalizeQRefs(md string, allowed map[string]workspace.QueryRef, titles map[string]string) (string, []workspace.QueryRef) {
+	md = reQRefDefinition.ReplaceAllString(md, "")
 	if len(allowed) == 0 {
 		return md, nil
 	}
@@ -1282,9 +1347,6 @@ func finalizeQRefs(md string, allowed map[string]workspace.QueryRef, titles map[
 	var defs []string
 	for _, ref := range cited {
 		defPrefix := "[^" + ref.QRefID + "]:"
-		if strings.Contains(md, defPrefix) {
-			continue
-		}
 		title := titles[ref.QRefID]
 		if title == "" {
 			title = ref.BookID
@@ -1308,10 +1370,20 @@ func finalizeQRefs(md string, allowed map[string]workspace.QueryRef, titles map[
 	return strings.TrimRight(md, "\n") + "\n\n" + strings.Join(defs, "\n\n") + "\n", cited
 }
 
-func (e *Engine) querySelectedEvidence(ctx context.Context, question string, opts QueryOptions, window int) (*QueryResult, error) {
+// VerifyQueryRefInMeta performs strict verbatim verification of a QueryRef against
+// the active book, revision, block ownership, and byte span in MetaStore.
+func VerifyQueryRefInMeta(ctx context.Context, meta storage.MetaStore, ref workspace.QueryRef) (status, bookTitle string, err error) {
+	return storage.VerifyQueryRefSpan(ctx, meta, ref.BookID, ref.RevisionID, ref.BlockID, ref.Exact, ref.RawStart, ref.RawEnd)
+}
+
+func (e *Engine) querySelectedEvidence(ctx context.Context, question string, opts QueryOptions, window int, bookIDs []string, restricted bool) (*QueryResult, error) {
 	prompt := e.Lib.Prompts["query.md"]
 	if strings.TrimSpace(prompt) == "" {
 		return nil, errors.New("missing prompt query.md")
+	}
+	wantedBooks := map[string]bool{}
+	for _, id := range bookIDs {
+		wantedBooks[id] = true
 	}
 	verified := map[string]workspace.QueryRef{}
 	titles := map[string]string{}
@@ -1326,13 +1398,7 @@ func (e *Engine) querySelectedEvidence(ctx context.Context, question string, opt
 		if err != nil || w == nil {
 			continue
 		}
-		if ref.BookID != "" && w.Book.BookID != ref.BookID {
-			continue
-		}
-		if ref.RevisionID != "" && w.Book.ActiveRevID != "" && w.Book.ActiveRevID != ref.RevisionID {
-			continue
-		}
-		if strings.TrimSpace(ref.Exact) != "" && !strings.Contains(w.Target.RawText, ref.Exact) {
+		if restricted && !wantedBooks[w.Book.BookID] {
 			continue
 		}
 		normalized := ref
@@ -1346,6 +1412,17 @@ func (e *Engine) querySelectedEvidence(ctx context.Context, question string, opt
 			normalized.Exact = w.Target.RawText
 			normalized.RawStart = 0
 			normalized.RawEnd = len(w.Target.RawText)
+		} else if normalized.RawStart == 0 && normalized.RawEnd == 0 {
+			if strings.Count(w.Target.RawText, normalized.Exact) == 1 {
+				if idx := strings.Index(w.Target.RawText, normalized.Exact); idx >= 0 {
+					normalized.RawStart = idx
+					normalized.RawEnd = idx + len(normalized.Exact)
+				}
+			}
+		}
+		st, _, vErr := VerifyQueryRefInMeta(ctx, e.Meta, normalized)
+		if vErr != nil || st != "active" {
+			continue
 		}
 		if len(normalized.SectionPath) == 0 {
 			normalized.SectionPath = append([]string(nil), w.Section.HeadingPath...)
@@ -1415,38 +1492,62 @@ func (e *Engine) querySelectedEvidence(ctx context.Context, question string, opt
 		SpentUSD:  resp.CostUSD,
 	}
 	if opts.Save {
-		if err := e.saveQueryPage(ctx, opts, question, filled, result); err != nil {
+		if err := e.saveQueryPage(ctx, opts, question, filled, result, map[string]bool{}); err != nil {
 			return nil, err
 		}
 	}
 	return result, nil
 }
 
-func appendBookAnchorJSONL(libRoot, bookID string, a model.Anchor) error {
-	path := filepath.Join(libRoot, "build", "anchors", bookID+".jsonl")
-	raw, err := os.ReadFile(path)
-	if err != nil && !os.IsNotExist(err) {
-		return err
+func loadBookAnchorsStrict(path string) ([]model.Anchor, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
 	}
-	var lines []string
-	for _, ln := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		ln = strings.TrimSpace(ln)
-		if ln == "" {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	if trimmed[0] == '[' {
+		var anchors []model.Anchor
+		if err := json.Unmarshal(trimmed, &anchors); err != nil {
+			return nil, fmt.Errorf("decode anchors %s: %w", path, err)
+		}
+		return anchors, nil
+	}
+	var anchors []model.Anchor
+	sc := bufio.NewScanner(bytes.NewReader(trimmed))
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
 			continue
 		}
-		var existing model.Anchor
-		if json.Unmarshal([]byte(ln), &existing) == nil && existing.AnchorID == a.AnchorID {
-			return nil
+		var a model.Anchor
+		if err := json.Unmarshal([]byte(line), &a); err != nil {
+			return nil, fmt.Errorf("decode anchor line in %s: %w", path, err)
 		}
-		lines = append(lines, ln)
+		anchors = append(anchors, a)
 	}
-	encoded, err := json.Marshal(a)
-	if err != nil {
-		return err
+	if err := sc.Err(); err != nil {
+		return nil, err
 	}
-	lines = append(lines, string(encoded))
+	return anchors, nil
+}
+
+func writeBookAnchorsJSONL(path string, anchors []model.Anchor) error {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	for _, a := range anchors {
+		if err := enc.Encode(a); err != nil {
+			return err
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	return writeAtomic(path, []byte(strings.Join(lines, "\n")+"\n"))
+	return writeAtomic(path, buf.Bytes())
 }

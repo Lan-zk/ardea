@@ -222,29 +222,18 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 		if name == "" {
 			continue
 		}
-		role := strings.TrimSpace(c.Role)
-		if role == "" || strings.EqualFold(role, "aut") {
-			role = "author"
-		}
+		role := normalizeEPUBRole(c.Role, "author")
 		contribs = append(contribs, model.Contributor{Name: name, Role: role})
-		authors = append(authors, name)
+		if role == "author" {
+			authors = append(authors, name)
+		}
 	}
 	for _, c := range pkg.Contributors {
 		name := strings.TrimSpace(c.Name)
 		if name == "" {
 			continue
 		}
-		role := strings.ToLower(strings.TrimSpace(c.Role))
-		switch role {
-		case "trl":
-			role = "translator"
-		case "edt":
-			role = "editor"
-		case "aui", "aft":
-			role = "preface_author"
-		case "":
-			role = "contributor"
-		}
+		role := normalizeEPUBRole(c.Role, "contributor")
 		contribs = append(contribs, model.Contributor{Name: name, Role: role})
 	}
 	if len(contribs) > 0 {
@@ -437,4 +426,25 @@ func hasOnlyInlineOrTextChildren(n *html.Node) bool {
 		}
 	}
 	return hasText
+}
+
+func normalizeEPUBRole(raw, fallback string) string {
+	role := strings.ToLower(strings.TrimSpace(raw))
+	switch role {
+	case "", "aut":
+		if fallback != "" {
+			return fallback
+		}
+		return "author"
+	case "author":
+		return "author"
+	case "trl", "translator":
+		return "translator"
+	case "edt", "editor":
+		return "editor"
+	case "aui", "aft", "preface_author":
+		return "preface_author"
+	default:
+		return role
+	}
 }

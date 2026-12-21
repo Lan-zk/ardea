@@ -210,25 +210,32 @@ func (s *Service) syncBookClassification(ctx context.Context, bookID string, c m
 	if s.Meta == nil {
 		return nil
 	}
-	if err := s.Meta.UpdateBookClassification(ctx, bookID, c); err != nil {
-		return err
-	}
-	if s.Lexical == nil {
-		return nil
-	}
 	book, err := s.Meta.GetBook(ctx, bookID)
 	if err != nil {
 		return err
 	}
-	doc, err := readDocument(s.Lib.DocIRPath(bookID, book.ActiveRevID))
-	if err != nil {
-		if os.IsNotExist(err) {
-			// shortcut: a book without doc-ir cannot refresh Bleve; reindex rebuilds it once doc-ir exists
-			return nil
-		}
-		return fmt.Errorf("read doc-ir for %s: %w", bookID, err)
+	var doc *model.CanonicalDocument
+	if loaded, rErr := readDocument(s.Lib.DocIRPath(bookID, book.ActiveRevID)); rErr == nil {
+		doc = loaded
+	} else if !os.IsNotExist(rErr) {
+		return fmt.Errorf("read doc-ir for %s: %w", bookID, rErr)
 	}
-	library.ApplyBookClassification(&doc.Book, c)
+	resolved := c
+	if doc != nil {
+		if strings.TrimSpace(resolved.Title) == "" {
+			resolved.Title = doc.Book.Title
+		}
+		if strings.TrimSpace(resolved.Author) == "" {
+			resolved.Author = doc.Book.Author
+		}
+	}
+	if err := s.Meta.UpdateBookClassification(ctx, bookID, resolved); err != nil {
+		return err
+	}
+	if s.Lexical == nil || doc == nil {
+		return nil
+	}
+	library.ApplyBookClassification(&doc.Book, resolved)
 	if err := s.Lexical.DeleteBook(ctx, bookID); err != nil {
 		return err
 	}
@@ -292,7 +299,7 @@ func (s *Service) SaveShelves(ctx context.Context, shelves []model.ShelfDefiniti
 	if err != nil {
 		return err
 	}
-	s.Lib.Taxonomy = loaded
+	s.Lib.SetTaxonomy(loaded)
 	return nil
 }
 
@@ -315,7 +322,7 @@ func (s *Service) SaveConceptRelations(ctx context.Context, relations []model.Co
 	if err != nil {
 		return err
 	}
-	s.Lib.Taxonomy = loaded
+	s.Lib.SetTaxonomy(loaded)
 	return nil
 }
 

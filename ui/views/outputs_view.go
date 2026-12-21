@@ -434,6 +434,13 @@ func renderOutputVerification(tok Tokens, ver *OutputVerifyState) {
 			v.Text("引文核验失败：" + ver.Error).FontSize(12).Color(tok.DangerFg)
 			return
 		}
+		if len(ver.Items) == 0 {
+			v.Row().Gap(6).Items(v.Center).Children(func() {
+				Pill("无可核验引用", tok.Card, tok.TextMuted)
+				v.Text("此产出暂未引用原典锚点。").FontSize(11.5).Color(tok.TextMuted)
+			})
+			return
+		}
 		if ver.Valid {
 			v.Row().Gap(6).Items(v.Center).Children(func() {
 				Pill("引文核验通过 · 全部 active", tok.DirectBg, tok.DirectFg)
@@ -444,10 +451,6 @@ func renderOutputVerification(tok Tokens, ver *OutputVerifyState) {
 				Pill("引文需复核", tok.WarnBg, tok.WarnFg)
 				v.Text(fmt.Sprintf("共 %d 条引文，存在非 active 状态", len(ver.Items))).FontSize(11.5).Color(tok.TextMuted)
 			})
-		}
-		if len(ver.Items) == 0 {
-			v.Text("此产出暂未引用原典锚点。").FontSize(11.5).Color(tok.TextMuted)
-			return
 		}
 		v.Column().Gap(4).Children(func() {
 			for i, item := range ver.Items {

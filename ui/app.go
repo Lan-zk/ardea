@@ -411,10 +411,16 @@ func (a *App) activateTab(key string) {
 
 // setActiveTab switches the active tab without touching back/forward history.
 func (a *App) setActiveTab(key string) {
+	a.setActiveTabInternal(key, true)
+}
+
+func (a *App) setActiveTabInternal(key string, saveCurrent bool) {
 	target := a.normalizeTabKey(key)
 	cur := a.currentTabKey()
 	if target != "" && target != cur {
-		a.saveCurrentDocSnapshot()
+		if saveCurrent {
+			a.saveCurrentDocSnapshot()
+		}
 		if strings.Contains(target, ":") && isDocTabKind(docTabKind(target)) {
 			a.restoreDocTabKey(target)
 		}
@@ -1774,9 +1780,6 @@ func (a *App) renderReaderPageAsync(pageIndex int) {
 			if a.libGenNow() != gen {
 				return
 			}
-			if a.m.reader.BookID != bookID {
-				return
-			}
 			pv := views.PagePreviewState{BookID: bookID, PageIndex: pageIndex, Zoom: prevZoom}
 			switch {
 			case err != nil:
@@ -1801,6 +1804,13 @@ func (a *App) renderReaderPageAsync(pageIndex int) {
 					pv.Height = bmp.Height
 				}
 				pv.Ready = true
+			}
+			if a.m.reader.BookID != bookID {
+				if snap, ok := a.m.readerTabs["reader:"+bookID]; ok {
+					snap.PagePreview = pv
+					a.m.readerTabs["reader:"+bookID] = snap
+				}
+				return
 			}
 			a.m.reader.PagePreview = pv
 			if pv.Error != "" {
@@ -3828,13 +3838,14 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 				genErr = ctx.Err()
 			} else {
 				generated, genErr = targetEngine.GenerateStructuredOutput(ctx, pipeline.StructuredOutputOptions{
-					Question:       prompt,
-					Answer:         res.Answer,
-					Kind:           outputMode,
-					BookIDs:        bookIDs,
-					Scope:          scope,
-					CitedAnchorIDs: res.CitedAnchorIDs,
-					Model:          modelName,
+					Question:         prompt,
+					Answer:           res.Answer,
+					Kind:             outputMode,
+					BookIDs:          bookIDs,
+					Scope:            scope,
+					CitedAnchorIDs:   res.CitedAnchorIDs,
+					SelectedEvidence: res.QueryRefs,
+					Model:            modelName,
 				})
 			}
 		}

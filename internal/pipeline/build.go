@@ -72,6 +72,7 @@ type build struct {
 	s4Mu                 sync.Mutex
 	activeSlugs          map[string]bool
 	surfaceSplits        map[string]map[string]string
+	partialBookBuild     bool
 	metaCacheOnce        sync.Once
 	cachedBooks          []model.Book
 	cachedSecCounts      map[string]int
@@ -246,6 +247,36 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	}
 	if err = b.extract(ctx, tasks); err != nil {
 		return b.result, fmt.Errorf("S1: %w", err)
+	}
+	hasMap := false
+	for _, p := range []string{b.mapPath(), b.mapPath() + ".stale"} {
+		if _, sErr := os.Stat(p); sErr == nil {
+			hasMap = true
+			break
+		}
+	}
+	allBooksCount := len(docs)
+	if e.Meta != nil {
+		if bks, bErr := e.Meta.ListBooks(ctx); bErr == nil {
+			allBooksCount = len(bks)
+		}
+	}
+	b.partialBookBuild = len(opts.BookIDs) > 0 && opts.Scope.IsEmpty() && (hasMap || allBooksCount > len(docs))
+	if b.partialBookBuild {
+		allCards, cErr := e.readCards(ctx)
+		if cErr != nil {
+			return b.result, cErr
+		}
+		tree, loadErr := e.LoadMap(ctx)
+		if loadErr != nil {
+			tree = &MapTree{}
+		}
+		b.result.ConceptsCount = len(tree.Concepts)
+		b.result.TopicsCount = len(tree.Topics)
+		if err = b.compile(ctx, allCards, tree, ""); err != nil {
+			return b.result, fmt.Errorf("S4: %w", err)
+		}
+		return b.result, nil
 	}
 	b.opts.ProgressFn("S2", 0, 1, "归并概念")
 	allCards, err := e.readCards(ctx)
@@ -561,12 +592,20 @@ func (e *Engine) suggestClassifications(ctx context.Context, docs []*model.Canon
 // effectiveBookClassification overlays curation/books.yaml onto a book row.
 func (e *Engine) effectiveBookClassification(book model.Book) model.BookClassification {
 	c := model.BookClassification{
+		WorkID:    strings.TrimSpace(book.WorkID),
+		IndexOnly: book.IndexOnly,
 		Profile:   model.NormalizeProfile(book.Profile),
 		Tags:      model.NormalizeTags(book.Tags),
 		TagSource: strings.TrimSpace(book.TagSource),
 	}
 	if e.Lib != nil {
 		cur := e.Lib.Classification(book.BookID, book.Genre)
+		if cur.WorkID != "" {
+			c.WorkID = strings.TrimSpace(cur.WorkID)
+		}
+		if cur.IndexOnly {
+			c.IndexOnly = true
+		}
 		if cur.Profile != "" {
 			c.Profile = model.NormalizeProfile(cur.Profile)
 		}
@@ -585,6 +624,10 @@ func (e *Engine) overlayBookClassification(doc *model.CanonicalDocument, book mo
 		return
 	}
 	c := e.effectiveBookClassification(book)
+	doc.Book.IndexOnly = c.IndexOnly
+	if c.WorkID != "" {
+		doc.Book.WorkID = c.WorkID
+	}
 	if c.Profile != "" {
 		doc.Book.Profile = c.Profile
 	}

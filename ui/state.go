@@ -2625,11 +2625,31 @@ func (a *App) openWikiPage(slug string, recordHistory bool) {
 	if recordHistory && !a.m.navRestoring {
 		a.pushNav(a.captureNav())
 	}
+	tabKey := "wiki:" + slug
+	if a.m.wiki.Slug == slug || a.m.wikiTabs[tabKey].Slug == slug {
+		a.setActiveTab(tabKey)
+		return
+	}
 	a.selectWikiPage(slug)
-	a.setActiveTab("wiki")
+	a.setActiveTab(tabKey)
 }
 
 func (a *App) openThreadByID(threadID string, recordHistory bool) {
+	tabKey := "thread:" + threadID
+	if a.m.thread.ThreadID == threadID || a.m.threadTabs[tabKey].ThreadID == threadID {
+		if a.m.thread.ThreadID == threadID {
+			a.m.thread.ScopeOpen = false
+			a.saveThreadSnapshot()
+		} else if snap, ok := a.m.threadTabs[tabKey]; ok {
+			snap.ScopeOpen = false
+			a.m.threadTabs[tabKey] = snap
+		}
+		if recordHistory && !a.m.navRestoring {
+			a.pushNav(a.captureNav())
+		}
+		a.setActiveTab(tabKey)
+		return
+	}
 	for _, th := range a.m.workspace.Threads {
 		if th.ID != threadID {
 			continue
@@ -2641,6 +2661,7 @@ func (a *App) openThreadByID(threadID string, recordHistory bool) {
 		a.m.thread.ThreadID = th.ID
 		a.m.thread.Title = th.Title
 		a.m.thread.Messages = th.Messages
+		a.m.thread.Input = ""
 		a.m.thread.SelectedBookID = ""
 		a.m.thread.Busy = false
 		a.m.thread.BusyNote = ""
@@ -2654,7 +2675,7 @@ func (a *App) openThreadByID(threadID string, recordHistory bool) {
 			a.m.thread.SelectedBookID = th.BookIDs[0]
 		}
 		a.saveThreadSnapshot()
-		a.setActiveTab("thread")
+		a.setActiveTab(tabKey)
 		return
 	}
 }

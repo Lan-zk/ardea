@@ -3,6 +3,7 @@ package parser
 import (
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -164,51 +165,69 @@ func Sectionize(d *model.CanonicalDocument, minRunes, maxRunes int) {
 
 // ClassifySectionZone deterministically classifies a section into a TEI-inspired
 // document zone and optional contributor role from its heading path and book metadata.
+// ClassifySectionZone classifies a section into a structural zone and optional paratext contributor
+// using the normalized standalone heading title (avoiding false positives from body-chapter substrings).
 func ClassifySectionZone(headingPath []string, title string, contributors []model.Contributor) (zone, contributor, role string) {
-	joined := strings.ToLower(strings.TrimSpace(strings.Join(append(append([]string(nil), headingPath...), title), " ")))
-	if joined == "" {
+	cand := strings.TrimSpace(title)
+	if cand == "" && len(headingPath) > 0 {
+		cand = strings.TrimSpace(headingPath[len(headingPath)-1])
+	}
+	norm := strings.ToLower(strings.TrimSpace(cand))
+	if norm == "" {
 		return "unknown", "", ""
 	}
-	findRole := func(targetRole string) string {
+	// Strip optional leading numbering like "1. ", "I. ", "第1章 " for exact heading checks.
+	trimmed := strings.TrimSpace(reLeadingSectionNum.ReplaceAllString(norm, ""))
+	if trimmed == "" {
+		trimmed = norm
+	}
+	findUniqueRole := func(targetRole string) string {
+		var matched string
+		count := 0
 		for _, c := range contributors {
 			if strings.EqualFold(c.Role, targetRole) && strings.TrimSpace(c.Name) != "" {
-				return strings.TrimSpace(c.Name)
+				matched = strings.TrimSpace(c.Name)
+				count++
 			}
+		}
+		if count == 1 {
+			return matched
 		}
 		return ""
 	}
-	for _, kw := range []string{"参考文献", "引用文献", "bibliography", "references", "works cited"} {
-		if strings.Contains(joined, kw) {
-			return "bibliography", "", ""
-		}
-	}
-	for _, kw := range []string{"索引", "subject index", "name index", "index of "} {
-		if strings.Contains(joined, kw) {
-			return "index", "", ""
-		}
-	}
-	for _, kw := range []string{"译序", "译者序", "译者前言", "译后记", "译注", "translator's preface", "translator's introduction", "translator's note"} {
-		if strings.Contains(joined, kw) {
-			return "front_paratext", findRole("translator"), "translator"
-		}
-	}
-	for _, kw := range []string{"编者序", "编者导言", "编者按", "editor's preface", "editor's introduction"} {
-		if strings.Contains(joined, kw) {
-			return "front_paratext", findRole("editor"), "editor"
-		}
-	}
-	for _, kw := range []string{"前言", "序言", "自序", "导言", "引言", "封面", "扉页", "版权", "目录", "致谢", "preface", "foreword", "introduction", "table of contents", "contents", "copyright", "acknowledgment"} {
-		if strings.Contains(joined, kw) {
-			if strings.Contains(joined, "序") || strings.Contains(joined, "foreword") || strings.Contains(joined, "preface") {
-				return "front_paratext", findRole("preface_author"), "preface_author"
+	matchesExact := func(terms ...string) bool {
+		for _, t := range terms {
+			if trimmed == t || norm == t {
+				return true
 			}
-			return "front_paratext", "", ""
 		}
+		return false
 	}
-	for _, kw := range []string{"后记", "跋", "附录", "术语表", "glossary", "appendix", "afterword", "epilogue"} {
-		if strings.Contains(joined, kw) {
-			return "back_matter", "", ""
+	if matchesExact("参考文献", "引用文献", "参考书目", "书目", "bibliography", "references", "works cited", "selected bibliography") {
+		return "bibliography", "", ""
+	}
+	if matchesExact("索引", "人名索引", "主题索引", "名词索引", "index", "subject index", "name index", "author index", "general index") ||
+		strings.HasPrefix(trimmed, "index of ") {
+		return "index", "", ""
+	}
+	if matchesExact("译序", "译者序", "译者前言", "译后记", "译注", "translator's preface", "translator’s preface", "translator's introduction", "translator’s introduction", "translator's note", "translator’s note", "translators' preface") {
+		return "front_paratext", findUniqueRole("translator"), "translator"
+	}
+	if matchesExact("编者序", "编者导言", "编者按", "编者前言", "editor's preface", "editor’s preface", "editor's introduction", "editor’s introduction", "editors' preface") {
+		return "front_paratext", findUniqueRole("editor"), "editor"
+	}
+	if matchesExact("前言", "序言", "自序", "导言", "引言", "序", "代序", "封面", "扉页", "版权", "版权页", "目录", "致谢", "谢辞",
+		"preface", "foreword", "introduction", "table of contents", "contents", "copyright", "copyright page", "acknowledgments", "acknowledgements") {
+		if strings.Contains(trimmed, "序") || trimmed == "foreword" || trimmed == "preface" {
+			return "front_paratext", findUniqueRole("preface_author"), "preface_author"
 		}
+		return "front_paratext", "", ""
+	}
+	if matchesExact("后记", "跋", "附录", "术语表", "词汇表", "glossary", "appendix", "afterword", "epilogue") ||
+		strings.HasPrefix(trimmed, "附录") || strings.HasPrefix(trimmed, "appendix ") {
+		return "back_matter", "", ""
 	}
 	return "body", "", ""
 }
+
+var reLeadingSectionNum = regexp.MustCompile(`^(?:第\s*[0-9一二三四五六七八九十百千]+\s*[章节篇卷部分]\s*|(?:chapter|section|part|appendix)\s+[0-9ivxlcdm]+\s*[:：.\-—]*\s*|\d+(?:\.\d+)*\s*[:：.\-、]\s*)`)

@@ -204,7 +204,8 @@ func scopeCardsForConcept(c model.Concept, cards []model.SectionCard) []model.Se
 	if len(multi) == 0 && len(single) == 0 {
 		return cards
 	}
-	var scoped []model.SectionCard
+	var directCards []model.SectionCard
+	var mentionOnlyCards []model.SectionCard
 	for _, card := range cards {
 		exactMention := cardHasExactMention(card, single)
 		var matched []model.Claim
@@ -224,13 +225,18 @@ func scopeCardsForConcept(c model.Concept, cards []model.SectionCard) []model.Se
 		if len(matched) > 0 {
 			copyCard := card
 			copyCard.Claims = matched
-			scoped = append(scoped, copyCard)
+			directCards = append(directCards, copyCard)
+		} else if exactMention {
+			mentionOnlyCards = append(mentionOnlyCards, card)
 		}
 	}
-	if len(scoped) == 0 {
-		return nil
+	if len(directCards) > 0 {
+		return directCards
 	}
-	return scoped
+	if len(mentionOnlyCards) > 0 {
+		return mentionOnlyCards
+	}
+	return nil
 }
 
 func pageCards(cards []model.SectionCard, concepts []model.Concept) map[string][]model.SectionCard {
@@ -617,12 +623,18 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 			if p.fm.PageType == "source" {
 				return !wanted[p.fm.Slug]
 			}
+			if b.partialBookBuild {
+				return true
+			}
+			if len(p.cards) == 0 {
+				return true
+			}
 			for _, c := range p.cards {
-				if wanted[c.BookID] {
-					return false
+				if !wanted[c.BookID] {
+					return true
 				}
 			}
-			return true
+			return false
 		})
 	}
 	if slug != "" {
@@ -1311,12 +1323,74 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	}
 	body = sanitizeWikiLinks(unescapeWikiLinks(body), allowedLinks)
 	body = ensureHubSubpageLinks(body, hubSubpages)
+	if fm.PageType == "topic" {
+		body = sanitizeReadingPathSection(body, bookSources)
+	}
 	// A model request can take minutes. Re-read ownership and locks before merging.
 	latest, err := readPage(b.Lib, rel)
 	if err != nil && !(old == nil && errors.Is(err, os.ErrNotExist)) {
 		return err
 	}
 	return b.savePageScoped(ctx, rel, latest, fm, body, hashes, allowedAnchors)
+}
+
+var (
+	reBookTitleMark = regexp.MustCompile(`《([^》]+)》`)
+	reBookSlugRef   = regexp.MustCompile(`\[\[(b_[0-9a-f]+)(?:\|[^\]]+)?\]\]`)
+)
+
+func sanitizeReadingPathSection(body string, bookSources map[string]bookSource) string {
+	if len(bookSources) == 0 || !strings.Contains(body, "推荐阅读路径") {
+		return body
+	}
+	ownedTitles := map[string]bool{}
+	ownedIDs := map[string]bool{}
+	for id, src := range bookSources {
+		ownedIDs[id] = true
+		if t := strings.ToLower(strings.TrimSpace(src.Title)); t != "" {
+			ownedTitles[t] = true
+		}
+	}
+	lines := strings.SplitAfter(body, "\n")
+	inPath := false
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "## ") {
+			inPath = strings.Contains(trimmed, "推荐阅读路径")
+			continue
+		}
+		if !inPath || trimmed == "" || strings.HasPrefix(trimmed, "### ") {
+			continue
+		}
+		titles := reBookTitleMark.FindAllStringSubmatch(trimmed, -1)
+		slugs := reBookSlugRef.FindAllStringSubmatch(trimmed, -1)
+		if len(titles) == 0 && len(slugs) == 0 {
+			continue
+		}
+		unowned := false
+		for _, m := range titles {
+			if !ownedTitles[strings.ToLower(strings.TrimSpace(m[1]))] {
+				unowned = true
+				break
+			}
+		}
+		if !unowned {
+			for _, m := range slugs {
+				if !ownedIDs[m[1]] {
+					unowned = true
+					break
+				}
+			}
+		}
+		if unowned && !strings.Contains(trimmed, "非当前馆藏书目") {
+			if strings.HasSuffix(line, "\n") {
+				lines[i] = strings.TrimRight(line, "\r\n") + " 【待核实：非当前馆藏书目】\n"
+			} else {
+				lines[i] = strings.TrimRight(line, "\r\n") + " 【待核实：非当前馆藏书目】"
+			}
+		}
+	}
+	return strings.Join(lines, "")
 }
 
 func (e *Engine) activeAnchor(ctx context.Context, id string) (*model.Anchor, error) {

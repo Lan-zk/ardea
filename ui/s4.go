@@ -323,6 +323,15 @@ func (a *App) restoreDocTabKey(key string) bool {
 		if st, ok := a.m.readerTabs[key]; ok {
 			a.m.reader = cloneReaderViewState(st)
 			a.m.readerTabs[key] = cloneReaderViewState(st)
+			a.m.inspector.SelectedQuote = a.m.reader.SelectionQuote
+			if a.m.reader.SelectedPassage >= 0 && a.m.reader.SelectedPassage < len(a.m.reader.Passages) {
+				a.m.inspector.SelectedPassageNum = a.m.reader.SelectedPassage + 1
+			} else {
+				a.m.inspector.SelectedPassageNum = 0
+			}
+			a.syncReaderAnnotations()
+			a.refreshReaderBacklinks(context.Background(), a.m.reader.BookID, a.m.reader.SectionID, nil)
+			a.loadSectionClaims(a.m.reader.SectionID)
 			return true
 		}
 		a.loadReaderBookCore(id, "", "", "", false, false)
@@ -330,6 +339,7 @@ func (a *App) restoreDocTabKey(key string) bool {
 	case "wiki":
 		if st, ok := a.m.wikiTabs[key]; ok {
 			a.m.wiki = cloneWikiViewState(st)
+			a.loadConceptClaims(a.m.wiki.Slug)
 			return true
 		}
 		if _, ok := a.m.wikiPages[id]; !ok {
@@ -370,6 +380,21 @@ func (a *App) closeTabKey(tabKey string) {
 		return
 	}
 	kind := docTabKind(tabKey)
+	if kind == "wiki" {
+		var ws views.WikiViewState
+		hasState := false
+		if a.currentTabKey() == tabKey {
+			ws = a.m.wiki
+			hasState = true
+		} else if st, ok := a.m.wikiTabs[tabKey]; ok {
+			ws = st
+			hasState = true
+		}
+		if hasState && ws.Editing && strings.TrimSpace(ws.EditBody) != strings.TrimSpace(ws.Markdown) {
+			a.m.toasts.Show("未保存草稿", "该 Wiki 标签有未保存草稿，请先保存或放弃编辑", v.ToastWarning)
+			return
+		}
+	}
 	if kind != tabKey {
 		switch kind {
 		case "reader":
@@ -397,7 +422,7 @@ func (a *App) closeTabKey(tabKey string) {
 	if nextIdx >= len(next) {
 		nextIdx = len(next) - 1
 	}
-	a.setActiveTab(next[nextIdx])
+	a.setActiveTabInternal(next[nextIdx], false)
 }
 
 // --- Synoptic dual-pane reader ----------------------------------------------
@@ -468,6 +493,9 @@ func (a *App) toggleReaderCompare() {
 	r := &a.m.reader
 	r.CompareOpen = !r.CompareOpen
 	if r.CompareOpen {
+		// Auto-collapse Inspector and Reader TOC so 1080x680 dual-pane comparison fits without horizontal clipping.
+		a.m.inspector.Open = false
+		r.TOCCollapsed = true
 		if r.CompareSplit.Ratio <= 0 && r.CompareSplit.Pos <= 0 {
 			r.CompareSplit = v.SplitterState{Pos: 380, Ratio: 0.56}
 		}
@@ -1236,13 +1264,26 @@ func (a *App) addConceptRelation(subject, target, kind string) {
 		a.m.mapState.RelationMessage = "未打开书库"
 		return
 	}
-	rel := append([]model.ConceptRelation(nil), a.svc.Lib.Taxonomy.Relations...)
-	found := false
+	rel := append([]model.ConceptRelation(nil), a.svc.Lib.GetTaxonomy().Relations...)
+	foundHuman := false
 	for i := range rel {
 		if !strings.EqualFold(strings.TrimSpace(rel[i].Subject), subject) {
 			continue
 		}
-		found = true
+		src := strings.ToLower(strings.TrimSpace(rel[i].Source))
+		if src != "" && src != model.TagSourceHuman {
+			// Remove only the newly confirmed edge from any sibling AI-suggested record without promoting the whole group.
+			switch field {
+			case "broader":
+				rel[i].Broader = removeFold(rel[i].Broader, target)
+			case "narrower":
+				rel[i].Narrower = removeFold(rel[i].Narrower, target)
+			case "related":
+				rel[i].Related = removeFold(rel[i].Related, target)
+			}
+			continue
+		}
+		foundHuman = true
 		switch field {
 		case "broader":
 			if !containsFold(rel[i].Broader, target) {
@@ -1260,7 +1301,7 @@ func (a *App) addConceptRelation(subject, target, kind string) {
 		rel[i].Source = model.TagSourceHuman
 		break
 	}
-	if !found {
+	if !foundHuman {
 		entry := model.ConceptRelation{Subject: subject, Source: model.TagSourceHuman}
 		switch field {
 		case "broader":

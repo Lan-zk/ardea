@@ -331,6 +331,11 @@ func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]se
 				t.embedOnly = true
 				t.existingCard = existingCard
 			}
+			if t.done && b.Meta != nil {
+				if err := b.Meta.UpsertCard(ctx, existingCard, t.sec.Contributor); err != nil {
+					return nil, err
+				}
+			}
 			tasks = append(tasks, t)
 		}
 	}

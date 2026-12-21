@@ -137,6 +137,11 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	lookup := conceptLookup(concepts)
 	rules := loadDisambiguateRules(b.Lib)
 	classes := b.bookClassifications(ctx)
+	if len(classes) > 0 {
+		cards = slices.DeleteFunc(cards, func(c model.SectionCard) bool {
+			return classes[c.BookID].IndexOnly
+		})
+	}
 	workIDs := b.workIDMap(ctx)
 	workCounts := map[[2]string]map[string]int{}
 	frequency := map[string]int{}
@@ -247,10 +252,13 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	subgroups := levels[max(0, len(levels)-2)]
 	topGroups := mergeOrphanClusters(levels[len(levels)-1], vectors, frequency, summary)
 	var priorTopics []TopicCluster
-	if rawMap, mErr := os.ReadFile(b.mapPath()); mErr == nil {
-		var prevTree MapTree
-		if json.Unmarshal(rawMap, &prevTree) == nil {
-			priorTopics = prevTree.Topics
+	for _, p := range []string{b.mapPath(), b.mapPath() + ".stale"} {
+		if rawMap, mErr := os.ReadFile(p); mErr == nil {
+			var prevTree MapTree
+			if json.Unmarshal(rawMap, &prevTree) == nil && len(prevTree.Topics) > 0 {
+				priorTopics = prevTree.Topics
+				break
+			}
 		}
 	}
 	topicIDs := assignTopicIDs(topGroups, priorTopics)
@@ -454,6 +462,30 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 			}
 		}
 	}
+	if b.Meta != nil {
+		conceptByID := make(map[string]model.Concept, len(concepts))
+		for _, c := range concepts {
+			conceptByID[c.ConceptID] = c
+		}
+		directMatches := map[string]map[string]bool{}
+		for _, card := range cards {
+			for _, cid := range tree.CardConcepts[card.CardID] {
+				c, ok := conceptByID[cid]
+				if !ok {
+					continue
+				}
+				if cardHasDirectClaimForConcept(c, card) {
+					if directMatches[card.CardID] == nil {
+						directMatches[card.CardID] = map[string]bool{}
+					}
+					directMatches[card.CardID][cid] = true
+				}
+			}
+		}
+		if err := b.Meta.ReplaceCardConcepts(ctx, tree.CardConcepts, directMatches); err != nil {
+			return nil, err
+		}
+	}
 	old, err := readPage(b.Lib, "index.md")
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
@@ -468,31 +500,28 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	if err = b.savePage(ctx, "index.md", old, fm, index.String(), nil); err != nil {
 		return nil, err
 	}
-	if b.Meta != nil {
-		conceptByID := make(map[string]model.Concept, len(concepts))
-		for _, c := range concepts {
-			conceptByID[c.ConceptID] = c
-		}
-		directMatches := map[string]map[string]bool{}
-		for _, card := range cards {
-			for _, cid := range tree.CardConcepts[card.CardID] {
-				c, ok := conceptByID[cid]
-				if !ok {
-					continue
-				}
-				if conceptDirectEvidenceCountWithMap(c, []model.SectionCard{card}, tree.CardConcepts) > 0 {
-					if directMatches[card.CardID] == nil {
-						directMatches[card.CardID] = map[string]bool{}
-					}
-					directMatches[card.CardID][cid] = true
-				}
-			}
-		}
-		if err := b.Meta.ReplaceCardConcepts(ctx, tree.CardConcepts, directMatches); err != nil {
-			return nil, err
+	return tree, nil
+}
+
+func cardHasDirectClaimForConcept(c model.Concept, card model.SectionCard) bool {
+	terms := make([]string, 0, 1+len(c.Aliases))
+	if t := strings.ToLower(strings.TrimSpace(c.Canonical)); t != "" {
+		terms = append(terms, t)
+	}
+	for _, al := range c.Aliases {
+		if t := strings.ToLower(strings.TrimSpace(al)); t != "" {
+			terms = append(terms, t)
 		}
 	}
-	return tree, nil
+	for _, cl := range card.Claims {
+		hay := strings.ToLower(cl.Proposition + "\n" + cl.EvidenceQuote)
+		for _, t := range terms {
+			if strings.Contains(hay, t) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func assignTopicIDs(topGroups [][]string, prior []TopicCluster) []string {

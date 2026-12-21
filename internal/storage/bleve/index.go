@@ -609,8 +609,10 @@ func (ix *Index) IndexDocument(ctx context.Context, doc *model.CanonicalDocument
 				}
 			}
 			if bestSlug != "" {
+				bestNorm := "c_" + strings.ToLower(strings.ReplaceAll(bestSlug, " ", "_"))
+				bestShort := shortConceptID(bestSlug)
 				for _, id := range matched {
-					if id == bestSlug || id == "c_"+strings.ToLower(strings.ReplaceAll(bestSlug, " ", "_")) {
+					if id == bestSlug || id == bestNorm || id == bestShort {
 						set[id] = struct{}{}
 					}
 				}
