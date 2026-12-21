@@ -10,7 +10,7 @@ require (
 	github.com/mattn/go-sqlite3 v1.14.55
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/spf13/cobra v1.10.2
-	github.com/vivaui/viva v0.6.0
+	github.com/vivaui/viva v0.7.1
 	github.com/yuin/goldmark v1.8.7
 	golang.org/x/net v0.65.0
 	golang.org/x/text v0.45.0

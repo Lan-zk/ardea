@@ -103,6 +103,7 @@ func openService(t *testing.T, opts ...service.Option) *service.Service {
 }
 
 func TestLibraryAPI(t *testing.T) {
+	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	release := make(chan struct{})
 	mock := httptest.NewServer(mockLLM(t, release))
 	defer mock.Close()
@@ -274,6 +275,7 @@ func TestLibraryAPI(t *testing.T) {
 }
 
 func TestConfigAndErrors(t *testing.T) {
+	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	t.Setenv("OPENAI_API_KEY", "environment-secret")
 	svc := openService(t)
 	h := api.NewServer(svc).Handler()
@@ -323,6 +325,7 @@ func TestConfigAndErrors(t *testing.T) {
 }
 
 func TestUnixSocket(t *testing.T) {
+	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	// Keep the path below sockaddr_un's length limit on macOS.
 	root, err := os.MkdirTemp("/tmp", "ardea-")
 	check(t, err)
@@ -417,6 +420,7 @@ func TestUnixSocket(t *testing.T) {
 }
 
 func TestConfigCredentialIsolationAndDeleteLockCORS(t *testing.T) {
+	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	t.Setenv("OPENAI_API_KEY", "ardea-review-synthetic-marker")
 	ctx := t.Context()
 	root := t.TempDir()

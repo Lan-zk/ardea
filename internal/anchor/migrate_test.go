@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Lan-zk/ardea/internal/anchor"
+	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/parser"
 )
@@ -182,7 +183,7 @@ func TestMigrateAnchorsOrphansDeletedParagraph(t *testing.T) {
 	}
 }
 
-func TestDoclingPluginStdio(t *testing.T) {
+func TestDoclingPluginFileBatch(t *testing.T) {
 	dir := t.TempDir()
 	fixture := filepath.Join(dir, "sample.md")
 	content := "# Sample Chapter\n\n" +
@@ -193,8 +194,11 @@ func TestDoclingPluginStdio(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pluginPath := "../../plugins/parser-docling/ardea_parser_docling.py"
-	p := parser.NewStdioPlugin("docling", model.PluginEntry{
+	pluginPath, err := filepath.Abs("../../plugins/parser-docling/ardea_parser_docling.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := parser.NewFileBatchPlugin("docling", library.MachineParserEntry{
 		Command:    "python3",
 		Args:       []string{pluginPath},
 		Extensions: []string{".pdf", ".txt", ".md"},
@@ -286,5 +290,29 @@ func TestMigrateTier1RawDriftEntersNeedsReviewAndFootnoteParity(t *testing.T) {
 	fnMig, fnStats := anchor.MigrateAnchors([]model.Anchor{*fnAnchor}, fnDoc)
 	if len(fnMig) != 1 || fnStats.ReboundTier1 != 1 || fnMig[0].Status != model.AnchorActive {
 		t.Fatalf("footnote migration failed: %+v stats=%+v", fnMig, fnStats)
+	}
+}
+
+func TestMigrateAmbiguousExactMatches(t *testing.T) {
+	doc := makeDoc("book", "new", "section", "xquotey", "xquotey")
+	old := []model.Anchor{{BlockID: "old", Exact: "quote", Prefix: "z", Suffix: "w", NormOffsetHint: 8}}
+	legacy, stats := anchor.MigrateAnchors(old, doc)
+	if legacy[0].Status != model.AnchorActive || legacy[0].BlockID != doc.Blocks[1].BlockID || stats.ReboundTier1 != 1 {
+		t.Fatalf("legacy result: %+v %+v", legacy, stats)
+	}
+	opts := anchor.MigrateOptions{AmbiguityToNeedsReview: true}
+	got, stats := anchor.MigrateAnchorsWithOptions(old, doc, opts)
+	a := got[0]
+	if a.Status != model.AnchorNeedsReview || a.MigrationNote != "ambiguous multiple exact matches" || stats != (anchor.MigrationStats{Total: 1, NeedsReview: 1}) {
+		t.Fatalf("ambiguous result: %+v %+v", a, stats)
+	}
+	if a.BlockID != "old" || a.Exact != "quote" || a.Prefix != "z" || a.Suffix != "w" || a.CandidateBlockID != doc.Blocks[1].BlockID || a.CandidateExact != "quote" || a.CandidatePrefix != "xquoteyx" || a.CandidateSuffix != "y" {
+		t.Fatalf("lost original or candidate: %+v", a)
+	}
+
+	doc = makeDoc("book", "new", "section", "xquotey", "xquotey", "zquotew")
+	got, stats = anchor.MigrateAnchorsWithOptions(old, doc, opts)
+	if got[0].Status != model.AnchorActive || got[0].BlockID != doc.Blocks[2].BlockID || stats != (anchor.MigrationStats{Total: 1, ReboundTier1: 1}) {
+		t.Fatalf("unique best context: %+v %+v", got, stats)
 	}
 }

@@ -1,0 +1,217 @@
+package service
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/Lan-zk/ardea/internal/library"
+	"github.com/Lan-zk/ardea/internal/model"
+)
+
+// ResolveScope translates a Scope into matching book IDs.
+// An empty scope returns nil, nil; a non-empty scope with no matches returns
+// an empty non-nil slice so callers can distinguish "no constraint" from "0 hits".
+func (s *Service) ResolveScope(ctx context.Context, scope model.Scope) ([]string, error) {
+	scope = model.NormalizeScope(scope)
+	if scope.IsEmpty() {
+		return nil, nil
+	}
+	if s.Meta == nil {
+		return nil, errors.New("metadata store unavailable for scope resolution")
+	}
+	ids, err := s.Meta.ResolveBookIDsByScope(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	if ids == nil {
+		ids = []string{}
+	}
+	return ids, nil
+}
+
+// refreshCurationBooksLocked reloads curation/books.yaml into the library snapshot.
+func (s *Service) refreshCurationBooksLocked() (model.CurationBooks, error) {
+	cb, err := library.LoadCurationBooks(filepath.Join(s.Lib.Root, "curation"))
+	if err != nil {
+		return model.CurationBooks{}, err
+	}
+	s.Lib.Books = cb
+	return cb, nil
+}
+
+// applyClassificationToBook overlays curation/books.yaml (or legacy Genre) onto b.
+func (s *Service) applyClassificationToBook(b *model.Book) {
+	if b == nil {
+		return
+	}
+	if _, recorded := s.Lib.Books.Books[b.BookID]; !recorded &&
+		strings.TrimSpace(b.TagSource) == model.TagSourceHuman &&
+		(strings.TrimSpace(b.Profile) != "" || len(model.NormalizeTags(b.Tags)) > 0) {
+		return
+	}
+	library.ApplyBookClassification(b, s.Lib.Classification(b.BookID, b.Genre))
+}
+
+func (s *Service) effectiveClassification(ctx context.Context, bookID, legacyGenre string) (model.BookClassification, error) {
+	if _, ok := s.Lib.Books.Books[bookID]; ok {
+		return s.Lib.Classification(bookID, legacyGenre), nil
+	}
+	if s.Meta != nil {
+		b, err := s.Meta.GetBook(ctx, bookID)
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return model.BookClassification{}, err
+			}
+		} else if b != nil && (strings.TrimSpace(b.TagSource) != "" || strings.TrimSpace(b.Profile) != "" || len(model.NormalizeTags(b.Tags)) > 0) {
+			return model.BookClassification{
+				Profile:          b.Profile,
+				Tags:             b.Tags,
+				TagSource:        b.TagSource,
+				ParserHint:       b.ParserHint,
+				SuggestedTags:    b.SuggestedTags,
+				SuggestedProfile: b.SuggestedProfile,
+			}, nil
+		}
+	}
+	return s.Lib.Classification(bookID, legacyGenre), nil
+}
+
+// SetBookClassification records a human-confirmed classification in
+// curation/books.yaml and refreshes SQLite and Bleve.
+func (s *Service) SetBookClassification(ctx context.Context, bookID string, c model.BookClassification) error {
+	return s.setBookClassification(ctx, bookID, &c)
+}
+
+func (s *Service) ResetBookParserHint(ctx context.Context, bookID string) error {
+	return s.setBookClassification(ctx, bookID, nil)
+}
+
+func (s *Service) setBookClassification(ctx context.Context, bookID string, c *model.BookClassification) error {
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" {
+		return errors.New("empty book_id")
+	}
+	unlock, err := library.AcquireLock(ctx, s.Lib.Root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	cb, err := s.refreshCurationBooksLocked()
+	if err != nil {
+		return err
+	}
+	rec := cb.Books[bookID]
+	if c == nil {
+		rec, err = s.effectiveClassification(ctx, bookID, "")
+		if err != nil {
+			return err
+		}
+		// An empty curation record would mask legacy genre and metadata defaults.
+		if rec.ParserHint == "" {
+			return nil
+		}
+		rec.ParserHint = ""
+	} else {
+		rec.Profile = model.NormalizeProfile(c.Profile)
+		rec.Tags = model.NormalizeTags(c.Tags)
+		rec.TagSource = model.TagSourceHuman
+		if hint := strings.TrimSpace(c.ParserHint); hint != "" {
+			rec.ParserHint = hint
+		}
+	}
+	if s.Meta != nil {
+		if _, err := s.Meta.GetBook(ctx, bookID); err != nil {
+			return err
+		}
+	}
+	cb.Books[bookID] = rec
+	if err := library.SaveCurationBooks(s.Lib.Root, cb); err != nil {
+		return err
+	}
+	s.Lib.Books = cb
+	if loaded, err := library.LoadCurationBooks(filepath.Join(s.Lib.Root, "curation")); err == nil {
+		s.Lib.Books = loaded
+		cb = loaded
+	}
+	return s.syncBookClassification(ctx, bookID, cb.Books[bookID])
+}
+
+// ApplyAISuggestedTags stores AI-suggested tags/profile without ever overriding
+// human-confirmed Tags or Profile.
+func (s *Service) ApplyAISuggestedTags(ctx context.Context, bookID string, tags []string, profile string) error {
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" {
+		return errors.New("empty book_id")
+	}
+	unlock, err := library.AcquireLock(ctx, s.Lib.Root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	cb, err := s.refreshCurationBooksLocked()
+	if err != nil {
+		return err
+	}
+	var legacyGenre string
+	if s.Meta != nil {
+		b, err := s.Meta.GetBook(ctx, bookID)
+		if err != nil {
+			return err
+		}
+		legacyGenre = b.Genre
+	}
+	current, err := s.effectiveClassification(ctx, bookID, legacyGenre)
+	if err != nil {
+		return err
+	}
+	updated := library.MergeAISuggestedClassification(current, tags, profile)
+	cb.Books[bookID] = updated
+	if err := library.SaveCurationBooks(s.Lib.Root, cb); err != nil {
+		return err
+	}
+	s.Lib.Books = cb
+	if loaded, err := library.LoadCurationBooks(filepath.Join(s.Lib.Root, "curation")); err == nil {
+		s.Lib.Books = loaded
+	}
+	if s.Meta == nil || strings.TrimSpace(current.TagSource) == model.TagSourceHuman {
+		return nil
+	}
+	return s.syncBookClassification(ctx, bookID, updated)
+}
+
+func (s *Service) syncBookClassification(ctx context.Context, bookID string, c model.BookClassification) error {
+	if s.Meta == nil {
+		return nil
+	}
+	if err := s.Meta.UpdateBookClassification(ctx, bookID, c); err != nil {
+		return err
+	}
+	if s.Lexical == nil {
+		return nil
+	}
+	book, err := s.Meta.GetBook(ctx, bookID)
+	if err != nil {
+		return err
+	}
+	doc, err := readDocument(s.Lib.DocIRPath(bookID, book.ActiveRevID))
+	if err != nil {
+		if os.IsNotExist(err) {
+			// shortcut: a book without doc-ir cannot refresh Bleve; reindex rebuilds it once doc-ir exists
+			return nil
+		}
+		return fmt.Errorf("read doc-ir for %s: %w", bookID, err)
+	}
+	library.ApplyBookClassification(&doc.Book, c)
+	if err := s.Lexical.DeleteBook(ctx, bookID); err != nil {
+		return err
+	}
+	syncBleveDisambiguation(s.Lib, s.Lexical)
+	return s.Lexical.IndexDocument(ctx, doc, s.buildConceptMap(ctx))
+}

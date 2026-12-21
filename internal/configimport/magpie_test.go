@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -125,5 +126,45 @@ func TestDiscoverAndApplyMagpie(t *testing.T) {
 	}
 	if reopened.Config.Embedding.Provider != "local" || reopened.Config.Embedding.Dimension != 256 {
 		t.Fatalf("expected local fallback embedding config, got %+v", reopened.Config.Embedding)
+	}
+}
+
+func TestSaveConfigAtomicPreservesParserSettings(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "ardea.toml")
+	const input = `
+[parsers]
+ocr_parser = "scan"
+ocr_fallback = "prompt"
+[parsers.by_ext]
+".pdf" = "pdfium"
+[parsers.by_profile]
+scanned = "scan"
+[plugins.legacy]
+command = "legacy"
+args = ["--stdio"]
+extensions = [".pdf"]
+timeout_sec = 42
+`
+	if err := os.WriteFile(path, []byte(input), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := library.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Parsers.ByExt[".pdf"] != "pdfium" || cfg.Parsers.ByProfile["scanned"] != "scan" || cfg.Parsers.OCRParser != "scan" || cfg.Parsers.OCRFallback != "prompt" || cfg.Plugins["legacy"].Command != "legacy" {
+		t.Fatalf("incomplete config: %+v %+v", cfg.Parsers, cfg.Plugins)
+	}
+	configimport.ApplyMagpieSource(&cfg, configimport.MagpieSource{}, "fast", "strong")
+	if err := configimport.SaveConfigAtomic(root, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := library.LoadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Parsers, cfg.Parsers) || !reflect.DeepEqual(got.Plugins, cfg.Plugins) {
+		t.Fatalf("parser settings changed: %+v %+v", got.Parsers, got.Plugins)
 	}
 }

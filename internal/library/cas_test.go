@@ -30,3 +30,42 @@ func TestArchiveSource(t *testing.T) {
 		}
 	}
 }
+
+func TestPrivateSourceAndCAS(t *testing.T) {
+	lib := &Library{Root: t.TempDir()}
+	src := filepath.Join(t.TempDir(), "source.md")
+	if err := os.WriteFile(src, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sha, input, id, err := PreparePrivateSource(src, filepath.Join(t.TempDir(), "job"))
+	if err != nil || filepath.Base(input) != "input.md" || id != "b_ba7816bf8f01" {
+		t.Fatal(input, id, err)
+	}
+	if _, err = os.Stat(filepath.Join(lib.Root, "sources")); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(src, []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rel, err := PublishCAS(lib, input, sha, ".md")
+	if err != nil || rel != "sources/sha256/ba/"+sha+".md" {
+		t.Fatal(rel, err)
+	}
+	dst := filepath.Join(lib.Root, rel)
+	info, err := os.Stat(dst)
+	if err != nil || info.Mode().Perm() != 0444 {
+		t.Fatal(info, err)
+	}
+	if err = os.Remove(dst); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(dst, []byte("corrupt"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = PublishCAS(lib, input, sha, ".md"); err == nil {
+		t.Fatal("accepted corrupt CAS")
+	}
+	if _, err = PublishCAS(lib, src, sha, ".txt"); err == nil {
+		t.Fatal("accepted modified input")
+	}
+}

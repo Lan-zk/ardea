@@ -22,6 +22,7 @@ type BuildOptions struct {
 	BudgetUSD    float64
 	DryRun       bool
 	BookIDs      []string
+	Scope        model.Scope
 	Concurrency  int
 	ForceRebuild bool
 	VerifyStance bool
@@ -69,6 +70,7 @@ type build struct {
 	llmSem               chan struct{}
 	s4Mu                 sync.Mutex
 	activeSlugs          map[string]bool
+	surfaceSplits        map[string]map[string]string
 }
 
 func (e *Engine) newBuild(opts BuildOptions) *build {
@@ -128,7 +130,9 @@ func (e *Engine) requireRealModels() error {
 		return errors.New("build requires a configured real embedding model (local/none is disabled; configure [embedding] in ardea.toml)")
 	}
 	if !cp.UseLocal {
-		if id, ok := e.Provider.(interface{ EmbedIdentity() (string, string, string) }); ok {
+		if id, ok := e.Provider.(interface {
+			EmbedIdentity() (string, string, string)
+		}); ok {
 			_, _, mdl := id.EmbedIdentity()
 			if strings.TrimSpace(mdl) == "" {
 				return errors.New("build requires a configured embedding model in [embedding]")
@@ -176,7 +180,47 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	}
 	b := e.newBuild(opts)
 	defer func() { b.result.SpentUSD = b.spent() }()
-	docs, err := e.documents(ctx, opts.BookIDs)
+	bookIDs := make([]string, 0, len(opts.BookIDs))
+	for _, id := range opts.BookIDs {
+		if id = strings.TrimSpace(id); id != "" {
+			bookIDs = append(bookIDs, id)
+		}
+	}
+	if !opts.Scope.IsEmpty() {
+		if e.Meta == nil {
+			return nil, errors.New("build: metadata store unavailable for scope")
+		}
+		scopeIDs, err := e.Meta.ResolveBookIDsByScope(ctx, model.NormalizeScope(opts.Scope))
+		if err != nil {
+			return nil, err
+		}
+		if len(bookIDs) == 0 {
+			bookIDs = append([]string(nil), scopeIDs...)
+		} else {
+			allowed := map[string]bool{}
+			for _, id := range scopeIDs {
+				allowed[id] = true
+			}
+			var merged []string
+			for _, id := range bookIDs {
+				if allowed[id] {
+					merged = append(merged, id)
+				}
+			}
+			bookIDs = merged
+		}
+		if len(bookIDs) == 0 {
+			return nil, errors.New("build scope matched no books")
+		}
+	}
+	b.opts.BookIDs = bookIDs
+	var docs []*model.CanonicalDocument
+	var err error
+	if len(bookIDs) > 0 {
+		docs, err = e.documents(ctx, bookIDs)
+	} else {
+		docs, err = e.documents(ctx, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -199,24 +243,24 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 		return b.result, fmt.Errorf("S1: %w", err)
 	}
 	b.opts.ProgressFn("S2", 0, 1, "归并概念")
-	cards, err := e.readCards(ctx)
+	allCards, err := e.readCards(ctx)
 	if err != nil {
 		return b.result, err
 	}
-	concepts, vectors, err := b.mergeConcepts(ctx, cards)
+	concepts, vectors, err := b.mergeConcepts(ctx, allCards)
 	if err != nil {
 		return b.result, fmt.Errorf("S2: %w", err)
 	}
 	b.result.ConceptsCount = len(concepts)
 	b.opts.ProgressFn("S2", 1, 1, "归并完成")
 	b.opts.ProgressFn("S3", 0, 1, "构建知识地图")
-	tree, err := b.createMap(ctx, cards, concepts, vectors)
+	tree, err := b.createMap(ctx, allCards, concepts, vectors)
 	if err != nil {
 		return b.result, fmt.Errorf("S3: %w", err)
 	}
 	b.result.TopicsCount = len(tree.Topics)
 	b.opts.ProgressFn("S3", 1, 1, "地图完成")
-	if err = b.compile(ctx, cards, tree, ""); err != nil {
+	if err = b.compile(ctx, allCards, tree, ""); err != nil {
 		return b.result, fmt.Errorf("S4: %w", err)
 	}
 	return b.result, nil
@@ -251,6 +295,7 @@ func (e *Engine) documents(ctx context.Context, ids []string) ([]*model.Canonica
 		if doc.Book.BookID != book.BookID || doc.Revision.RevisionID != book.ActiveRevID {
 			return nil, fmt.Errorf("doc-ir mismatch for %s", book.BookID)
 		}
+		e.overlayBookClassification(&doc, book)
 		docs = append(docs, &doc)
 	}
 	for id := range wanted {
@@ -283,7 +328,8 @@ func (b *build) estimate(books int, tasks []sectionTask, cards []model.SectionCa
 		}
 		changed[t.doc.Book.BookID] = true
 		r.SectionsSelected++
-		add(cfg.LLM.FastModel, 1, llm.EstimateTokens(b.Lib.Prompts["s1_card.md"]+cardFormat+t.input()), 512)
+		promptFile := s1PromptFile(b.Lib.Prompts, bookProfile(t.doc.Book))
+		add(cfg.LLM.FastModel, 1, llm.EstimateTokens(b.Lib.Prompts[promptFile]+cardFormat+t.input()), 512)
 		if b.paidEmbedding() {
 			add(cfg.Embedding.Model, 1, llm.EstimateTokens(t.input())+128, 0)
 		}
@@ -460,4 +506,51 @@ func writeAtomic(path string, data []byte) error {
 func (b *build) paidEmbedding() bool {
 	provider := b.Lib.Config.Embedding.Provider
 	return provider != "local" && provider != "none"
+}
+
+// effectiveBookClassification overlays curation/books.yaml onto a book row.
+func (e *Engine) effectiveBookClassification(book model.Book) model.BookClassification {
+	c := model.BookClassification{
+		Profile:   model.NormalizeProfile(book.Profile),
+		Tags:      model.NormalizeTags(book.Tags),
+		TagSource: strings.TrimSpace(book.TagSource),
+	}
+	if e.Lib != nil {
+		cur := e.Lib.Classification(book.BookID, book.Genre)
+		if cur.Profile != "" {
+			c.Profile = model.NormalizeProfile(cur.Profile)
+		}
+		if len(cur.Tags) > 0 {
+			c.Tags = model.NormalizeTags(cur.Tags)
+		}
+	}
+	return c
+}
+
+func (e *Engine) overlayBookClassification(doc *model.CanonicalDocument, book model.Book) {
+	if doc == nil {
+		return
+	}
+	c := e.effectiveBookClassification(book)
+	if c.Profile != "" {
+		doc.Book.Profile = c.Profile
+	}
+	if len(c.Tags) > 0 {
+		doc.Book.Tags = c.Tags
+	}
+}
+
+func (b *build) bookClassifications(ctx context.Context) map[string]model.BookClassification {
+	out := map[string]model.BookClassification{}
+	if b.Meta == nil {
+		return out
+	}
+	books, err := b.Meta.ListBooks(ctx)
+	if err != nil {
+		return out
+	}
+	for _, bk := range books {
+		out[bk.BookID] = b.effectiveBookClassification(bk)
+	}
+	return out
 }

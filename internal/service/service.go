@@ -10,8 +10,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,30 +31,95 @@ import (
 	"github.com/Lan-zk/ardea/internal/storage/hnsw"
 	"github.com/Lan-zk/ardea/internal/storage/sqlite"
 	"github.com/Lan-zk/ardea/internal/wiki"
+	"github.com/Lan-zk/ardea/internal/workspace"
 )
 
 // Service coordinates library files, parsers, storage engines, and LLM providers.
 type Service struct {
-	Lib            *library.Library
-	Meta           storage.MetaStore
-	Lexical        storage.LexicalIndex
-	Vector         storage.VectorIndex
-	Parsers        *parser.Registry
-	Provider       llm.ModelProvider
-	Cache          *llm.FileCache
-	Budget         *llm.BudgetTracker
-	skipAllIndexes bool
-	customProvider bool
+	closeMu         sync.Mutex
+	inFlightMu      sync.Mutex
+	inFlight        map[string]importTask
+	skipBleve       bool
+	Lib             *library.Library
+	Meta            storage.MetaStore
+	Lexical         storage.LexicalIndex
+	Vector          storage.VectorIndex
+	Parsers         *parser.Registry
+	Provider        llm.ModelProvider
+	Cache           *llm.FileCache
+	Budget          *llm.BudgetTracker
+	skipAllIndexes  bool
+	customProvider  bool
+	parserConfig    parserConfig
+	pluginConfigErr error
 }
 
 // Option customizes Service construction (primarily for testing or custom providers).
 type Option func(*serviceOpts)
 
 type serviceOpts struct {
-	provider        llm.ModelProvider
-	budget          float64
-	skipBleve       bool
-	skipAllIndexes  bool
+	parserConfig
+	provider       llm.ModelProvider
+	budget         float64
+	skipBleve      bool
+	skipAllIndexes bool
+}
+
+type parserConfig struct {
+	path     string
+	injected *parser.Registry
+}
+
+func WithPluginsConfig(path string) Option {
+	return func(o *serviceOpts) { o.path = path }
+}
+
+func WithParserRegistry(reg *parser.Registry) Option {
+	return func(o *serviceOpts) { o.injected = reg }
+}
+
+func (c parserConfig) load() (*parser.Registry, error) {
+	if c.injected != nil {
+		return c.injected, nil
+	}
+	cfg, err := c.machine()
+	if err != nil {
+		return nil, err
+	}
+	reg := parser.NewDefaultRegistry()
+	for _, name := range slices.Sorted(maps.Keys(cfg.Parsers)) {
+		plugin, err := c.runtimePlugin(name, cfg.Parsers[name])
+		if err != nil {
+			return nil, err
+		}
+		if err := reg.Register(plugin); err != nil {
+			return nil, err
+		}
+	}
+	return reg, nil
+}
+
+func (c parserConfig) machine() (library.MachinePluginsConfig, error) {
+	if c.path == "" {
+		path, err := library.DefaultPluginsConfigPath()
+		if err != nil {
+			return library.MachinePluginsConfig{}, err
+		}
+		c.path = path
+	}
+	return library.LoadMachinePlugins(c.path)
+}
+
+func (s *Service) LegacyPluginWarnings() []string {
+	var warnings []string
+	if s.pluginConfigErr != nil {
+		warnings = append(warnings, fmt.Sprintf("无法加载 plugins.toml，已停用外部解析器：%v", s.pluginConfigErr))
+	}
+	for name := range s.Lib.Config.Plugins {
+		warnings = append(warnings, fmt.Sprintf("已停用 ardea.toml 中的 [plugins.%s]，请核实后迁移到本机 ~/.config/ardea/plugins.toml", name))
+	}
+	sort.Strings(warnings)
+	return warnings
 }
 
 // WithProvider injects a custom ModelProvider.
@@ -94,6 +162,14 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 		}
 	}
 
+	if _, err := workspace.MigrateLegacyWorkspace(lib.Root); err != nil {
+		return nil, err
+	}
+	reg, pluginErr := cfgOpts.parserConfig.load()
+	if pluginErr != nil {
+		reg = parser.NewDefaultRegistry()
+	}
+
 	var meta storage.MetaStore
 	var lex storage.LexicalIndex
 	var vec storage.VectorIndex
@@ -124,11 +200,6 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 			_ = meta.Close()
 			return nil, fmt.Errorf("open hnsw: %w", err)
 		}
-	}
-
-	reg := parser.NewDefaultRegistry()
-	for name, entry := range lib.Config.Plugins {
-		reg.Register(parser.NewStdioPlugin(name, entry))
 	}
 
 	var terms []string
@@ -166,18 +237,39 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 		provider = buildProvider(lib, cache, budget)
 	}
 
-	return &Service{
-		Lib:            lib,
-		Meta:           meta,
-		Lexical:        lex,
-		Vector:         vec,
-		Parsers:        reg,
-		Provider:       provider,
-		Cache:          cache,
-		Budget:         budget,
-		skipAllIndexes: cfgOpts.skipAllIndexes,
-		customProvider: customProvider,
-	}, nil
+	svc := &Service{
+		skipBleve:       cfgOpts.skipBleve,
+		Lib:             lib,
+		Meta:            meta,
+		Lexical:         lex,
+		Vector:          vec,
+		Parsers:         reg,
+		parserConfig:    cfgOpts.parserConfig,
+		pluginConfigErr: pluginErr,
+		Provider:        provider,
+		Cache:           cache,
+		Budget:          budget,
+		skipAllIndexes:  cfgOpts.skipAllIndexes,
+		customProvider:  customProvider,
+	}
+	ctx := context.Background()
+	if pluginErr == nil && cfgOpts.injected == nil {
+		if mgr := svc.PluginManager(); mgr != nil {
+			if _, err := os.Stat(mgr.ConfigPath); err == nil {
+				_ = mgr.CleanupTrash(ctx)
+			}
+		}
+	}
+	unlock, err := library.AcquireLock(ctx, lib.Root)
+	if err == nil {
+		defer unlock()
+		err = svc.recoverPendingTransactions(ctx)
+	}
+	if err != nil {
+		svc.Close()
+		return nil, err
+	}
+	return svc, nil
 }
 
 func buildProvider(lib *library.Library, cache *llm.FileCache, budget *llm.BudgetTracker) llm.ModelProvider {
@@ -230,8 +322,23 @@ func buildProvider(lib *library.Library, cache *llm.FileCache, budget *llm.Budge
 	}
 }
 
-// ReloadConfig reloads ardea.toml from disk and hot-swaps the active ModelProvider and BudgetTracker.
+// ReloadConfig refreshes both machine parsers and library settings.
 func (s *Service) ReloadConfig() error {
+	reg, err := s.parserConfig.load()
+	s.pluginConfigErr = err
+	if err != nil {
+		s.Parsers = parser.NewDefaultRegistry()
+		return err
+	}
+	if err := s.ReloadLibraryConfig(); err != nil {
+		return err
+	}
+	s.Parsers = reg
+	return nil
+}
+
+// ReloadLibraryConfig applies library edits without accessing machine permissions.
+func (s *Service) ReloadLibraryConfig() error {
 	if err := s.Lib.Reload(); err != nil {
 		return err
 	}
@@ -251,6 +358,8 @@ func (s *Service) ReloadConfig() error {
 
 // Close releases all underlying storage handles idempotently.
 func (s *Service) Close() error {
+	s.closeMu.Lock()
+	defer s.closeMu.Unlock()
 	var errs []error
 	if s.Vector != nil {
 		if err := s.Vector.Close(); err != nil {
@@ -275,6 +384,7 @@ func (s *Service) Close() error {
 
 // AddOptions configures importing a book file.
 type AddOptions struct {
+	FromAPI    bool `json:"-"`
 	Parser     string
 	Title      string
 	Author     string
@@ -285,63 +395,49 @@ type AddOptions struct {
 
 // AddResult summarizes the outcome of AddBook.
 type AddResult struct {
-	BookID          string   `json:"book_id"`
-	RevisionID      string   `json:"revision_id"`
-	Title           string   `json:"title"`
-	Format          string   `json:"format"`
-	Sections        int      `json:"sections"`
-	Blocks          int      `json:"blocks"`
-	Footnotes       int      `json:"footnotes"`
-	CharCount       int      `json:"char_count"`
+	BookID             string   `json:"book_id"`
+	RevisionID         string   `json:"revision_id"`
+	Title              string   `json:"title"`
+	Format             string   `json:"format"`
+	Sections           int      `json:"sections"`
+	Blocks             int      `json:"blocks"`
+	Footnotes          int      `json:"footnotes"`
+	CharCount          int      `json:"char_count"`
 	ReboundAnchors     int      `json:"rebound_anchors,omitempty"`
 	NeedsReviewAnchors int      `json:"needs_review_anchors,omitempty"`
 	OrphanedAnchors    int      `json:"orphaned_anchors,omitempty"`
-	Skipped         bool     `json:"skipped"`
-	Warnings        []string `json:"warnings,omitempty"`
+	Skipped            bool     `json:"skipped"`
+	Warnings           []string `json:"warnings,omitempty"`
 }
 
-// AddBook archives a source file in CAS, parses it into Canonical IR, and indexes it in SQLite + Bleve.
+// AddBook snapshots input, parses outside the writer lock, then commits against the observed generation.
 func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) (*AddResult, error) {
-	if s.Lexical == nil {
+	if s.skipBleve || s.skipAllIndexes {
 		return nil, errBleveRequired
 	}
+	job, err := os.MkdirTemp("", "ardea-import-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(job)
+	shaHex, privatePath, bookID, err := library.PreparePrivateSource(srcPath, job)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	task := importTask{ID: job, Cancel: cancel, SHA256: shaHex}
 	unlock, err := library.AcquireLock(ctx, s.Lib.Root)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
-	shaHex, archivedPath, bookID, err := library.ArchiveSource(s.Lib, srcPath)
-	if err != nil {
-		return nil, err
+	expectedGen, skip, err := s.beginImport(ctx, bookID, task, opts.Reparse)
+	if err != nil || skip != nil {
+		unlock()
+		return skip, err
 	}
-
-	// If a previous RemoveBook was interrupted after writing a tombstone, finish clearing
-	// stale derived artifacts (without removing the newly archived CAS source) and remove
-	// the tombstone before re-importing this book.
-	tbFile := tombstonePath(s.Lib, bookID)
-	if _, tbStatErr := os.Stat(tbFile); tbStatErr == nil {
-		if err := s.clearBookDerivedArtifacts(ctx, bookID); err != nil {
-			return nil, fmt.Errorf("clear interrupted deletion for %s: %w", bookID, err)
-		}
-		if err := os.Remove(tbFile); err != nil && !os.IsNotExist(err) {
-			return nil, fmt.Errorf("remove stale tombstone %s: %w", tbFile, err)
-		}
-	} else if !os.IsNotExist(tbStatErr) {
-		return nil, fmt.Errorf("stat tombstone %s: %w", tbFile, tbStatErr)
-	}
-
-	if existing, err := s.Meta.FindBookBySHA256(ctx, shaHex); err == nil && existing != nil && !opts.Reparse {
-		secs, _ := s.Meta.ListSections(ctx, existing.BookID, existing.ActiveRevID)
-		return &AddResult{
-			BookID:     existing.BookID,
-			RevisionID: existing.ActiveRevID,
-			Title:      existing.Title,
-			Format:     existing.Format,
-			Sections:   len(secs),
-			Skipped:    true,
-		}, nil
-	}
-
+	defer s.finishImport(bookID, task)
+	reg := s.Parsers
 	title := opts.Title
 	author := opts.Author
 	genre := opts.Genre
@@ -357,52 +453,58 @@ func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) 
 		}
 	}
 
-	parserName := opts.Parser
-	if parserName == "" || parserName == "auto" {
-		p, err := s.Parsers.Resolve(filepath.Ext(archivedPath), "auto")
-		if err != nil {
-			return nil, err
-		}
-		parserName = p.Name()
+	build := s.Lib.Config.Build
+	policy := s.Lib.Config.Parsers
+	if _, err = s.refreshCurationBooksLocked(); err != nil {
+		unlock()
+		return nil, err
+	}
+	classification, err := s.effectiveClassification(ctx, bookID, genre)
+	unlock()
+	if err != nil {
+		return nil, err
 	}
 
+	ext := filepath.Ext(privatePath)
+	sel := selectParser(opts, classification, policy, ext, bookID)
+	p, warning, err := s.resolveParser(ctx, reg, ext, sel)
+	if err != nil {
+		return nil, err
+	}
+	parserName := p.Name()
 	revID := library.NewRevisionID(parserName)
 	parseOpts := parser.ParseOptions{
 		BookID:          bookID,
 		RevisionID:      revID,
-		SourcePath:      archivedPath,
+		SourcePath:      privatePath,
 		OriginalName:    filepath.Base(srcPath),
 		SHA256:          shaHex,
 		ParserHint:      parserName,
-		SectionMinRunes: s.Lib.Config.Build.SectionMinRune,
-		SectionMaxRunes: s.Lib.Config.Build.SectionMaxRune,
+		SectionMinRunes: build.SectionMinRune,
+		SectionMaxRunes: build.SectionMaxRune,
 		TitleOverride:   title,
 		AuthorOverride:  author,
 		GenreOverride:   genre,
 		ProgressFn:      opts.ProgressFn,
 	}
 
-	doc, err := s.Parsers.Parse(ctx, parseOpts)
+	doc, err := p.Parse(ctx, parseOpts)
 	if err != nil {
 		return nil, fmt.Errorf("parse %s: %w", srcPath, err)
 	}
-	if (opts.Parser == "" || opts.Parser == "auto") && parserName == "pdfium" && hasLowTextWarning(doc.Warnings) {
-		if docling, rErr := s.Parsers.Resolve(filepath.Ext(archivedPath), "docling"); rErr == nil && docling != nil {
-			upgradeOpts := parseOpts
-			upgradeOpts.ParserHint = "docling"
-			upgradeOpts.RevisionID = library.NewRevisionID("docling")
-			if upgraded, uErr := s.Parsers.Parse(ctx, upgradeOpts); uErr == nil && upgraded != nil && upgraded.Revision.CharCount > doc.Revision.CharCount {
-				doc = upgraded
-				revID = upgradeOpts.RevisionID
-			}
-		}
+	doc, err = s.maybeOCR(ctx, reg, policy, parseOpts, doc)
+	if err != nil {
+		return nil, err
 	}
+	if warning != "" {
+		doc.Warnings = append(doc.Warnings, warning)
+	}
+	revID = doc.Revision.RevisionID
 
 	now := time.Now().UTC()
 	doc.SchemaVersion = "1.0"
 	doc.Book.BookID = bookID
 	doc.Book.SHA256 = shaHex
-	doc.Book.SourcePath = archivedPath
 	doc.Book.ActiveRevID = revID
 	if doc.Book.CreatedAt.IsZero() {
 		doc.Book.CreatedAt = now
@@ -410,146 +512,44 @@ func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) 
 	doc.Book.UpdatedAt = now
 	doc.Revision.BookID = bookID
 	doc.Revision.RevisionID = revID
-	doc.Revision.DocIRPath = s.Lib.DocIRPath(bookID, revID)
 	doc.Revision.CreatedAt = now
 
-	// Snapshot previous authoritative state before mutating Doc-IR, SQLite, Bleve, or HNSW.
-	var prevBook *model.Book
-	var prevDoc *model.CanonicalDocument
-	var prevAnchors []model.Anchor
-	var prevAnchorsRaw []byte
-	var hasPrevAnchorsFile bool
-	prevRevs, err := loadActiveRevisions(s.Lib)
+	unlock, err = library.AcquireLockWait(ctx, s.Lib.Root, 0)
 	if err != nil {
-		return nil, fmt.Errorf("load active revisions: %w", err)
+		return nil, err
 	}
-	if opts.Reparse {
-		if bk, gErr := s.Meta.GetBook(ctx, doc.Book.BookID); gErr == nil && bk != nil {
-			prevBook = bk
-			if bk.ActiveRevID != "" {
-				if rawIR, irErr := os.ReadFile(s.Lib.DocIRPath(bk.BookID, bk.ActiveRevID)); irErr == nil {
-					var parsed model.CanonicalDocument
-					if json.Unmarshal(rawIR, &parsed) == nil {
-						prevDoc = &parsed
-					}
-				}
-			}
-		} else if gErr != nil && !errors.Is(gErr, sql.ErrNoRows) {
-			return nil, fmt.Errorf("lookup existing book: %w", gErr)
-		}
-		prevAnchors, err = s.Meta.ListAnchorsByBook(ctx, doc.Book.BookID)
-		if err != nil {
-			return nil, fmt.Errorf("list existing anchors: %w", err)
-		}
-		if rawA, aErr := os.ReadFile(filepath.Join(s.Lib.Root, "build", "anchors", doc.Book.BookID+".jsonl")); aErr == nil {
-			prevAnchorsRaw = rawA
-			hasPrevAnchorsFile = true
-		} else if !os.IsNotExist(aErr) {
-			return nil, fmt.Errorf("read existing anchors file: %w", aErr)
-		}
+	defer unlock()
+	if err = ctx.Err(); err != nil {
+		return nil, err
 	}
-
-	var migrated []model.Anchor
-	var reboundAnchors, needsReviewAnchors, orphanedAnchors int
-	if opts.Reparse && len(prevAnchors) > 0 {
-		var stats anchor.MigrationStats
-		migrated, stats = anchor.MigrateAnchors(prevAnchors, doc)
-		reboundAnchors = stats.ReboundTier1 + stats.ReboundTier2 + stats.ReboundTier3
-		needsReviewAnchors = stats.NeedsReview
-		orphanedAnchors = stats.Orphaned
+	cb, err := library.LoadCurationBooks(filepath.Join(s.Lib.Root, "curation"))
+	if err != nil {
+		return nil, err
 	}
-
-	rollbackAdd := func() {
-		rbCtx := context.WithoutCancel(ctx)
-		_ = os.Remove(doc.Revision.DocIRPath)
-		if prevBook != nil && prevDoc != nil {
-			_ = s.Meta.UpsertDocument(rbCtx, prevDoc)
-			if len(prevAnchors) > 0 {
-				_ = s.Meta.SaveAnchors(rbCtx, prevAnchors)
-			}
-			anchorsFile := filepath.Join(s.Lib.Root, "build", "anchors", doc.Book.BookID+".jsonl")
-			if hasPrevAnchorsFile {
-				_ = writeBytesAtomic(anchorsFile, prevAnchorsRaw)
-			} else {
-				_ = os.Remove(anchorsFile)
-			}
-			_ = s.Lexical.DeleteBook(rbCtx, doc.Book.BookID)
-			_ = s.Lexical.IndexDocument(rbCtx, prevDoc, s.buildConceptMap(rbCtx))
-			if opts.Reparse && s.Vector != nil {
-				_ = s.Vector.Close()
-				if reloadedVec, vErr := hnsw.Open(s.Lib.HNSWPath()); vErr == nil {
-					s.Vector = reloadedVec
-				}
-			}
-		} else if !opts.Reparse {
-			_ = s.Meta.DeleteBook(rbCtx, doc.Book.BookID)
-			_ = s.Lexical.DeleteBook(rbCtx, doc.Book.BookID)
-		}
-		_ = writeJSONAtomic(revisionsPath(s.Lib), prevRevs)
+	s.Lib.Books = cb
+	s.applyClassificationToBook(&doc.Book)
+	if kept, guardErr := s.guardExistingRevisionUpgrade(ctx, bookID, expectedGen, doc); guardErr != nil {
+		return nil, guardErr
+	} else if kept != nil {
+		return kept, nil
 	}
-
-	if err := writeJSONAtomic(doc.Revision.DocIRPath, doc); err != nil {
-		return nil, fmt.Errorf("write doc-ir: %w", err)
+	stats, err := s.commitImport(ctx, doc, privatePath, expectedGen)
+	if err != nil {
+		return nil, err
 	}
-
-	if err := s.Meta.UpsertDocument(ctx, doc); err != nil {
-		rollbackAdd()
-		return nil, fmt.Errorf("upsert sqlite: %w", err)
-	}
-
-	if opts.Reparse {
-		if len(migrated) > 0 {
-			if err := s.Meta.SaveAnchors(ctx, migrated); err != nil {
-				rollbackAdd()
-				return nil, fmt.Errorf("save migrated anchors: %w", err)
-			}
-			if err := persistBookAnchors(s.Lib, doc.Book.BookID, migrated); err != nil {
-				rollbackAdd()
-				return nil, fmt.Errorf("persist migrated anchors: %w", err)
-			}
-		}
-	}
-
-	conceptMap := s.buildConceptMap(ctx)
-	syncBleveDisambiguation(s.Lib, s.Lexical)
-	if opts.Reparse {
-		if err := s.Lexical.DeleteBook(ctx, doc.Book.BookID); err != nil {
-			rollbackAdd()
-			return nil, fmt.Errorf("delete old bleve docs: %w", err)
-		}
-	}
-	if err := s.Lexical.IndexDocument(ctx, doc, conceptMap); err != nil {
-		rollbackAdd()
-		return nil, fmt.Errorf("index bleve: %w", err)
-	}
-	if opts.Reparse && s.Vector != nil {
-		if err := s.Vector.DeleteByBook(doc.Book.BookID); err != nil {
-			rollbackAdd()
-			return nil, fmt.Errorf("delete old vectors: %w", err)
-		}
-		if err := s.Vector.Save(); err != nil {
-			rollbackAdd()
-			return nil, fmt.Errorf("save vectors after reparse: %w", err)
-		}
-	}
-	if err := recordActiveRevision(s.Lib, doc.Book.BookID, doc.Revision.RevisionID); err != nil {
-		rollbackAdd()
-		return nil, fmt.Errorf("record active revision: %w", err)
-	}
-
 	return &AddResult{
-		BookID:          doc.Book.BookID,
-		RevisionID:      doc.Revision.RevisionID,
-		Title:           doc.Book.Title,
-		Format:          doc.Book.Format,
-		Sections:        len(doc.Sections),
-		Blocks:          len(doc.Blocks),
-		Footnotes:       len(doc.Footnotes),
-		CharCount:       doc.Revision.CharCount,
-		ReboundAnchors:     reboundAnchors,
-		NeedsReviewAnchors: needsReviewAnchors,
-		OrphanedAnchors:    orphanedAnchors,
-		Warnings:        doc.Warnings,
+		BookID:             doc.Book.BookID,
+		RevisionID:         doc.Revision.RevisionID,
+		Title:              doc.Book.Title,
+		Format:             doc.Book.Format,
+		Sections:           len(doc.Sections),
+		Blocks:             len(doc.Blocks),
+		Footnotes:          len(doc.Footnotes),
+		CharCount:          doc.Revision.CharCount,
+		ReboundAnchors:     stats.ReboundTier1,
+		NeedsReviewAnchors: stats.NeedsReview,
+		OrphanedAnchors:    stats.Orphaned,
+		Warnings:           doc.Warnings,
 	}, nil
 }
 
@@ -569,6 +569,35 @@ func (s *Service) Search(ctx context.Context, q storage.SearchQuery) ([]storage.
 	}
 	if q.RRFK <= 0 {
 		q.RRFK = s.Lib.Config.Search.RRFK
+	}
+	scope := model.NormalizeScope(q.Scope)
+	if !scope.IsEmpty() {
+		ids, err := s.ResolveScope(ctx, scope)
+		if err != nil {
+			return nil, err
+		}
+		if len(ids) == 0 {
+			return nil, nil
+		}
+		if len(q.BookIDs) > 0 {
+			allowed := make(map[string]bool, len(ids))
+			for _, id := range ids {
+				allowed[id] = true
+			}
+			var merged []string
+			for _, id := range q.BookIDs {
+				if allowed[id] {
+					merged = append(merged, id)
+				}
+			}
+			q.BookIDs = merged
+			if len(q.BookIDs) == 0 {
+				return nil, nil
+			}
+		} else {
+			q.BookIDs = ids
+		}
+		q.Scope = model.Scope{}
 	}
 	if len(q.Genres) > 0 && s.Meta != nil {
 		books, err := s.Meta.ListBooks(ctx)
@@ -669,7 +698,9 @@ func (s *Service) ExpectedVectorSpace() storage.VectorSpaceMeta {
 	if s.Provider == nil {
 		return storage.VectorSpaceMeta{}
 	}
-	if id, ok := s.Provider.(interface{ EmbedIdentity() (string, string, string) }); ok {
+	if id, ok := s.Provider.(interface {
+		EmbedIdentity() (string, string, string)
+	}); ok {
 		prov, baseURL, mdl := id.EmbedIdentity()
 		return storage.VectorSpaceMeta{
 			Provider:     prov,
@@ -715,6 +746,7 @@ type RemoveBookResult struct {
 }
 
 type bookTombstone struct {
+	TargetGen  uint64    `json:"target_gen,omitempty"`
 	BookID     string    `json:"book_id"`
 	Title      string    `json:"title"`
 	SHA256     string    `json:"sha256,omitempty"`
@@ -749,8 +781,8 @@ func loadTombstones(lib *library.Library) (map[string]bookTombstone, error) {
 		if err := json.Unmarshal(data, &tb); err != nil {
 			return nil, fmt.Errorf("decode tombstone %s: %w", p, err)
 		}
-		if tb.BookID == "" {
-			return nil, fmt.Errorf("invalid tombstone %s: empty book_id", p)
+		if !safeName(tb.BookID) || e.Name() != tb.BookID+".json" {
+			return nil, fmt.Errorf("invalid tombstone %s: invalid book_id", p)
 		}
 		out[tb.BookID] = tb
 	}
@@ -775,6 +807,9 @@ func recoverInterruptedSwap(root string) error {
 		return err
 	}
 	defer unlock()
+	if _, err := workspace.MigrateLegacyWorkspace(root); err != nil {
+		return err
+	}
 
 	ardeaDir := filepath.Join(root, ".ardea")
 	if _, err := os.Stat(oldDir); err == nil {
@@ -796,62 +831,11 @@ func recoverInterruptedSwap(root string) error {
 	return nil
 }
 
-func (s *Service) clearBookDerivedArtifacts(ctx context.Context, bookID string) error {
-	if s.Meta != nil {
-		if err := s.Meta.DeleteBook(ctx, bookID); err != nil {
-			return err
-		}
-	}
-	if s.Lexical != nil {
-		if err := s.Lexical.DeleteBook(ctx, bookID); err != nil {
-			return err
-		}
-	}
-	if s.Vector != nil {
-		if err := s.Vector.DeleteByBook(bookID); err != nil {
-			return err
-		}
-		if err := s.Vector.Save(); err != nil {
-			return err
-		}
-	}
-	for _, path := range []string{
-		s.Lib.CardsPath(bookID),
-		filepath.Join(s.Lib.Root, "build", "anchors", bookID+".jsonl"),
-	} {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
-	matches, err := filepath.Glob(filepath.Join(s.Lib.Root, "build", "doc-ir", bookID+"@*.json"))
-	if err != nil {
-		return err
-	}
-	for _, m := range matches {
-		if err := os.RemoveAll(m); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
-	revs, err := loadActiveRevisions(s.Lib)
-	if err != nil {
-		return err
-	}
-	if _, ok := revs[bookID]; ok {
-		delete(revs, bookID)
-		if err := writeJSONAtomic(revisionsPath(s.Lib), revs); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// RemoveBook removes a book and its derived artifacts from SQLite, Bleve, HNSW, CAS, and build files.
-// It persists a deletion tombstone first so partial failures are safely retryable and Reindex cannot
-// resurrect a deleted book. Machine-only source wiki pages (and subpages) are archived; human-edited pages are preserved.
+// RemoveBook persists deletion before cleaning indexes and library files.
 func (s *Service) RemoveBook(ctx context.Context, bookID string) (*RemoveBookResult, error) {
 	bookID = strings.TrimSpace(bookID)
-	if bookID == "" {
-		return nil, errors.New("book_id is required")
+	if !safeName(bookID) {
+		return nil, errors.New("valid book_id is required")
 	}
 	unlock, err := library.AcquireLock(ctx, s.Lib.Root)
 	if err != nil {
@@ -859,38 +843,80 @@ func (s *Service) RemoveBook(ctx context.Context, bookID string) (*RemoveBookRes
 	}
 	defer unlock()
 
-	var tb bookTombstone
-	tbFile := tombstonePath(s.Lib, bookID)
-	book, err := s.Meta.GetBook(ctx, bookID)
-	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("lookup book %q: %w", bookID, err)
-		}
-		data, tbErr := os.ReadFile(tbFile)
-		if tbErr != nil {
-			return nil, fmt.Errorf("lookup book %q: %w", bookID, err)
-		}
-		if uErr := json.Unmarshal(data, &tb); uErr != nil {
-			return nil, fmt.Errorf("decode tombstone %s: %w", tbFile, uErr)
-		}
-	} else {
-		tb = bookTombstone{
-			BookID:     bookID,
-			Title:      book.Title,
-			SHA256:     book.SHA256,
-			SourcePath: book.SourcePath,
-			CreatedAt:  time.Now().UTC(),
-		}
-		tbData, mErr := json.Marshal(tb)
-		if mErr != nil {
-			return nil, mErr
-		}
-		if wErr := writeJSONAtomic(tbFile, tb); wErr != nil {
-			return nil, fmt.Errorf("persist delete tombstone: %w", wErr)
-		}
-		_ = tbData
+	if err = s.recoverPendingTransactions(ctx); err != nil {
+		return nil, err
 	}
+	state, err := loadRevisions(s.Lib)
+	if err != nil {
+		return nil, err
+	}
+	rec, known := state.Books[bookID]
+	s.inFlightMu.Lock()
+	task, running := s.inFlight[bookID]
+	s.inFlightMu.Unlock()
+	book, err := s.Meta.GetBook(ctx, bookID)
+	if err != nil && (!errors.Is(err, sql.ErrNoRows) || (!known && !running)) {
+		return nil, err
+	}
+	if rec.Deleted && !running {
+		return &RemoveBookResult{BookID: bookID}, nil
+	}
+	tb := bookTombstone{BookID: bookID, SHA256: rec.SHA256, CreatedAt: time.Now().UTC(), TargetGen: rec.Generation + 1}
+	if book != nil {
+		tb.Title = book.Title
+		tb.SourcePath = book.SourcePath
+		tb.SHA256 = book.SHA256
+	} else if running {
+		tb.SHA256 = task.SHA256
+	}
+	if err = writeJSONAtomic(tombstonePath(s.Lib, bookID), tb); err != nil {
+		return nil, err
+	}
+	return s.finishDeletion(ctx, tb)
+}
 
+func (s *Service) finishDeletion(ctx context.Context, tb bookTombstone) (*RemoveBookResult, error) {
+	bookID := tb.BookID
+	tbFile := tombstonePath(s.Lib, bookID)
+	state, err := loadRevisions(s.Lib)
+	if err != nil {
+		return nil, err
+	}
+	rec := state.Books[bookID]
+	if tb.TargetGen != 0 && tb.TargetGen < rec.Generation {
+		return nil, fmt.Errorf("stale deletion intent for %s", bookID)
+	}
+	if rec.ActiveRev != "" && tb.SourcePath == "" {
+		doc, e := readDocument(s.Lib.DocIRPath(bookID, rec.ActiveRev))
+		if e == nil {
+			tb.SourcePath = doc.Book.SourcePath
+			tb.SHA256 = doc.Book.SHA256
+			if err = writeJSONAtomic(tbFile, tb); err != nil {
+				return nil, err
+			}
+		} else if !os.IsNotExist(e) {
+			return nil, e
+		}
+	}
+	s.inFlightMu.Lock()
+	task, running := s.inFlight[bookID]
+	if running {
+		task.Cancel()
+		delete(s.inFlight, bookID)
+	}
+	s.inFlightMu.Unlock()
+	if !rec.Deleted || tb.TargetGen > rec.Generation {
+		if rec.SHA256 == "" {
+			rec.SHA256 = tb.SHA256
+		}
+		rec.Generation++
+		rec.Deleted = true
+		rec.ActiveRev = ""
+		state.Books[bookID] = rec
+		if err = writeJSONAtomic(revisionsPath(s.Lib), state); err != nil {
+			return nil, err
+		}
+	}
 	res := &RemoveBookResult{BookID: bookID, Title: tb.Title}
 	if err := s.Meta.DeleteBook(ctx, bookID); err != nil {
 		return nil, fmt.Errorf("delete book metadata: %w", err)
@@ -921,28 +947,17 @@ func (s *Service) RemoveBook(ctx context.Context, bookID string) (*RemoveBookRes
 		return nil, fmt.Errorf("glob doc-ir: %w", err)
 	}
 	for _, m := range matches {
-		if err := os.RemoveAll(m); err != nil && !os.IsNotExist(err) {
+		if err := os.Remove(m); err != nil && !os.IsNotExist(err) {
 			return nil, fmt.Errorf("remove doc-ir %s: %w", m, err)
 		}
 	}
-	revs, err := loadActiveRevisions(s.Lib)
-	if err != nil {
-		return nil, fmt.Errorf("load active revisions: %w", err)
-	}
-	if _, ok := revs[bookID]; ok {
-		delete(revs, bookID)
-		if err := writeJSONAtomic(revisionsPath(s.Lib), revs); err != nil {
-			return nil, fmt.Errorf("update revisions: %w", err)
-		}
-	}
 	if tb.SourcePath != "" {
-		remainingBooks, lErr := s.Meta.ListBooks(ctx)
-		if lErr != nil {
-			return nil, fmt.Errorf("check shared CAS sources: %w", lErr)
+		if rec.SHA256 != "" {
+			tb.SHA256 = rec.SHA256
 		}
 		sharedCAS := false
-		for _, other := range remainingBooks {
-			if other.SHA256 == tb.SHA256 || other.SourcePath == tb.SourcePath {
+		for _, other := range state.Books {
+			if other.ActiveRev != "" && (other.SHA256 == "" || other.SHA256 == tb.SHA256) {
 				sharedCAS = true
 				break
 			}
@@ -1273,20 +1288,128 @@ func (s *Service) Read(ctx context.Context, ref string, window int) (*storage.At
 	return win, nil
 }
 
-func hasLowTextWarning(warnings []string) bool {
-	for _, w := range warnings {
-		if strings.Contains(w, "Little text extracted") {
-			return true
-		}
-	}
-	return false
-}
-
 // ReindexResult summarizes a full .ardea/ rebuild.
 type ReindexResult struct {
 	BooksIndexed   int `json:"books_indexed"`
 	AnchorsLoaded  int `json:"anchors_loaded"`
 	SectionsLoaded int `json:"sections_loaded"`
+}
+
+// ResolveNeedsReviewAnchor records a human decision against the active revision.
+func (s *Service) ResolveNeedsReviewAnchor(ctx context.Context, anchorID string, acceptCandidate bool) (*model.Anchor, error) {
+	if s.Meta == nil {
+		return nil, errors.New("anchor review requires an open metadata index")
+	}
+	unlock, err := library.AcquireLock(ctx, s.Lib.Root)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+
+	current, err := s.Meta.GetAnchor(ctx, anchorID)
+	if err != nil {
+		return nil, err
+	}
+	if current.Status != model.AnchorNeedsReview {
+		return nil, fmt.Errorf("anchor %s is not awaiting review", anchorID)
+	}
+	book, err := s.Meta.GetBook(ctx, current.BookID)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(s.Lib.DocIRPath(book.BookID, book.ActiveRevID))
+	if err != nil {
+		return nil, err
+	}
+	var doc model.CanonicalDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	if book.ActiveRevID == "" || doc.Book.BookID != book.BookID || doc.Revision.RevisionID != book.ActiveRevID || current.RevisionID != book.ActiveRevID {
+		return nil, fmt.Errorf("anchor %s does not match the active document", anchorID)
+	}
+
+	records, _, err := s.loadAnchorRecords(book.BookID)
+	if err != nil {
+		return nil, err
+	}
+	idx := -1
+	for i, a := range records {
+		if a.AnchorID != anchorID {
+			continue
+		}
+		// SQLite stores timestamps in UTC. Compare the review itself before overwriting it.
+		a.CreatedAt = current.CreatedAt
+		if idx != -1 || !reflect.DeepEqual(a, *current) {
+			return nil, fmt.Errorf("conflicting anchor records for %s", anchorID)
+		}
+		idx = i
+	}
+	if idx < 0 {
+		return nil, fmt.Errorf("anchor %s missing from JSONL", anchorID)
+	}
+
+	updated := records[idx]
+	updated.Status = model.AnchorOrphaned
+	if acceptCandidate {
+		if err := applyReviewCandidate(&doc, &updated); err != nil {
+			return nil, err
+		}
+	}
+	updated.CandidateBlockID, updated.CandidateExact = "", ""
+	updated.CandidatePrefix, updated.CandidateSuffix = "", ""
+	updated.MigrationNote = ""
+	original := records[idx]
+	records[idx] = updated
+	if err := persistBookAnchors(s.Lib, book.BookID, records); err != nil {
+		return nil, err
+	}
+	if err := s.Meta.SaveAnchor(ctx, &updated); err != nil {
+		records[idx] = original
+		return nil, errors.Join(err, persistBookAnchors(s.Lib, book.BookID, records))
+	}
+	return &updated, nil
+}
+
+func applyReviewCandidate(doc *model.CanonicalDocument, a *model.Anchor) error {
+	if a.CandidateBlockID == "" || a.CandidateExact == "" {
+		return errors.New("missing review candidate")
+	}
+	a.BlockID, a.Exact = a.CandidateBlockID, a.CandidateExact
+	a.Prefix, a.Suffix = a.CandidatePrefix, a.CandidateSuffix
+	a.Status = model.AnchorActive
+	if !anchor.VerifyQuoteInBlock(doc, *a) {
+		return fmt.Errorf("candidate for %s failed verbatim verification", a.AnchorID)
+	}
+
+	// Use the same section order as migration, including footnotes after body blocks.
+	ordered := *doc
+	if len(doc.Footnotes) > 0 {
+		ordered.Blocks = slices.Concat(doc.Blocks, doc.Footnotes)
+		ordered.Footnotes = nil
+	}
+	for _, b := range ordered.Blocks {
+		if b.BlockID != a.BlockID {
+			continue
+		}
+		for from := 0; from < len(b.RawText); {
+			pos := strings.Index(b.RawText[from:], a.Exact)
+			if pos < 0 {
+				break
+			}
+			pos += from
+			loc, err := anchor.MintAnchorAt(&ordered, b.BlockID, pos, pos+len(a.Exact))
+			if err != nil {
+				return err
+			}
+			if (a.Prefix == "" || strings.HasSuffix(loc.Prefix, a.Prefix)) && (a.Suffix == "" || strings.HasPrefix(loc.Suffix, a.Suffix)) {
+				a.SectionID, a.SectionPath, a.PageLabel, a.NormOffsetHint = loc.SectionID, loc.SectionPath, loc.PageLabel, loc.NormOffsetHint
+				return nil
+			}
+			from = pos + 1
+		}
+	}
+	return fmt.Errorf("candidate location for %s could not be verified", a.AnchorID)
 }
 
 func persistBookAnchors(lib *library.Library, bookID string, anchors []model.Anchor) error {
@@ -1321,36 +1444,6 @@ func revisionsPath(lib *library.Library) string {
 	return filepath.Join(lib.Root, "build", "revisions.json")
 }
 
-func loadActiveRevisions(lib *library.Library) (map[string]string, error) {
-	data, err := os.ReadFile(revisionsPath(lib))
-	if err != nil {
-		if os.IsNotExist(err) {
-			return map[string]string{}, nil
-		}
-		return nil, fmt.Errorf("read revisions.json: %w", err)
-	}
-	if len(bytes.TrimSpace(data)) == 0 {
-		return map[string]string{}, nil
-	}
-	var m map[string]string
-	if err := json.Unmarshal(data, &m); err != nil {
-		return nil, fmt.Errorf("decode revisions.json: %w", err)
-	}
-	if m == nil {
-		m = map[string]string{}
-	}
-	return m, nil
-}
-
-func recordActiveRevision(lib *library.Library, bookID, revID string) error {
-	m, err := loadActiveRevisions(lib)
-	if err != nil {
-		return err
-	}
-	m[bookID] = revID
-	return writeJSONAtomic(revisionsPath(lib), m)
-}
-
 func (s *Service) reopenStores(terms []string) error {
 	if s.skipAllIndexes {
 		return nil
@@ -1382,7 +1475,7 @@ func (s *Service) reopenStores(terms []string) error {
 
 // Reindex rebuilds SQLite, Bleve, and HNSW cleanly in a staging directory and swaps it into .ardea/.
 func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
-	if s.Lexical == nil && !s.skipAllIndexes {
+	if s.skipBleve && !s.skipAllIndexes {
 		return nil, errBleveRequired
 	}
 	unlock, err := library.AcquireLock(ctx, s.Lib.Root)
@@ -1390,6 +1483,13 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 		return nil, err
 	}
 	defer unlock()
+	if err = s.recoverPendingTransactions(ctx); err != nil {
+		return nil, err
+	}
+	if _, err := workspace.MigrateLegacyWorkspace(s.Lib.Root); err != nil {
+		return nil, err
+	}
+
 	if err := s.Lib.Reload(); err != nil {
 		return nil, err
 	}
@@ -1397,57 +1497,24 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 		s.Provider = buildProvider(s.Lib, s.Cache, s.Budget)
 	}
 
-	tombstones, err := loadTombstones(s.Lib)
+	state, err := loadRevisions(s.Lib)
 	if err != nil {
 		return nil, err
 	}
-	revisions, err := loadActiveRevisions(s.Lib)
-	if err != nil {
-		return nil, err
-	}
-	irFiles, err := filepath.Glob(filepath.Join(s.Lib.Root, "build", "doc-ir", "*.json"))
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(irFiles)
-
 	latestByBook := make(map[string]*model.CanonicalDocument)
-	for _, f := range irFiles {
-		data, err := os.ReadFile(f)
+	for id, r := range state.Books {
+		if r.Deleted {
+			continue
+		}
+		doc, err := readDocument(s.Lib.DocIRPath(id, r.ActiveRev))
 		if err != nil {
-			return nil, fmt.Errorf("read doc-ir %s: %w", f, err)
+			return nil, fmt.Errorf("missing doc-ir for active revision %s@%s: %w", id, r.ActiveRev, err)
 		}
-		var doc model.CanonicalDocument
-		if err := json.Unmarshal(data, &doc); err != nil {
-			return nil, fmt.Errorf("decode doc-ir %s: %w", f, err)
+		if doc.Book.BookID != id || doc.Revision.RevisionID != r.ActiveRev || (r.SHA256 != "" && doc.Book.SHA256 != r.SHA256) {
+			return nil, fmt.Errorf("active doc-ir mismatch for %s", id)
 		}
-		if _, dead := tombstones[doc.Book.BookID]; dead {
-			// Skip tombstoned books without mutating authoritative Doc-IR files on disk.
-			continue
-		}
-		targetRev := revisions[doc.Book.BookID]
-		prev, ok := latestByBook[doc.Book.BookID]
-		if targetRev != "" {
-			if doc.Revision.RevisionID == targetRev {
-				copyDoc := doc
-				latestByBook[doc.Book.BookID] = &copyDoc
-			}
-			continue
-		}
-		if !ok || doc.Revision.CreatedAt.After(prev.Revision.CreatedAt) {
-			copyDoc := doc
-			latestByBook[doc.Book.BookID] = &copyDoc
-		}
+		latestByBook[id] = doc
 	}
-	for bookID, targetRev := range revisions {
-		if _, dead := tombstones[bookID]; dead {
-			continue
-		}
-		if targetRev != "" && latestByBook[bookID] == nil {
-			return nil, fmt.Errorf("missing doc-ir for active revision %s@%s", bookID, targetRev)
-		}
-	}
-
 	// Pre-validate map.json and anchors files before modifying any live index.
 	if mapData, err := os.ReadFile(filepath.Join(s.Lib.Root, "build", "map.json")); err == nil && len(bytes.TrimSpace(mapData)) > 0 {
 		var tree struct {
@@ -1522,6 +1589,7 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 
 	var res ReindexResult
 	for _, doc := range latestByBook {
+		stageSvc.applyClassificationToBook(&doc.Book)
 		if err := stageSvc.Meta.UpsertDocument(ctx, doc); err != nil {
 			_ = stageSvc.Close()
 			return nil, fmt.Errorf("reindex sqlite %s: %w", doc.Book.BookID, err)
@@ -1553,6 +1621,7 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 	}
 
 	if err := s.Close(); err != nil {
+		_ = s.reopenStores(terms)
 		return nil, fmt.Errorf("close stores before reindex swap: %w", err)
 	}
 	_ = os.RemoveAll(oldDir)
@@ -2058,6 +2127,10 @@ func writeBytesAtomic(path string, data []byte) error {
 	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
 	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}

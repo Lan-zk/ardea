@@ -20,11 +20,12 @@ type TopicNode struct {
 }
 
 type TopicCluster struct {
-	TopicID    string      `json:"topic_id"`
-	Title      string      `json:"title"`
-	Intro      string      `json:"intro"`
-	ConceptIDs []string    `json:"concept_ids"`
-	Subtopics  []TopicNode `json:"subtopics"`
+	TopicID    string         `json:"topic_id"`
+	Title      string         `json:"title"`
+	Intro      string         `json:"intro"`
+	ConceptIDs []string       `json:"concept_ids"`
+	Subtopics  []TopicNode    `json:"subtopics"`
+	TagCounts  map[string]int `json:"tag_counts,omitempty"`
 }
 
 type MapTree struct {
@@ -32,6 +33,10 @@ type MapTree struct {
 	Concepts     []model.Concept     `json:"concepts"`
 	Edges        []model.Link        `json:"edges"`
 	CardConcepts map[string][]string `json:"card_concepts,omitempty"`
+	// ConceptTagCounts maps concept_id to book-tag distribution (distinct books per tag).
+	ConceptTagCounts map[string]map[string]int `json:"concept_tag_counts,omitempty"`
+	// DomainSplits maps book_id -> surface -> domain-qualified canonical name.
+	DomainSplits map[string]map[string]string `json:"domain_splits,omitempty"`
 }
 
 type graph []map[int]float64
@@ -147,20 +152,35 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 		return strings.Compare(a.CardID, c.CardID)
 	})
 	tree := &MapTree{Concepts: concepts, CardConcepts: map[string][]string{}}
+	if len(b.surfaceSplits) > 0 {
+		tree.DomainSplits = b.surfaceSplits
+	}
 	lookup := conceptLookup(concepts)
 	rules := loadDisambiguateRules(b.Lib)
+	classes := b.bookClassifications(ctx)
 	counts := map[[2]string]int{}
 	frequency := map[string]int{}
 	summary := map[string]string{}
+	conceptTagBooks := map[string]map[string]map[string]bool{}
 	for _, card := range cards {
-		ids := cardConceptsWithRules(card, lookup, rules)
+		ids := cardConceptsWithRulesAndSplits(card, lookup, rules, b.surfaceSplits[card.BookID])
 		if len(ids) > 0 {
 			tree.CardConcepts[card.CardID] = append(tree.CardConcepts[card.CardID], ids...)
 		}
+		tags := classes[card.BookID].Tags
 		for i, a := range ids {
 			frequency[a]++
 			if summary[a] == "" {
 				summary[a] = card.Summary
+			}
+			for _, tag := range tags {
+				if conceptTagBooks[a] == nil {
+					conceptTagBooks[a] = map[string]map[string]bool{}
+				}
+				if conceptTagBooks[a][tag] == nil {
+					conceptTagBooks[a][tag] = map[string]bool{}
+				}
+				conceptTagBooks[a][tag][card.BookID] = true
 			}
 			for _, other := range ids[i+1:] {
 				counts[[2]string{a, other}]++
@@ -324,6 +344,43 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	}
 	for i, c := range concepts {
 		concepts[i].TopicID = topicOf[c.ConceptID]
+	}
+	if len(conceptTagBooks) > 0 {
+		conceptCounts := map[string]map[string]int{}
+		for cid, byTag := range conceptTagBooks {
+			counts := map[string]int{}
+			for tag, books := range byTag {
+				if n := len(books); n > 0 {
+					counts[tag] = n
+				}
+			}
+			if len(counts) > 0 {
+				conceptCounts[cid] = counts
+			}
+		}
+		if len(conceptCounts) > 0 {
+			tree.ConceptTagCounts = conceptCounts
+		}
+		for i := range tree.Topics {
+			topicBooks := map[string]map[string]bool{}
+			for _, cid := range tree.Topics[i].ConceptIDs {
+				for tag, books := range conceptTagBooks[cid] {
+					if topicBooks[tag] == nil {
+						topicBooks[tag] = map[string]bool{}
+					}
+					for bid := range books {
+						topicBooks[tag][bid] = true
+					}
+				}
+			}
+			if len(topicBooks) > 0 {
+				counts := map[string]int{}
+				for tag, books := range topicBooks {
+					counts[tag] = len(books)
+				}
+				tree.Topics[i].TagCounts = counts
+			}
+		}
 	}
 	if err := b.Meta.ReplaceConcepts(ctx, concepts); err != nil {
 		return nil, err

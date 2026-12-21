@@ -22,6 +22,7 @@ import (
 )
 
 func TestZeroLLMAddSearchReadReindex(t *testing.T) {
+	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	ctx := context.Background()
 	libDir := filepath.Join(t.TempDir(), "lib")
 	if _, err := library.Init(libDir); err != nil {
@@ -102,6 +103,7 @@ func TestZeroLLMAddSearchReadReindex(t *testing.T) {
 }
 
 func TestHybridRRFAndChannelIsolation(t *testing.T) {
+	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	ctx := context.Background()
 	libDir := filepath.Join(t.TempDir(), "lib")
 	if _, err := library.Init(libDir); err != nil {
@@ -190,6 +192,7 @@ func TestHybridRRFAndChannelIsolation(t *testing.T) {
 }
 
 func TestRemoveBookVerifyVectorSpaceAndReindexArchive(t *testing.T) {
+	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
 	root := t.TempDir()
 	if _, err := library.Init(root); err != nil {
@@ -311,6 +314,7 @@ func TestRemoveBookVerifyVectorSpaceAndReindexArchive(t *testing.T) {
 }
 
 func TestLibraryLockTombstonesReimportAndEmptyAnchorReindex(t *testing.T) {
+	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	ctx := t.Context()
 	libDir := filepath.Join(t.TempDir(), "lib")
 	if _, err := library.Init(libDir); err != nil {

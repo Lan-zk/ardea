@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
 )
 
@@ -32,7 +33,7 @@ type Parser interface {
 	Parse(ctx context.Context, opts ParseOptions) (*model.CanonicalDocument, error)
 }
 
-// Registry routes source files to built-in or external stdio parsers.
+// Registry routes source files to built-in or external file-batch parsers.
 type Registry struct {
 	parsers map[string]Parser
 	order   []string
@@ -46,15 +47,23 @@ func NewRegistry() *Registry {
 }
 
 // Register adds a parser under its Name().
-func (r *Registry) Register(p Parser) {
+func (r *Registry) Register(p Parser) error {
 	name := p.Name()
+	switch p.(type) {
+	case MarkdownParser, TXTParser, EPUBParser, PDFiumParser, *MarkdownParser, *TXTParser, *EPUBParser, *PDFiumParser:
+	default:
+		if err := library.ValidateParserID(name); err != nil {
+			return err
+		}
+	}
 	if _, exists := r.parsers[name]; !exists {
 		r.order = append(r.order, name)
 	}
 	r.parsers[name] = p
+	return nil
 }
 
-// Resolve selects an explicit parser by hint or picks the first registered parser supporting ext.
+// Resolve selects an explicit parser by hint or prefers built-ins over an unambiguous automatic plugin.
 func (r *Registry) Resolve(ext, hint string) (Parser, error) {
 	ext = strings.ToLower(strings.TrimSpace(ext))
 	hint = strings.ToLower(strings.TrimSpace(hint))
@@ -63,13 +72,31 @@ func (r *Registry) Resolve(ext, hint string) (Parser, error) {
 		if !ok {
 			return nil, fmt.Errorf("parser %q not registered", hint)
 		}
+		if !p.Supports(ext) {
+			return nil, fmt.Errorf("parser %q does not support extension %q", hint, ext)
+		}
 		return p, nil
 	}
+	var candidates []string
 	for _, name := range r.order {
 		p := r.parsers[name]
-		if p.Supports(ext) {
+		if !p.Supports(ext) {
+			continue
+		}
+		if plugin, ok := p.(*FileBatchPlugin); ok && !plugin.AllowAuto {
+			continue
+		}
+		switch name {
+		case "markdown", "txt", "epub", "pdfium":
 			return p, nil
 		}
+		candidates = append(candidates, name)
+	}
+	if len(candidates) == 1 {
+		return r.parsers[candidates[0]], nil
+	}
+	if len(candidates) > 1 {
+		return nil, fmt.Errorf("multiple parsers support %q (%s), specify --parser", ext, strings.Join(candidates, ", "))
 	}
 	return nil, fmt.Errorf("no parser supports extension %q", ext)
 }

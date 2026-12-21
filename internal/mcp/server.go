@@ -10,6 +10,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/service"
 	"github.com/Lan-zk/ardea/internal/storage"
@@ -31,10 +32,38 @@ func (s *Server) engine() *pipeline.Engine {
 }
 
 type toolProp struct {
-	Type        string   `json:"type"`
-	Description string   `json:"description"`
-	Enum        []string `json:"enum,omitempty"`
+	Type        string         `json:"type"`
+	Description string         `json:"description"`
+	Enum        []string       `json:"enum,omitempty"`
+	Items       map[string]any `json:"items,omitempty"`
 }
+
+// stringList accepts either a JSON string or an array of strings.
+type stringList []string
+
+func (s *stringList) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*s = nil
+		return nil
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var v string
+		if err := json.Unmarshal(data, &v); err != nil {
+			return err
+		}
+		*s = []string{v}
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err != nil {
+		return err
+	}
+	*s = list
+	return nil
+}
+
+var tagListProp = toolProp{Type: "array", Items: map[string]any{"type": "string"}}
 
 type inputSchema struct {
 	Type       string              `json:"type"`
@@ -55,9 +84,13 @@ var tools = []toolDef{
 		InputSchema: inputSchema{
 			Type: "object",
 			Properties: map[string]toolProp{
-				"query": {Type: "string", Description: "Search query"},
-				"mode":  {Type: "string", Description: "Retrieval mode", Enum: []string{"lexical", "semantic", "hybrid"}},
-				"limit": {Type: "integer", Description: "Max hits (default 10)"},
+				"query":        {Type: "string", Description: "Search query"},
+				"mode":         {Type: "string", Description: "Retrieval mode", Enum: []string{"lexical", "semantic", "hybrid"}},
+				"limit":        {Type: "integer", Description: "Max hits (default 10)"},
+				"tags_all":     {Type: tagListProp.Type, Description: "Tags that must all match (prefix-aware)", Items: tagListProp.Items},
+				"tags_any":     {Type: tagListProp.Type, Description: "Tags where any may match", Items: tagListProp.Items},
+				"exclude_tags": {Type: tagListProp.Type, Description: "Tags to exclude", Items: tagListProp.Items},
+				"profiles":     {Type: tagListProp.Type, Description: "Book profiles to include", Items: tagListProp.Items},
 			},
 			Required: []string{"query"},
 		},
@@ -101,9 +134,13 @@ var tools = []toolDef{
 		InputSchema: inputSchema{
 			Type: "object",
 			Properties: map[string]toolProp{
-				"question": {Type: "string", Description: "Question"},
-				"save":     {Type: "boolean", Description: "Save answer as a Wiki page"},
-				"slug":     {Type: "string", Description: "Saved page slug (implies save)"},
+				"question":     {Type: "string", Description: "Question"},
+				"save":         {Type: "boolean", Description: "Save answer as a Wiki page"},
+				"slug":         {Type: "string", Description: "Saved page slug (implies save)"},
+				"tags_all":     {Type: tagListProp.Type, Description: "Tags that must all match (prefix-aware)", Items: tagListProp.Items},
+				"tags_any":     {Type: tagListProp.Type, Description: "Tags where any may match", Items: tagListProp.Items},
+				"exclude_tags": {Type: tagListProp.Type, Description: "Tags to exclude", Items: tagListProp.Items},
+				"profiles":     {Type: tagListProp.Type, Description: "Book profiles to include", Items: tagListProp.Items},
 			},
 			Required: []string{"question"},
 		},
@@ -237,9 +274,13 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 	switch name {
 	case "search_library":
 		var a struct {
-			Query string `json:"query"`
-			Mode  string `json:"mode"`
-			Limit int    `json:"limit"`
+			Query       string     `json:"query"`
+			Mode        string     `json:"mode"`
+			Limit       int        `json:"limit"`
+			TagsAll     stringList `json:"tags_all"`
+			TagsAny     stringList `json:"tags_any"`
+			ExcludeTags stringList `json:"exclude_tags"`
+			Profiles    stringList `json:"profiles"`
 		}
 		if err := decodeArgs(raw, &a); err != nil {
 			return "invalid arguments: " + err.Error(), true
@@ -259,7 +300,13 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 		if a.Limit == 0 {
 			a.Limit = 10
 		}
-		hits, err := s.svc.Search(ctx, storage.SearchQuery{Query: a.Query, Mode: mode, Limit: a.Limit})
+		scope := model.NormalizeScope(model.Scope{
+			TagsAll:     a.TagsAll,
+			TagsAny:     a.TagsAny,
+			ExcludeTags: a.ExcludeTags,
+			Profiles:    a.Profiles,
+		})
+		hits, err := s.svc.Search(ctx, storage.SearchQuery{Query: a.Query, Mode: mode, Limit: a.Limit, Scope: scope})
 		if err != nil {
 			return err.Error(), true
 		}
@@ -328,9 +375,13 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 
 	case "query_library":
 		var a struct {
-			Question string `json:"question"`
-			Save     bool   `json:"save"`
-			Slug     string `json:"slug"`
+			Question    string     `json:"question"`
+			Save        bool       `json:"save"`
+			Slug        string     `json:"slug"`
+			TagsAll     stringList `json:"tags_all"`
+			TagsAny     stringList `json:"tags_any"`
+			ExcludeTags stringList `json:"exclude_tags"`
+			Profiles    stringList `json:"profiles"`
 		}
 		if err := decodeArgs(raw, &a); err != nil {
 			return "invalid arguments: " + err.Error(), true
@@ -339,8 +390,26 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 			return "missing question", true
 		}
 		slug := strings.TrimSpace(a.Slug)
+		scope := model.NormalizeScope(model.Scope{
+			TagsAll:     a.TagsAll,
+			TagsAny:     a.TagsAny,
+			ExcludeTags: a.ExcludeTags,
+			Profiles:    a.Profiles,
+		})
+		var bookIDs []string
+		if !scope.IsEmpty() {
+			ids, err := s.svc.ResolveScope(ctx, scope)
+			if err != nil {
+				return err.Error(), true
+			}
+			if len(ids) == 0 {
+				return "no books match scope", true
+			}
+			bookIDs = ids
+		}
 		res, err := s.engine().Query(ctx, pipeline.QueryOptions{
 			Question: a.Question,
+			BookIDs:  bookIDs,
 			Save:     a.Save || slug != "",
 			SaveSlug: slug,
 		})

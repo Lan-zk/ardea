@@ -10,6 +10,10 @@ import (
 )
 
 func ArchiveSource(lib *Library, srcPath string) (sha256Hex, archivedPath, bookID string, err error) {
+	return archiveSource(lib, srcPath, "", filepath.Ext(srcPath))
+}
+
+func archiveSource(lib *Library, srcPath, expected, ext string) (string, string, string, error) {
 	src, err := os.Open(srcPath)
 	if err != nil {
 		return "", "", "", err
@@ -35,7 +39,10 @@ func ArchiveSource(lib *Library, srcPath string) (sha256Hex, archivedPath, bookI
 		return "", "", "", err
 	}
 	sum := fmt.Sprintf("%x", h.Sum(nil))
-	dst := filepath.Join(root, sum[:2], sum+filepath.Ext(srcPath))
+	if expected != "" && sum != expected {
+		return "", "", "", fmt.Errorf("private source SHA-256 mismatch")
+	}
+	dst := filepath.Join(root, sum[:2], sum+ext)
 	if err = os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
 		return "", "", "", err
 	}
@@ -67,4 +74,54 @@ func ArchiveSource(lib *Library, srcPath string) (sha256Hex, archivedPath, bookI
 
 func NewRevisionID(parserName string) string {
 	return fmt.Sprintf("rev_%d_%s", time.Now().UnixNano(), parserName)
+}
+
+// PreparePrivateSource gives the parser an isolated input. The caller owns its directory.
+func PreparePrivateSource(srcPath, jobDir string) (sha256Hex, privatePath, bookID string, err error) {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return "", "", "", err
+	}
+	defer src.Close()
+	if jobDir == "" {
+		jobDir, err = os.MkdirTemp("", "ardea-input-*")
+		if err != nil {
+			return "", "", "", err
+		}
+		defer func() {
+			if err != nil {
+				os.RemoveAll(jobDir)
+			}
+		}()
+	} else if err = os.MkdirAll(jobDir, 0700); err != nil {
+		return "", "", "", err
+	}
+	path := filepath.Join(jobDir, "input"+filepath.Ext(srcPath))
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", "", "", err
+	}
+	h := sha256.New()
+	_, err = io.Copy(io.MultiWriter(f, h), src)
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err != nil {
+		os.Remove(path)
+		return "", "", "", err
+	}
+	sum := fmt.Sprintf("%x", h.Sum(nil))
+	return sum, path, "b_" + sum[:12], nil
+}
+
+// PublishCAS copies across filesystems and verifies the input again after external parsing.
+func PublishCAS(lib *Library, privatePath, sha256Hex, ext string) (string, error) {
+	if len(sha256Hex) != 64 || filepath.Ext("input"+ext) != ext {
+		return "", fmt.Errorf("invalid CAS digest or extension")
+	}
+	sum, _, _, err := archiveSource(lib, privatePath, sha256Hex, ext)
+	if err != nil {
+		return "", err
+	}
+	return filepath.ToSlash(filepath.Join("sources", "sha256", sum[:2], sum+ext)), nil
 }

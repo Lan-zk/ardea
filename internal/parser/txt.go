@@ -12,7 +12,9 @@ import (
 type TXTParser struct{}
 
 func (TXTParser) Name() string             { return "txt" }
-func (TXTParser) Supports(ext string) bool { return strings.EqualFold(ext, ".txt") }
+func (TXTParser) Supports(ext string) bool {
+	return strings.EqualFold(ext, ".txt") || strings.EqualFold(ext, ".md") || strings.EqualFold(ext, ".markdown")
+}
 
 var chapter = regexp.MustCompile(`(?i)^(第[零〇一二三四五六七八九十百千万两0-9０-９ ]+章|chapter\s+\S+)`)
 

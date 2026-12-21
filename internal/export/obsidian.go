@@ -24,8 +24,133 @@ type ExportResult struct {
 	PagesExported int    `json:"pages_exported"`
 }
 
+// ExportOptions narrows an export to a book subset. Nil BookIDs (with an empty
+// Scope) exports the whole library; a non-nil empty BookIDs exports nothing.
+type ExportOptions struct {
+	BookIDs []string
+	Scope   model.Scope
+}
+
 var definition = regexp.MustCompile(`(?m)^\[\^a_[\w-]+\]:[^\n]*(?:\n    [^\n]*)*(?:\n|$)`)
 var citation = regexp.MustCompile(`\[\^(a_[\w-]+)\]|\{\{quote:(a_[\w-]+)\}\}`)
+var subpageSuffix = regexp.MustCompile(`_d\d+$`)
+
+func parseExportOptions(args []any) (ExportOptions, error) {
+	var out ExportOptions
+	for _, arg := range args {
+		switch v := arg.(type) {
+		case nil:
+		case ExportOptions:
+			if v.BookIDs != nil {
+				out.BookIDs = append([]string{}, v.BookIDs...)
+			}
+			out.Scope = v.Scope
+		case *ExportOptions:
+			if v != nil {
+				if v.BookIDs != nil {
+					out.BookIDs = append([]string{}, v.BookIDs...)
+				}
+				out.Scope = v.Scope
+			}
+		case model.Scope:
+			out.Scope = v
+		case *model.Scope:
+			if v != nil {
+				out.Scope = *v
+			}
+		case []string:
+			if v != nil {
+				out.BookIDs = append([]string{}, v...)
+			}
+		default:
+			return out, fmt.Errorf("unsupported export option %T", arg)
+		}
+	}
+	return out, nil
+}
+
+func resolveExportFilter(ctx context.Context, meta storage.MetaStore, opts ExportOptions) (map[string]bool, bool, error) {
+	scope := model.NormalizeScope(opts.Scope)
+	if scope.IsEmpty() && opts.BookIDs == nil {
+		return nil, false, nil
+	}
+	var allowed map[string]bool
+	if !scope.IsEmpty() {
+		if meta == nil {
+			return nil, true, fmt.Errorf("missing metadata for scoped export")
+		}
+		ids, err := meta.ResolveBookIDsByScope(ctx, scope)
+		if err != nil {
+			return nil, true, err
+		}
+		allowed = make(map[string]bool, len(ids))
+		for _, id := range ids {
+			allowed[id] = true
+		}
+	}
+	if opts.BookIDs != nil {
+		if allowed == nil {
+			allowed = make(map[string]bool, len(opts.BookIDs))
+			for _, id := range opts.BookIDs {
+				if id = strings.TrimSpace(id); id != "" {
+					allowed[id] = true
+				}
+			}
+		} else {
+			keep := make(map[string]bool)
+			for _, id := range opts.BookIDs {
+				id = strings.TrimSpace(id)
+				if allowed[id] {
+					keep[id] = true
+				}
+			}
+			allowed = keep
+		}
+	}
+	if allowed == nil {
+		allowed = map[string]bool{}
+	}
+	return allowed, true, nil
+}
+
+func pageMatchesFilter(ctx context.Context, meta storage.MetaStore, p model.WikiPage, allowed map[string]bool) (bool, error) {
+	if p.RelPath == "index.md" {
+		return true, nil
+	}
+	books := map[string]bool{}
+	if p.Frontmatter.PageType == "source" || strings.HasPrefix(p.RelPath, "sources/") {
+		slug := strings.TrimSpace(p.Frontmatter.Slug)
+		if slug == "" {
+			slug = strings.TrimSpace(p.Slug)
+		}
+		if slug != "" {
+			books[subpageSuffix.ReplaceAllString(slug, "")] = true
+		}
+	}
+	if meta != nil {
+		for _, id := range p.AnchorIDs {
+			a, err := meta.GetAnchor(ctx, id)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
+				return false, err
+			}
+			if a != nil && strings.TrimSpace(a.BookID) != "" {
+				books[strings.TrimSpace(a.BookID)] = true
+			}
+		}
+	}
+	if len(books) == 0 {
+		return false, nil
+	}
+	for bookID := range books {
+		if !allowed[bookID] {
+			return false, nil
+		}
+	}
+	return true, nil
+}
 
 type note struct{ id, source, quote string }
 
@@ -98,13 +223,30 @@ func prepare(ctx context.Context, meta storage.MetaStore, body string) (string, 
 	return strings.TrimSpace(body), notes, nil
 }
 
-func exportPages(ctx context.Context, lib *library.Library, meta storage.MetaStore, outDir, format string) (*ExportResult, error) {
+func exportPages(ctx context.Context, lib *library.Library, meta storage.MetaStore, outDir, format string, opts ExportOptions) (*ExportResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	pages, err := pipeline.ListWikiPages(lib)
 	if err != nil {
 		return nil, err
+	}
+	allowed, filtered, err := resolveExportFilter(ctx, meta, opts)
+	if err != nil {
+		return nil, err
+	}
+	if filtered {
+		kept := pages[:0]
+		for _, p := range pages {
+			ok, err := pageMatchesFilter(ctx, meta, p, allowed)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", p.RelPath, err)
+			}
+			if ok {
+				kept = append(kept, p)
+			}
+		}
+		pages = kept
 	}
 	hasIndex := false
 	for i, p := range pages {
@@ -182,8 +324,12 @@ func exportPages(ctx context.Context, lib *library.Library, meta storage.MetaSto
 	return result, nil
 }
 
-func ExportObsidian(ctx context.Context, lib *library.Library, meta storage.MetaStore, outDir string) (*ExportResult, error) {
-	return exportPages(ctx, lib, meta, outDir, "obsidian")
+func ExportObsidian(ctx context.Context, lib *library.Library, meta storage.MetaStore, outDir string, args ...any) (*ExportResult, error) {
+	opts, err := parseExportOptions(args)
+	if err != nil {
+		return nil, err
+	}
+	return exportPages(ctx, lib, meta, outDir, "obsidian", opts)
 }
 
 func renderObsidian(p model.WikiPage, body string, notes []note) string {

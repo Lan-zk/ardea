@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -13,6 +15,8 @@ import (
 
 	"github.com/Lan-zk/ardea/internal/model"
 )
+
+var validSchemaTypeRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
 // Library represents an opened Ardea library directory on disk.
 type Library struct {
@@ -24,6 +28,8 @@ type Library struct {
 	Aliases   model.CurationAliases
 	Merges    model.CurationMerges
 	Pins      model.CurationPins
+	Books     model.CurationBooks
+	Taxonomy  model.CurationTaxonomy
 }
 
 // InitResult summarizes files and directories initialized by ardea init.
@@ -163,6 +169,16 @@ func (l *Library) Reload() error {
 	l.Aliases = aliases
 	l.Merges = merges
 	l.Pins = pins
+	books, err := LoadCurationBooks(filepath.Join(l.Root, "curation"))
+	if err != nil {
+		return err
+	}
+	taxonomy, err := LoadCurationTaxonomy(filepath.Join(l.Root, "curation"))
+	if err != nil {
+		return err
+	}
+	l.Books = books
+	l.Taxonomy = taxonomy
 	return nil
 }
 
@@ -177,9 +193,10 @@ type credentialsConfig struct {
 	} `toml:"embedding"`
 }
 
-// LoadConfig reads ardea.toml, overlays .ardea.credentials.toml when present,
-// and resolves API keys from environment variables when omitted.
-func LoadConfig(path string) (model.LibraryConfig, error) {
+// LoadDiskConfig reads ardea.toml and overlays .ardea.credentials.toml when
+// present. Unlike LoadConfig it never resolves api_key_env from the process
+// environment, so writing the result back cannot persist ambient secrets.
+func LoadDiskConfig(path string) (model.LibraryConfig, error) {
 	var cfg model.LibraryConfig
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -202,6 +219,16 @@ func LoadConfig(path string) (model.LibraryConfig, error) {
 		}
 	} else if !os.IsNotExist(err) {
 		return cfg, fmt.Errorf("read credentials %s: %w", credPath, err)
+	}
+	return cfg, nil
+}
+
+// LoadConfig reads ardea.toml, overlays .ardea.credentials.toml when present,
+// and resolves API keys from environment variables when omitted.
+func LoadConfig(path string) (model.LibraryConfig, error) {
+	cfg, err := LoadDiskConfig(path)
+	if err != nil {
+		return cfg, err
 	}
 	if cfg.LLM.APIKey == "" && cfg.LLM.APIKeyEnv != "" {
 		cfg.LLM.APIKey = os.Getenv(cfg.LLM.APIKeyEnv)
@@ -273,6 +300,132 @@ func LoadPrompts(dir string) (map[string]string, error) {
 	return out, nil
 }
 
+// LoadCurationBooks loads curation/books.yaml; a missing file yields an empty map.
+func LoadCurationBooks(dir string) (model.CurationBooks, error) {
+	var cb model.CurationBooks
+	if err := readYAMLIfExists(filepath.Join(dir, "books.yaml"), &cb); err != nil {
+		return cb, err
+	}
+	if cb.Books == nil {
+		cb.Books = make(map[string]model.BookClassification)
+	}
+	return cb, nil
+}
+
+// LoadCurationTaxonomy loads curation/taxonomy.yaml; a missing file yields no shelves.
+func LoadCurationTaxonomy(dir string) (model.CurationTaxonomy, error) {
+	ct := model.CurationTaxonomy{Shelves: []model.ShelfDefinition{}}
+	if err := readYAMLIfExists(filepath.Join(dir, "taxonomy.yaml"), &ct); err != nil {
+		return ct, err
+	}
+	if ct.Shelves == nil {
+		ct.Shelves = []model.ShelfDefinition{}
+	}
+	return ct, nil
+}
+
+// SaveCurationBooks normalizes and atomically writes curation/books.yaml.
+func SaveCurationBooks(root string, cb model.CurationBooks) error {
+	if cb.Books == nil {
+		cb.Books = make(map[string]model.BookClassification)
+	}
+	for id, c := range cb.Books {
+		c.Profile = model.NormalizeProfile(c.Profile)
+		c.Tags = model.NormalizeTags(c.Tags)
+		c.SuggestedProfile = model.NormalizeProfile(c.SuggestedProfile)
+		c.SuggestedTags = model.NormalizeTags(c.SuggestedTags)
+		c.ParserHint = strings.TrimSpace(c.ParserHint)
+		c.TagSource = strings.TrimSpace(c.TagSource)
+		cb.Books[id] = c
+	}
+	raw, err := yaml.Marshal(cb)
+	if err != nil {
+		return fmt.Errorf("marshal curation books: %w", err)
+	}
+	return writeFileAtomic(filepath.Join(root, "curation", "books.yaml"), raw, 0o644)
+}
+
+// SaveCurationTaxonomy normalizes and atomically writes curation/taxonomy.yaml.
+func SaveCurationTaxonomy(root string, ct model.CurationTaxonomy) error {
+	if ct.Shelves == nil {
+		ct.Shelves = []model.ShelfDefinition{}
+	}
+	for i := range ct.Shelves {
+		ct.Shelves[i].TagsAll = model.NormalizeTags(ct.Shelves[i].TagsAll)
+		ct.Shelves[i].TagsAny = model.NormalizeTags(ct.Shelves[i].TagsAny)
+		ct.Shelves[i].ExcludeTags = model.NormalizeTags(ct.Shelves[i].ExcludeTags)
+		for j := range ct.Shelves[i].Profiles {
+			ct.Shelves[i].Profiles[j] = model.NormalizeProfile(ct.Shelves[i].Profiles[j])
+		}
+	}
+	raw, err := yaml.Marshal(ct)
+	if err != nil {
+		return fmt.Errorf("marshal curation taxonomy: %w", err)
+	}
+	return writeFileAtomic(filepath.Join(root, "curation", "taxonomy.yaml"), raw, 0o644)
+}
+
+// Classification returns the effective classification for a book. A recorded
+// curation/books.yaml entry wins; otherwise the legacy Genre is mapped into
+// Tags, or into Profile when it names a known profile.
+func (l *Library) Classification(bookID, legacyGenre string) model.BookClassification {
+	if l != nil {
+		if c, ok := l.Books.Books[bookID]; ok {
+			c.Profile = model.NormalizeProfile(c.Profile)
+			c.Tags = model.NormalizeTags(c.Tags)
+			c.SuggestedProfile = model.NormalizeProfile(c.SuggestedProfile)
+			c.SuggestedTags = model.NormalizeTags(c.SuggestedTags)
+			c.ParserHint = strings.TrimSpace(c.ParserHint)
+			c.TagSource = strings.TrimSpace(c.TagSource)
+			return c
+		}
+		if ov, ok := l.Pins.BookMeta[bookID]; ok && strings.TrimSpace(ov.Genre) != "" {
+			legacyGenre = ov.Genre
+		}
+	}
+	genre := strings.TrimSpace(legacyGenre)
+	if genre == "" {
+		return model.BookClassification{}
+	}
+	if model.IsKnownProfile(genre) {
+		return model.BookClassification{Profile: model.NormalizeProfile(genre)}
+	}
+	return model.BookClassification{Tags: []string{genre}}
+}
+
+// ApplyBookClassification overlays c onto b's classification fields.
+func ApplyBookClassification(b *model.Book, c model.BookClassification) {
+	if b == nil {
+		return
+	}
+	b.Profile = c.Profile
+	b.Tags = append([]string(nil), c.Tags...)
+	b.TagSource = c.TagSource
+	b.SuggestedTags = append([]string(nil), c.SuggestedTags...)
+	b.SuggestedProfile = c.SuggestedProfile
+	b.ParserHint = c.ParserHint
+}
+
+// MergeAISuggestedClassification writes AI suggestions into current while
+// preserving human-owned Tags and Profile.
+func MergeAISuggestedClassification(current model.BookClassification, tags []string, profile string) model.BookClassification {
+	tags = model.NormalizeTags(tags)
+	profile = model.NormalizeProfile(profile)
+	current.SuggestedTags = tags
+	current.SuggestedProfile = profile
+	if strings.TrimSpace(current.TagSource) == model.TagSourceHuman {
+		return current
+	}
+	if len(tags) > 0 {
+		current.Tags = tags
+	}
+	if profile != "" {
+		current.Profile = profile
+	}
+	current.TagSource = model.TagSourceAISuggested
+	return current
+}
+
 // LoadCuration loads curation/aliases.yaml, merges.yaml, and pins.yaml.
 func LoadCuration(dir string) (model.CurationAliases, model.CurationMerges, model.CurationPins, error) {
 	var aliases model.CurationAliases
@@ -321,6 +474,136 @@ func DefaultIndexTemplate() string {
 		return ""
 	}
 	return string(data)
+}
+
+// DefaultTemplate reads a default schema/config template relative to internal/library/templates.
+func DefaultTemplate(relPath string) ([]byte, error) {
+	cleaned := path.Clean(strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(relPath)), "/"))
+	if cleaned == "." || strings.HasPrefix(cleaned, "..") {
+		return nil, fmt.Errorf("invalid template path %q", relPath)
+	}
+	return defaultTemplates.ReadFile("templates/" + cleaned)
+}
+
+func validateSchemaTypeName(typeName string) (string, error) {
+	t := strings.TrimSpace(typeName)
+	if !validSchemaTypeRe.MatchString(t) {
+		return "", fmt.Errorf("invalid page type %q: expected ^[a-z0-9][a-z0-9_-]*$", typeName)
+	}
+	return t, nil
+}
+
+func writeFileAtomic(dst string, data []byte, perm os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+// SaveSchemaWiki validates and atomically writes schema/wiki.toml.
+func SaveSchemaWiki(root string, cfg model.SchemaWikiConfig) error {
+	if cfg.Version <= 0 {
+		cfg.Version = 1
+	}
+	if cfg.MaxCardsPerPage <= 0 {
+		cfg.MaxCardsPerPage = 24
+	}
+	raw, err := toml.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("marshal wiki schema: %w", err)
+	}
+	return writeFileAtomic(filepath.Join(root, "schema", "wiki.toml"), raw, 0o644)
+}
+
+// SaveSchemaWikiRaw parses and atomically writes raw TOML to schema/wiki.toml.
+func SaveSchemaWikiRaw(root string, raw []byte) error {
+	var cfg model.SchemaWikiConfig
+	if err := toml.Unmarshal(raw, &cfg); err != nil {
+		return fmt.Errorf("parse wiki schema: %w", err)
+	}
+	return writeFileAtomic(filepath.Join(root, "schema", "wiki.toml"), raw, 0o644)
+}
+
+// SavePageType validates and atomically writes schema/page-types/<type>.toml.
+func SavePageType(root string, pt model.PageTypeSchema) error {
+	t, err := validateSchemaTypeName(pt.Type)
+	if err != nil {
+		return err
+	}
+	pt.Type = t
+	if strings.TrimSpace(pt.Directory) == "" {
+		pt.Directory = t + "s"
+	}
+	raw, err := toml.Marshal(pt)
+	if err != nil {
+		return fmt.Errorf("marshal page type %s: %w", t, err)
+	}
+	return writeFileAtomic(filepath.Join(root, "schema", "page-types", t+".toml"), raw, 0o644)
+}
+
+// SavePageTypeRaw parses and atomically writes raw TOML to schema/page-types/<type>.toml.
+func SavePageTypeRaw(root, typeName string, raw []byte) error {
+	t, err := validateSchemaTypeName(typeName)
+	if err != nil {
+		return err
+	}
+	var pt model.PageTypeSchema
+	if err := toml.Unmarshal(raw, &pt); err != nil {
+		return fmt.Errorf("parse page type %s: %w", t, err)
+	}
+	return writeFileAtomic(filepath.Join(root, "schema", "page-types", t+".toml"), raw, 0o644)
+}
+
+// DeletePageType deletes schema/page-types/<type>.toml after validating its name.
+func DeletePageType(root, typeName string) error {
+	t, err := validateSchemaTypeName(typeName)
+	if err != nil {
+		return err
+	}
+	p := filepath.Join(root, "schema", "page-types", t+".toml")
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// SavePrompt validates the filename and atomically writes schema/prompts/<fileName>.
+func SavePrompt(root, fileName, content string) error {
+	name := strings.TrimSpace(fileName)
+	if name == "" || strings.ContainsAny(name, `/\`) || name == "." || name == ".." || filepath.Ext(name) != ".md" {
+		return fmt.Errorf("invalid prompt file name %q", fileName)
+	}
+	return writeFileAtomic(filepath.Join(root, "schema", "prompts", name), []byte(content), 0o644)
 }
 
 // SQLitePath returns the path to .ardea/meta.sqlite.

@@ -156,3 +156,139 @@ func (missingAnchorStore) GetAnchor(ctx context.Context, id string) (*model.Anch
 	}
 	return (testStore{}).GetAnchor(ctx, id)
 }
+
+type scopedStore struct {
+	testStore
+	anchors map[string]string
+	books   map[string]model.Book
+}
+
+func (s scopedStore) GetAnchor(_ context.Context, id string) (*model.Anchor, error) {
+	bookID, ok := s.anchors[id]
+	if !ok {
+		return nil, sql.ErrNoRows
+	}
+	return &model.Anchor{AnchorID: id, BookID: bookID, Exact: "Quote " + bookID, PageLabel: "p.1"}, nil
+}
+
+func (s scopedStore) GetBook(_ context.Context, id string) (*model.Book, error) {
+	if b, ok := s.books[id]; ok {
+		return &b, nil
+	}
+	return &model.Book{BookID: id, Title: id}, nil
+}
+
+func (s scopedStore) ResolveBookIDsByScope(_ context.Context, scope model.Scope) ([]string, error) {
+	scope = model.NormalizeScope(scope)
+	if scope.IsEmpty() {
+		return nil, nil
+	}
+	var out []string
+	for id, b := range s.books {
+		ok := len(scope.BookIDs) == 0
+		for _, bid := range scope.BookIDs {
+			if bid == id {
+				ok = true
+			}
+		}
+		for _, tag := range scope.TagsAll {
+			found := false
+			for _, bt := range b.Tags {
+				if bt == tag || strings.HasPrefix(bt, tag+"/") {
+					found = true
+				}
+			}
+			if !found {
+				ok = false
+			}
+		}
+		if ok {
+			out = append(out, id)
+		}
+	}
+	if out == nil {
+		out = []string{}
+	}
+	return out, nil
+}
+
+func scopedFixture(t *testing.T) (*library.Library, scopedStore) {
+	t.Helper()
+	lib := &library.Library{Root: t.TempDir()}
+	for name, body := range map[string]string{
+		"index.md":           "# Map\n\nall books",
+		"concepts/rome.md":   "---\npage_type: concept\ntitle: Rome\n---\nRome claim [^a_00000001].\n",
+		"concepts/modern.md": "---\npage_type: concept\ntitle: Modern\n---\nModern claim [^a_00000002].\n",
+		"concepts/cross.md":  "---\npage_type: concept\ntitle: Cross\n---\nCross claim [^a_00000001] and [^a_00000002].\n",
+		"concepts/nobook.md": "---\npage_type: concept\ntitle: NoBook\n---\nGeneral note with no citation.\n",
+		"sources/b_rome.md":  "---\npage_type: source\ntitle: Rome Source\nslug: b_rome\n---\nSource page for Rome.\n",
+	} {
+		path := filepath.Join(lib.WikiDir(), name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := scopedStore{
+		anchors: map[string]string{"a_00000001": "b_rome", "a_00000002": "b_modern"},
+		books: map[string]model.Book{
+			"b_rome":   {BookID: "b_rome", Title: "Rome", Tags: []string{"信仰", "历史/罗马史"}},
+			"b_modern": {BookID: "b_modern", Title: "Modern", Tags: []string{"历史/近代"}},
+		},
+	}
+	return lib, store
+}
+
+func TestScopedExportFiltersByScopeAndBookIDs(t *testing.T) {
+	lib, store := scopedFixture(t)
+
+	// Scope by tag: only Rome and index survive.
+	out := t.TempDir()
+	res, err := ExportObsidian(t.Context(), lib, store, out, ExportOptions{Scope: model.Scope{TagsAll: []string{"信仰"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.PagesExported != 2 { // rome + sources/b_rome (index/log not counted)
+		t.Fatalf("pages = %d, want 2", res.PagesExported)
+	}
+	readOutput(t, filepath.Join(out, "index.md"))
+	readOutput(t, filepath.Join(out, "concepts/rome.md"))
+	readOutput(t, filepath.Join(out, "sources/b_rome.md"))
+	for _, absent := range []string{"concepts/modern.md", "concepts/cross.md", "concepts/nobook.md"} {
+		if _, err := os.Stat(filepath.Join(out, absent)); !os.IsNotExist(err) {
+			t.Fatalf("%s should be excluded, err=%v", absent, err)
+		}
+	}
+
+	// Explicit BookIDs: only modern survives.
+	outHTML := t.TempDir()
+	res, err = ExportHTML(t.Context(), lib, store, outHTML, ExportOptions{BookIDs: []string{"b_modern"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.PagesExported != 1 { // modern
+		t.Fatalf("html pages = %d, want 1", res.PagesExported)
+	}
+	readOutput(t, filepath.Join(outHTML, "index.html"))
+	readOutput(t, filepath.Join(outHTML, "pages/modern.html"))
+	for _, absent := range []string{"pages/rome.html", "pages/cross.html", "pages/nobook.html"} {
+		if _, err := os.Stat(filepath.Join(outHTML, absent)); !os.IsNotExist(err) {
+			t.Fatalf("%s should be excluded, err=%v", absent, err)
+		}
+	}
+
+	// Non-nil empty BookIDs exports nothing (index only).
+	outEmpty := t.TempDir()
+	res, err = ExportObsidian(t.Context(), lib, store, outEmpty, ExportOptions{BookIDs: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.PagesExported != 0 {
+		t.Fatalf("empty bookIDs pages = %d, want 0", res.PagesExported)
+	}
+	if _, err := os.Stat(filepath.Join(outEmpty, "index.md")); err != nil {
+		t.Fatalf("index.md should remain: %v", err)
+	}
+}

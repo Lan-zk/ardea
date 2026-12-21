@@ -23,6 +23,7 @@ type SearchQuery struct {
 	Mode       SearchMode
 	BookIDs    []string
 	Genres     []string
+	Scope      model.Scope
 	ConceptIDs []string
 	Limit      int
 	MaxPerBook int
@@ -73,6 +74,10 @@ type MetaStore interface {
 	GetBlockByBookSeq(ctx context.Context, bookID string, seq int) (*model.Block, error)
 	ListSectionBlocks(ctx context.Context, sectionID string) ([]model.Block, error)
 	GetAttributionWindow(ctx context.Context, blockID string, window int) (*AttributionWindow, error)
+
+	// Scope resolution and book classification
+	ResolveBookIDsByScope(ctx context.Context, scope model.Scope) ([]string, error)
+	UpdateBookClassification(ctx context.Context, bookID string, c model.BookClassification) error
 
 	// Anchors
 	SaveAnchor(ctx context.Context, anchor *model.Anchor) error

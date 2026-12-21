@@ -589,3 +589,57 @@ func TestSearchEnglishAfterRealNormalizeAndAliasReset(t *testing.T) {
 		t.Fatalf("expected stale alias cleared after ReplaceConceptAliases, got %v", mapped)
 	}
 }
+
+func TestScopeTagHierarchyProfileFilters(t *testing.T) {
+	idx, _ := openTestIndex(t)
+	ctx := context.Background()
+	mk := func(bookID, genre, profile string, tags []string, blockID, text string) {
+		doc := simpleDocument(bookID, "书"+bookID, genre, "s_"+bookID, blockID, text)
+		doc.Book.Profile = profile
+		doc.Book.Tags = tags
+		doc.Book.TagSource = model.TagSourceHuman
+		if err := idx.IndexDocument(ctx, doc, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("b_rome", "history", "nonfiction", []string{"信仰", "历史/罗马史"}, "blk_rome", "恩典与罗马的信仰")
+	mk("b_modern", "history", "academic", []string{"历史/近代"}, "blk_modern", "恩典与近代历史")
+	mk("b_tech", "essay", "", []string{"技术/Go"}, "blk_tech", "恩典与技术工程")
+
+	cases := []struct {
+		name  string
+		query storage.SearchQuery
+		want  []string
+	}{
+		{"tag exact", storage.SearchQuery{Query: "恩典", Scope: model.Scope{TagsAll: []string{"信仰"}}}, []string{"blk_rome"}},
+		{"tag parent", storage.SearchQuery{Query: "恩典", Scope: model.Scope{TagsAll: []string{"历史"}}}, []string{"blk_modern", "blk_rome"}},
+		{"tag prefix parent other", storage.SearchQuery{Query: "恩典", Scope: model.Scope{TagsAll: []string{"技术"}}}, []string{"blk_tech"}},
+		{"tags AND", storage.SearchQuery{Query: "恩典", Scope: model.Scope{TagsAll: []string{"信仰", "历史"}}}, []string{"blk_rome"}},
+		{"tags AND miss", storage.SearchQuery{Query: "恩典", Scope: model.Scope{TagsAll: []string{"信仰", "技术"}}}, nil},
+		{"tags OR", storage.SearchQuery{Query: "恩典", Scope: model.Scope{TagsAny: []string{"信仰", "技术/Go"}}}, []string{"blk_rome", "blk_tech"}},
+		{"exclude", storage.SearchQuery{Query: "恩典", Scope: model.Scope{ExcludeTags: []string{"历史"}}}, []string{"blk_tech"}},
+		{"profile", storage.SearchQuery{Query: "恩典", Scope: model.Scope{Profiles: []string{"academic"}}}, []string{"blk_modern"}},
+		{"profiles multi", storage.SearchQuery{Query: "恩典", Scope: model.Scope{Profiles: []string{"nonfiction", "academic"}}}, []string{"blk_modern", "blk_rome"}},
+		{"legacy genre as tag", storage.SearchQuery{Query: "恩典", Scope: model.Scope{TagsAll: []string{"essay"}}}, []string{"blk_tech"}},
+		{"bookIDs intersect", storage.SearchQuery{Query: "恩典", BookIDs: []string{"b_rome", "b_tech"}, Scope: model.Scope{TagsAll: []string{"历史"}}}, []string{"blk_rome"}},
+		{"bookIDs intersection impossible", storage.SearchQuery{Query: "恩典", BookIDs: []string{"b_tech"}, Scope: model.Scope{TagsAll: []string{"历史"}}}, nil},
+	}
+	allBlocks := []string{"blk_rome", "blk_modern", "blk_tech"}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hits := mustSearch(t, idx, tc.query)
+			want := map[string]bool{}
+			for _, id := range tc.want {
+				want[id] = true
+				if findHit(hits, id) == nil {
+					t.Fatalf("missing %s in %+v", id, hits)
+				}
+			}
+			for _, id := range allBlocks {
+				if !want[id] && findHit(hits, id) != nil {
+					t.Fatalf("unexpected %s in %+v", id, hits)
+				}
+			}
+		})
+	}
+}

@@ -46,10 +46,10 @@ type Mention struct {
 type ClaimVerificationStatus string
 
 const (
-	ClaimVerified          ClaimVerificationStatus = "verified"
-	ClaimUnverifiedAnchor  ClaimVerificationStatus = "unverified_anchor"
-	ClaimStanceMismatch    ClaimVerificationStatus = "stance_mismatch"
-	ClaimNeedsHumanReview  ClaimVerificationStatus = "needs_human_review"
+	ClaimVerified         ClaimVerificationStatus = "verified"
+	ClaimUnverifiedAnchor ClaimVerificationStatus = "unverified_anchor"
+	ClaimStanceMismatch   ClaimVerificationStatus = "stance_mismatch"
+	ClaimNeedsHumanReview ClaimVerificationStatus = "needs_human_review"
 )
 
 // EmbedInputVersion identifies the canonical section embedding input format.

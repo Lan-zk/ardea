@@ -179,11 +179,17 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 					if err != nil {
 						return nil, err
 					}
+					var tree *MapTree
 					var cardConcepts map[string][]string
-					if tree, mErr := e.LoadMap(ctx); mErr == nil && tree != nil {
-						cardConcepts = tree.CardConcepts
+					if t, mErr := e.LoadMap(ctx); mErr == nil && t != nil {
+						tree = t
+						cardConcepts = t.CardConcepts
 					}
-					groups = pageCardsWithMap(cards, concepts, loadDisambiguateRules(e.Lib), cardConcepts)
+					var splits map[string]map[string]string
+					if tree != nil {
+						splits = tree.DomainSplits
+					}
+					groups = pageCardsWithMap(cards, concepts, loadDisambiguateRules(e.Lib), cardConcepts, splits)
 				}
 				_, hash, err := cardHashes(groups[p.Slug])
 				if err != nil {

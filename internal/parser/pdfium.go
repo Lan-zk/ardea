@@ -152,11 +152,14 @@ func pdfBlocks(d *model.CanonicalDocument, pages [][]string, heads map[int][]out
 			m.bottom[key(lines[len(lines)-1])]++
 		}
 	}
-	chars := 0
+	add := func(kind model.BlockKind, text string, level int, label string, page int) {
+		b := addBlock(d, kind, text, level, label)
+		b.Locations = []model.BlockLocation{{PageIndex: page, TextRange: &[2]int{0, len(text)}}}
+	}
 	for i, lines := range pages {
 		label := fmt.Sprintf("p. %d", i+1)
 		for _, h := range heads[i] {
-			addBlock(d, model.BlockHeading, h.title, h.level, label)
+			add(model.BlockHeading, h.title, h.level, label, i+1)
 		}
 		if len(lines) > 1 {
 			m := side(i)
@@ -175,7 +178,6 @@ func pdfBlocks(d *model.CanonicalDocument, pages [][]string, heads map[int][]out
 		lengths := make([]int, len(lines))
 		for j, line := range lines {
 			lengths[j] = utf8.RuneCountInString(line)
-			chars += lengths[j]
 		}
 		slices.Sort(lengths)
 		median := float64(lengths[(len(lines)-1)/2]+lengths[len(lines)/2]) / 2
@@ -188,12 +190,18 @@ func pdfBlocks(d *model.CanonicalDocument, pages [][]string, heads map[int][]out
 			}
 			if continued {
 				prev := &d.Blocks[len(d.Blocks)-1]
+				start := len(prev.RawText)
+				if strings.HasSuffix(prev.RawText, "-") {
+					start--
+					prev.Locations[len(prev.Locations)-1].TextRange[1] = start
+				}
 				prev.RawText = string(para)
+				prev.Locations = append(prev.Locations, model.BlockLocation{PageIndex: i + 1, TextRange: &[2]int{start, len(prev.RawText)}})
 				prev.NormText, prev.NormToRaw = anchor.Normalize(prev.RawText)
 				prev.PageLabel = mergePageLabelRange(prev.PageLabel, label)
 				continued = false
 			} else {
-				addBlock(d, model.BlockParagraph, string(para), 0, label)
+				add(model.BlockParagraph, string(para), 0, label, i+1)
 			}
 			para = para[:0]
 		}
@@ -209,7 +217,7 @@ func pdfBlocks(d *model.CanonicalDocument, pages [][]string, heads map[int][]out
 			if level > 0 {
 				flush()
 				if j != 0 || len(heads[i]) == 0 || heads[i][len(heads[i])-1].title != line {
-					addBlock(d, model.BlockHeading, line, level, label)
+					add(model.BlockHeading, line, level, label, i+1)
 				}
 				continue
 			}
@@ -229,8 +237,10 @@ func pdfBlocks(d *model.CanonicalDocument, pages [][]string, heads map[int][]out
 		}
 		flush()
 	}
-	if chars < 40*max(1, len(pages)) {
-		d.Warnings = append(d.Warnings, "Little text extracted; possibly scanned PDF. Try --parser docling.")
+	d.Quality, d.QualityFlags = EvaluateDocumentQuality(d, &ExtractedDiagnostics{PageCount: len(pages)})
+	if slices.Contains(d.QualityFlags, "low_text") {
+		d.Warnings = append(d.Warnings, "Little text extracted; possibly scanned PDF.")
+		d.Quality.Warnings = slices.Clone(d.Warnings)
 	}
 }
 

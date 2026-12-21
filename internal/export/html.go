@@ -20,8 +20,12 @@ import (
 	xhtml "golang.org/x/net/html"
 )
 
-func ExportHTML(ctx context.Context, lib *library.Library, meta storage.MetaStore, outDir string) (*ExportResult, error) {
-	return exportPages(ctx, lib, meta, outDir, "html")
+func ExportHTML(ctx context.Context, lib *library.Library, meta storage.MetaStore, outDir string, args ...any) (*ExportResult, error) {
+	opts, err := parseExportOptions(args)
+	if err != nil {
+		return nil, err
+	}
+	return exportPages(ctx, lib, meta, outDir, "html", opts)
 }
 
 const style = `body{max-width:46rem;margin:auto;padding:clamp(1rem,5vw,4rem);background:#fcfbf7;color:#233137;font:1.08rem/1.85 system-ui,sans-serif;overflow-wrap:anywhere}

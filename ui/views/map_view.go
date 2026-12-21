@@ -2,213 +2,1039 @@ package views
 
 import (
 	"fmt"
+	"math"
+	"sort"
 	"strings"
 
 	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
 
-// MapNode represents one concept/entity node on the 2D knowledge map canvas.
+// MapNode represents one concept/entity/wiki node on the Obsidian-style 2D graph.
 type MapNode struct {
 	Slug        string
 	Title       string
 	PageType    string
+	TopicID     string
+	WikiSlug    string
+	Cluster     int
 	X           float32
 	Y           float32
+	VX          float32
+	VY          float32
 	Radius      float32
 	Degree      int
+	InDegree    int
+	OutDegree   int
 	Active      bool
 	Locked      bool
 	Preview     bool
+	IsIndex     bool
+	Pinned      bool
 	AnchorRatio float64
 }
 
 // MapEdge connects two related MapNodes.
 type MapEdge struct {
-	From   string
-	To     string
-	Weight float32
+	From          string
+	To            string
+	Kind          string // "wikilink" | "cooccur" | "concept"
+	Weight        float32
+	Bidirectional bool
 }
 
-// MapViewState holds the 2D vector canvas state and inline merges.yaml curation inputs.
+// MapViewState holds the full graph, visible filtered graph, camera, physics, and interaction state.
 type MapViewState struct {
-	Nodes        []MapNode
-	Edges        []MapEdge
+	// Full dataset loaded from backend
+	AllNodes []MapNode
+	AllEdges []MapEdge
+
+	// Filtered & laid-out visible subgraph
+	Nodes []MapNode
+	Edges []MapEdge
+
+	// Selection & hover
 	SelectedSlug string
 	HoveredSlug  string
 	Query        string
-	TypeFilter   string
-	Zoom         float32
-	PanX         float32
-	PanY         float32
-	MergeAlias   string
-	StatusNote   string
-	lastW        float32
-	lastH        float32
+
+	// Obsidian Display & Filter toggles
+	OnlyCompiled bool
+	HideOrphans  bool
+	HideIndex    bool
+	ShowCooccur  bool
+	ShowArrows   bool
+	LocalMode    bool
+	LocalDepth   int // 1 or 2
+	ShowSettings bool
+
+	// Sliders (backed by SliderState for Viva)
+	NodeScaleSlider v.SliderState
+	LabelFadeSlider v.SliderState
+	RepelSlider     v.SliderState
+	DistSlider      v.SliderState
+	Physics         MapPhysicsConfig
+
+	// Camera & interaction
+	Zoom       float32
+	PanX       float32
+	PanY       float32
+	MergeAlias string
+	StatusNote string
+
+	needFit     bool
+	canvasRect  gfx.Rect
+	draggingIdx int
+	panning     bool
+	lastPtrX    float32
+	lastPtrY    float32
+	ctxMenuOpen bool
+	ctxMenuPos  gfx.Point
+	ctxMenuSlug string
+	handlers    v.Handlers
+	handlersSet bool
+	onOpenWiki  func(slug string)
+	onSelect    func(slug string)
 }
 
 // MapActions wires Knowledge Map interactions to the app controller.
 type MapActions struct {
 	OnSelectNode  func(slug string)
 	OnOpenWiki    func(slug string)
+	OnAskNode     func(slug, title string)
 	OnCompileNode func(slug string)
 	OnAddMerge    func(canonicalSlug, alias string)
 	OnResetView   func()
 }
 
-// RenderMap renders the framed 2D Knowledge Map + inline merges.yaml curation matching ardea-workbench-b.html.
-func RenderMap(c v.C, tok Tokens, st *MapViewState, act MapActions) {
+// EnsureDefaults initializes sliders, physics, and filter defaults if zero.
+func (st *MapViewState) EnsureDefaults() {
 	if st.Zoom <= 0 {
-		st.Zoom = 1
+		st.Zoom = 1.0
 	}
-	if st.TypeFilter == "" {
-		st.TypeFilter = "all"
+	if st.LocalDepth <= 0 {
+		st.LocalDepth = 1
+	}
+	if st.Physics.RepelForce <= 0 {
+		st.Physics = DefaultMapPhysics()
+	}
+	if st.NodeScaleSlider.Value <= 0 {
+		st.NodeScaleSlider.Value = 1.0
+	}
+	if st.LabelFadeSlider.Value <= 0 {
+		st.LabelFadeSlider.Value = 0.55
+	}
+	if st.RepelSlider.Value <= 0 {
+		st.RepelSlider.Value = st.Physics.RepelForce
+	}
+	if st.DistSlider.Value <= 0 {
+		st.DistSlider.Value = st.Physics.LinkDistance
+	}
+	if !st.handlersSet {
+		st.draggingIdx = -1
+		st.initHandlers()
+		st.handlersSet = true
+	}
+}
+
+// RebuildVisibleAndLayout filters AllNodes/AllEdges into Nodes/Edges and runs initial physics.
+func (st *MapViewState) RebuildVisibleAndLayout() {
+	st.EnsureDefaults()
+	// Fall back to Nodes/Edges if tests populated them directly without AllNodes.
+	srcNodes := st.AllNodes
+	srcEdges := st.AllEdges
+	if len(srcNodes) == 0 && len(st.Nodes) > 0 {
+		srcNodes = append([]MapNode(nil), st.Nodes...)
+		srcEdges = append([]MapEdge(nil), st.Edges...)
+		st.AllNodes = srcNodes
+		st.AllEdges = srcEdges
 	}
 
-	v.Column(c).Gap(12).PadX(24).PadY(18).Grow(1).Children(func() {
-		v.Row(c).Gap(8).Items(v.Center).Children(func() {
-			v.Text(c, "知识地图").FontSize(15).Bold().Color(tok.Text)
-			v.TextField(c, &st.Query, "", "高亮节点...").Width(170)
-			if v.Button(c, "放大").Small().Ghost().Clicked() && st.Zoom < 2.2 {
-				st.Zoom *= 1.15
+	// Step 1: node-level scope filters.
+	keepNode := make(map[string]bool, len(srcNodes))
+	nodeBySlug := make(map[string]MapNode, len(srcNodes))
+	for _, n := range srcNodes {
+		nodeBySlug[n.Slug] = n
+		if st.HideIndex && n.IsIndex {
+			continue
+		}
+		if st.OnlyCompiled && !n.Active && n.Slug != st.SelectedSlug {
+			continue
+		}
+		keepNode[n.Slug] = true
+	}
+
+	// Step 2: edge filtering (co-occurrence pruned to top-4 per node so dense books stay readable).
+	var wikilinkEdges []MapEdge
+	cooccurByNode := make(map[string][]MapEdge)
+	for _, e := range srcEdges {
+		if !keepNode[e.From] || !keepNode[e.To] || e.From == e.To {
+			continue
+		}
+		if e.Kind == "cooccur" || e.Kind == "concept" {
+			if !st.ShowCooccur {
+				continue
 			}
-			if v.Button(c, "缩小").Small().Ghost().Clicked() && st.Zoom > 0.5 {
-				st.Zoom /= 1.15
+			cooccurByNode[e.From] = append(cooccurByNode[e.From], e)
+		} else {
+			wikilinkEdges = append(wikilinkEdges, e)
+		}
+	}
+
+	var filteredEdges []MapEdge
+	filteredEdges = append(filteredEdges, wikilinkEdges...)
+	if st.ShowCooccur {
+		seenCo := make(map[string]bool)
+		for slug, list := range cooccurByNode {
+			sort.Slice(list, func(i, j int) bool { return list[i].Weight > list[j].Weight })
+			limit := 4
+			if len(list) < limit {
+				limit = len(list)
 			}
-			if v.Button(c, "重置").Small().Ghost().Clicked() {
-				st.Zoom = 1
-				st.PanX = 0
-				st.PanY = 0
+			for _, e := range list[:limit] {
+				key := e.From + "|" + e.To
+				if !seenCo[key] {
+					seenCo[key] = true
+					filteredEdges = append(filteredEdges, e)
+				}
+			}
+			_ = slug
+		}
+	}
+
+	// Step 3: Local Graph BFS if LocalMode is enabled and a valid node is selected.
+	if st.LocalMode && st.SelectedSlug != "" && keepNode[st.SelectedSlug] {
+		adj := make(map[string][]string)
+		for _, e := range filteredEdges {
+			adj[e.From] = append(adj[e.From], e.To)
+			adj[e.To] = append(adj[e.To], e.From)
+		}
+		depth := st.LocalDepth
+		if depth < 1 {
+			depth = 1
+		}
+		if depth > 2 {
+			depth = 2
+		}
+		localKeep := map[string]bool{st.SelectedSlug: true}
+		frontier := []string{st.SelectedSlug}
+		for d := 0; d < depth; d++ {
+			var next []string
+			for _, cur := range frontier {
+				for _, nb := range adj[cur] {
+					if !localKeep[nb] {
+						localKeep[nb] = true
+						next = append(next, nb)
+					}
+				}
+			}
+			frontier = next
+		}
+		keepNode = localKeep
+		var localEdges []MapEdge
+		for _, e := range filteredEdges {
+			if localKeep[e.From] && localKeep[e.To] {
+				localEdges = append(localEdges, e)
+			}
+		}
+		filteredEdges = localEdges
+	}
+
+	// Step 4: compute degrees on filtered edges and optionally hide orphans.
+	inDeg := make(map[string]int)
+	outDeg := make(map[string]int)
+	for _, e := range filteredEdges {
+		outDeg[e.From]++
+		inDeg[e.To]++
+	}
+
+	var visNodes []MapNode
+	visSet := make(map[string]bool)
+	for _, n := range srcNodes {
+		if !keepNode[n.Slug] {
+			continue
+		}
+		deg := inDeg[n.Slug] + outDeg[n.Slug]
+		if st.HideOrphans && !st.LocalMode && deg == 0 && n.Slug != st.SelectedSlug {
+			continue
+		}
+		n.InDegree = inDeg[n.Slug]
+		n.OutDegree = outDeg[n.Slug]
+		n.Degree = deg
+		visNodes = append(visNodes, n)
+		visSet[n.Slug] = true
+	}
+
+	var visEdges []MapEdge
+	for _, e := range filteredEdges {
+		if visSet[e.From] && visSet[e.To] {
+			visEdges = append(visEdges, e)
+		}
+	}
+
+	st.Nodes = visNodes
+	st.Edges = visEdges
+
+	steps := 110
+	if len(st.Nodes) > 300 {
+		steps = 75
+	}
+	if len(st.Nodes) > 0 {
+		RunInitialLayout(st.Nodes, st.Edges, st.Physics, steps)
+	}
+	st.needFit = true
+}
+
+// FitToCanvas adjusts Zoom and PanX/PanY so all visible nodes fit comfortably in canvasRect.
+func (st *MapViewState) FitToCanvas() {
+	if len(st.Nodes) == 0 || st.canvasRect.Width <= 40 || st.canvasRect.Height <= 40 {
+		return
+	}
+	minX, maxX := st.Nodes[0].X, st.Nodes[0].X
+	minY, maxY := st.Nodes[0].Y, st.Nodes[0].Y
+	for i := 1; i < len(st.Nodes); i++ {
+		if st.Nodes[i].X < minX {
+			minX = st.Nodes[i].X
+		}
+		if st.Nodes[i].X > maxX {
+			maxX = st.Nodes[i].X
+		}
+		if st.Nodes[i].Y < minY {
+			minY = st.Nodes[i].Y
+		}
+		if st.Nodes[i].Y > maxY {
+			maxY = st.Nodes[i].Y
+		}
+	}
+	spanW := maxX - minX
+	spanH := maxY - minY
+	if spanW < 80 {
+		spanW = 80
+	}
+	if spanH < 80 {
+		spanH = 80
+	}
+	zx := (st.canvasRect.Width * 0.78) / spanW
+	zy := (st.canvasRect.Height * 0.78) / spanH
+	z := zx
+	if zy < z {
+		z = zy
+	}
+	if z < 0.25 {
+		z = 0.25
+	}
+	if z > 1.8 {
+		z = 1.8
+	}
+	cx := (minX + maxX) * 0.5
+	cy := (minY + maxY) * 0.5
+	st.Zoom = z
+	st.PanX = -cx
+	st.PanY = -cy
+	st.needFit = false
+}
+
+func (st *MapViewState) worldToScreen(wx, wy float32) (float32, float32) {
+	cx := st.canvasRect.X + st.canvasRect.Width*0.5
+	cy := st.canvasRect.Y + st.canvasRect.Height*0.5
+	return cx + (wx+st.PanX)*st.Zoom, cy + (wy+st.PanY)*st.Zoom
+}
+
+func (st *MapViewState) screenToWorld(sx, sy float32) (float32, float32) {
+	cx := st.canvasRect.X + st.canvasRect.Width*0.5
+	cy := st.canvasRect.Y + st.canvasRect.Height*0.5
+	z := st.Zoom
+	if z <= 0 {
+		z = 1
+	}
+	return (sx-cx)/z - st.PanX, (sy-cy)/z - st.PanY
+}
+
+func (st *MapViewState) nodeDrawRadius(deg int) float32 {
+	scale := st.NodeScaleSlider.Value
+	if scale <= 0 {
+		scale = 1.0
+	}
+	z := st.Zoom
+	if z <= 0 {
+		z = 1.0
+	}
+	r := scale * float32(3.4+1.95*math.Log2(1.0+float64(deg))) * float32(math.Pow(float64(z), 0.30))
+	if r < 3.2 {
+		r = 3.2
+	}
+	if r > 18.0 {
+		r = 18.0
+	}
+	return r
+}
+
+func (st *MapViewState) hitTestNode(sx, sy float32) int {
+	bestIdx := -1
+	bestDist := float32(1e9)
+	for i := range st.Nodes {
+		nx, ny := st.worldToScreen(st.Nodes[i].X, st.Nodes[i].Y)
+		r := st.nodeDrawRadius(st.Nodes[i].Degree)
+		hitR := r + 6
+		if hitR < 11 {
+			hitR = 11
+		}
+		d := float32(math.Hypot(float64(sx-nx), float64(sy-ny)))
+		if d <= hitR && d < bestDist {
+			bestDist = d
+			bestIdx = i
+		}
+	}
+	return bestIdx
+}
+
+func (st *MapViewState) initHandlers() {
+	st.handlers.Pointer = func(ev gfx.PointerEvent) gfx.EventResult {
+		switch ev.Kind {
+		case gfx.PointerDown:
+			if ev.Button == gfx.PointerButtonSecondary {
+				idx := st.hitTestNode(ev.X, ev.Y)
+				st.ctxMenuPos = gfx.Point{X: ev.X, Y: ev.Y}
+				st.ctxMenuSlug = ""
+				if idx >= 0 {
+					st.ctxMenuSlug = st.Nodes[idx].Slug
+					st.SelectedSlug = st.ctxMenuSlug
+					if st.onSelect != nil {
+						st.onSelect(st.SelectedSlug)
+					}
+				}
+				st.ctxMenuOpen = true
+				return gfx.EventResult{Handled: true, Repaint: true}
+			}
+			if ev.Button != gfx.PointerButtonPrimary {
+				return gfx.EventResult{}
+			}
+			st.lastPtrX, st.lastPtrY = ev.X, ev.Y
+			idx := st.hitTestNode(ev.X, ev.Y)
+			if idx >= 0 {
+				st.SelectedSlug = st.Nodes[idx].Slug
+				st.draggingIdx = idx
+				if st.onSelect != nil {
+					st.onSelect(st.SelectedSlug)
+				}
+				if ev.ClickCount >= 2 && st.onOpenWiki != nil {
+					st.onOpenWiki(st.SelectedSlug)
+				}
+				return gfx.EventResult{Handled: true, Repaint: true}
+			}
+			st.panning = true
+			return gfx.EventResult{Handled: true}
+
+		case gfx.PointerMove:
+			if st.draggingIdx >= 0 && st.draggingIdx < len(st.Nodes) {
+				wx, wy := st.screenToWorld(ev.X, ev.Y)
+				st.Nodes[st.draggingIdx].X = wx
+				st.Nodes[st.draggingIdx].Y = wy
+				StepGraphPhysics(st.Nodes, st.Edges, st.Physics, st.draggingIdx, 0.35)
+				StepGraphPhysics(st.Nodes, st.Edges, st.Physics, st.draggingIdx, 0.25)
+				st.lastPtrX, st.lastPtrY = ev.X, ev.Y
+				return gfx.EventResult{Handled: true, Repaint: true}
+			}
+			if st.panning {
+				dx := ev.X - st.lastPtrX
+				dy := ev.Y - st.lastPtrY
+				st.lastPtrX, st.lastPtrY = ev.X, ev.Y
+				z := st.Zoom
+				if z <= 0 {
+					z = 1
+				}
+				st.PanX += dx / z
+				st.PanY += dy / z
+				return gfx.EventResult{Handled: true, Repaint: true}
+			}
+			idx := st.hitTestNode(ev.X, ev.Y)
+			nextHover := ""
+			if idx >= 0 {
+				nextHover = st.Nodes[idx].Slug
+			}
+			if nextHover != st.HoveredSlug {
+				st.HoveredSlug = nextHover
+				return gfx.EventResult{Repaint: true}
+			}
+			return gfx.EventResult{}
+
+		case gfx.PointerUp, gfx.PointerExit:
+			changed := st.draggingIdx >= 0 || st.panning
+			st.draggingIdx = -1
+			st.panning = false
+			if ev.Kind == gfx.PointerExit && st.HoveredSlug != "" {
+				st.HoveredSlug = ""
+				changed = true
+			}
+			return gfx.EventResult{Handled: changed, Repaint: changed}
+		}
+		return gfx.EventResult{}
+	}
+
+	st.handlers.Scroll = func(ev gfx.ScrollEvent) gfx.EventResult {
+		if st.canvasRect.Width <= 0 || ev.DeltaY == 0 {
+			return gfx.EventResult{}
+		}
+		wxBefore, wyBefore := st.screenToWorld(ev.X, ev.Y)
+		factor := float32(math.Exp(float64(-ev.DeltaY) * 0.0025))
+		nextZoom := st.Zoom * factor
+		if nextZoom < 0.15 {
+			nextZoom = 0.15
+		}
+		if nextZoom > 6.0 {
+			nextZoom = 6.0
+		}
+		st.Zoom = nextZoom
+		cx := st.canvasRect.X + st.canvasRect.Width*0.5
+		cy := st.canvasRect.Y + st.canvasRect.Height*0.5
+		st.PanX = (ev.X-cx)/st.Zoom - wxBefore
+		st.PanY = (ev.Y-cy)/st.Zoom - wyBefore
+		return gfx.EventResult{Handled: true, Repaint: true}
+	}
+}
+
+// RenderMap renders the Obsidian-style interactive bidirectional Knowledge Map.
+func RenderMap(tok Tokens, st *MapViewState, act MapActions) {
+	st.EnsureDefaults()
+	st.onOpenWiki = act.OnOpenWiki
+	st.onSelect = act.OnSelectNode
+
+	// If tests set Nodes directly without AllNodes, ensure layout isn't all zeros.
+	if len(st.AllNodes) == 0 && len(st.Nodes) > 0 {
+		st.AllNodes = append([]MapNode(nil), st.Nodes...)
+		st.AllEdges = append([]MapEdge(nil), st.Edges...)
+	}
+
+	v.Column().Gap(10).PadX(20).PadY(14).Grow(1).FillHeight().Children(func() {
+		// Top Obsidian toolbar.
+		v.Row().Gap(6).Items(v.Center).Children(func() {
+			v.Text("知识地图").FontSize(15).Bold().Color(tok.Text).Shrink(0)
+			v.TextField(&st.Query, "", "搜索节点...").Width(148)
+
+			// Scope toggle: 已编译 Wiki | 全部概念
+			v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(7).Pad(2).Gap(2).Shrink(0).Children(func() {
+				if segBtn(tok, "已编译 Wiki", st.OnlyCompiled) {
+					if !st.OnlyCompiled {
+						st.OnlyCompiled = true
+						st.RebuildVisibleAndLayout()
+					}
+				}
+				if segBtn(tok, "全部概念", !st.OnlyCompiled) {
+					if st.OnlyCompiled {
+						st.OnlyCompiled = false
+						st.RebuildVisibleAndLayout()
+					}
+				}
+			})
+
+			localBtn := v.Button("局部图谱").Small().Disabled(st.SelectedSlug == "")
+			if st.LocalMode {
+				localBtn = localBtn.Secondary()
+			} else {
+				localBtn = localBtn.Ghost()
+			}
+			if localBtn.Clicked() && st.SelectedSlug != "" {
+				st.LocalMode = !st.LocalMode
+				st.RebuildVisibleAndLayout()
+			}
+
+			v.Spacer()
+
+			v.Text(fmt.Sprintf("%d 节点 · %d 连线", len(st.Nodes), len(st.Edges))).FontSize(11.5).Color(tok.TextMuted).Shrink(0)
+			if v.Button("－").XSmall().Ghost().Tooltip("缩小").Clicked() {
+				if st.Zoom > 0.18 {
+					st.Zoom /= 1.2
+				}
+			}
+			if v.Button("适应").XSmall().Ghost().Tooltip("缩放适应画布").Clicked() {
+				st.FitToCanvas()
 				if act.OnResetView != nil {
 					act.OnResetView()
 				}
 			}
-			v.Spacer(c)
-			v.Text(c, fmt.Sprintf("%d 节点 · %d 连线", len(st.Nodes), len(st.Edges))).FontSize(11.5).Color(tok.TextMuted)
-		})
-
-		graphBox := v.Stack(c).Background(tok.Bg).Border(1, tok.Border).Radius(10).Clip().Grow(1)
-		graphBox.Draw(func(dc *v.DrawContext) {
-			szW, szH := dc.Rect.Width, dc.Rect.Height
-			st.lastW, st.lastH = szW, szH
-			dc.Canvas.Fill(dc.Rect, tok.Bg)
-
-			posBySlug := make(map[string]gfx.Point, len(st.Nodes))
-			for _, n := range st.Nodes {
-				px, py := mapNodeTopLeft(n, st.PanX, st.PanY, st.Zoom, szW, szH)
-				posBySlug[n.Slug] = gfx.Point{X: px + 64, Y: py + 16}
+			if v.Button("＋").XSmall().Ghost().Tooltip("放大").Clicked() {
+				if st.Zoom < 5.5 {
+					st.Zoom *= 1.2
+				}
 			}
-
-			for _, e := range st.Edges {
-				p1, ok1 := posBySlug[e.From]
-				p2, ok2 := posBySlug[e.To]
-				if !ok1 || !ok2 {
-					continue
-				}
-				col := tok.Border
-				w := float32(1.2)
-				if e.From == st.SelectedSlug || e.To == st.SelectedSlug {
-					col = tok.Accent
-					w = 2.0
-				}
-				var pb gfx.PathBuilder
-				pb.MoveTo(p1.X, p1.Y)
-				pb.LineTo(p2.X, p2.Y)
-				dc.Canvas.DrawPath(pb.Path(szW, szH), dc.Rect, gfx.PathStyle{
-					Stroke:      col,
-					StrokeWidth: w,
-				})
+			gearBtn := v.Button("显示与物理").Icon(IconSliders).Small()
+			if st.ShowSettings {
+				gearBtn = gearBtn.Secondary()
+			} else {
+				gearBtn = gearBtn.Outline()
 			}
-		}).Children(func() {
-			w, h := st.lastW, st.lastH
-			if w <= 0 || h <= 0 {
-				rect := graphBox.Rect()
-				w, h = rect.Width, rect.Height
-			}
-			if w <= 0 {
-				w = 1052
-			}
-			if h <= 0 {
-				h = 560
-			}
-			q := strings.ToLower(strings.TrimSpace(st.Query))
-			for i, n := range st.Nodes {
-				node := n
-				px, py := mapNodeTopLeft(node, st.PanX, st.PanY, st.Zoom, w, h)
-				bg, bd, fg := tok.Card, tok.Border, tok.Text
-				icon := IconWiki
-				iconCol := tok.TextMuted
-				if !node.Active {
-					icon = IconSparkles
-				}
-				if q != "" && (strings.Contains(strings.ToLower(node.Title), q) || strings.Contains(strings.ToLower(node.Slug), q)) {
-					bg, bd, fg = tok.SynthBg, tok.SynthFg, tok.SynthFg
-					iconCol = tok.SynthFg
-				}
-				if node.Slug == st.SelectedSlug {
-					bg, bd, fg = tok.Accent, tok.Accent, tok.AccentFg
-					iconCol = tok.AccentFg
-				}
-				chipCtx := c.KeyInt(i)
-				chip := v.Row(chipCtx).Absolute().Left(px).Top(py).Background(bg).Border(1, bd).Radius(8).PadX(10).PadY(6).Gap(6).Items(v.Center).Hit(v.ID(chipCtx), node.Slug).Children(func() {
-					v.Icon(c, icon).Size(12, 12).Color(iconCol)
-					v.Text(c, TruncateLabel(orDefault(node.Title, node.Slug), 14)).FontSize(12).Bold().Color(fg)
-				})
-				if chip.Clicked() {
-					st.SelectedSlug = node.Slug
-					if act.OnSelectNode != nil {
-						act.OnSelectNode(node.Slug)
-					}
-				}
+			if gearBtn.Clicked() {
+				st.ShowSettings = !st.ShowSettings
 			}
 		})
 
+		// Main Canvas + Optional Obsidian Display/Physics Side Drawer.
+		v.Row().Gap(10).Grow(1).Height(0).Children(func() {
+			canvasBg := tok.Bg
+			if !tok.Dark {
+				canvasBg = gfx.RGB(249, 247, 242)
+			}
+			canvasBox := v.Control("知识地图画布", &st.handlers).
+				Background(canvasBg).
+				Border(1, tok.Border).
+				Radius(10).
+				Clip().
+				Grow(1).
+				FillHeight().
+				Draw(func(dc *v.DrawContext) {
+					drawObsidianGraph(dc, tok, st)
+				})
+			renderMapContextMenu(canvasBox, st, act)
+
+			if st.ShowSettings {
+				renderMapSettingsDrawer(tok, st)
+			}
+		})
+
+		// Bottom Selected-Node Action Bar.
 		if sel := findMapNode(st.Nodes, st.SelectedSlug); sel != nil {
 			badge := WikiTypeLabel(sel.PageType)
 			if !sel.Active {
 				badge += " (未编译)"
 			}
-			v.Row(c).Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(14).PadY(10).Gap(10).Items(v.Center).Children(func() {
-				Pill(c, badge, tok.CardAlt, tok.TextMuted)
-				v.Text(c, TruncateLabel(orDefault(sel.Title, sel.Slug), 28)).FontSize(13.5).Bold().Color(tok.Text).Grow(1)
-				if v.Button(c, "按需编译此页").Icon(IconSparkles).Small().Secondary().Clicked() && act.OnCompileNode != nil {
-					act.OnCompileNode(sel.Slug)
+			dotCol := obsidianClusterColor(tok, *sel)
+			v.Row().Background(tok.Card).Border(1, tok.Border).Radius(9).PadX(12).PadY(8).Gap(8).Items(v.Center).Children(func() {
+				v.Row().Size(9, 9).Radius(999).Background(dotCol)
+				Pill(badge, tok.CardAlt, tok.TextMuted)
+				v.Text(TruncateLabel(orDefault(sel.Title, sel.Slug), 24)).FontSize(13).Bold().Color(tok.Text)
+				v.Text(fmt.Sprintf("入链 %d · 出链 %d", sel.InDegree, sel.OutDegree)).FontSize(11).Color(tok.TextFaint)
+				v.Spacer()
+				v.TextField(&st.MergeAlias, "", "别名并入 merges.yaml...").Width(176)
+				if v.Button("合并").Small().Outline().Clicked() && act.OnAddMerge != nil && strings.TrimSpace(st.MergeAlias) != "" {
+					act.OnAddMerge(sel.Slug, st.MergeAlias)
 				}
-				if v.Button(c, "打开 Wiki").Small().Clicked() && act.OnOpenWiki != nil {
+				if !sel.Active {
+					if v.Button("按需编译").Icon(IconSparkles).Small().Secondary().Clicked() && act.OnCompileNode != nil {
+						act.OnCompileNode(sel.Slug)
+					}
+				}
+				if v.Button("打开 Wiki").Small().Clicked() && act.OnOpenWiki != nil {
 					act.OnOpenWiki(sel.Slug)
 				}
-			})
-
-			v.Column(c).Gap(6).Children(func() {
-				v.Text(c, "概念合并与消歧 (merges.yaml)").FontSize(11.5).Color(tok.TextMuted)
-				v.Row(c).Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(12).PadY(8).Gap(8).Items(v.Center).Children(func() {
-					Pill(c, "别名并入", tok.GapBg, tok.GapFg)
-					v.TextField(c, &st.MergeAlias, "", "输入同义词并入「"+TruncateLabel(orDefault(sel.Title, sel.Slug), 12)+"」...").Grow(1)
-					if v.Button(c, "应用").Small().Outline().Clicked() && act.OnAddMerge != nil && strings.TrimSpace(st.MergeAlias) != "" {
-						act.OnAddMerge(sel.Slug, st.MergeAlias)
-					}
-				})
 			})
 		}
 	})
 }
 
-func mapNodeTopLeft(n MapNode, panX, panY, zoom, w, h float32) (float32, float32) {
-	px := w/2 + (n.X+panX)*zoom - 64
-	py := h/2 + (n.Y+panY)*zoom - 16
-	if px < 12 {
-		px = 12
+func renderMapSettingsDrawer(tok Tokens, st *MapViewState) {
+	v.Column().Width(248).Shrink(0).Background(tok.Rail).Border(1, tok.Border).Radius(10).Pad(12).Gap(10).FillHeight().Children(func() {
+		v.Row().Items(v.Center).Children(func() {
+			v.Text("图谱显示与物理").FontSize(12.5).Bold().Color(tok.Text).Grow(1)
+			if v.Button("").Icon(IconClose).IconOnly().XSmall().Ghost().Clicked() {
+				st.ShowSettings = false
+			}
+		})
+		v.Divider()
+
+		v.Scroll().Grow(1).Children(func() {
+			v.Column().Gap(10).Children(func() {
+				v.Text("过滤选项").FontSize(11).Bold().Color(tok.TextMuted)
+				if v.Switch(&st.HideOrphans, "隐藏孤立节点").Changed() {
+					st.RebuildVisibleAndLayout()
+				}
+				if v.Switch(&st.HideIndex, "隐藏索引页 (index/log)").Changed() {
+					st.RebuildVisibleAndLayout()
+				}
+				if v.Switch(&st.ShowCooccur, "显示概念共现连线").Changed() {
+					st.RebuildVisibleAndLayout()
+				}
+				if v.Switch(&st.ShowArrows, "显示双向链接箭头").Changed() {
+				}
+				if st.LocalMode {
+					v.Row().Items(v.Center).Gap(6).Children(func() {
+						v.Text("局部跳数").FontSize(12).Color(tok.Text).Grow(1)
+						if v.Choice(&st.LocalDepth, []int{1, 2}, func(d int) string {
+							return fmt.Sprintf("%d 跳", d)
+						}).Changed() {
+							st.RebuildVisibleAndLayout()
+						}
+					})
+				}
+
+				v.Divider()
+				v.Text("显示参数").FontSize(11).Bold().Color(tok.TextMuted)
+				v.Text(fmt.Sprintf("节点大小 (%.1fx)", st.NodeScaleSlider.Value)).FontSize(11.5).Color(tok.TextMuted)
+				v.Slider(&st.NodeScaleSlider).Range(0.6, 1.8).Step(0.1)
+
+				v.Text(fmt.Sprintf("标签显示阈值 (%.0f%%)", st.LabelFadeSlider.Value*100)).FontSize(11.5).Color(tok.TextMuted)
+				v.Slider(&st.LabelFadeSlider).Range(0.0, 1.0).Step(0.05)
+
+				v.Divider()
+				v.Text("力导向物理").FontSize(11).Bold().Color(tok.TextMuted)
+				v.Text(fmt.Sprintf("斥力强度 (%.1f)", st.RepelSlider.Value)).FontSize(11.5).Color(tok.TextMuted)
+				if v.Slider(&st.RepelSlider).Range(0.4, 2.5).Step(0.1).Changed() {
+					st.Physics.RepelForce = st.RepelSlider.Value
+				}
+				v.Text(fmt.Sprintf("连线距离 (%.0f)", st.DistSlider.Value)).FontSize(11.5).Color(tok.TextMuted)
+				if v.Slider(&st.DistSlider).Range(35, 140).Step(5).Changed() {
+					st.Physics.LinkDistance = st.DistSlider.Value
+				}
+
+				if v.Button("重新运行力导向排布").Icon(IconRefresh).Small().Outline().FillWidth().Clicked() {
+					st.Physics.RepelForce = st.RepelSlider.Value
+					st.Physics.LinkDistance = st.DistSlider.Value
+					RunInitialLayout(st.Nodes, st.Edges, st.Physics, 110)
+					st.FitToCanvas()
+				}
+			})
+		})
+	})
+}
+
+func drawObsidianGraph(dc *v.DrawContext, tok Tokens, st *MapViewState) {
+	st.canvasRect = dc.Rect
+	if st.needFit {
+		st.FitToCanvas()
 	}
-	if py < 12 {
-		py = 12
+
+	dc.Canvas.Clip(dc.Rect)
+	defer dc.Canvas.Unclip()
+
+	w, h := dc.Rect.Width, dc.Rect.Height
+	if len(st.Nodes) == 0 {
+		msg := "暂无可显示节点（可切换「全部概念」或关闭「隐藏孤立节点」）"
+		dc.Canvas.LabelCenter(msg, dc.Rect, gfx.TextStyle{Size: 13, Color: tok.TextMuted})
+		return
 	}
-	if w > 160 && px > w-150 {
-		px = w - 150
+
+	// Faint Obsidian dot matrix background when zoomed in.
+	if st.Zoom > 0.65 {
+		step := float32(32) * st.Zoom
+		if step < 20 {
+			step = 20
+		}
+		dotCol := tok.BorderSub.WithAlpha(0.55)
+		ox := float32(math.Mod(float64(w*0.5+st.PanX*st.Zoom), float64(step)))
+		oy := float32(math.Mod(float64(h*0.5+st.PanY*st.Zoom), float64(step)))
+		for gx := ox; gx < w; gx += step {
+			for gy := oy; gy < h; gy += step {
+				dc.Canvas.Fill(gfx.Rect{X: dc.Rect.X + gx, Y: dc.Rect.Y + gy, Width: 1.5, Height: 1.5}, dotCol)
+			}
+		}
 	}
-	if h > 60 && py > h-44 {
-		py = h - 44
+
+	// Index nodes and determine focus (hover takes priority over selection).
+	idxBySlug := make(map[string]int, len(st.Nodes))
+	screenPos := make([]gfx.Point, len(st.Nodes))
+	nodeRad := make([]float32, len(st.Nodes))
+	for i := range st.Nodes {
+		idxBySlug[st.Nodes[i].Slug] = i
+		sx, sy := st.worldToScreen(st.Nodes[i].X, st.Nodes[i].Y)
+		screenPos[i] = gfx.Point{X: sx, Y: sy}
+		nodeRad[i] = st.nodeDrawRadius(st.Nodes[i].Degree)
 	}
-	return px, py
+
+	focusIdx := -1
+	if st.HoveredSlug != "" {
+		if idx, ok := idxBySlug[st.HoveredSlug]; ok {
+			focusIdx = idx
+		}
+	} else if st.SelectedSlug != "" {
+		if idx, ok := idxBySlug[st.SelectedSlug]; ok {
+			focusIdx = idx
+		}
+	}
+
+	neighbors := make(map[int]bool)
+	if focusIdx >= 0 {
+		neighbors[focusIdx] = true
+		for _, e := range st.Edges {
+			u, okU := idxBySlug[e.From]
+			vIdx, okV := idxBySlug[e.To]
+			if !okU || !okV {
+				continue
+			}
+			if u == focusIdx {
+				neighbors[vIdx] = true
+			} else if vIdx == focusIdx {
+				neighbors[u] = true
+			}
+		}
+	}
+
+	// Batched Pass 1: Background edges.
+	var bgPath, hiPath, arrowPath gfx.PathBuilder
+	for _, e := range st.Edges {
+		u, okU := idxBySlug[e.From]
+		vIdx, okV := idxBySlug[e.To]
+		if !okU || !okV || u == vIdx {
+			continue
+		}
+		p1 := screenPos[u]
+		p2 := screenPos[vIdx]
+		// Quick frustum cull.
+		if (p1.X < dc.Rect.X-40 && p2.X < dc.Rect.X-40) ||
+			(p1.X > dc.Rect.X+w+40 && p2.X > dc.Rect.X+w+40) ||
+			(p1.Y < dc.Rect.Y-40 && p2.Y < dc.Rect.Y-40) ||
+			(p1.Y > dc.Rect.Y+h+40 && p2.Y > dc.Rect.Y+h+40) {
+			continue
+		}
+
+		isHighlighted := focusIdx >= 0 && (u == focusIdx || vIdx == focusIdx)
+		lx1, ly1 := p1.X-dc.Rect.X, p1.Y-dc.Rect.Y
+		lx2, ly2 := p2.X-dc.Rect.X, p2.Y-dc.Rect.Y
+
+		if isHighlighted {
+			hiPath.MoveTo(lx1, ly1)
+			hiPath.LineTo(lx2, ly2)
+		} else {
+			bgPath.MoveTo(lx1, ly1)
+			bgPath.LineTo(lx2, ly2)
+		}
+
+		if (st.ShowArrows || isHighlighted) && e.Kind == "wikilink" {
+			addArrowHead(&arrowPath, lx1, ly1, lx2, ly2, nodeRad[vIdx]+2.5)
+			if e.Bidirectional {
+				addArrowHead(&arrowPath, lx2, ly2, lx1, ly1, nodeRad[u]+2.5)
+			}
+		}
+	}
+
+	bgEdgeAlpha := float32(0.24)
+	if tok.Dark {
+		bgEdgeAlpha = 0.22
+	}
+	if focusIdx < 0 {
+		if len(st.Edges) > 600 {
+			bgEdgeAlpha = 0.06
+		} else if len(st.Edges) > 180 {
+			bgEdgeAlpha = 0.11
+		}
+	}
+	if focusIdx >= 0 {
+		bgEdgeAlpha = 0.05
+	}
+	if bgPath.Len() > 0 {
+		dc.Canvas.DrawPath(bgPath.Path(w, h), dc.Rect, gfx.PathStyle{
+			Stroke:      tok.TextMuted.WithAlpha(bgEdgeAlpha),
+			StrokeWidth: 0.9,
+		})
+	}
+	if hiPath.Len() > 0 {
+		dc.Canvas.DrawPath(hiPath.Path(w, h), dc.Rect, gfx.PathStyle{
+			Stroke:      tok.Accent.WithAlpha(0.85),
+			StrokeWidth: 1.6,
+		})
+	}
+	if arrowPath.Len() > 0 {
+		arrowCol := tok.Accent.WithAlpha(0.85)
+		if focusIdx < 0 {
+			arrowCol = tok.TextMuted.WithAlpha(0.42)
+		}
+		dc.Canvas.DrawPath(arrowPath.Path(w, h), dc.Rect, gfx.PathStyle{
+			Fill: arrowCol,
+		})
+	}
+
+	// Search query matching.
+	q := strings.ToLower(strings.TrimSpace(st.Query))
+	matched := make([]bool, len(st.Nodes))
+	if q != "" {
+		for i := range st.Nodes {
+			if strings.Contains(strings.ToLower(st.Nodes[i].Title), q) ||
+				strings.Contains(strings.ToLower(st.Nodes[i].Slug), q) {
+				matched[i] = true
+			}
+		}
+	}
+
+	// Pass 2: Draw circular nodes.
+	for i := range st.Nodes {
+		p := screenPos[i]
+		r := nodeRad[i]
+		if p.X < dc.Rect.X-r-8 || p.X > dc.Rect.X+w+r+8 || p.Y < dc.Rect.Y-r-8 || p.Y > dc.Rect.Y+h+r+8 {
+			continue
+		}
+		node := st.Nodes[i]
+		baseCol := obsidianClusterColor(tok, node)
+		alpha := float32(1.0)
+		if focusIdx >= 0 && !neighbors[i] && !matched[i] {
+			alpha = 0.16
+		} else if q != "" && !matched[i] && focusIdx < 0 {
+			alpha = 0.22
+		}
+
+		isFocused := i == focusIdx || node.Slug == st.SelectedSlug || matched[i]
+		if isFocused {
+			haloR := r + 4.5
+			dc.Canvas.Rounded(gfx.Rect{X: p.X - haloR, Y: p.Y - haloR, Width: haloR * 2, Height: haloR * 2}, haloR, tok.Accent.WithAlpha(0.24))
+		}
+
+		fillRect := gfx.Rect{X: p.X - r, Y: p.Y - r, Width: r * 2, Height: r * 2}
+		if node.Active {
+			dc.Canvas.Rounded(fillRect, r, baseCol.WithAlpha(alpha))
+			if isFocused {
+				dc.Canvas.RoundedOutline(fillRect, r, 1.5, tok.Text.WithAlpha(0.85))
+			}
+		} else {
+			dc.Canvas.Rounded(fillRect, r, tok.Bg.WithAlpha(alpha))
+			dc.Canvas.RoundedOutline(fillRect, r, 1.2, baseCol.WithAlpha(alpha))
+		}
+		if node.Pinned {
+			pinR := r + 2.5
+			pinRect := gfx.Rect{X: p.X - pinR, Y: p.Y - pinR, Width: pinR * 2, Height: pinR * 2}
+			dc.Canvas.RoundedOutline(pinRect, pinR, 1.2, tok.Amber.WithAlpha(0.9))
+		}
+	}
+
+	// Pass 3: Obsidian Semantic-Zoom LOD Labels with screen-space collision avoidance.
+	type cand struct {
+		idx      int
+		priority int
+	}
+	cands := make([]cand, 0, len(st.Nodes))
+	fade := st.LabelFadeSlider.Value
+	for i := range st.Nodes {
+		p := screenPos[i]
+		if p.X < dc.Rect.X-40 || p.X > dc.Rect.X+w+40 || p.Y < dc.Rect.Y-24 || p.Y > dc.Rect.Y+h+24 {
+			continue
+		}
+		prio := 0
+		if st.Nodes[i].Slug == st.HoveredSlug {
+			prio = 10000
+		} else if st.Nodes[i].Slug == st.SelectedSlug {
+			prio = 9000
+		} else if matched[i] {
+			prio = 8000 + st.Nodes[i].Degree
+		} else if focusIdx >= 0 && neighbors[i] {
+			prio = 7000 + st.Nodes[i].Degree
+		} else {
+			// Show general labels progressively with Zoom and Degree.
+			threshold := (1.0 - fade) * 1.8
+			score := float32(math.Log2(1.0+float64(st.Nodes[i].Degree))) * st.Zoom
+			if score < threshold && st.Zoom < 1.15 {
+				continue
+			}
+			prio = 1000 + st.Nodes[i].Degree
+		}
+		cands = append(cands, cand{idx: i, priority: prio})
+	}
+	sort.Slice(cands, func(a, b int) bool { return cands[a].priority > cands[b].priority })
+
+	var placed []gfx.Rect
+	maxLabels := 70
+	drawn := 0
+	for _, cd := range cands {
+		if drawn >= maxLabels && cd.priority < 7000 {
+			break
+		}
+		i := cd.idx
+		node := st.Nodes[i]
+		label := TruncateLabel(orDefault(node.Title, node.Slug), 18)
+		fontSize := float32(11.0)
+		if cd.priority >= 8000 {
+			fontSize = 12.0
+		}
+		tw := dc.Canvas.TextWidth(label, fontSize) + 8
+		th := float32(16)
+		p := screenPos[i]
+		r := nodeRad[i]
+		box := gfx.Rect{
+			X:      p.X - tw*0.5,
+			Y:      p.Y + r + 3,
+			Width:  tw,
+			Height: th,
+		}
+		// Keep inside canvas.
+		if box.X < dc.Rect.X+4 {
+			box.X = dc.Rect.X + 4
+		}
+		if box.X+box.Width > dc.Rect.X+w-4 {
+			box.X = dc.Rect.X + w - 4 - box.Width
+		}
+		if box.Y+box.Height > dc.Rect.Y+h-4 {
+			box.Y = p.Y - r - th - 3
+		}
+		if overlapsAny(box, placed, 3) && cd.priority < 9000 {
+			continue
+		}
+		placed = append(placed, box)
+		drawn++
+
+		txtAlpha := float32(0.90)
+		if focusIdx >= 0 && !neighbors[i] && !matched[i] {
+			txtAlpha = 0.25
+		}
+		if cd.priority >= 8000 {
+			dc.Canvas.Rounded(box, 4, tok.Card.WithAlpha(0.92))
+		} else if txtAlpha > 0.4 {
+			dc.Canvas.Rounded(box, 4, tok.Bg.WithAlpha(0.84))
+		}
+		dc.Canvas.LabelCenter(label, box, gfx.TextStyle{
+			Size:  fontSize,
+			Color: tok.Text.WithAlpha(txtAlpha),
+		})
+	}
+}
+
+func addArrowHead(pb *gfx.PathBuilder, x1, y1, x2, y2, backOff float32) {
+	dx := x2 - x1
+	dy := y2 - y1
+	dist := float32(math.Hypot(float64(dx), float64(dy)))
+	if dist < backOff+8 {
+		return
+	}
+	ux, uy := dx/dist, dy/dist
+	tipX := x2 - ux*backOff
+	tipY := y2 - uy*backOff
+	size := float32(6.0)
+	baseX := tipX - ux*size
+	baseY := tipY - uy*size
+	px, py := -uy*(size*0.55), ux*(size*0.55)
+	pb.MoveTo(tipX, tipY)
+	pb.LineTo(baseX+px, baseY+py)
+	pb.LineTo(baseX-px, baseY-py)
+	pb.Close()
+}
+
+func overlapsAny(r gfx.Rect, placed []gfx.Rect, pad float32) bool {
+	for _, p := range placed {
+		if r.X-pad < p.X+p.Width && r.X+r.Width+pad > p.X &&
+			r.Y-pad < p.Y+p.Height && r.Y+r.Height+pad > p.Y {
+			return true
+		}
+	}
+	return false
+}
+
+func obsidianClusterColor(tok Tokens, n MapNode) gfx.Color {
+	if !n.Active {
+		return tok.TextFaint
+	}
+	var palette [8]gfx.Color
+	if tok.Dark {
+		palette = [8]gfx.Color{
+			gfx.RGB(107, 169, 159), // Heron Teal
+			gfx.RGB(124, 176, 214), // Slate Blue
+			gfx.RGB(223, 162, 85),  // Warm Ochre
+			gfx.RGB(185, 149, 236), // Soft Plum
+			gfx.RGB(110, 194, 172), // Sage Wing
+			gfx.RGB(224, 128, 120), // Terracotta
+			gfx.RGB(142, 194, 214), // Mist Sky
+			gfx.RGB(212, 180, 117), // Brass Sand
+		}
+	} else {
+		palette = [8]gfx.Color{
+			gfx.RGB(51, 88, 104),  // Heron Teal
+			gfx.RGB(55, 91, 120),  // Slate Blue
+			gfx.RGB(178, 115, 34), // Warm Ochre
+			gfx.RGB(109, 74, 158), // Muted Plum
+			gfx.RGB(47, 110, 97),  // Sage Wing
+			gfx.RGB(176, 82, 74),  // Terracotta
+			gfx.RGB(48, 116, 142), // Deep Mist
+			gfx.RGB(138, 112, 54), // Olive Brass
+		}
+	}
+	idx := n.Cluster
+	if idx < 0 {
+		idx = -idx
+	}
+	return palette[idx%len(palette)]
 }
 
 func findMapNode(nodes []MapNode, slug string) *MapNode {
@@ -218,4 +1044,120 @@ func findMapNode(nodes []MapNode, slug string) *MapNode {
 		}
 	}
 	return nil
+}
+
+// CenterOnNode moves the graph camera to focus on the specified node slug.
+func (st *MapViewState) CenterOnNode(slug string) {
+	if n := findMapNode(st.Nodes, slug); n != nil {
+		if st.Zoom < 1.1 {
+			st.Zoom = 1.1
+		}
+		st.PanX = -n.X
+		st.PanY = -n.Y
+		st.needFit = false
+	}
+}
+
+// ToggleNodePin flips the physics-pin state for slug across visible and full node sets.
+func (st *MapViewState) ToggleNodePin(slug string) {
+	target := false
+	if n := findMapNode(st.Nodes, slug); n != nil {
+		target = !n.Pinned
+		n.Pinned = target
+	}
+	if n := findMapNode(st.AllNodes, slug); n != nil {
+		if findMapNode(st.Nodes, slug) == nil {
+			target = !n.Pinned
+		}
+		n.Pinned = target
+	}
+}
+
+func renderMapContextMenu(target v.Box, st *MapViewState, act MapActions) {
+	v.ContextMenuAt(target, &st.ctxMenuOpen, st.ctxMenuPos, func(menu *v.MenuItems) {
+		node := findMapNode(st.Nodes, st.ctxMenuSlug)
+		if node != nil {
+			n := *node
+			menu.Label(TruncateLabel(orDefault(n.Title, n.Slug), 24))
+			if n.Active {
+				if menu.Item("打开 Wiki 条目").Clicked() && act.OnOpenWiki != nil {
+					act.OnOpenWiki(n.Slug)
+				}
+			} else {
+				if menu.Item("按需编译此概念").Clicked() && act.OnCompileNode != nil {
+					act.OnCompileNode(n.Slug)
+				}
+			}
+			if menu.Item("围绕此概念提问").Clicked() && act.OnAskNode != nil {
+				act.OnAskNode(n.Slug, orDefault(n.Title, n.Slug))
+			}
+			menu.Separator()
+			if menu.Item("局部图谱 (1 跳)").Clicked() {
+				st.SelectedSlug = n.Slug
+				st.LocalMode = true
+				st.LocalDepth = 1
+				st.RebuildVisibleAndLayout()
+			}
+			if menu.Item("局部图谱 (2 跳)").Clicked() {
+				st.SelectedSlug = n.Slug
+				st.LocalMode = true
+				st.LocalDepth = 2
+				st.RebuildVisibleAndLayout()
+			}
+			if st.LocalMode {
+				if menu.Item("显示全局图谱").Clicked() {
+					st.LocalMode = false
+					st.RebuildVisibleAndLayout()
+				}
+			}
+			if menu.Item("居中聚焦此节点").Clicked() {
+				st.SelectedSlug = n.Slug
+				st.CenterOnNode(n.Slug)
+			}
+			if menu.Item("固定节点位置").Checked(n.Pinned).Clicked() {
+				st.ToggleNodePin(n.Slug)
+			}
+			menu.Separator()
+			if menu.Item("选中以合并别名").Clicked() {
+				st.SelectedSlug = n.Slug
+				if act.OnSelectNode != nil {
+					act.OnSelectNode(n.Slug)
+				}
+			}
+			return
+		}
+
+		// Blank canvas context menu.
+		menu.Label("知识地图画布")
+		if menu.Item("适应全部节点").Clicked() {
+			st.FitToCanvas()
+			if act.OnResetView != nil {
+				act.OnResetView()
+			}
+		}
+		if menu.Item("重新运行力导向排布").Clicked() {
+			RunInitialLayout(st.Nodes, st.Edges, st.Physics, 110)
+			st.FitToCanvas()
+		}
+		menu.Separator()
+		if menu.Item("仅显示已编译 Wiki").Checked(st.OnlyCompiled).Clicked() {
+			st.OnlyCompiled = !st.OnlyCompiled
+			st.RebuildVisibleAndLayout()
+		}
+		if menu.Item("隐藏孤立节点").Checked(st.HideOrphans).Clicked() {
+			st.HideOrphans = !st.HideOrphans
+			st.RebuildVisibleAndLayout()
+		}
+		if menu.Item("显示双向链接箭头").Checked(st.ShowArrows).Clicked() {
+			st.ShowArrows = !st.ShowArrows
+		}
+		if menu.Item("显示概念共现连线").Checked(st.ShowCooccur).Clicked() {
+			st.ShowCooccur = !st.ShowCooccur
+			st.RebuildVisibleAndLayout()
+		}
+		menu.Separator()
+		if menu.Item("显示与物理面板").Checked(st.ShowSettings).Clicked() {
+			st.ShowSettings = !st.ShowSettings
+		}
+	})
 }

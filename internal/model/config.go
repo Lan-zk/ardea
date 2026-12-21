@@ -2,13 +2,25 @@ package model
 
 // LibraryConfig maps to ardea.toml at the root of a library directory.
 type LibraryConfig struct {
-	Version   int                    `toml:"version" json:"version"`
-	Library   LibraryMetaConfig      `toml:"library" json:"library"`
-	LLM       LLMConfig              `toml:"llm" json:"llm"`
-	Embedding EmbeddingConfig        `toml:"embedding" json:"embedding"`
-	Search    SearchConfig           `toml:"search" json:"search"`
-	Build     BuildConfig            `toml:"build" json:"build"`
-	Plugins   map[string]PluginEntry `toml:"plugins" json:"plugins"`
+	Version   int               `toml:"version" json:"version"`
+	Library   LibraryMetaConfig `toml:"library" json:"library"`
+	LLM       LLMConfig         `toml:"llm" json:"llm"`
+	Embedding EmbeddingConfig   `toml:"embedding" json:"embedding"`
+	Search    SearchConfig      `toml:"search" json:"search"`
+	Build     BuildConfig       `toml:"build" json:"build"`
+	Parsers   ParsersConfig     `toml:"parsers,omitempty" json:"parsers,omitempty"`
+
+	// Deprecated: preserve legacy entries for migration only. Never authorize
+	// automatic execution from library configuration.
+	Plugins map[string]PluginEntry `toml:"plugins" json:"plugins"`
+}
+
+// ParsersConfig selects parser IDs without granting permission to execute them.
+type ParsersConfig struct {
+	OCRParser   string            `toml:"ocr_parser,omitempty" json:"ocr_parser,omitempty"`
+	OCRFallback string            `toml:"ocr_fallback,omitempty" json:"ocr_fallback,omitempty"` // "off" | "prompt" | "auto"
+	ByExt       map[string]string `toml:"by_ext,omitempty" json:"by_ext,omitempty"`
+	ByProfile   map[string]string `toml:"by_profile,omitempty" json:"by_profile,omitempty"`
 }
 
 // LibraryMetaConfig holds general library settings.

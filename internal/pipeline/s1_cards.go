@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -72,8 +73,184 @@ type sectionTask struct {
 }
 
 func (t sectionTask) key() string { return t.doc.Revision.RevisionID + ":" + t.sec.SectionID }
+
+// bookProfile resolves the effective extraction profile for a book.
+func bookProfile(book model.Book) string {
+	if p := model.NormalizeProfile(book.Profile); p != "" {
+		return p
+	}
+	if g := strings.TrimSpace(book.Genre); model.IsKnownProfile(g) {
+		return model.NormalizeProfile(g)
+	}
+	return ""
+}
+
+func bookGenreLabel(book model.Book) string {
+	if p := strings.TrimSpace(book.Profile); p != "" {
+		return p
+	}
+	return strings.TrimSpace(book.Genre)
+}
+
+// s1PromptFile selects a profile-specific S1 prompt when it exists, falling back to s1_card.md.
+func s1PromptFile(prompts map[string]string, profile string) string {
+	if p := model.NormalizeProfile(profile); model.IsKnownProfile(p) {
+		if file := "s1_card_" + p + ".md"; strings.TrimSpace(prompts[file]) != "" {
+			return file
+		}
+	}
+	return "s1_card.md"
+}
+
 func (t sectionTask) input() string {
-	return fmt.Sprintf("[%s | %s]\n%s", t.doc.Book.Title, strings.Join(t.sec.HeadingPath, " / "), t.text)
+	parts := []string{t.doc.Book.Title}
+	if tags := model.NormalizeTags(t.doc.Book.Tags); len(tags) > 0 {
+		parts = append(parts, "分类: "+strings.Join(tags, ", "))
+	}
+	if genre := bookGenreLabel(t.doc.Book); genre != "" {
+		parts = append(parts, "体裁: "+genre)
+	}
+	if len(t.sec.HeadingPath) > 0 {
+		parts = append(parts, strings.Join(t.sec.HeadingPath, " / "))
+	}
+	return fmt.Sprintf("[%s]\n%s", strings.Join(parts, " | "), t.text)
+}
+
+// SuggestBookClassification derives grounded tag suggestions and a profile
+// heuristic from cards and document structure without any LLM calls. It never
+// writes to doc or cards; callers decide whether to apply the suggestions.
+func SuggestBookClassification(doc *model.CanonicalDocument, cards []model.SectionCard) (tags []string, profile string) {
+	if doc == nil {
+		return nil, ""
+	}
+	var grounded strings.Builder
+	for _, blk := range doc.Blocks {
+		grounded.WriteString(fold(blk.RawText))
+	}
+	for _, fn := range doc.Footnotes {
+		grounded.WriteString(fold(fn.RawText))
+	}
+	haystack := grounded.String()
+	counts := map[string]int{}
+	for _, card := range cards {
+		seen := map[string]bool{}
+		for _, m := range card.Mentions {
+			s := strings.TrimSpace(m.Surface)
+			if s == "" || seen[s] || isNoisyConceptSurface(s) {
+				continue
+			}
+			if haystack != "" && !strings.Contains(haystack, fold(s)) {
+				continue
+			}
+			seen[s] = true
+			counts[s]++
+		}
+	}
+	ordered := slices.Sorted(maps.Keys(counts))
+	slices.SortStableFunc(ordered, func(a, b string) int {
+		if counts[a] != counts[b] {
+			return counts[b] - counts[a]
+		}
+		return strings.Compare(a, b)
+	})
+	for _, s := range ordered {
+		if counts[s] >= 2 {
+			tags = append(tags, s)
+			if len(tags) >= 5 {
+				break
+			}
+		}
+	}
+	if len(tags) == 0 {
+		for _, s := range ordered {
+			tags = append(tags, s)
+			if len(tags) >= 3 {
+				break
+			}
+		}
+	}
+	return model.NormalizeTags(tags), suggestBookProfile(doc)
+}
+
+func suggestBookProfile(doc *model.CanonicalDocument) string {
+	genre := strings.ToLower(strings.TrimSpace(doc.Book.Genre + " " + doc.Book.Profile))
+	scores := map[string]int{}
+	hasGenre := func(words ...string) bool {
+		for _, w := range words {
+			if strings.Contains(genre, w) {
+				return true
+			}
+		}
+		return false
+	}
+	var text strings.Builder
+	entryBlocks, totalBlocks := 0, 0
+	for _, blk := range doc.Blocks {
+		if blk.Kind == model.BlockHeading {
+			continue
+		}
+		totalBlocks++
+		if blk.Kind == model.BlockEntry {
+			entryBlocks++
+		}
+		if text.Len() < 200000 {
+			text.WriteString(blk.RawText)
+			text.WriteByte('\n')
+		}
+	}
+	lower := strings.ToLower(text.String())
+	countHits := func(keywords []string) int {
+		hits := 0
+		for _, kw := range keywords {
+			if strings.Contains(lower, kw) {
+				hits++
+			}
+		}
+		return hits
+	}
+	if hasGenre("fiction", "novel", "小说", "诗", "戏剧", "drama", "poetry", "童话", "故事", "narrative") {
+		scores[model.ProfileFiction] += 3
+	}
+	dialogue := strings.Count(text.String(), "“") + strings.Count(text.String(), "「") + strings.Count(text.String(), `"`)
+	sentences := strings.Count(text.String(), "。") + strings.Count(text.String(), ".") + 1
+	if dialogue >= 4 && dialogue*4 >= sentences {
+		scores[model.ProfileFiction] += 2
+	}
+	if countHits([]string{"他说", "她说", "说道", "心想", "仿佛", "忽然", "那一刻", "whispered", "said"}) >= 3 {
+		scores[model.ProfileFiction] += 2
+	}
+	if hasGenre("academic", "paper", "论文", "学术", "研究", "thesis", "journal") {
+		scores[model.ProfileAcademic] += 3
+	}
+	if hits := countHits([]string{"研究方法", "实证", "假设", "文献综述", "样本", "实验", "显著", "理论框架", "方法论", "methodology", "hypothesis", "empirical", "experiment", "dataset", "sample size", "literature review"}); hits >= 4 {
+		scores[model.ProfileAcademic] += 2
+	} else if hits >= 2 {
+		scores[model.ProfileAcademic]++
+	}
+	if len(doc.Footnotes) >= 3 && len(doc.Footnotes)*4 >= max(1, totalBlocks) {
+		scores[model.ProfileAcademic] += 2
+	}
+	if hasGenre("reference", "manual", "handbook", "工具书", "词典", "手册", "规范", "标准", "指南") {
+		scores[model.ProfileReference] += 3
+	}
+	if totalBlocks >= 4 && entryBlocks*4 >= totalBlocks {
+		scores[model.ProfileReference] += 2
+	}
+	if hits := countHits([]string{"定义", "术语", "参数", "约束", "接口", "返回值", "默认值", "配置项", "规范", "definition", "parameter", "constraint", "interface", "default", "usage"}); hits >= 4 {
+		scores[model.ProfileReference] += 2
+	} else if hits >= 2 {
+		scores[model.ProfileReference]++
+	}
+	if hasGenre("primary", "经典", "原典", "经卷", "古籍", "原始文献", "经文", "scripture", "classic") {
+		scores[model.ProfilePrimarySource] += 3
+	}
+	best, bestScore := model.ProfileNonfiction, 0
+	for _, p := range []string{model.ProfileFiction, model.ProfileAcademic, model.ProfileReference, model.ProfilePrimarySource} {
+		if scores[p] > bestScore {
+			best, bestScore = p, scores[p]
+		}
+	}
+	return best
 }
 
 func loadCards(path string) ([]model.SectionCard, error) {
@@ -182,7 +359,8 @@ func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]se
 		for _, fn := range doc.Footnotes {
 			texts[fn.SectionID] = append(texts[fn.SectionID], "注："+fn.RawText)
 		}
-		promptHash := wiki.HashText(b.Lib.Prompts["s1_card.md"] + cardFormat)
+		promptFile := s1PromptFile(b.Lib.Prompts, bookProfile(doc.Book))
+		promptHash := wiki.HashText(b.Lib.Prompts[promptFile] + cardFormat)
 		fastModel := b.Lib.Config.LLM.FastModel
 		for _, sec := range selected(doc.Sections, b.opts.Mode) {
 			t := sectionTask{doc: doc, sec: sec, text: strings.Join(texts[sec.SectionID], "\n"), cards: cards}
@@ -451,18 +629,19 @@ func vectorSpaceFromProvider(p llm.ModelProvider) storage.VectorSpaceMeta {
 }
 
 func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCard, []model.Anchor, []float32, error) {
+	promptFile := s1PromptFile(b.Lib.Prompts, bookProfile(t.doc.Book))
 	c := model.SectionCard{
 		CardID: shortID("card", t.key()), BookID: t.doc.Book.BookID,
 		RevisionID: t.doc.Revision.RevisionID, SectionID: t.sec.SectionID,
 		HeadingPath: t.sec.HeadingPath, Model: b.Lib.Config.LLM.FastModel,
-		PromptHash: wiki.HashText(b.Lib.Prompts["s1_card.md"] + cardFormat),
+		PromptHash: wiki.HashText(b.Lib.Prompts[promptFile] + cardFormat),
 		CreatedAt:  time.Now().UTC(),
 	}
 	var anchors []model.Anchor
 	input := t.input()
 	for attempt := 0; attempt < 2; attempt++ {
 		var response model.SectionCard
-		if _, err := b.chatWithSchema(ctx, "s1_card.md", cardFormat, input, s1CardSchema, &response); err != nil {
+		if _, err := b.chatWithSchema(ctx, promptFile, cardFormat, input, s1CardSchema, &response); err != nil {
 			return c, nil, nil, err
 		}
 		if attempt == 0 {

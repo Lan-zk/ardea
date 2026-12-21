@@ -143,6 +143,25 @@ type pageSpec struct {
 	concept *model.Concept
 }
 
+type bookSource struct {
+	BookID  string   `json:"book_id"`
+	Title   string   `json:"title"`
+	Tags    []string `json:"tags,omitempty"`
+	Profile string   `json:"profile,omitempty"`
+	Label   string   `json:"label"`
+}
+
+func formatBookSourceLabel(title string, c model.BookClassification) string {
+	parts := []string{"来源书目: 《" + strings.TrimSpace(title) + "》"}
+	if tags := model.NormalizeTags(c.Tags); len(tags) > 0 {
+		parts = append(parts, "分类: "+strings.Join(tags, ", "))
+	}
+	if profile := strings.TrimSpace(c.Profile); profile != "" {
+		parts = append(parts, "体裁: "+profile)
+	}
+	return "[" + strings.Join(parts, " | ") + "]"
+}
+
 func conceptTerms(c model.Concept) []string {
 	var terms []string
 	for _, s := range append([]string{c.Canonical}, c.Aliases...) {
@@ -276,7 +295,11 @@ func pageCardsWithRules(cards []model.SectionCard, concepts []model.Concept, rul
 	return pageCardsWithMap(cards, concepts, rules, nil)
 }
 
-func pageCardsWithMap(cards []model.SectionCard, concepts []model.Concept, rules []model.ConceptDisambiguateRule, precomputed map[string][]string) map[string][]model.SectionCard {
+func pageCardsWithMap(cards []model.SectionCard, concepts []model.Concept, rules []model.ConceptDisambiguateRule, precomputed map[string][]string, splits ...map[string]map[string]string) map[string][]model.SectionCard {
+	var bookSplits map[string]map[string]string
+	if len(splits) > 0 {
+		bookSplits = splits[0]
+	}
 	groups := map[string][]model.SectionCard{}
 	lookup := conceptLookup(concepts)
 	topics := map[string]string{}
@@ -301,7 +324,7 @@ func pageCardsWithMap(cards []model.SectionCard, concepts []model.Concept, rules
 		}
 		ids := precomputed[card.CardID]
 		if _, ok := precomputed[card.CardID]; !ok {
-			ids = cardConceptsWithRules(card, lookup, rules)
+			ids = cardConceptsWithRulesAndSplits(card, lookup, rules, bookSplits[card.BookID])
 		}
 		for _, id := range ids {
 			addConcept(id)
@@ -320,8 +343,14 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 	if err != nil {
 		return nil, err
 	}
+	bookDomain := map[string]string{}
+	for _, book := range books {
+		if top := domainQualifier(b.effectiveBookClassification(book).Tags); top != "" {
+			bookDomain[book.BookID] = top
+		}
+	}
 	rules := loadDisambiguateRules(b.Lib)
-	groups := pageCardsWithMap(cards, tree.Concepts, rules, tree.CardConcepts)
+	groups := pageCardsWithMap(cards, tree.Concepts, rules, tree.CardConcepts, tree.DomainSplits)
 	var out []pageSpec
 	for _, book := range books {
 		if group := groups[book.BookID]; len(group) > 0 {
@@ -376,21 +405,35 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 		maxAuto = 24
 	}
 	topicsList := slices.Clone(tree.Topics)
-	if b.opts.Mode == "preview" && targetSlug == "" {
-		previewLimit := min(5, maxAuto)
-		var selectedConcepts []model.Concept
-		autoCount := 0
-		for _, c := range concepts {
-			if pinned[c.ConceptID] {
-				selectedConcepts = append(selectedConcepts, c)
-				continue
-			}
-			if autoCount < previewLimit {
-				selectedConcepts = append(selectedConcepts, c)
-				autoCount++
+	topicOf := map[string]string{}
+	for _, t := range tree.Topics {
+		for _, id := range t.ConceptIDs {
+			topicOf[id] = t.TopicID
+		}
+	}
+	bucketOf := func(c model.Concept) string {
+		if c.TopicID != "" {
+			return "topic:" + c.TopicID
+		}
+		if t := topicOf[c.ConceptID]; t != "" {
+			return "topic:" + t
+		}
+		var domains []string
+		for _, card := range groups[c.ConceptID] {
+			if d := bookDomain[card.BookID]; d != "" && !slices.Contains(domains, d) {
+				domains = append(domains, d)
 			}
 		}
-		concepts = selectedConcepts
+		if len(domains) > 0 {
+			slices.Sort(domains)
+			return "tag:" + domains[0]
+		}
+		return "other"
+	}
+	if b.opts.Mode == "preview" && targetSlug == "" {
+		previewLimit := min(5, maxAuto)
+		selected := selectBalancedConcepts(concepts, previewLimit, pinned, nil, bucketOf)
+		concepts = selected
 		slices.SortFunc(topicsList, func(a, c TopicCluster) int {
 			if diff := len(groups[c.TopicID]) - len(groups[a.TopicID]); diff != 0 {
 				return diff
@@ -411,22 +454,14 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 		}
 		topicsList = selectedTopics
 	} else if targetSlug == "" {
-		var selectedConcepts []model.Concept
-		autoCount := 0
-		for _, c := range concepts {
-			if pinned[c.ConceptID] {
-				selectedConcepts = append(selectedConcepts, c)
-				continue
+		totalConcepts := len(concepts)
+		eligible := func(c model.Concept) bool {
+			if totalConcepts > 15 && len(groups[c.ConceptID]) < 2 && direct[c.ConceptID] < 3 {
+				return false
 			}
-			if len(concepts) > 15 && len(groups[c.ConceptID]) < 2 && direct[c.ConceptID] < 3 {
-				continue
-			}
-			if autoCount < maxAuto {
-				selectedConcepts = append(selectedConcepts, c)
-				autoCount++
-			}
+			return true
 		}
-		concepts = selectedConcepts
+		concepts = selectBalancedConcepts(concepts, maxAuto, pinned, eligible, bucketOf)
 	}
 	for _, c := range concepts {
 		c := c
@@ -440,6 +475,52 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 		out = append(out, pageSpec{fm: model.WikiFrontmatter{Slug: t.TopicID, PageType: "topic", Title: t.Title, Topic: t.TopicID, Concepts: t.ConceptIDs, OnDemand: onDemandSlugs[t.TopicID]}, cards: groups[t.TopicID]})
 	}
 	return out, nil
+}
+
+// selectBalancedConcepts fills auto-page quota round-robin across top-level
+// topic clusters or primary tag buckets so one domain cannot consume all slots.
+func selectBalancedConcepts(concepts []model.Concept, limit int, pinned map[string]bool, eligible func(model.Concept) bool, bucketOf func(model.Concept) string) []model.Concept {
+	var out []model.Concept
+	var buckets []string
+	queues := map[string][]model.Concept{}
+	for _, c := range concepts {
+		if pinned[c.ConceptID] {
+			out = append(out, c)
+			continue
+		}
+		if eligible != nil && !eligible(c) {
+			continue
+		}
+		b := bucketOf(c)
+		if queues[b] == nil {
+			buckets = append(buckets, b)
+		}
+		queues[b] = append(queues[b], c)
+	}
+	if limit <= 0 {
+		return out
+	}
+	picked := 0
+	for picked < limit {
+		progressed := false
+		for _, b := range buckets {
+			if len(queues[b]) == 0 {
+				continue
+			}
+			c := queues[b][0]
+			queues[b] = queues[b][1:]
+			out = append(out, c)
+			picked++
+			progressed = true
+			if picked >= limit {
+				break
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return out
 }
 
 // Prefer underrepresented books, breaking ties by unseen author stances.
@@ -487,6 +568,24 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 	if err != nil {
 		return err
 	}
+	scoped := len(b.opts.BookIDs) > 0 || !b.opts.Scope.IsEmpty()
+	if len(b.opts.BookIDs) > 0 {
+		wanted := map[string]bool{}
+		for _, id := range b.opts.BookIDs {
+			wanted[id] = true
+		}
+		pages = slices.DeleteFunc(pages, func(p pageSpec) bool {
+			if p.fm.PageType == "source" {
+				return !wanted[p.fm.Slug]
+			}
+			for _, c := range p.cards {
+				if wanted[c.BookID] {
+					return false
+				}
+			}
+			return true
+		})
+	}
 	if slug != "" {
 		pages = slices.DeleteFunc(pages, func(p pageSpec) bool { return p.fm.Slug != slug })
 		if len(pages) == 0 {
@@ -513,7 +612,7 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 		if seen[p.Slug] {
 			continue
 		}
-		if slug == "" && (p.Frontmatter.PageType == "topic" || p.Frontmatter.PageType == "concept" || p.Frontmatter.PageType == "entity") && !wiki.HasHumanEdits(&p) {
+		if slug == "" && !scoped && (p.Frontmatter.PageType == "topic" || p.Frontmatter.PageType == "concept" || p.Frontmatter.PageType == "entity") && !wiki.HasHumanEdits(&p) {
 			if base, ok := splitSubpageSlug(p.Slug); !ok || !seen[base] {
 				continue
 			}
@@ -568,7 +667,7 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 		}
 		return err
 	}
-	if slug == "" && b.opts.Mode != "preview" {
+	if slug == "" && b.opts.Mode != "preview" && !scoped {
 		b.s4Mu.Lock()
 		active := maps.Clone(b.activeSlugs)
 		b.s4Mu.Unlock()
@@ -933,19 +1032,19 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 			inputs = p.cards
 		} else {
 			// Identify newly added or changed cards across allCards so new evidence beyond top-24 is included.
-		allSorted := slices.Clone(allCards)
-		slices.SortFunc(allSorted, func(a, b model.SectionCard) int { return strings.Compare(a.CardID, b.CardID) })
-		var changed []model.SectionCard
-		for i, h := range hashes {
-			if !known[h] {
-				changed = append(changed, allSorted[i])
+			allSorted := slices.Clone(allCards)
+			slices.SortFunc(allSorted, func(a, b model.SectionCard) int { return strings.Compare(a.CardID, b.CardID) })
+			var changed []model.SectionCard
+			for i, h := range hashes {
+				if !known[h] {
+					changed = append(changed, allSorted[i])
+				}
 			}
-		}
-		if len(changed) > 0 {
-			inputs = sample(changed, maxCards)
-		} else {
-			inputs = p.cards
-		}
+			if len(changed) > 0 {
+				inputs = sample(changed, maxCards)
+			} else {
+				inputs = p.cards
+			}
 		}
 	}
 	if p.concept != nil && (fm.PageType == "concept" || fm.PageType == "entity") {
@@ -960,8 +1059,14 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		RelevantSections  int    `json:"relevant_sections"`
 		InputSections     int    `json:"input_sections"`
 	}
+	var libraryBooks []model.Book
+	if b.Meta != nil {
+		if books, bErr := b.Meta.ListBooks(ctx); bErr == nil {
+			libraryBooks = books
+		}
+	}
 	var coverage []bookCoverage
-	if books, bErr := b.Meta.ListBooks(ctx); bErr == nil {
+	{
 		relevant := map[string]int{}
 		for _, c := range allCards {
 			relevant[c.BookID]++
@@ -970,7 +1075,7 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		for _, c := range inputs {
 			sampled[c.BookID]++
 		}
-		for _, bk := range books {
+		for _, bk := range libraryBooks {
 			secs, _ := b.Meta.ListSections(ctx, bk.BookID, bk.ActiveRevID)
 			coverage = append(coverage, bookCoverage{
 				BookID:            bk.BookID,
@@ -981,6 +1086,41 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 				InputSections:     sampled[bk.BookID],
 			})
 		}
+	}
+	bookSources := map[string]bookSource{}
+	domains := map[string]bool{}
+	{
+		usedBooks := map[string]bool{}
+		for _, c := range allCards {
+			usedBooks[c.BookID] = true
+		}
+		for _, c := range inputs {
+			usedBooks[c.BookID] = true
+		}
+		for _, bk := range libraryBooks {
+			if !usedBooks[bk.BookID] {
+				continue
+			}
+			cls := b.effectiveBookClassification(bk)
+			bookSources[bk.BookID] = bookSource{
+				BookID: bk.BookID, Title: bk.Title, Tags: cls.Tags, Profile: cls.Profile,
+				Label: formatBookSourceLabel(bk.Title, cls),
+			}
+			for _, tag := range cls.Tags {
+				if top := tagTop(tag); top != "" {
+					domains[top] = true
+				}
+			}
+		}
+	}
+	sourceLabel := func(bookID, title string) string {
+		if src, ok := bookSources[bookID]; ok && src.Label != "" {
+			return src.Label
+		}
+		if strings.TrimSpace(title) != "" {
+			return formatBookSourceLabel(title, model.BookClassification{})
+		}
+		return ""
 	}
 	var evidenceContexts []map[string]any
 	var omittedEvidence []map[string]string
@@ -1021,6 +1161,7 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 					evidenceContexts = append(evidenceContexts, map[string]any{
 						"anchor_id":    cl.AnchorID,
 						"book_title":   win.Book.Title,
+						"source_label": sourceLabel(card.BookID, win.Book.Title),
 						"section_path": win.Section.HeadingPath,
 						"before":       before,
 						"exact":        a.Exact,
@@ -1050,6 +1191,9 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	if len(evidenceContexts) > 0 {
 		payloadMap["evidence_contexts"] = evidenceContexts
 	}
+	if len(bookSources) > 0 {
+		payloadMap["book_sources"] = bookSources
+	}
 	if omittedContexts > 0 {
 		payloadMap["evidence_contexts_omitted"] = omittedContexts
 		payloadMap["evidence_contexts_omitted_anchors"] = omittedEvidence
@@ -1064,6 +1208,12 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	}
 	if len(b.Lib.WikiRules.EpistemicLabels) > 0 {
 		formatInstr += " 认识论标签请使用：" + strings.Join(b.Lib.WikiRules.EpistemicLabels, "、") + "。"
+	}
+	if len(bookSources) > 0 {
+		formatInstr += " 来源证据在 book_sources 与 evidence_contexts.source_label 中附带书目标签（如 [来源书目: 《...》 | 分类: ... | 体裁: ...]）；综合不同书目证据时必须标明来源书目及其学科/视角脉络，不得将不同分类/学科语境下的立场混为一谈。"
+	}
+	if len(domains) >= 2 {
+		formatInstr += " 本页涉及跨领域/多学科视角（" + strings.Join(slices.Sorted(maps.Keys(domains)), "、") + "）：请按学科与视角脉络对比不同来源书目的立场与适用边界，禁止混为一谈或强行合并为单一结论。"
 	}
 	body, err := b.chat(ctx, file, formatInstr, string(payload), nil)
 	if err != nil {

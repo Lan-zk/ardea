@@ -16,6 +16,12 @@ const (
 	bracketSeedRunes   = 12
 )
 
+type MigrateOptions struct {
+	AmbiguityToNeedsReview bool
+}
+
+// MigrationStats partitions Total into ReboundTier1 (active), NeedsReview
+// and Orphaned. ReboundTier2 and ReboundTier3 are subsets of NeedsReview.
 type MigrationStats struct {
 	Total        int `json:"total"`
 	ReboundTier1 int `json:"rebound_tier1"`
@@ -29,6 +35,11 @@ type MigrationStats struct {
 // cascading exact, fuzzy, and trigram-Jaccard tiers. Anchors that cannot clear
 // the minimum threshold are marked orphaned and keep their original quote.
 func MigrateAnchors(oldAnchors []model.Anchor, newDoc *model.CanonicalDocument) (migrated []model.Anchor, stats MigrationStats) {
+	return MigrateAnchorsWithOptions(oldAnchors, newDoc, MigrateOptions{})
+}
+
+// MigrateAnchorsWithOptions can require review for equally supported exact matches.
+func MigrateAnchorsWithOptions(oldAnchors []model.Anchor, newDoc *model.CanonicalDocument, opts MigrateOptions) (migrated []model.Anchor, stats MigrationStats) {
 	stats.Total = len(oldAnchors)
 	migrated = make([]model.Anchor, 0, len(oldAnchors))
 	mc := newMigrateContext(newDoc)
@@ -40,7 +51,8 @@ func MigrateAnchors(oldAnchors []model.Anchor, newDoc *model.CanonicalDocument) 
 		if cand, tier := mc.find(old); cand != nil {
 			a := old
 			a.RevisionID = revID
-			if tier == 1 && cand.exact == old.Exact {
+			ambiguous := opts.AmbiguityToNeedsReview && cand.ambiguous
+			if tier == 1 && cand.exact == old.Exact && !ambiguous {
 				a.SectionID = cand.sectionID
 				a.BlockID = cand.blockID
 				a.SectionPath = cand.sectionPath
@@ -66,7 +78,9 @@ func MigrateAnchors(oldAnchors []model.Anchor, newDoc *model.CanonicalDocument) 
 			a.CandidateExact = cand.exact
 			a.CandidatePrefix = cand.prefix
 			a.CandidateSuffix = cand.suffix
-			if tier == 1 {
+			if ambiguous {
+				a.MigrationNote = "ambiguous multiple exact matches"
+			} else if tier == 1 {
 				a.MigrationNote = "tier1 normalized drift (raw text differs)"
 			} else {
 				a.MigrationNote = fmt.Sprintf("tier%d candidate (score=%.2f)", tier, cand.score)
@@ -162,6 +176,7 @@ type matchContext struct {
 }
 
 type reboundCandidate struct {
+	ambiguous    bool
 	blockIdx     int
 	start        int
 	end          int
@@ -217,8 +232,16 @@ func (mc *migrateContext) findTier1(old model.Anchor, q string, qRunes, oldPrefi
 			}
 			bpos := from + i
 			startRune := utf8.RuneCountInString(nb.norm[:bpos])
-			if cand, ok := mc.newCandidate(bi, startRune, startRune+len(qRunes), 1, oldPrefix, oldSuffix, old.NormOffsetHint); ok && betterCandidate(&cand, best) {
-				best = &cand
+			if cand, ok := mc.newCandidate(bi, startRune, startRune+len(qRunes), 1, oldPrefix, oldSuffix, old.NormOffsetHint); ok {
+				// Offset and document order select a suggestion, not proof of identity.
+				if best == nil || cand.contextScore > best.contextScore+1e-9 {
+					best = &cand
+				} else if best.contextScore <= cand.contextScore+1e-9 {
+					if betterCandidate(&cand, best) {
+						best = &cand
+					}
+					best.ambiguous = true
+				}
 			}
 			_, size := utf8.DecodeRuneInString(nb.norm[bpos:])
 			from = bpos + size

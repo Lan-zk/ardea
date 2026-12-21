@@ -15,6 +15,10 @@ type DesktopState struct {
 	Density         string   `json:"density,omitempty"`
 	FontSize        float32  `json:"font_size,omitempty"`
 	LibraryViewMode string   `json:"library_view_mode,omitempty"`
+	UIFont          string   `json:"ui_font,omitempty"`
+	ReadingFont     string   `json:"reading_font,omitempty"`
+	MonoFont        string   `json:"mono_font,omitempty"`
+	LibrarySort     string   `json:"library_sort,omitempty"`
 }
 
 // DefaultDesktopStatePath returns ~/.config/ardea/desktop.json.

@@ -4,8 +4,10 @@ import (
 	"flag"
 	"log"
 	"os"
+	"path/filepath"
 	"runtime"
 
+	"github.com/Lan-zk/ardea/internal/buildinfo"
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/service"
@@ -34,8 +36,27 @@ func main() {
 	}
 }
 
+func resolveDevFallback() string {
+	if defaultDevLibrary != "" {
+		return defaultDevLibrary
+	}
+	if !buildinfo.Development {
+		return ""
+	}
+	if env := os.Getenv("ARDEA_DEV_LIBRARY"); env != "" {
+		return env
+	}
+	if info, err := os.Stat(filepath.Join("test-lib", "ardea.toml")); err == nil && !info.IsDir() {
+		if abs, err := filepath.Abs("test-lib"); err == nil {
+			return abs
+		}
+		return "test-lib"
+	}
+	return ""
+}
+
 func run(dir string) error {
-	resolved, err := library.ResolveDesktopLibrary(dir, defaultDevLibrary, "")
+	resolved, err := library.ResolveDesktopLibrary(dir, resolveDevFallback(), "")
 	if err != nil {
 		return err
 	}
@@ -52,6 +73,10 @@ func run(dir string) error {
 		if _, err := application.OpenWindow(a.Config(), &gfx.Canvas{}); err != nil {
 			return err
 		}
+		if buildinfo.DockBadge != "" {
+			application.SetDockBadge(buildinfo.DockBadge)
+		}
+		log.Printf("ardea-desktop: started (version=%s, dev=%v, library=%s)", ui.AppDisplayVersion, buildinfo.Development, resolved)
 		if ui.AppVersion != "0.0.0" || os.Getenv("ARDEA_CHECK_UPDATES") == "1" {
 			a.CheckForUpdatesAsync(true)
 		}

@@ -35,6 +35,8 @@ const (
 	fieldBookID      = "book_id"
 	fieldBookTitle   = "book_title"
 	fieldGenre       = "genre"
+	fieldTags        = "tags"
+	fieldProfile     = "profile"
 	fieldSectionID   = "section_id"
 	fieldBlockID     = "block_id"
 	fieldPageLabel   = "page_label"
@@ -52,7 +54,7 @@ const (
 )
 
 var searchFields = []string{
-	fieldDocID, fieldKind, fieldBookID, fieldBookTitle, fieldGenre,
+	fieldDocID, fieldKind, fieldBookID, fieldBookTitle, fieldGenre, fieldTags, fieldProfile,
 	fieldSectionID, fieldBlockID, fieldPageLabel, fieldSectionPath, fieldTextSeg,
 }
 
@@ -284,6 +286,8 @@ type docRecord struct {
 	BookID      string   `json:"book_id"`
 	BookTitle   string   `json:"book_title"`
 	Genre       string   `json:"genre"`
+	Tags        []string `json:"tags,omitempty"`
+	Profile     string   `json:"profile,omitempty"`
 	SectionID   string   `json:"section_id"`
 	BlockID     string   `json:"block_id"`
 	PageLabel   string   `json:"page_label"`
@@ -368,7 +372,7 @@ func buildMapping() (*mapping.IndexMappingImpl, error) {
 	add(fieldConceptIDs, concepts)
 
 	keywordFields := []string{
-		fieldDocID, fieldKind, fieldBookID, fieldBookTitle, fieldGenre,
+		fieldDocID, fieldKind, fieldBookID, fieldBookTitle, fieldGenre, fieldTags, fieldProfile,
 		fieldSectionID, fieldBlockID, fieldPageLabel, fieldSectionPath,
 	}
 	for _, name := range keywordFields {
@@ -528,6 +532,15 @@ func (ix *Index) IndexDocument(ctx context.Context, doc *model.CanonicalDocument
 
 	batch := ix.idx.NewBatch()
 	book := doc.Book
+	bookTags := append([]string(nil), book.Tags...)
+	if strings.TrimSpace(book.Genre) != "" {
+		bookTags = append(bookTags, book.Genre)
+	}
+	indexedTags := expandTagPrefixes(bookTags)
+	bookProfile := model.NormalizeProfile(book.Profile)
+	if bookProfile == "" && model.IsKnownProfile(book.Genre) {
+		bookProfile = model.NormalizeProfile(book.Genre)
+	}
 
 	ix.mu.RLock()
 	secConcepts := ix.sectionConcepts
@@ -609,6 +622,8 @@ func (ix *Index) IndexDocument(ctx context.Context, doc *model.CanonicalDocument
 			BookID:      book.BookID,
 			BookTitle:   book.Title,
 			Genre:       book.Genre,
+			Tags:        indexedTags,
+			Profile:     bookProfile,
 			SectionID:   section.SectionID,
 			PageLabel:   section.PageStart,
 			SectionPath: append([]string(nil), section.HeadingPath...),
@@ -636,6 +651,8 @@ func (ix *Index) IndexDocument(ctx context.Context, doc *model.CanonicalDocument
 			BookID:      book.BookID,
 			BookTitle:   book.Title,
 			Genre:       book.Genre,
+			Tags:        indexedTags,
+			Profile:     bookProfile,
 			SectionID:   block.SectionID,
 			BlockID:     block.BlockID,
 			PageLabel:   block.PageLabel,
@@ -669,6 +686,56 @@ func (ix *Index) IndexDocument(ctx context.Context, doc *model.CanonicalDocument
 		}
 	}
 	return nil
+}
+
+// expandTagPrefixes expands hierarchical tags such as "历史/罗马史" into
+// ["历史", "历史/罗马史"] so a parent filter matches descendants.
+func expandTagPrefixes(tags []string) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, raw := range model.NormalizeTags(tags) {
+		parts := strings.Split(raw, "/")
+		var prefix []string
+		for _, part := range parts {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			prefix = append(prefix, part)
+			tag := strings.Join(prefix, "/")
+			if _, ok := seen[tag]; ok {
+				continue
+			}
+			seen[tag] = struct{}{}
+			out = append(out, tag)
+		}
+	}
+	return out
+}
+
+func intersectBookIDs(legacy, scopeIDs []string) ([]string, bool) {
+	a := model.NormalizeTags(legacy)
+	b := model.NormalizeTags(scopeIDs)
+	if len(a) == 0 {
+		return b, false
+	}
+	if len(b) == 0 {
+		return a, false
+	}
+	set := make(map[string]bool, len(b))
+	for _, id := range b {
+		set[id] = true
+	}
+	var out []string
+	for _, id := range a {
+		if set[id] {
+			out = append(out, id)
+		}
+	}
+	if len(out) == 0 {
+		return nil, true
+	}
+	return out, false
 }
 
 func blockText(block model.Block) string {
@@ -761,13 +828,37 @@ func (ix *Index) Search(ctx context.Context, q storage.SearchQuery) ([]storage.S
 	}
 
 	conjuncts := []bq.Query{base}
-	if filter := fieldFilter(fieldBookID, q.BookIDs); filter != nil {
+	scope := model.NormalizeScope(q.Scope)
+	bookIDs, impossible := intersectBookIDs(q.BookIDs, scope.BookIDs)
+	if impossible {
+		return []storage.SearchHit{}, nil
+	}
+	if filter := fieldFilter(fieldBookID, bookIDs); filter != nil {
 		conjuncts = append(conjuncts, filter)
 	}
 	if filter := fieldFilter(fieldGenre, q.Genres); filter != nil {
 		conjuncts = append(conjuncts, filter)
 	}
-	if len(conjuncts) > 1 {
+	for _, tag := range scope.TagsAll {
+		if filter := fieldFilter(fieldTags, []string{tag}); filter != nil {
+			conjuncts = append(conjuncts, filter)
+		}
+	}
+	if filter := fieldFilter(fieldTags, scope.TagsAny); filter != nil {
+		conjuncts = append(conjuncts, filter)
+	}
+	if filter := fieldFilter(fieldProfile, scope.Profiles); filter != nil {
+		conjuncts = append(conjuncts, filter)
+	}
+	var mustNot []bq.Query
+	for _, tag := range scope.ExcludeTags {
+		if filter := fieldFilter(fieldTags, []string{tag}); filter != nil {
+			mustNot = append(mustNot, filter)
+		}
+	}
+	if len(mustNot) > 0 {
+		base = bq.NewBooleanQuery(conjuncts, nil, mustNot)
+	} else if len(conjuncts) > 1 {
 		base = bq.NewConjunctionQuery(conjuncts)
 	}
 

@@ -1,0 +1,17 @@
+# Copy to plugin.toml and include the executable launcher for each shipped target.
+# The launcher must forward --request and use a Python environment with Docling.
+manifest_version = 1
+protocol_version = 1
+id = "docling"
+name = "Docling"
+version = "0.2.0"
+role = "parser"
+extensions = [".pdf", ".docx", ".md", ".txt"]
+capabilities = ["text", "layout", "ocr"]
+processing = "local"
+
+[targets.darwin-arm64]
+entry = "bin/darwin-arm64/parser"
+
+[targets.linux-amd64]
+entry = "bin/linux-amd64/parser"

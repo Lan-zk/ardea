@@ -192,7 +192,220 @@ func bilingualPairs(docs []*model.CanonicalDocument, cards []model.SectionCard, 
 	return pairs
 }
 
+type mentionOccurrence struct {
+	surface string
+	bookID  string
+	kind    string
+	summary string
+	context string
+}
+
+const crossDomainContextMaxSim = 0.70
+
+func tagTop(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if i := strings.Index(tag, "/"); i >= 0 {
+		return strings.TrimSpace(tag[:i])
+	}
+	return tag
+}
+
+func tagsOverlapDomain(a, b []string) bool {
+	for _, x := range a {
+		tx := tagTop(x)
+		if tx == "" {
+			continue
+		}
+		for _, y := range b {
+			if tx == tagTop(y) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// tagsDomainDisjoint reports whether both sides carry tags from completely
+// non-overlapping domains (top-level tags differ).
+func tagsDomainDisjoint(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	return !tagsOverlapDomain(a, b)
+}
+
+func domainQualifier(tags []string) string {
+	tops := map[string]bool{}
+	for _, tag := range tags {
+		if top := tagTop(tag); top != "" {
+			tops[top] = true
+		}
+	}
+	if len(tops) == 0 {
+		return ""
+	}
+	return slices.Sorted(maps.Keys(tops))[0]
+}
+
+// detectDomainSplits splits same-surface concepts mentioned by books from
+// completely disjoint tag domains when their surrounding card contexts are
+// semantically far apart. Each sense gets a domain-qualified canonical name.
+func (b *build) detectDomainSplits(ctx context.Context, occs []mentionOccurrence, classes map[string]model.BookClassification) (map[string]map[string]string, error) {
+	bySurfaceBook := map[string]map[string][]string{}
+	for _, o := range occs {
+		if bySurfaceBook[o.surface] == nil {
+			bySurfaceBook[o.surface] = map[string][]string{}
+		}
+		list := bySurfaceBook[o.surface][o.bookID]
+		if len(list) < 3 && !slices.Contains(list, o.context) {
+			bySurfaceBook[o.surface][o.bookID] = append(list, o.context)
+		}
+	}
+	var surfaces []string
+	for s, books := range bySurfaceBook {
+		if len(books) < 2 {
+			continue
+		}
+		ids := slices.Sorted(maps.Keys(books))
+		ambiguous := false
+		for i := 0; i < len(ids) && !ambiguous; i++ {
+			for j := i + 1; j < len(ids); j++ {
+				if tagsDomainDisjoint(classes[ids[i]].Tags, classes[ids[j]].Tags) {
+					ambiguous = true
+					break
+				}
+			}
+		}
+		if ambiguous {
+			surfaces = append(surfaces, s)
+		}
+	}
+	if len(surfaces) == 0 {
+		return nil, nil
+	}
+	slices.Sort(surfaces)
+	type ctxKey struct{ surface, book string }
+	var keys []ctxKey
+	var texts []string
+	for _, s := range surfaces {
+		for _, bookID := range slices.Sorted(maps.Keys(bySurfaceBook[s])) {
+			keys = append(keys, ctxKey{s, bookID})
+			texts = append(texts, s+"\n"+strings.Join(bySurfaceBook[s][bookID], "\n"))
+		}
+	}
+	vecs, err := b.embed(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	vecByKey := make(map[ctxKey][]float32, len(keys))
+	for i, k := range keys {
+		vecByKey[k] = vecs[i]
+	}
+	splits := map[string]map[string]string{}
+	for _, s := range surfaces {
+		ids := slices.Sorted(maps.Keys(bySurfaceBook[s]))
+		parent := make([]int, len(ids))
+		for i := range parent {
+			parent[i] = i
+		}
+		var find func(int) int
+		find = func(i int) int {
+			for parent[i] != i {
+				parent[i] = parent[parent[i]]
+				i = parent[i]
+			}
+			return i
+		}
+		union := func(i, j int) {
+			pi, pj := find(i), find(j)
+			if pi != pj {
+				parent[pj] = pi
+			}
+		}
+		for i := 0; i < len(ids); i++ {
+			for j := i + 1; j < len(ids); j++ {
+				ti, tj := classes[ids[i]].Tags, classes[ids[j]].Tags
+				if !tagsDomainDisjoint(ti, tj) {
+					union(i, j)
+					continue
+				}
+				if cosine(vecByKey[ctxKey{s, ids[i]}], vecByKey[ctxKey{s, ids[j]}]) >= crossDomainContextMaxSim {
+					union(i, j)
+				}
+			}
+		}
+		groups := map[int][]int{}
+		for i := range ids {
+			root := find(i)
+			groups[root] = append(groups[root], i)
+		}
+		if len(groups) <= 1 {
+			continue
+		}
+		qualifiers := map[int]string{}
+		for root, members := range groups {
+			var tags []string
+			for _, idx := range members {
+				tags = append(tags, classes[ids[idx]].Tags...)
+			}
+			q := domainQualifier(tags)
+			if q == "" {
+				q = "其他"
+			}
+			qualifiers[root] = q
+		}
+		byBook := map[string]string{}
+		for root, members := range groups {
+			q := qualifiers[root]
+			for _, idx := range members {
+				byBook[ids[idx]] = s + "（领域：" + q + "）"
+			}
+		}
+		splits[s] = byBook
+	}
+	return splits, nil
+}
+
+// filterCrossDomainPairs drops auto-merge candidates that come from disjoint
+// tag domains whose associated card contexts are semantically far apart.
+// Overlapping-domain candidates keep their normal cross-translation recall.
+func (b *build) filterCrossDomainPairs(ctx context.Context, pairs [][2]string, rootTags map[string][]string, rootContexts map[string][]string) ([][2]string, error) {
+	needed := map[string]bool{}
+	for _, p := range pairs {
+		if tagsDomainDisjoint(rootTags[p[0]], rootTags[p[1]]) {
+			needed[p[0]] = true
+			needed[p[1]] = true
+		}
+	}
+	if len(needed) == 0 {
+		return pairs, nil
+	}
+	surfaces := slices.Sorted(maps.Keys(needed))
+	texts := make([]string, len(surfaces))
+	for i, s := range surfaces {
+		texts[i] = s + "\n" + strings.Join(rootContexts[s], "\n")
+	}
+	vecs, err := b.embed(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	vecBySurface := make(map[string][]float32, len(surfaces))
+	for i, s := range surfaces {
+		vecBySurface[s] = vecs[i]
+	}
+	out := make([][2]string, 0, len(pairs))
+	for _, p := range pairs {
+		if tagsDomainDisjoint(rootTags[p[0]], rootTags[p[1]]) &&
+			cosine(vecBySurface[p[0]], vecBySurface[p[1]]) < crossDomainContextMaxSim {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
 func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([]model.Concept, map[string][]float32, error) {
+	b.surfaceSplits = nil
 	cards = slices.Clone(cards)
 	slices.SortFunc(cards, func(a, c model.SectionCard) int {
 		return strings.Compare(a.CardID, c.CardID)
@@ -235,9 +448,8 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	}
 	bans := append(slices.Clone(merges.DoNotMerge), extraBans...)
 	g := groups{parent: map[string]string{}, bans: bans}
-	kinds, summaries := map[string]string{}, map[string]string{}
-	surfaceSnippets := map[string][]string{}
-	surfaceBooks := map[string]map[string]bool{}
+	classes := b.bookClassifications(ctx)
+	var occurrences []mentionOccurrence
 	for _, c := range cards {
 		cardText := c.Summary
 		for _, cl := range c.Claims {
@@ -253,17 +465,61 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 					s = matched
 				}
 			}
-			g.parent[s] = s
-			kinds[s] = m.Kind
-			if sum := strings.TrimSpace(c.Summary); sum != "" {
-				if surfaceBooks[s] == nil {
-					surfaceBooks[s] = map[string]bool{}
+			occurrences = append(occurrences, mentionOccurrence{
+				surface: s, bookID: c.BookID, kind: m.Kind,
+				summary: strings.TrimSpace(c.Summary), context: cardText,
+			})
+		}
+	}
+	splits, err := b.detectDomainSplits(ctx, occurrences, classes)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(splits) > 0 {
+		bookSplits := map[string]map[string]string{}
+		for surface, byBook := range splits {
+			for bookID, qualified := range byBook {
+				if bookSplits[bookID] == nil {
+					bookSplits[bookID] = map[string]string{}
 				}
-				if len(surfaceSnippets[s]) < 3 && (!surfaceBooks[s][c.BookID] || len(surfaceSnippets[s]) == 0) {
-					surfaceBooks[s][c.BookID] = true
-					surfaceSnippets[s] = append(surfaceSnippets[s], sum)
-					summaries[s] = strings.Join(surfaceSnippets[s], " | ")
-				}
+				bookSplits[bookID][surface] = qualified
+			}
+		}
+		b.surfaceSplits = bookSplits
+	}
+	kinds, summaries := map[string]string{}, map[string]string{}
+	surfaceSnippets := map[string][]string{}
+	surfaceBooks := map[string]map[string]bool{}
+	surfaceTags := map[string]map[string]bool{}
+	surfaceContexts := map[string][]string{}
+	for _, occ := range occurrences {
+		s := occ.surface
+		if m := splits[occ.surface]; m != nil {
+			if qualified := m[occ.bookID]; qualified != "" {
+				s = qualified
+			}
+		}
+		g.parent[s] = s
+		kinds[s] = occ.kind
+		if tags := classes[occ.bookID].Tags; len(tags) > 0 {
+			if surfaceTags[s] == nil {
+				surfaceTags[s] = map[string]bool{}
+			}
+			for _, tag := range tags {
+				surfaceTags[s][tag] = true
+			}
+		}
+		if len(surfaceContexts[s]) < 4 && !slices.Contains(surfaceContexts[s], occ.context) {
+			surfaceContexts[s] = append(surfaceContexts[s], occ.context)
+		}
+		if sum := occ.summary; sum != "" {
+			if surfaceBooks[s] == nil {
+				surfaceBooks[s] = map[string]bool{}
+			}
+			if len(surfaceSnippets[s]) < 3 && (!surfaceBooks[s][occ.bookID] || len(surfaceSnippets[s]) == 0) {
+				surfaceBooks[s][occ.bookID] = true
+				surfaceSnippets[s] = append(surfaceSnippets[s], sum)
+				summaries[s] = strings.Join(surfaceSnippets[s], " | ")
 			}
 		}
 	}
@@ -309,6 +565,34 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		roots[root] = true
 		if summaries[root] == "" {
 			summaries[root] = summaries[s]
+		}
+	}
+	rootTags := map[string][]string{}
+	for _, s := range slices.Sorted(maps.Keys(surfaceTags)) {
+		tagSet := surfaceTags[s]
+		root := g.root(s)
+		set := map[string]bool{}
+		for _, tag := range rootTags[root] {
+			set[tag] = true
+		}
+		for tag := range tagSet {
+			set[tag] = true
+		}
+		rootTags[root] = slices.Sorted(maps.Keys(set))
+	}
+	rootContexts := map[string][]string{}
+	for _, s := range slices.Sorted(maps.Keys(surfaceContexts)) {
+		root := g.root(s)
+		if len(rootContexts[root]) >= 3 {
+			continue
+		}
+		for _, ctxText := range surfaceContexts[s] {
+			if len(rootContexts[root]) >= 3 {
+				break
+			}
+			if !slices.Contains(rootContexts[root], ctxText) {
+				rootContexts[root] = append(rootContexts[root], ctxText)
+			}
 		}
 	}
 	names := slices.Sorted(maps.Keys(roots))
@@ -362,6 +646,10 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 				addPair(a, h.ID)
 			}
 		}
+	}
+	candidatePairs, err = b.filterCrossDomainPairs(ctx, candidatePairs, rootTags, rootContexts)
+	if err != nil {
+		return nil, nil, err
 	}
 	slices.SortFunc(candidatePairs, func(a, c [2]string) int {
 		if a[0] != c[0] {
@@ -530,6 +818,10 @@ func cardConcepts(card model.SectionCard, lookup map[string]string) []string {
 }
 
 func cardConceptsWithRules(card model.SectionCard, lookup map[string]string, rules []model.ConceptDisambiguateRule) []string {
+	return cardConceptsWithRulesAndSplits(card, lookup, rules, nil)
+}
+
+func cardConceptsWithRulesAndSplits(card model.SectionCard, lookup map[string]string, rules []model.ConceptDisambiguateRule, splits map[string]string) []string {
 	var disambig map[string]model.ConceptDisambiguateRule
 	var cardText string
 	if len(rules) > 0 {
@@ -550,6 +842,11 @@ func cardConceptsWithRules(card model.SectionCard, lookup map[string]string, rul
 		if rule, ok := disambig[s]; ok {
 			if matched := matchDisambigSense(rule, cardText); matched != "" {
 				s = matched
+			}
+		}
+		if splits != nil {
+			if qualified := splits[s]; qualified != "" {
+				s = qualified
 			}
 		}
 		if id := lookup[s]; id != "" {

@@ -37,9 +37,10 @@ default_budget_usd = 5.0
 section_min_runes = 3000
 section_max_runes = 6000
 
-[plugins]
-# [plugins.docling]
-# command = "uv"
-# args = ["run", "--project", "plugins/parser-docling", "ardea-parser-docling"]
-# extensions = [".pdf"]
-# timeout_sec = 300
+[parsers]
+ocr_fallback = "prompt" # off | prompt | auto
+# ocr_parser = "docling"
+# [parsers.by_ext]
+# ".pdf" = "pdfium"
+# [parsers.by_profile]
+# scanned = "docling"

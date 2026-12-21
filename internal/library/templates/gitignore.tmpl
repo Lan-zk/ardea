@@ -5,5 +5,11 @@
 # 本地凭据文件（切勿纳入 Git）
 .ardea.credentials.toml
 
+# 用户持续资产：workspace/annotations/（批注）与 workspace/outputs/（产出）默认保留追踪
+# 对话记录可能含私密问答，迁移备份与可再生导出物不入库
+workspace/threads/
+workspace/.migration-backup/
+export/
+
 # 如不希望在 Git 中追踪大型原书二进制文件，可取消下一行注释（建议独立备份 sources/）
 # sources/

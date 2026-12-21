@@ -45,6 +45,7 @@ func (p *embedOnlyProvider) Embed(_ context.Context, texts []string) ([][]float3
 }
 
 func TestReindexRestoresAnchorsConceptsWikiLinksAndVectors(t *testing.T) {
+	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	ctx := context.Background()
 	libDir := filepath.Join(t.TempDir(), "lib")
 	if _, err := library.Init(libDir); err != nil {
@@ -193,6 +194,7 @@ func TestReindexRestoresAnchorsConceptsWikiLinksAndVectors(t *testing.T) {
 }
 
 func TestWithSkipBleveGuardsAndReparseCleanup(t *testing.T) {
+	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	ctx := context.Background()
 	libDir := filepath.Join(t.TempDir(), "lib")
 	if _, err := library.Init(libDir); err != nil {
@@ -243,6 +245,7 @@ func TestWithSkipBleveGuardsAndReparseCleanup(t *testing.T) {
 }
 
 func TestReindexAnchorFallbackFromCards(t *testing.T) {
+	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	ctx := context.Background()
 	libDir := filepath.Join(t.TempDir(), "lib")
 	if _, err := library.Init(libDir); err != nil {

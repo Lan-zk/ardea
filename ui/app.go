@@ -2,43 +2,83 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/Lan-zk/ardea/internal/anchor"
+	"github.com/Lan-zk/ardea/internal/buildinfo"
 	"github.com/Lan-zk/ardea/internal/configimport"
 	"github.com/Lan-zk/ardea/internal/export"
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/pipeline"
+	"github.com/Lan-zk/ardea/internal/plugins"
 	"github.com/Lan-zk/ardea/internal/service"
 	"github.com/Lan-zk/ardea/internal/wiki"
+	"github.com/Lan-zk/ardea/internal/workspace"
 	"github.com/Lan-zk/ardea/ui/views"
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/ui/desktop"
 )
 
-// App is the Ardea Desktop UI controller built on Viva v0.6.0.
+// App is the Ardea Desktop UI controller built on Viva v0.7.1.
 type App struct {
 	svc    *service.Service
 	engine *pipeline.Engine
 
-	page   *v.Page
-	tree   gfx.Tree
-	theme  gfx.Theme
-	wake   app.Invalidator
-	m      uiState
-	quitFn func()
+	page             *v.Page
+	tree             gfx.Tree
+	theme            gfx.Theme
+	wake             app.Invalidator
+	m                uiState
+	quitFn           func()
+	titlebarInsetsFn func() (float32, float32)
 
 	mu      sync.Mutex
+	closed  bool
 	pending []func()
+
+	// libGen increments on every library switch; background callbacks capture the
+	// generation they started under and drop themselves when it no longer matches.
+	libGen       uint64
+	bgSeq        uint64
+	bgCancels    map[uint64]context.CancelFunc
+	bgWG         sync.WaitGroup
+	importToken  uint64
+	importCancel context.CancelFunc
+
+	pluginTests       map[string]pluginTestResult
+	pluginTesting     map[string]bool
+	pluginTestCancels map[string]context.CancelFunc
+	pluginTestSeqs    map[string]uint64
+	pluginTestSeq     uint64
+	pendingPluginPath string
+	pendingGrantCfg   *model.ParsersConfig
+
+	ocr          *views.BookOCRState
+	pendingOCR   *service.OCRUpgradePreview
+	ocrCancel    context.CancelFunc
+	ocrSeq       uint64
+	lowTextCache map[string]bool
 }
 
-// NewApp constructs the Codex-style Ardea Desktop UI bound to svc and eng.
+type pluginTestResult struct {
+	Digest    string
+	ConfigRev int
+	Status    string
+	Errors    []string
+}
+
+// NewApp constructs the Heron Study Ardea Desktop UI bound to svc and eng.
 func NewApp(svc *service.Service, eng *pipeline.Engine) *App {
 	var lib *library.Library
 	if svc != nil {
@@ -46,10 +86,11 @@ func NewApp(svc *service.Service, eng *pipeline.Engine) *App {
 	}
 	m := newUIState(lib)
 	a := &App{
-		svc:    svc,
-		engine: eng,
-		m:      m,
-		theme:  views.BuildTheme(m.tok, m.settings.Density),
+		svc:              svc,
+		engine:           eng,
+		m:                m,
+		theme:            views.BuildTheme(m.tok, m.settings.Density),
+		titlebarInsetsFn: v.TitlebarInsets,
 	}
 	a.page = v.NewPage(v.PageConfig{
 		Tree:        &a.tree,
@@ -61,40 +102,138 @@ func NewApp(svc *service.Service, eng *pipeline.Engine) *App {
 	return a
 }
 
-// Close releases underlying service resources.
+// Close cancels background tasks, waits for them to exit, and releases the service.
 func (a *App) Close() error {
-	if a.svc != nil {
-		return a.svc.Close()
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return nil
+	}
+	a.closed = true
+	a.libGen++
+	a.mu.Unlock()
+	a.cancelBackground()
+	a.bgWG.Wait()
+	a.mu.Lock()
+	a.pending = nil
+	svc := a.svc
+	a.mu.Unlock()
+	if svc != nil {
+		return svc.Close()
 	}
 	return nil
 }
 
+func (a *App) isClosed() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.closed
+}
+
 // Config returns the Viva desktop window configuration.
 func (a *App) Config() app.Config {
-	return a.page.Config(app.Config{
-		Tree:           &a.tree,
-		Title:          "Ardea",
-		Width:          1340,
-		Height:         860,
-		MinWidth:       1080,
-		MinHeight:      680,
-		WindowMode:     app.WindowCustomTitlebar,
-		TitlebarHeight: 40,
-		OnWake:         a.onWake,
-		Invalidator:    &a.wake,
-		OnFileDrop:     a.onFileDrop,
+	cfg := desktop.Configure(a.page, app.Config{
+		Tree:              &a.tree,
+		Title:             buildinfo.ProductName,
+		Icon:              views.AppIcon(),
+		Width:             1340,
+		Height:            860,
+		MinWidth:          1080,
+		MinHeight:         680,
+		WindowMode:        app.WindowCustomTitlebar,
+		TitlebarHeight:    40,
+		WindowControls:    a.WindowControlsStyle,
+		ClearColor:        a.ClearColor(),
+		WindowBorderColor: a.WindowBorderColor,
+		OnWake:            a.onWake,
+		Invalidator:       &a.wake,
+		OnFileDrop:        a.onFileDrop,
 	})
+	return cfg
 }
 
 func (a *App) post(fn func()) {
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
 	a.pending = append(a.pending, fn)
 	a.mu.Unlock()
 	a.wake.Invalidate()
 }
 
+func (a *App) libGenNow() uint64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.libGen
+}
+
+// beginBackground registers a cancellable task for the current library generation.
+func (a *App) beginBackground() (context.Context, context.CancelFunc, uint64, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	a.mu.Lock()
+	if a.closed {
+		gen := a.libGen
+		a.mu.Unlock()
+		cancel()
+		return ctx, cancel, gen, func() {}
+	}
+	a.bgSeq++
+	id := a.bgSeq
+	if a.bgCancels == nil {
+		a.bgCancels = make(map[uint64]context.CancelFunc)
+	}
+	a.bgCancels[id] = cancel
+	gen := a.libGen
+	a.bgWG.Add(1)
+	a.mu.Unlock()
+	var once sync.Once
+	done := func() {
+		once.Do(func() {
+			a.mu.Lock()
+			delete(a.bgCancels, id)
+			a.mu.Unlock()
+			cancel()
+			a.bgWG.Done()
+		})
+	}
+	return ctx, cancel, gen, done
+}
+
+func (a *App) cancelBackground() {
+	a.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(a.bgCancels))
+	for id, cancel := range a.bgCancels {
+		cancels = append(cancels, cancel)
+		delete(a.bgCancels, id)
+	}
+	a.importCancel = nil
+	a.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+// cancelImport cancels the active library import, if any.
+func (a *App) cancelImport() {
+	a.mu.Lock()
+	cancel := a.importCancel
+	a.mu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	a.m.status = "正在取消导入..."
+}
+
 func (a *App) onWake() {
 	a.mu.Lock()
+	if a.closed {
+		a.pending = nil
+		a.mu.Unlock()
+		return
+	}
 	jobs := a.pending
 	a.pending = nil
 	a.mu.Unlock()
@@ -111,47 +250,69 @@ func (a *App) onFileDrop(ev gfx.FileDropEvent) gfx.EventResult {
 	return gfx.EventResult{Handled: true, Repaint: true}
 }
 
-func (a *App) draw(c v.C) {
-	if v.Shortcut(c, v.Primary, "k") {
+func (a *App) draw() {
+	if v.Shortcut(v.Primary, "k") {
 		a.m.palette.Open = !a.m.palette.Open
 		a.m.palette.Query = ""
 		a.m.palette.Selected = 0
 	}
-	if a.m.palette.Open && v.Shortcut(c, 0, "escape") {
+	if a.m.palette.Open && v.Shortcut(0, "escape") {
 		a.m.palette.Open = false
+	}
+	if v.Shortcut(v.Primary, "n") {
+		a.startNewThread()
+	}
+	if v.Shortcut(v.Primary, "w") {
+		a.closeActiveTab()
+	}
+	if v.Shortcut(v.Primary, ",") {
+		a.activateTab("settings")
+	}
+	if v.Shortcut(v.Primary, "b") || v.Shortcut(v.Primary, "\\") {
+		a.m.sidebarOpen = !a.m.sidebarOpen
+	}
+	if v.Shortcut(v.Primary|v.Shift, "i") {
+		a.m.inspector.Open = !a.m.inspector.Open
+	}
+	if v.Shortcut(v.Ctrl, "tab") {
+		a.cycleTab(1)
+	}
+	if v.Shortcut(v.Ctrl|v.Shift, "tab") {
+		a.cycleTab(-1)
+	}
+	for idx, key := range []string{"library", "wiki", "map", "outputs", "health"} {
+		if v.Shortcut(v.Primary, strconv.Itoa(idx+1)) {
+			a.activateTab(key)
+		}
 	}
 
 	tok := a.m.tok
 
-	v.Stack(c).Grow(1).Fill().Children(func() {
-		v.Column(c).Background(tok.Bg).Grow(1).Fill().Children(func() {
-			v.Row(c).Grow(1).Height(0).Children(func() {
+	v.Stack().Grow(1).Fill().Children(func() {
+		v.Column().Background(tok.Bg).Grow(1).Fill().Children(func() {
+			v.Row().Grow(1).Height(0).Children(func() {
 				if a.m.sidebarOpen {
-					a.drawSidebar(c, tok)
-					v.Row(c).Width(1).FillHeight().Background(tok.Border)
+					a.drawSidebar(tok)
+					v.Row().Width(1).FillHeight().Background(tok.Border)
 				}
 
-				v.Column(c).Grow(1).FillHeight().Children(func() {
-					a.drawTopTabsBar(c, tok)
-					v.Row(c).Height(1).FillWidth().Background(tok.Border)
+				v.Column().Grow(1).FillHeight().Children(func() {
+					a.drawTopTabsBar(tok)
+					v.Row().Height(1).FillWidth().Background(tok.Border)
 
-					v.Row(c).Grow(1).Height(0).Children(func() {
+					v.Row().Grow(1).Height(0).Children(func() {
 						if a.m.inspector.Open {
 							isReader := a.m.active == "reader"
-							v.Column(c).Width(a.m.inspectorSplit.Pos).FillHeight().Children(func() {
-								a.drawMainWorkspace(c, tok)
+							v.Column().Width(a.m.inspectorSplit.Pos).FillHeight().Children(func() {
+								a.drawMainWorkspace(tok)
 							})
-							v.Splitter(c, &a.m.inspectorSplit).Mins(480, 260)
-							views.RenderInspector(c, tok, &a.m.inspector, isReader, views.InspectorActions{
+							v.Splitter(&a.m.inspectorSplit).Mins(480, 260)
+							views.RenderInspector(tok, &a.m.inspector, isReader, views.InspectorActions{
 								OnClose: func() {
 									a.m.inspector.Open = false
 								},
 								OnConfirmAnchor: func(anchorID string) {
-									if a.svc != nil {
-										_ = a.svc.Meta.UpdateAnchorStatus(context.Background(), anchorID, model.AnchorActive)
-										a.inspectAnchor(anchorID)
-										a.m.toasts.Show("锚点已确认", "状态已更新为 active", v.ToastSuccess)
-									}
+									a.confirmAnchor(anchorID)
 								},
 								OnJumpReader: func(anchorID string) {
 									a.jumpToAnchorInReader(anchorID)
@@ -161,67 +322,142 @@ func (a *App) draw(c v.C) {
 									a.activateTab("wiki")
 								},
 								OnAddAnnotation: func(note string) {
-									ann := views.Annotation{
-										ID:        fmt.Sprintf("ann-%d", len(a.m.workspace.Annotations)+1),
-										BookID:    a.m.reader.BookID,
-										SectionID: a.m.reader.SectionID,
-										Note:      note,
-										CreatedAt: views.NowStamp(),
-									}
-									a.m.workspace.Annotations = append(a.m.workspace.Annotations, ann)
-									a.m.inspector.Annotations = append(a.m.inspector.Annotations, ann)
-									a.m.inspector.NewNote = ""
-									if a.svc != nil && a.svc.Lib != nil {
-										_ = views.SaveWorkspaceData(a.svc.Lib.Root, a.m.workspace)
-									}
-									a.m.toasts.Show("已保存批注", "", v.ToastSuccess)
+									a.addAnnotation(note)
 								},
 								OnDeleteAnnotation: func(id string) {
-									var next []views.Annotation
-									for _, an := range a.m.workspace.Annotations {
-										if an.ID != id {
-											next = append(next, an)
-										}
-									}
-									a.m.workspace.Annotations = next
-									a.loadReaderBook(a.m.reader.BookID, a.m.reader.SectionID, a.m.reader.Highlight)
-									if a.svc != nil && a.svc.Lib != nil {
-										_ = views.SaveWorkspaceData(a.svc.Lib.Root, a.m.workspace)
-									}
+									a.deleteAnnotation(id)
+								},
+								OnClearQuote: func() {
+									a.m.reader.SelectionQuote = ""
+									a.m.inspector.SelectedQuote = ""
+									a.m.inspector.SelectedPassageNum = 0
+									a.m.status = "已取消段落选段，当前将保存为章节级批注"
 								},
 							})
 						} else {
-							v.Column(c).Grow(1).FillHeight().Children(func() {
-								a.drawMainWorkspace(c, tok)
+							v.Column().Grow(1).FillHeight().Children(func() {
+								a.drawMainWorkspace(tok)
 							})
 						}
 					})
 				})
 			})
-			v.Row(c).Height(1).FillWidth().Background(tok.Border)
-			a.drawStatusBar(c, tok)
+			v.Row().Height(1).FillWidth().Background(tok.Border)
+			a.drawStatusBar(tok)
 		})
 
 		if a.m.palette.Open {
-			views.RenderPalette(c, tok, &a.m.palette, func(it views.PaletteItem) {
+			views.RenderPalette(tok, &a.m.palette, func(it views.PaletteItem) {
 				a.runPaletteItem(it)
 			}, func() {
 				a.m.palette.Open = false
 			})
 		}
 
-		v.Toasts(c, &a.m.toasts)
+		v.Toasts(&a.m.toasts)
 	})
 }
 
 func (a *App) activateTab(key string) {
 	a.m.active = key
+	if !viewSupportsInspector(key) {
+		a.m.inspector.Open = false
+	}
 	for _, t := range a.m.openTabs {
 		if t == key {
 			return
 		}
 	}
 	a.m.openTabs = append(a.m.openTabs, key)
+}
+
+func viewSupportsInspector(key string) bool {
+	switch key {
+	case "wiki", "reader", "thread", "outputs":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) closeTab(tabKey string) {
+	if len(a.m.openTabs) <= 1 {
+		return
+	}
+	var next []string
+	for _, t := range a.m.openTabs {
+		if t != tabKey {
+			next = append(next, t)
+		}
+	}
+	a.m.openTabs = next
+	if a.m.active == tabKey && len(next) > 0 {
+		a.m.active = next[len(next)-1]
+	}
+}
+
+func (a *App) closeActiveTab() {
+	a.closeTab(a.m.active)
+}
+
+func (a *App) cycleTab(delta int) {
+	if len(a.m.openTabs) <= 1 {
+		return
+	}
+	idx := 0
+	for i, t := range a.m.openTabs {
+		if t == a.m.active {
+			idx = i
+			break
+		}
+	}
+	n := len(a.m.openTabs)
+	nextIdx := (idx + delta + n) % n
+	a.m.active = a.m.openTabs[nextIdx]
+}
+
+func tabIcon(key string) gfx.Icon {
+	switch key {
+	case "library":
+		return views.IconLibrary
+	case "wiki":
+		return views.IconWiki
+	case "map":
+		return views.IconMap
+	case "outputs":
+		return views.IconOutputs
+	case "health":
+		return views.IconHealth
+	case "reader":
+		return views.IconBook
+	case "thread":
+		return views.IconSparkles
+	case "settings":
+		return views.IconSettings
+	default:
+		return views.IconFileText
+	}
+}
+
+func visibleTabSlice(tabs []string, active string, maxVisible int) []string {
+	if maxVisible <= 0 || len(tabs) <= maxVisible {
+		return tabs
+	}
+	activeIdx := 0
+	for i, t := range tabs {
+		if t == active {
+			activeIdx = i
+			break
+		}
+	}
+	start := activeIdx - maxVisible/2
+	if start < 0 {
+		start = 0
+	}
+	if start+maxVisible > len(tabs) {
+		start = len(tabs) - maxVisible
+	}
+	return tabs[start : start+maxVisible]
 }
 
 func (a *App) tabDisplayTitle(key string) string {
@@ -239,7 +475,7 @@ func (a *App) tabDisplayTitle(key string) string {
 	case "reader":
 		return "精读器"
 	case "thread":
-		return views.TruncateLabel(a.m.thread.Title, 18)
+		return views.TruncateLabel(a.m.thread.Title, 12)
 	case "onboarding":
 		return "初始化向导"
 	case "settings":
@@ -249,49 +485,67 @@ func (a *App) tabDisplayTitle(key string) string {
 	}
 }
 
-func (a *App) drawTopTabsBar(c v.C, tok views.Tokens) {
-	v.Row(c).Height(40).Background(tok.Bg).PadX(12).Gap(6).Items(v.Center).MovesWindow().Children(func() {
+func (a *App) drawTopTabsBar(tok views.Tokens) {
+	leading, trailing := a.titlebarInsets()
+	leftPad := float32(12)
+	if !a.m.sidebarOpen && leading > 0 {
+		leftPad = leading + 12
+	}
+	rightPad := float32(12)
+	if trailing > 0 {
+		rightPad = trailing + 12
+	}
+
+	v.Row().Height(40).FillWidth().Background(tok.Rail).PadSides(0, rightPad, 0, leftPad).Gap(6).Items(v.Center).MovesWindow().Children(func() {
 		if !a.m.sidebarOpen {
-			if v.Button(c, "").Icon(views.IconSidebarLeft).IconOnly().Small().Ghost().Tooltip("展开侧栏").Clicked() {
+			if v.Button("").Icon(views.IconSidebarLeft).IconOnly().Small().Ghost().Tooltip("展开侧栏 (" + views.ShortcutHint(views.ActionToggleSidebar) + ")").Clicked() {
 				a.m.sidebarOpen = true
 			}
 		}
-		for i, key := range a.m.openTabs {
-			tabKey := key
-			active := a.m.active == tabKey
-			bg := tok.Bg
-			fg := tok.TextMuted
-			if active {
-				bg = tok.CardAlt
-				fg = tok.Text
-			}
-			tCtx := c.Key("tab:" + tabKey)
-			pill := v.Row(tCtx).Background(bg).Radius(6).PadSides(5, 6, 5, 10).Gap(4).Items(v.Center).Hit(v.ID(tCtx), tabKey).Children(func() {
-				lbl := v.Text(c, a.tabDisplayTitle(tabKey)).FontSize(12).Color(fg)
+		visibleTabs := visibleTabSlice(a.m.openTabs, a.m.active, 5)
+		hiddenTabs := len(a.m.openTabs) - len(visibleTabs)
+		v.Row().Gap(4).Grow(1).Shrink(1).Items(v.Center).Children(func() {
+			for i, key := range visibleTabs {
+				tabKey := key
+				active := a.m.active == tabKey
+				bg := tok.Rail
+				fg := tok.TextMuted
+				bd := tok.Rail
 				if active {
-					lbl.Bold()
+					bg = tok.Bg
+					fg = tok.Text
+					bd = tok.Border
 				}
-				if len(a.m.openTabs) > 1 {
-					if v.Button(c.KeyInt(i), "").Icon(views.IconClose).IconOnly().XSmall().Ghost().Clicked() {
-						var next []string
-						for _, t := range a.m.openTabs {
-							if t != tabKey {
-								next = append(next, t)
-							}
-						}
-						a.m.openTabs = next
-						if a.m.active == tabKey && len(next) > 0 {
-							a.m.active = next[len(next)-1]
+				v.Key("tab:" + tabKey)
+				tabTitle := a.tabDisplayTitle(tabKey)
+				pill := v.Row().Background(bg).Border(1, bd).Radius(7).PadSides(5, 6, 5, 10).Gap(5).Items(v.Center).Shrink(1).Hit(v.ID(), tabTitle).Children(func() {
+					v.Icon(tabIcon(tabKey)).Size(12.5, 12.5).Color(fg)
+					lbl := v.Text(tabTitle).FontSize(12).Color(fg).Ellipsis().Shrink(1)
+					if active {
+						lbl.Bold()
+					}
+					if len(a.m.openTabs) > 1 {
+						v.KeyInt(i)
+						if v.Button("").Icon(views.IconClose).IconOnly().XSmall().Ghost().Clicked() {
+							a.closeTab(tabKey)
 						}
 					}
+				})
+				if pill.Clicked() {
+					a.m.active = tabKey
 				}
-			})
-			if pill.Clicked() {
-				a.m.active = tabKey
 			}
-		}
-		v.Spacer(c)
-		inspBtn := v.Button(c, "").Icon(views.IconPanelRight).IconOnly().Small().Tooltip("伴读检视器")
+			if hiddenTabs > 0 {
+				v.Key("tab-more")
+				moreBtn := v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(6).PadX(7).PadY(4).Items(v.Center).Hit(v.ID(), "更多标签页").Children(func() {
+					v.Text(fmt.Sprintf("+%d", hiddenTabs)).FontSize(11).Bold().Color(tok.TextMuted)
+				})
+				if moreBtn.Clicked() {
+					a.cycleTab(1)
+				}
+			}
+		})
+		inspBtn := v.Button("").Icon(views.IconPanelRight).IconOnly().Small().Tooltip("伴读检视器 (" + views.ShortcutHint(views.ActionToggleInspector) + ")")
 		if a.m.inspector.Open {
 			inspBtn = inspBtn.Secondary()
 		} else {
@@ -303,67 +557,91 @@ func (a *App) drawTopTabsBar(c v.C, tok views.Tokens) {
 	})
 }
 
-func (a *App) drawSidebar(c v.C, tok views.Tokens) {
-	v.Column(c).Width(232).Background(tok.Rail).FillHeight().Children(func() {
-		// Top 40px custom titlebar region (leaves 76px on left for macOS traffic lights).
-		v.Row(c).Height(40).PadSides(0, 10, 0, 76).Items(v.Center).MovesWindow().Children(func() {
-			v.Text(c, "Ardea").FontSize(13).Bold().Color(tok.Text).Grow(1)
-			if v.Button(c, "").Icon(views.IconSidebarLeft).IconOnly().Small().Ghost().Tooltip("收起侧栏").Clicked() {
+func (a *App) drawSidebar(tok views.Tokens) {
+	leading, _ := a.titlebarInsets()
+	topLeftPad := float32(12)
+	if leading > 0 {
+		topLeftPad = leading + 8
+	}
+
+	v.Column().Width(232).Background(tok.Rail).FillHeight().Children(func() {
+		// Top 40px custom titlebar region (clears macOS traffic lights when leading > 0; flush on Windows/Linux).
+		v.Row().Height(40).FillWidth().PadSides(0, 10, 0, topLeftPad).Gap(6).Items(v.Center).MovesWindow().Children(func() {
+			v.Image(views.BrandBitmap()).Size(18, 18).Radius(4)
+			v.Text("Ardea").FontSize(13.5).Bold().Color(tok.Text).Shrink(0)
+			v.Spacer()
+			if v.Button("").Icon(views.IconSidebarLeft).IconOnly().Small().Ghost().Tooltip("收起侧栏 (" + views.ShortcutHint(views.ActionToggleSidebar) + ")").Clicked() {
 				a.m.sidebarOpen = false
 			}
 		})
 
-		v.Column(c).PadX(10).PadY(6).Gap(8).Grow(1).Children(func() {
-			// Prominent Codex "+ 新建问答" action button.
-			askCtx := c.Key("new-ask-btn")
-			newAskRow := v.Row(askCtx).Background(tok.Surface).Border(1, tok.Border).Radius(8).PadX(10).PadY(7).Gap(8).Items(v.Center).Hit(v.ID(askCtx), "新建问答").Children(func() {
-				v.Icon(c, views.IconPlus).Size(14, 14).Color(tok.Text)
-				v.Text(c, "新建问答").FontSize(12.5).Bold().Color(tok.Text)
+		v.Column().PadX(10).PadY(6).Gap(8).Grow(1).Children(func() {
+			// Prominent "+ 新建问答" action button with platform-native shortcut keycap.
+			v.Key("new-ask-btn")
+			newAskRow := v.Row().Background(tok.Surface).Border(1, tok.Border).Radius(8).PadX(10).PadY(7).Gap(7).Items(v.Center).Hit(v.ID(), "新建问答").Children(func() {
+				v.Icon(views.IconPlus).Size(14, 14).Color(tok.Accent)
+				v.Text("新建问答").FontSize(12.5).Bold().Color(tok.Text).Grow(1)
+				views.Keycap(tok, views.ShortcutHint(views.ActionNewThread))
 			})
 			if newAskRow.Clicked() {
 				a.startNewThread()
 			}
 
-			libLabel := "当前：" + views.TruncateLabel(orDefaultStr(a.m.library.LibraryName, "默认书库"), 20)
-			v.Text(c, libLabel).FontSize(11).Color(tok.TextFaint).PadX(4)
-
-			// Core 5 navigation items with vector icons and right-aligned counts.
+			// Core 5 navigation items with vector icons, left active indicator, and right-aligned counts.
+			libCountText := ""
+			if a.m.library.FocusActive {
+				libCountText = fmt.Sprintf("%d/%d", a.scopedBookCount(), len(a.m.library.Books))
+			} else if len(a.m.library.Books) > 0 {
+				libCountText = fmt.Sprintf("%d", len(a.m.library.Books))
+			}
 			navItems := []struct {
-				Key   string
-				Label string
-				Icon  gfx.Icon
-				Count int
-				Warn  bool
+				Key       string
+				Label     string
+				Icon      gfx.Icon
+				Count     int
+				CountText string
+				Warn      bool
 			}{
-				{"library", "书库", views.IconLibrary, len(a.m.library.Books), false},
-				{"wiki", "Wiki", views.IconWiki, len(a.m.wiki.Items), false},
-				{"map", "知识地图", views.IconMap, 0, false},
-				{"outputs", "产出", views.IconOutputs, len(a.m.outputs.Items), false},
-				{"health", "体检", views.IconHealth, len(a.m.health.LintIssues), len(a.m.health.LintIssues) > 0},
+				{"library", "书库", views.IconLibrary, len(a.m.library.Books), libCountText, false},
+				{"wiki", "Wiki", views.IconWiki, len(a.m.wiki.Items), "", false},
+				{"map", "知识地图", views.IconMap, 0, "", false},
+				{"outputs", "产出", views.IconOutputs, len(a.m.outputs.Items), "", false},
+				{"health", "体检", views.IconHealth, len(a.m.health.LintIssues), "", len(a.m.health.LintIssues) > 0},
 			}
 
-			v.Column(c).Gap(2).Children(func() {
+			v.Column().Gap(2).Children(func() {
 				for _, it := range navItems {
 					item := it
 					active := a.m.active == item.Key
 					bg := tok.Rail
 					fg := tok.TextMuted
+					iconCol := tok.TextMuted
 					if active {
 						bg = tok.Active
 						fg = tok.Text
+						iconCol = tok.Accent
 					}
-					nCtx := c.Key("nav:" + item.Key)
-					row := v.Row(nCtx).Background(bg).Radius(7).PadX(10).PadY(6).Gap(8).Items(v.Center).Hit(v.ID(nCtx), item.Label).Children(func() {
-						v.Icon(c, item.Icon).Size(15, 15).Color(fg)
-						txt := v.Text(c, item.Label).FontSize(13).Color(fg).Grow(1)
+					v.Key("nav:" + item.Key)
+					row := v.Row().Background(bg).Radius(7).PadSides(6, 10, 6, 7).Gap(8).Items(v.Center).Hit(v.ID(), item.Label).Children(func() {
+						indCol := bg
+						if active {
+							indCol = tok.Accent
+						}
+						v.Row().Width(2.5).Height(14).Radius(2).Background(indCol)
+						v.Icon(item.Icon).Size(15, 15).Color(iconCol)
+						txt := v.Text(item.Label).FontSize(13).Color(fg).Grow(1)
 						if active {
 							txt.Bold()
 						}
-						if item.Count > 0 {
+						if item.Count > 0 || item.CountText != "" {
+							countLabel := item.CountText
+							if countLabel == "" {
+								countLabel = fmt.Sprintf("%d", item.Count)
+							}
 							if item.Warn {
-								views.Pill(c, fmt.Sprintf("%d", item.Count), tok.AmberSoft, tok.Amber)
+								views.Pill(countLabel, tok.AmberSoft, tok.Amber)
 							} else {
-								v.Text(c, fmt.Sprintf("%d", item.Count)).FontSize(11).Color(tok.TextFaint)
+								v.Text(countLabel).FontSize(11).Color(tok.TextFaint)
 							}
 						}
 					})
@@ -373,31 +651,31 @@ func (a *App) drawSidebar(c v.C, tok views.Tokens) {
 				}
 			})
 
-			v.Divider(c)
-			v.Text(c, "书库与问答").FontSize(11).Color(tok.TextFaint).PadX(4)
+			v.Divider()
+			v.Text("书库与问答").FontSize(11).Color(tok.TextFaint).PadX(4)
 
-			v.Scroll(c).Grow(1).Children(func() {
-				v.Column(c).Gap(2).Children(func() {
+			v.Scroll().Grow(1).Children(func() {
+				v.Column().Gap(2).Children(func() {
 					for i := range a.m.libraries {
 						lib := a.m.libraries[i]
 						libDir := lib.Dir
-						libCtx := c.Key("lib:" + libDir)
 						chev := views.IconChevronRight
 						if lib.Active {
 							chev = views.IconChevronDown
 						}
-						row := v.Row(libCtx).Radius(6).PadX(6).PadY(5).Gap(5).Items(v.Center).Hit(v.ID(libCtx), lib.Name).Children(func() {
-							v.Icon(c, chev).Size(12, 12).Color(tok.TextFaint)
-							nameTxt := v.Text(c, views.TruncateLabel(lib.Name, 16)).FontSize(12).Grow(1)
+						v.Key("lib:" + libDir)
+						row := v.Row().Radius(6).PadX(6).PadY(5).Gap(5).Items(v.Center).Hit(v.ID(), lib.Name).Children(func() {
+							v.Icon(chev).Size(12, 12).Color(tok.TextFaint)
+							nameTxt := v.Text(views.TruncateLabel(lib.Name, 16)).FontSize(12).Grow(1)
 							if lib.Active {
 								nameTxt.Bold().Color(tok.Text)
 							} else {
 								nameTxt.Color(tok.TextMuted)
 							}
 							if lib.Active {
-								v.Row(c).Size(6, 6).Radius(999).Background(tok.Accent)
+								v.Row().Size(6, 6).Radius(999).Background(tok.Accent)
 							}
-							if v.Button(c, "").Icon(views.IconPlus).IconOnly().XSmall().Ghost().Tooltip("在此书库提问").Clicked() {
+							if v.Button("").Icon(views.IconPlus).IconOnly().XSmall().Ghost().Tooltip("在此书库提问").Clicked() {
 								if !lib.Active {
 									a.switchLibrary(libDir)
 								}
@@ -419,16 +697,16 @@ func (a *App) drawSidebar(c v.C, tok views.Tokens) {
 									tFg = tok.Text
 								}
 								outKind := a.threadOutputBadge(thread)
-								tCtx := c.Key("th:" + thread.ID)
-								tRow := v.Row(tCtx).Background(tBg).Radius(6).PadSides(5, 8, 5, 18).Gap(6).Items(v.Center).Hit(v.ID(tCtx), thread.Title).Children(func() {
-									v.Icon(c, views.IconFileText).Size(12, 12).Color(tok.TextFaint)
-									tTxt := v.Text(c, views.TruncateLabel(thread.Title, 14)).FontSize(12).Color(tFg).Grow(1)
+								v.Key("th:" + thread.ID)
+								tRow := v.Row().Background(tBg).Radius(6).PadSides(5, 8, 5, 18).Gap(6).Items(v.Center).Hit(v.ID(), thread.Title).Children(func() {
+									v.Icon(views.IconFileText).Size(12, 12).Color(tok.TextFaint)
+									tTxt := v.Text(views.TruncateLabel(thread.Title, 14)).FontSize(12).Color(tFg).Grow(1)
 									if tActive {
 										tTxt.Bold()
 									}
 									if outKind != "" {
-										v.Row(c).Background(tok.CardAlt).Border(1, tok.Border).Radius(4).PadX(4).PadY(1).Children(func() {
-											v.Text(c, outKind).FontSize(9.5).Color(tok.TextFaint).Bold()
+										v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(4).PadX(4).PadY(1).Children(func() {
+											v.Text(outKind).FontSize(9.5).Color(tok.TextFaint).Bold()
 										})
 									}
 								})
@@ -436,6 +714,13 @@ func (a *App) drawSidebar(c v.C, tok views.Tokens) {
 									a.m.thread.ThreadID = thread.ID
 									a.m.thread.Title = thread.Title
 									a.m.thread.Messages = thread.Messages
+									a.m.thread.SelectedBookID = ""
+									a.m.thread.Busy = false
+									a.m.thread.BusyNote = ""
+									a.m.thread.OutOfScopeHints = nil
+									if len(thread.BookIDs) > 0 {
+										a.m.thread.SelectedBookID = thread.BookIDs[0]
+									}
 									a.activateTab("thread")
 								}
 							}
@@ -446,15 +731,15 @@ func (a *App) drawSidebar(c v.C, tok views.Tokens) {
 		})
 
 		// Compact bottom utility footer.
-		v.Row(c).Height(1).FillWidth().Background(tok.Border)
-		v.Row(c).Height(36).PadX(8).Gap(2).Items(v.Center).Children(func() {
-			v.Row(c).Size(6, 6).Radius(999).Background(tok.Green)
-			v.Text(c, "MCP").FontSize(11).Color(tok.TextMuted).PadLeft(3)
-			if v.Button(c, "引导").XSmall().Ghost().Clicked() {
+		v.Row().Height(1).FillWidth().Background(tok.Border)
+		v.Row().Height(36).PadX(8).Gap(2).Items(v.Center).Children(func() {
+			v.Row().Size(6, 6).Radius(999).Background(tok.Green)
+			v.Text("MCP").FontSize(11).Color(tok.TextMuted).PadLeft(3)
+			if v.Button("引导").XSmall().Ghost().Clicked() {
 				a.activateTab("onboarding")
 			}
-			v.Spacer(c)
-			if v.Button(c, "").Icon(views.IconSearch).IconOnly().XSmall().Ghost().Tooltip("命令面板 (⌘K)").Clicked() {
+			v.Spacer()
+			if v.Button("").Icon(views.IconSearch).IconOnly().XSmall().Ghost().Tooltip("命令面板 (" + views.ShortcutHint(views.ActionCommandPalette) + ")").Clicked() {
 				a.m.palette.Open = true
 				a.m.palette.Query = ""
 			}
@@ -462,12 +747,12 @@ func (a *App) drawSidebar(c v.C, tok views.Tokens) {
 			if a.m.settings.DarkMode {
 				themeIcon = views.IconSun
 			}
-			if v.Button(c, "").Icon(themeIcon).IconOnly().XSmall().Ghost().Tooltip("切换深浅色主题").Clicked() {
+			if v.Button("").Icon(themeIcon).IconOnly().XSmall().Ghost().Tooltip("切换深浅色主题").Clicked() {
 				a.m.settings.DarkMode = !a.m.settings.DarkMode
 				a.refreshTheme()
 				a.persistPrefs()
 			}
-			if v.Button(c, "").Icon(views.IconSettings).IconOnly().XSmall().Ghost().Tooltip("设置中心").Clicked() {
+			if v.Button("").Icon(views.IconSettings).IconOnly().XSmall().Ghost().Tooltip("设置中心 (" + views.ShortcutHint(views.ActionSettings) + ")").Clicked() {
 				a.activateTab("settings")
 			}
 		})
@@ -495,20 +780,38 @@ func orDefaultStr(s, fallback string) string {
 	return s
 }
 
-func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
+func (a *App) drawMainWorkspace(tok views.Tokens) {
+	a.m.library.OCR = a.ocr
+	a.m.reader.OCR = a.ocr
 	switch a.m.active {
 	case "wiki":
-		views.RenderWiki(c, tok, &a.m.wiki, views.WikiActions{
+		views.RenderWiki(tok, &a.m.wiki, views.WikiActions{
 			OnSelectPage: func(slug string) {
 				a.selectWikiPage(slug)
 			},
 			OnSelectCite: func(anchorID string) {
 				a.inspectAnchor(anchorID)
 			},
+			OnOpenWikiLink: func(slug string) {
+				a.selectWikiPage(slug)
+			},
+			OnChangeMode: func(mode string) {
+				a.m.wiki.Mode = mode
+				a.m.wiki.Editing = mode != "read"
+				if mode == "split" {
+					a.m.inspector.Open = false
+				}
+				if a.m.wiki.Editing {
+					a.m.wiki.EditBody = a.m.wiki.Markdown
+				}
+			},
 			OnToggleEdit: func() {
 				a.m.wiki.Editing = !a.m.wiki.Editing
 				if a.m.wiki.Editing {
+					a.m.wiki.Mode = "source"
 					a.m.wiki.EditBody = a.m.wiki.Markdown
+				} else {
+					a.m.wiki.Mode = "read"
 				}
 			},
 			OnSaveEdit: func() {
@@ -527,13 +830,17 @@ func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
 		})
 
 	case "map":
-		views.RenderMap(c, tok, &a.m.mapState, views.MapActions{
+		views.RenderMap(tok, &a.m.mapState, views.MapActions{
 			OnSelectNode: func(slug string) {
 				a.m.mapState.SelectedSlug = slug
 			},
 			OnOpenWiki: func(slug string) {
 				a.selectWikiPage(slug)
 				a.m.active = "wiki"
+			},
+			OnAskNode: func(slug, title string) {
+				a.startNewThread()
+				a.m.thread.Input = fmt.Sprintf("结合当前书库，深入解析概念「%s」的定义、演进与不同作者的立场分歧：", title)
 			},
 			OnCompileNode: func(slug string) {
 				a.rebuildWikiPageAsync(slug)
@@ -544,47 +851,39 @@ func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
 		})
 
 	case "outputs":
-		views.RenderOutputs(c, tok, &a.m.outputs, views.OutputsActions{
+		views.RenderOutputs(tok, &a.m.outputs, views.OutputsActions{
+			OnNewThread: func() {
+				a.startNewThread()
+			},
+			OnSelectDoc: func(id string) {
+				a.m.outputs.SelectedID = id
+				a.verifyOutputByID(id)
+			},
 			OnSelectCite: func(anchorID string) {
 				a.inspectAnchor(anchorID)
 			},
 			OnSaveMD: func(id, md string) {
-				for i := range a.m.workspace.Outputs {
-					if a.m.workspace.Outputs[i].ID == id {
-						a.m.workspace.Outputs[i].Markdown = md
-						a.m.workspace.Outputs[i].UpdatedAt = views.NowStamp()
-					}
-				}
-				a.m.outputs.Items = a.m.workspace.Outputs
-				if a.svc != nil && a.svc.Lib != nil {
-					_ = views.SaveWorkspaceData(a.svc.Lib.Root, a.m.workspace)
-				}
-				a.m.toasts.Show("产出已保存", "", v.ToastSuccess)
+				a.saveOutputMarkdown(id, md)
 			},
 			OnExportDoc: func(doc views.OutputDoc) {
 				a.exportOutputDoc(doc)
 			},
+			OnExportPPTX: func(doc views.OutputDoc) {
+				a.exportOutputPPTX(doc)
+			},
+			OnExportMarp: func(doc views.OutputDoc) {
+				a.exportOutputMarp(doc)
+			},
+			OnVerifyDoc: func(doc views.OutputDoc) {
+				a.verifyOutputDoc(doc)
+			},
 			OnDeleteDoc: func(id string) {
-				var next []views.OutputDoc
-				for _, d := range a.m.workspace.Outputs {
-					if d.ID != id {
-						next = append(next, d)
-					}
-				}
-				a.m.workspace.Outputs = next
-				a.m.outputs.Items = next
-				a.m.outputs.SelectedID = ""
-				if len(next) > 0 {
-					a.m.outputs.SelectedID = next[0].ID
-				}
-				if a.svc != nil && a.svc.Lib != nil {
-					_ = views.SaveWorkspaceData(a.svc.Lib.Root, a.m.workspace)
-				}
+				a.deleteOutput(id)
 			},
 		})
 
 	case "health":
-		views.RenderHealth(c, tok, &a.m.health, views.HealthActions{
+		views.RenderHealth(tok, &a.m.health, views.HealthActions{
 			OnRunBuild: func(mode, budgetUSD string, dryRun bool) {
 				a.runBuildAsync(mode, budgetUSD, dryRun)
 			},
@@ -604,7 +903,7 @@ func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
 		})
 
 	case "reader":
-		views.RenderReader(c, tok, &a.m.reader, views.ReaderActions{
+		views.RenderReader(tok, &a.m.reader, views.ReaderActions{
 			OnSelectChapter: func(sectionID string) {
 				a.loadReaderBook(a.m.reader.BookID, sectionID, "")
 			},
@@ -627,18 +926,46 @@ func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
 					a.m.inspector.Tab = "backlinks"
 				}
 			},
+			OnSelectPassage: func(index int, selectedText string) {
+				a.selectPassage(index, selectedText)
+			},
+			OnQuotePassage: func(index int) {
+				a.selectPassageForQuote(index)
+			},
+			OnRenderPage: func(pageIndex int) {
+				a.renderReaderPageAsync(pageIndex)
+			},
+			OnStartBookOCR: func(bookID string) {
+				a.startBookOCR(bookID)
+			},
+			OnAdoptBookOCR: func() {
+				a.adoptBookOCR()
+			},
+			OnCancelBookOCR: func() {
+				a.cancelBookOCR()
+			},
+			OnKeepBookOCR: func() {
+				a.keepBookOCR()
+			},
+			OnOpenOCRPlugins: func() {
+				a.openOCRPlugins()
+			},
 		})
 
 	case "thread":
-		views.RenderThread(c, tok, &a.m.thread, views.ThreadActions{
-			OnSend: func(prompt, outputMode string) {
-				a.sendThreadQueryAsync(prompt, outputMode)
+		views.RenderThread(tok, &a.m.thread, views.ThreadActions{
+			OnSend: func(prompt, outputMode, model, bookID string) {
+				a.sendThreadQueryAsync(prompt, outputMode, model, bookID)
 			},
 			OnNewThread: func() {
 				a.startNewThread()
 			},
 			OnSelectCite: func(anchorID string) {
 				a.inspectAnchor(anchorID)
+			},
+			OnOpenWikiLink: func(slug string) {
+				a.selectWikiPage(slug)
+				a.activateTab("wiki")
 			},
 			OnOpenOutput: func(outputID string) {
 				a.m.outputs.SelectedID = outputID
@@ -650,7 +977,7 @@ func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
 		})
 
 	case "onboarding":
-		views.RenderOnboarding(c, tok, &a.m.onboarding, views.OnboardingActions{
+		views.RenderOnboarding(tok, &a.m.onboarding, views.OnboardingActions{
 			OnSelectDir: func() {
 				a.openLibraryPicker()
 			},
@@ -675,7 +1002,7 @@ func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
 		})
 
 	case "settings":
-		views.RenderSettings(c, tok, &a.m.settings, views.SettingsActions{
+		views.RenderSettings(tok, &a.m.settings, views.SettingsActions{
 			OnThemeOrLayoutChanged: func() {
 				a.refreshTheme()
 				a.persistPrefs()
@@ -704,15 +1031,96 @@ func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
 			OnInstallUpdate: func() {
 				a.DownloadAndInstallUpdateAsync()
 			},
+			OnSavePageType: func(pt model.PageTypeSchema) {
+				a.savePageTypeSchema(pt)
+			},
+			OnDeletePageType: func(typeName string) {
+				a.deletePageTypeSchema(typeName)
+			},
+			OnResetPageType: func(typeName string) {
+				a.resetPageTypeSchema(typeName)
+			},
+			OnSavePrompt: func(name, content string) {
+				a.savePromptTemplate(name, content)
+			},
+			OnResetPrompt: func(name string) {
+				a.resetPromptTemplate(name)
+			},
+			OnSaveWikiRules: func(cfg model.SchemaWikiConfig) {
+				a.saveWikiSchemaRules(cfg)
+			},
+			OnResetWikiRules: func() {
+				a.resetWikiSchemaRules()
+			},
+			OnPickPluginPackage: func() {
+				a.pickPluginPackage()
+			},
+			OnConfirmPluginInstall: func() {
+				a.confirmPluginInstall()
+			},
+			OnCancelPluginInstall: func() {
+				a.cancelPluginInstall()
+			},
+			OnTestPlugin: func(id string) {
+				a.testPlugin(id)
+			},
+			OnCancelPluginTest: func(id string) {
+				a.cancelPluginTest(id)
+			},
+			OnSetPluginEnabled: func(id string, enabled bool) {
+				a.setPluginEnabled(id, enabled)
+			},
+			OnUninstallPlugin: func(id string, purgeData bool) {
+				a.uninstallPlugin(id, purgeData)
+			},
+			OnOpenPluginConfig: func(id string) {
+				a.openPluginConfig(id)
+			},
+			OnClosePluginConfig: func() {
+				a.closePluginConfig()
+			},
+			OnSavePluginConfig: func(testAfter bool) {
+				a.savePluginConfig(testAfter)
+			},
+			OnPickPluginConfigPath: func(key string) {
+				a.pickPluginConfigPath(key)
+			},
+			OnSaveScenePolicy: func(cfg model.ParsersConfig) {
+				a.saveSceneParserPolicy(cfg)
+			},
+			OnConfirmPluginGrant: func() {
+				a.confirmPluginGrant()
+			},
+			OnCancelPluginGrant: func() {
+				a.cancelPluginGrant()
+			},
+			OnSaveParserPolicy: func(cfg model.ParsersConfig) {
+				a.saveParserPolicy(cfg)
+			},
+			OnRunPluginDoctor: func(runCheck bool) {
+				a.runPluginDoctor(runCheck)
+			},
+			OnRegisterPlugin: func(in views.PluginRegisterInput) {
+				a.registerMachinePlugin(in)
+			},
+			OnTogglePluginAuto: func(id string, allowAuto bool) {
+				a.toggleMachinePluginAuto(id, allowAuto)
+			},
+			OnRemovePlugin: func(id string) {
+				a.removeMachinePlugin(id)
+			},
 		})
 
 	default: // "library"
-		views.RenderLibrary(c, tok, &a.m.library, views.LibraryActions{
+		views.RenderLibrary(tok, &a.m.library, views.LibraryActions{
 			OnImport: func() {
 				a.openBookPicker()
 			},
 			OnOpenDir: func() {
 				a.openLibraryPicker()
+			},
+			OnSelectLibrary: func(dir string) {
+				a.switchLibrary(dir)
 			},
 			OnReadBook: func(bookID string) {
 				a.loadReaderBook(bookID, "", "")
@@ -725,8 +1133,12 @@ func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
 				a.m.library.ViewMode = mode
 				a.persistPrefs()
 			},
+			OnSortChange: func(sortBy string) {
+				a.m.library.SortBy = sortBy
+				a.persistPrefs()
+			},
 			OnSelectBook: func(bookID string) {
-				a.m.library.SelectedBookID = bookID
+				a.selectLibraryBook(bookID)
 			},
 			OnToggleNew: func() {
 				a.m.library.ShowNewLib = !a.m.library.ShowNewLib
@@ -734,14 +1146,62 @@ func (a *App) drawMainWorkspace(c v.C, tok views.Tokens) {
 			OnCreateLib: func(name, dir string) {
 				a.createNewLibrary(name, dir)
 			},
+			OnFocusScope: func(scope model.Scope, label string) {
+				a.setFocusScope(scope, label)
+			},
+			OnClearFocus: func() {
+				a.clearFocusScope()
+			},
+			OnSaveClassification: func(bookID string, c model.BookClassification) {
+				a.saveBookClassification(bookID, c)
+			},
+			OnStartBookOCR: func(bookID string) {
+				a.startBookOCR(bookID)
+			},
+			OnAdoptBookOCR: func() {
+				a.adoptBookOCR()
+			},
+			OnCancelBookOCR: func() {
+				a.cancelBookOCR()
+			},
+			OnKeepBookOCR: func() {
+				a.keepBookOCR()
+			},
+			OnOpenOCRPlugins: func() {
+				a.openOCRPlugins()
+			},
 		})
 	}
 }
 
-func (a *App) drawStatusBar(c v.C, tok views.Tokens) {
-	summary := fmt.Sprintf("%s · %d 书 · %d Wiki · %d 产出",
+func (a *App) scopedBookCount() int {
+	if !a.m.library.FocusActive {
+		return len(a.m.library.Books)
+	}
+	if len(a.m.library.FocusBookIDs) == 0 {
+		return 0
+	}
+	allowed := make(map[string]bool, len(a.m.library.FocusBookIDs))
+	for _, id := range a.m.library.FocusBookIDs {
+		allowed[id] = true
+	}
+	n := 0
+	for _, b := range a.m.library.Books {
+		if allowed[b.ID] {
+			n++
+		}
+	}
+	return n
+}
+
+func (a *App) drawStatusBar(tok views.Tokens) {
+	bookSummary := fmt.Sprintf("%d 书", len(a.m.library.Books))
+	if a.m.library.FocusActive {
+		bookSummary = fmt.Sprintf("%d/%d 书（专注：%s）", a.scopedBookCount(), len(a.m.library.Books), views.TruncateLabel(orDefaultStr(a.m.library.FocusLabel, "范围"), 12))
+	}
+	summary := fmt.Sprintf("%s · %s · %d Wiki · %d 产出",
 		views.TruncateLabel(orDefaultStr(a.m.library.LibraryName, "书库"), 18),
-		len(a.m.library.Books),
+		bookSummary,
 		len(a.m.wiki.Items),
 		len(a.m.outputs.Items),
 	)
@@ -749,90 +1209,1942 @@ func (a *App) drawStatusBar(c v.C, tok views.Tokens) {
 	if !a.m.health.VectorOK {
 		vecDot = tok.Amber
 	}
-	v.Row(c).Height(26).Background(tok.Rail).PadX(12).Gap(10).Items(v.Center).Children(func() {
-		v.Text(c, summary).FontSize(11).Color(tok.TextMuted)
-		v.Row(c).Width(1).Height(12).Background(tok.Border)
-		vecCtx := c.Key("vec-status")
-		vecRow := v.Row(vecCtx).Gap(5).Items(v.Center).Hit(v.ID(vecCtx), "VectorSpace").Children(func() {
-			v.Row(c).Size(6, 6).Radius(999).Background(vecDot)
-			v.Text(c, "VectorSpace").FontSize(11).Color(tok.TextMuted)
+	v.Row().Height(28).Background(tok.Rail).PadX(12).Gap(10).Items(v.Center).Children(func() {
+		v.Text(summary).FontSize(11).Color(tok.TextMuted)
+		v.Row().Width(1).Height(12).Background(tok.Border)
+		v.Key("vec-status")
+		vecRow := v.Row().Gap(5).Items(v.Center).Hit(v.ID(), "VectorSpace").Children(func() {
+			views.StatusDot(vecDot)
+			v.Text("VectorSpace").FontSize(11).Color(tok.TextMuted)
 		})
 		if vecRow.Clicked() {
 			a.activateTab("health")
 		}
-		v.Spacer(c)
+		v.Spacer()
 		if a.m.updater.status == "available" {
-			uCtx := c.Key("update-pill")
-			uRow := v.Row(uCtx).Background(tok.AccentSoft).Border(1, tok.Accent).Radius(999).PadX(8).PadY(2).Hit(v.ID(uCtx), "更新可用").Children(func() {
-				v.Text(c, "有新版本 "+a.m.updater.latestVersion).FontSize(10.5).Bold().Color(tok.AccentText)
+			v.Key("update-pill")
+			uRow := v.Row().Background(tok.AccentSoft).Border(1, tok.Accent).Radius(999).PadX(8).PadY(2).Hit(v.ID(), "更新可用").Children(func() {
+				v.Text("有新版本 " + a.m.updater.latestVersion).FontSize(10.5).Bold().Color(tok.AccentText)
 			})
 			if uRow.Clicked() {
 				a.m.settings.Category = "general"
 				a.activateTab("settings")
 			}
 		}
-		v.Text(c, views.TruncateLabel(a.m.status, 42)).FontSize(11).Color(tok.TextMuted)
-		if v.Button(c, "⌘K").XSmall().Ghost().Clicked() {
+		if a.m.importing {
+			v.Key("import-progress")
+			v.Text(fmt.Sprintf("%d%%", a.m.importProgress)).FontSize(11).Mono().Color(tok.Accent)
+			if v.Button("取消导入").XSmall().Ghost().Tooltip("取消当前导入").Clicked() {
+				a.cancelImport()
+			}
+		}
+		v.Text(views.TruncateLabel(a.m.status, 42)).FontSize(11).Color(tok.TextMuted)
+		v.Key("cmd-palette-hint")
+		cmdBtn := v.Row().Hit(v.ID(), "命令面板").Children(func() {
+			views.Keycap(tok, views.ShortcutHint(views.ActionCommandPalette))
+		})
+		if cmdBtn.Clicked() {
 			a.m.palette.Open = true
+			a.m.palette.Query = ""
+			a.m.palette.Selected = 0
 		}
 	})
 }
 
 func (a *App) openBookPicker() {
+	title, pattern := a.bookPickerOptions()
+	ctx, _, gen, done := a.beginBackground()
 	go func() {
+		defer done()
+		if ctx.Err() != nil {
+			return
+		}
 		paths, err := app.OpenFiles(app.OpenFileOptions{
-			Title: "选择电子书 (EPUB / PDF / Markdown / TXT)",
+			Title: title,
 			Filters: []app.FileFilter{
-				{Name: "Books", Pattern: "*.epub;*.pdf;*.md;*.txt"},
+				{Name: "Books", Pattern: pattern},
 			},
 		})
-		if err != nil || len(paths) == 0 {
+		if err != nil || len(paths) == 0 || ctx.Err() != nil {
 			return
 		}
 		a.post(func() {
+			if a.libGenNow() != gen {
+				return
+			}
 			a.importFiles(paths)
 		})
 	}()
 }
 
 func (a *App) openLibraryPicker() {
+	ctx, _, gen, done := a.beginBackground()
 	go func() {
+		defer done()
+		if ctx.Err() != nil {
+			return
+		}
 		dir, err := app.OpenDirectory(app.OpenDirectoryOptions{
 			Title: "选择或打开 Ardea 书库目录",
 		})
-		if err != nil || strings.TrimSpace(dir) == "" {
+		if err != nil || strings.TrimSpace(dir) == "" || ctx.Err() != nil {
 			return
 		}
 		a.post(func() {
+			if a.libGenNow() != gen {
+				return
+			}
 			a.switchLibrary(dir)
 		})
 	}()
 }
 
-func (a *App) importFiles(paths []string) {
-	if a.svc == nil {
+func (a *App) confirmAnchor(anchorID string) {
+	if a.svc == nil || a.svc.Meta == nil || strings.TrimSpace(anchorID) == "" {
+		a.m.toasts.Show("确认失败", "书库或锚点未就绪", v.ToastError)
 		return
 	}
-	a.m.status = fmt.Sprintf("正在导入 %d 个文件...", len(paths))
+	updated, err := a.svc.ResolveNeedsReviewAnchor(context.Background(), anchorID, true)
+	if err != nil {
+		a.m.status = "确认锚点失败：" + err.Error()
+		a.m.toasts.Show("确认失败", err.Error(), v.ToastError)
+		return
+	}
+	a.inspectAnchor(anchorID)
+	a.loadWikiDirectory()
+	a.rebuildPaletteResults()
+	status := model.AnchorActive
+	if updated != nil && updated.Status != "" {
+		status = updated.Status
+	}
+	a.m.status = fmt.Sprintf("锚点 %s 已确认：状态 %s", anchorID, status)
+	a.m.toasts.Show("锚点已确认", "状态已更新为 "+string(status), v.ToastSuccess)
+}
+
+func (a *App) persistBookAnnotations(bookID string, all []views.Annotation) error {
+	if a.svc == nil || a.svc.Lib == nil {
+		return fmt.Errorf("未打开书库")
+	}
+	bookAnns := make([]views.Annotation, 0)
+	for _, an := range all {
+		if an.BookID == bookID {
+			bookAnns = append(bookAnns, an)
+		}
+	}
+	return views.SaveBookAnnotations(a.svc.Lib.Root, bookID, bookAnns)
+}
+
+func (a *App) addAnnotation(note string) {
+	note = strings.TrimSpace(note)
+	if note == "" {
+		return
+	}
+	bookID := a.m.reader.BookID
+	if a.svc == nil || a.svc.Lib == nil || strings.TrimSpace(bookID) == "" {
+		a.m.status = "保存批注失败：未打开书库或未选择原典书籍"
+		a.m.toasts.Show("保存批注失败", "未打开书库或未选择原典书籍", v.ToastError)
+		return
+	}
+	scope := workspace.AnnotationScopeBook
+	if strings.TrimSpace(a.m.reader.SectionID) != "" {
+		scope = workspace.AnnotationScopeSection
+	}
+	ann := views.Annotation{
+		ID:        workspace.NewID("ann"),
+		BookID:    bookID,
+		Scope:     scope,
+		SectionID: a.m.reader.SectionID,
+		Note:      note,
+		CreatedAt: views.NowStamp(),
+	}
+	quote := strings.TrimSpace(a.m.reader.SelectionQuote)
+	if quote != "" {
+		ann.Quote = quote
+		ann.ParagraphIdx = a.m.reader.SelectedPassage
+		ann.Original = &workspace.AnnotationOriginal{
+			RevisionID: a.m.reader.RevisionID,
+			Quote:      quote,
+		}
+		if a.m.reader.SelectedPassage >= 0 && a.m.reader.SelectedPassage < len(a.m.reader.PassageBlocks) {
+			meta := a.m.reader.PassageBlocks[a.m.reader.SelectedPassage]
+			ann.Original.PageLabel = meta.PageLabel
+			if meta.SectionID != "" {
+				ann.SectionID = meta.SectionID
+				if strings.TrimSpace(ann.SectionID) != "" {
+					scope = workspace.AnnotationScopeSection
+				}
+			}
+		}
+		if blk, rawStart, rawEnd, metaIdx, ok := a.locateSelectedQuote(quote, a.m.reader.SelectedPassage); ok {
+			if doc, err := a.loadCanonicalDocIR(bookID, a.m.reader.RevisionID); err == nil {
+				if minted, err := anchor.MintAnchorAt(doc, blk.BlockID, rawStart, rawEnd); err == nil {
+					scope = workspace.AnnotationScopeAnchor
+					ann.Scope = scope
+					ann.Anchor = minted
+					ann.ParagraphIdx = metaIdx
+					if strings.TrimSpace(minted.SectionID) != "" {
+						ann.SectionID = minted.SectionID
+					}
+					revID := strings.TrimSpace(minted.RevisionID)
+					if revID == "" {
+						revID = a.m.reader.RevisionID
+					}
+					pageLabel := minted.PageLabel
+					if strings.TrimSpace(pageLabel) == "" {
+						pageLabel = blk.PageLabel
+					}
+					ann.Original = &workspace.AnnotationOriginal{
+						RevisionID:  revID,
+						Quote:       quote,
+						SectionPath: append([]string(nil), minted.SectionPath...),
+						PageLabel:   pageLabel,
+					}
+				}
+			}
+		}
+		ann.Scope = scope
+	}
+	next := append(append([]views.Annotation(nil), a.m.workspace.Annotations...), ann)
+	if err := a.persistBookAnnotations(bookID, next); err != nil {
+		a.m.status = "保存批注失败：" + err.Error()
+		a.m.toasts.Show("保存批注失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.workspace.Annotations = next
+	a.syncReaderAnnotations()
+	a.m.inspector.NewNote = ""
+	a.m.toasts.Show("已保存批注", "", v.ToastSuccess)
+}
+
+func (a *App) deleteAnnotation(id string) {
+	var target *views.Annotation
+	for i := range a.m.workspace.Annotations {
+		if a.m.workspace.Annotations[i].ID == id {
+			target = &a.m.workspace.Annotations[i]
+			break
+		}
+	}
+	if target == nil {
+		return
+	}
+	bookID := target.BookID
+	next := make([]views.Annotation, 0, len(a.m.workspace.Annotations))
+	for _, an := range a.m.workspace.Annotations {
+		if an.ID != id {
+			next = append(next, an)
+		}
+	}
+	if err := a.persistBookAnnotations(bookID, next); err != nil {
+		a.m.status = "删除批注失败：" + err.Error()
+		a.m.toasts.Show("删除批注失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.workspace.Annotations = next
+	a.loadReaderBook(a.m.reader.BookID, a.m.reader.SectionID, a.m.reader.Highlight)
+	a.m.toasts.Show("已删除批注", "", v.ToastSuccess)
+}
+
+func (a *App) syncReaderAnnotations() {
+	bookID := a.m.reader.BookID
+	sectionID := a.m.reader.SectionID
+	var anns []views.Annotation
+	for _, an := range a.m.workspace.Annotations {
+		if an.BookID == bookID && (sectionID == "" || an.SectionID == sectionID) {
+			anns = append(anns, an)
+		}
+	}
+	a.m.inspector.Annotations = anns
+}
+
+func (a *App) selectPassage(index int, selectedText string) {
+	r := &a.m.reader
+	if index < 0 || index >= len(r.Passages) {
+		return
+	}
+	r.SelectedPassage = index
+	quote := strings.TrimSpace(selectedText)
+	if quote == "" {
+		quote = strings.TrimSpace(r.Passages[index])
+	}
+	r.SelectionQuote = quote
+	a.m.inspector.SelectedQuote = quote
+	a.m.inspector.SelectedPassageNum = index + 1
+	a.updateReaderPageTarget()
+	if quote != "" {
+		a.m.status = fmt.Sprintf("已选定第 %d 段，可直接保存原典锚定批注", index+1)
+	}
+}
+
+func (a *App) selectPassageForQuote(index int) {
+	a.selectPassage(index, "")
+	a.m.inspector.Open = true
+	a.m.inspector.Tab = "annotations"
+	a.syncReaderAnnotations()
+}
+
+func (a *App) updateReaderPageTarget() {
+	r := &a.m.reader
+	r.PDFCanPreview = false
+	r.PDFPageIndex = 0
+	r.PDFPageLabel = ""
+	if !r.BookIsPDF {
+		return
+	}
+	idx := r.SelectedPassage
+	if idx < 0 || idx >= len(r.PassageBlocks) {
+		return
+	}
+	meta := r.PassageBlocks[idx]
+	page := firstPageIndex(meta.Locations)
+	if page <= 0 {
+		return
+	}
+	r.PDFCanPreview = true
+	r.PDFPageIndex = page
+	r.PDFPageLabel = meta.PageLabel
+}
+
+func (a *App) renderReaderPageAsync(pageIndex int) {
+	svc := a.svc
+	bookID := a.m.reader.BookID
+	if svc == nil || strings.TrimSpace(bookID) == "" {
+		return
+	}
+	if pageIndex <= 0 {
+		if a.m.reader.PDFPageIndex > 0 {
+			pageIndex = a.m.reader.PDFPageIndex
+		} else {
+			pageIndex = 1
+		}
+	}
+	prevZoom := a.m.reader.PagePreview.Zoom
+	a.m.reader.PagePreview = views.PagePreviewState{BookID: bookID, PageIndex: pageIndex, Zoom: prevZoom, Loading: true}
+	ctx, _, gen, done := a.beginBackground()
 	go func() {
-		ctx := context.Background()
-		imported := 0
-		var lastErr error
-		for _, p := range paths {
-			if _, err := a.svc.AddBook(ctx, p, service.AddOptions{}); err != nil {
-				lastErr = err
+		defer done()
+		data, w, h, err := svc.RenderBookPage(ctx, bookID, pageIndex, 200)
+		var bmp gfx.Bitmap
+		var decErr error
+		if err == nil {
+			bmp, decErr = views.DecodePNGToBitmap(data)
+		}
+		a.post(func() {
+			if a.libGenNow() != gen {
+				return
+			}
+			if a.m.reader.BookID != bookID {
+				return
+			}
+			pv := views.PagePreviewState{BookID: bookID, PageIndex: pageIndex, Zoom: prevZoom}
+			switch {
+			case err != nil:
+				if ctx.Err() != nil {
+					pv.Error = "原页渲染已取消"
+				} else {
+					pv.Error = err.Error()
+				}
+			case decErr != nil:
+				pv.Error = "解码原页 PNG 失败：" + decErr.Error()
+			case !views.BitmapValid(bmp):
+				pv.Error = "原页图像为空或尺寸无效"
+			default:
+				pv.PNG = append([]byte(nil), data...)
+				pv.Bitmap = bmp
+				pv.Width = w
+				pv.Height = h
+				if pv.Width <= 0 {
+					pv.Width = bmp.Width
+				}
+				if pv.Height <= 0 {
+					pv.Height = bmp.Height
+				}
+				pv.Ready = true
+			}
+			a.m.reader.PagePreview = pv
+			if pv.Error != "" {
+				a.m.status = "原页渲染失败：" + pv.Error
+			} else {
+				a.m.status = fmt.Sprintf("已加载原页对照：第 %d 页", pageIndex)
+			}
+		})
+	}()
+}
+
+func (a *App) loadCanonicalDocIR(bookID, revID string) (*model.CanonicalDocument, error) {
+	if a.svc == nil || a.svc.Lib == nil || a.svc.Meta == nil {
+		return nil, fmt.Errorf("library unavailable")
+	}
+	revID = strings.TrimSpace(revID)
+	if revID == "" {
+		bk, err := a.svc.Meta.GetBook(context.Background(), bookID)
+		if err != nil {
+			return nil, err
+		}
+		if bk != nil {
+			revID = bk.ActiveRevID
+		}
+	}
+	if strings.TrimSpace(revID) == "" {
+		return nil, fmt.Errorf("missing active revision")
+	}
+	raw, err := os.ReadFile(a.svc.Lib.DocIRPath(bookID, revID))
+	if err != nil {
+		return nil, err
+	}
+	var doc model.CanonicalDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, err
+	}
+	return &doc, nil
+}
+
+func (a *App) locateSelectedQuote(quote string, preferred int) (model.Block, int, int, int, bool) {
+	metas := a.m.reader.PassageBlocks
+	if len(metas) == 0 {
+		return model.Block{}, 0, 0, 0, false
+	}
+	order := make([]int, 0, len(metas))
+	if preferred >= 0 && preferred < len(metas) {
+		order = append(order, preferred)
+	}
+	for i := range metas {
+		if i != preferred {
+			order = append(order, i)
+		}
+	}
+	for _, idx := range order {
+		meta := metas[idx]
+		blocks := meta.Blocks
+		if len(blocks) == 0 && strings.TrimSpace(meta.BlockID) != "" {
+			blocks = []model.Block{{
+				BlockID:   meta.BlockID,
+				RawText:   meta.RawText,
+				SectionID: meta.SectionID,
+				PageLabel: meta.PageLabel,
+				Locations: meta.Locations,
+			}}
+		}
+		if blk, start, end, ok := findQuoteRangeInBlocks(blocks, quote); ok {
+			return blk, start, end, idx, true
+		}
+	}
+	return model.Block{}, 0, 0, 0, false
+}
+
+func findQuoteRangeInBlocks(blocks []model.Block, quote string) (model.Block, int, int, bool) {
+	quote = strings.TrimSpace(quote)
+	if quote == "" {
+		return model.Block{}, 0, 0, false
+	}
+	for _, blk := range blocks {
+		if idx := strings.Index(blk.RawText, quote); idx >= 0 {
+			return blk, idx, idx + len(quote), true
+		}
+	}
+	qClean, _ := collapseWhitespaceWithMap(quote)
+	if qClean == "" {
+		return model.Block{}, 0, 0, false
+	}
+	for _, blk := range blocks {
+		rawClean, rawPos := collapseWhitespaceWithMap(blk.RawText)
+		idx := strings.Index(rawClean, qClean)
+		if idx < 0 || len(rawPos) == 0 || idx+len(qClean) > len(rawPos) {
+			continue
+		}
+		start := rawPos[idx]
+		end := rawPos[idx+len(qClean)-1] + 1
+		if start >= 0 && end <= len(blk.RawText) && start < end {
+			return blk, start, end, true
+		}
+	}
+	return model.Block{}, 0, 0, false
+}
+
+func collapseWhitespaceWithMap(raw string) (string, []int) {
+	out := make([]byte, 0, len(raw))
+	pos := make([]int, 0, len(raw))
+	inSpace := false
+	for i := 0; i < len(raw); {
+		r, size := utf8.DecodeRuneInString(raw[i:])
+		if unicode.IsSpace(r) {
+			if !inSpace && len(out) > 0 {
+				out = append(out, ' ')
+				pos = append(pos, i)
+				inSpace = true
+			}
+			i += size
+			continue
+		}
+		inSpace = false
+		for k := 0; k < size; k++ {
+			out = append(out, raw[i+k])
+			pos = append(pos, i+k)
+		}
+		i += size
+	}
+	if len(out) > 0 && out[len(out)-1] == ' ' {
+		out = out[:len(out)-1]
+		pos = pos[:len(pos)-1]
+	}
+	return string(out), pos
+}
+
+func (a *App) verifyOutputDoc(doc views.OutputDoc) {
+	if a.svc == nil || a.svc.Meta == nil {
+		a.m.outputs.Verify = &views.OutputVerifyState{OutputID: doc.ID, Checked: true, Error: "引文元数据不可用"}
+		return
+	}
+	report, err := pipeline.VerifyOutputCitations(context.Background(), a.svc.Meta, doc)
+	st := &views.OutputVerifyState{OutputID: doc.ID, Checked: true}
+	if err != nil {
+		st.Error = err.Error()
+		a.m.outputs.Verify = st
+		return
+	}
+	st.Valid = report.Valid
+	for _, it := range report.Items {
+		st.Items = append(st.Items, views.CitationCheckItem{
+			AnchorID:  it.AnchorID,
+			Status:    it.Status,
+			BookID:    it.BookID,
+			PageLabel: it.PageLabel,
+			Exact:     it.Exact,
+		})
+	}
+	a.m.outputs.Verify = st
+}
+
+func (a *App) verifyOutputByID(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" || a.svc == nil || a.svc.Meta == nil {
+		return
+	}
+	for _, doc := range a.m.outputs.Items {
+		if doc.ID == id {
+			a.verifyOutputDoc(doc)
+			return
+		}
+	}
+}
+
+func (a *App) pickPluginPackage() {
+	if a.svc == nil {
+		a.m.settings.PluginInstallErr = "未打开书库"
+		a.m.toasts.Show("无法安装插件包", "未打开书库", v.ToastError)
+		return
+	}
+	ctx, _, gen, done := a.beginBackground()
+	go func() {
+		defer done()
+		if ctx.Err() != nil {
+			return
+		}
+		paths, err := app.OpenFiles(app.OpenFileOptions{
+			Title: "选择 Ardea 插件包 (*.ardea-plugin, *.zip)",
+			Filters: []app.FileFilter{
+				{Name: "Ardea Plugin Packages", Pattern: "*.ardea-plugin;*.zip"},
+			},
+		})
+		if err != nil || len(paths) == 0 || ctx.Err() != nil {
+			return
+		}
+		pkgPath := paths[0]
+		pv, err := a.svc.InspectPluginPackage(ctx, pkgPath)
+		if ctx.Err() != nil {
+			return
+		}
+		a.post(func() {
+			if a.libGenNow() != gen || a.isClosed() {
+				return
+			}
+			if err != nil {
+				a.pendingPluginPath = ""
+				a.m.settings.PluginInstall = nil
+				a.m.settings.PluginInstallBusy = false
+				a.m.settings.PluginInstallErr = "插件包无法安装：" + err.Error()
+				a.m.toasts.Show("插件包预检失败", err.Error(), v.ToastError)
+				return
+			}
+			a.pendingPluginPath = pkgPath
+			a.m.settings.PluginInstall = pluginInstallPreviewFrom(pv)
+			a.m.settings.PluginInstallBusy = false
+			a.m.settings.PluginInstallErr = ""
+			a.m.settings.PluginStatusMsg = ""
+		})
+	}()
+}
+
+func pluginInstallPreviewFrom(pv *plugins.InstallPreview) *views.PluginInstallPreview {
+	if pv == nil {
+		return nil
+	}
+	out := &views.PluginInstallPreview{
+		ID:          pv.Manifest.ID,
+		Name:        pv.Manifest.Name,
+		Version:     pv.Manifest.Version,
+		Description: pv.Manifest.Description,
+		Author:      pv.Manifest.Author,
+		Extensions:  append([]string(nil), pv.Manifest.Extensions...),
+		Processing:  pv.Manifest.Processing,
+		TotalBytes:  pv.TotalBytes,
+		FileCount:   pv.FileCount,
+		Digest:      pv.Digest,
+		Conflict:    pv.Conflict,
+		Upgrade:     pv.Upgrade,
+	}
+	if pv.Existing != nil {
+		out.ExistingSource = pv.Existing.Source
+		out.OldVersion = pv.Existing.Version
+		out.OldDigest = library.EffectiveDigest(*pv.Existing)
+	}
+	return out
+}
+
+func (a *App) confirmPluginInstall() {
+	pv := a.m.settings.PluginInstall
+	if a.svc == nil || strings.TrimSpace(a.pendingPluginPath) == "" || pv == nil {
+		a.m.settings.PluginInstallErr = "没有待确认的插件包，请重新选择文件"
+		return
+	}
+	if a.m.settings.PluginInstallBusy {
+		return
+	}
+	pkgPath := a.pendingPluginPath
+	opts := plugins.InstallOptions{
+		AllowReplace:   pv.Conflict || pv.Upgrade || pv.ExistingSource != "",
+		ExpectedID:     pv.ID,
+		ExpectedDigest: pv.Digest,
+	}
+	a.m.settings.PluginInstallBusy = true
+	a.m.settings.PluginInstallErr = ""
+	ctx, _, gen, done := a.beginBackground()
+	go func() {
+		defer done()
+		res, err := a.svc.InstallPluginPackage(ctx, pkgPath, opts)
+		if ctx.Err() != nil {
+			return
+		}
+		a.post(func() {
+			if a.libGenNow() != gen || a.isClosed() {
+				return
+			}
+			a.m.settings.PluginInstallBusy = false
+			if err != nil {
+				a.m.settings.PluginInstallErr = "安装失败：" + err.Error()
+				a.m.toasts.Show("安装插件包失败", err.Error(), v.ToastError)
+				return
+			}
+			id := ""
+			if res != nil {
+				id = res.Manifest.ID
+			}
+			if id != "" {
+				delete(a.pluginTests, id)
+			}
+			a.pendingPluginPath = ""
+			a.m.settings.PluginInstall = nil
+			a.m.settings.PluginInstallErr = ""
+			a.refreshPluginsState()
+			name := id
+			for _, pl := range a.m.settings.Plugins {
+				if pl.ID == id {
+					name = pl.Name
+					break
+				}
+			}
+			a.m.settings.PluginStatusMsg = "已安装插件：" + orDefaultStr(name, id)
+			a.m.toasts.Show("插件已安装", orDefaultStr(name, id), v.ToastSuccess)
+		})
+	}()
+}
+
+func (a *App) cancelPluginInstall() {
+	if a.m.settings.PluginInstallBusy {
+		return
+	}
+	a.pendingPluginPath = ""
+	a.m.settings.PluginInstall = nil
+	a.m.settings.PluginInstallErr = ""
+}
+
+func (a *App) testPlugin(id string) {
+	id = strings.TrimSpace(id)
+	if a.svc == nil || id == "" || a.pluginTesting[id] {
+		return
+	}
+	if a.pluginTests == nil {
+		a.pluginTests = map[string]pluginTestResult{}
+	}
+	if a.pluginTesting == nil {
+		a.pluginTesting = map[string]bool{}
+	}
+	if a.pluginTestCancels == nil {
+		a.pluginTestCancels = map[string]context.CancelFunc{}
+	}
+	if a.pluginTestSeqs == nil {
+		a.pluginTestSeqs = map[string]uint64{}
+	}
+	digest, configRev := "", 0
+	for _, pl := range a.m.settings.Plugins {
+		if pl.ID == id {
+			digest = pl.Digest
+			configRev = pl.ConfigRev
+			break
+		}
+	}
+	delete(a.pluginTests, id)
+	a.pluginTestSeq++
+	seq := a.pluginTestSeq
+	ctx, cancel, gen, done := a.beginBackground()
+	a.pluginTesting[id] = true
+	a.pluginTestCancels[id] = cancel
+	a.pluginTestSeqs[id] = seq
+	a.refreshPluginsState()
+	a.m.settings.PluginStatusMsg = "正在后台测试插件…"
+	go func() {
+		defer done()
+		reports, err := a.svc.DoctorPlugins(ctx, id, true)
+		if ctx.Err() != nil {
+			return
+		}
+		result := doctorPluginResult(reports, err, digest)
+		result.ConfigRev = configRev
+		a.post(func() {
+			if a.libGenNow() != gen || a.isClosed() || a.pluginTestSeqs[id] != seq {
+				return
+			}
+			delete(a.pluginTesting, id)
+			delete(a.pluginTestCancels, id)
+			a.pluginTests[id] = result
+			a.refreshPluginsState()
+			name := id
+			for _, pl := range a.m.settings.Plugins {
+				if pl.ID == id {
+					name = pl.Name
+					break
+				}
+			}
+			switch result.Status {
+			case "pass":
+				a.m.settings.PluginStatusMsg = "测试通过：" + orDefaultStr(name, id)
+				a.m.toasts.Show("插件测试通过", orDefaultStr(name, id), v.ToastSuccess)
+			case "warn":
+				a.m.settings.PluginStatusMsg = "测试存在警告：" + orDefaultStr(name, id)
+				a.m.toasts.Show("插件测试存在警告", orDefaultStr(name, id), v.ToastWarning)
+			default:
+				a.m.settings.PluginStatusMsg = "测试失败：" + orDefaultStr(name, id)
+				a.m.toasts.Show("插件测试失败", orDefaultStr(name, id), v.ToastError)
+			}
+		})
+	}()
+}
+
+func doctorPluginResult(reports []service.PluginDoctorReport, err error, fallbackDigest string) pluginTestResult {
+	res := pluginTestResult{Digest: fallbackDigest, Status: "pass"}
+	if err != nil {
+		res.Status = "fail"
+		res.Errors = []string{err.Error()}
+		return res
+	}
+	if len(reports) == 0 {
+		res.Status = "fail"
+		res.Errors = []string{"未找到该插件"}
+		return res
+	}
+	rep := reports[0]
+	if rep.InstanceDigest != "" {
+		res.Digest = rep.InstanceDigest
+	}
+	res.Errors = append(res.Errors, rep.Errors...)
+	warn := false
+	if !rep.OK {
+		res.Status = "fail"
+	}
+	if !rep.Ran || rep.ApplicableRan == 0 {
+		warn = true
+	}
+	for _, c := range rep.Checks {
+		switch c.Status {
+		case "fail":
+			res.Status = "fail"
+			detail := strings.TrimSpace(c.Detail)
+			if detail != "" {
+				res.Errors = append(res.Errors, c.Name+": "+detail)
+			}
+		case "warning", "untested", "skipped":
+			warn = true
+		}
+	}
+	if res.Status == "fail" && len(res.Errors) == 0 {
+		res.Errors = []string{"插件真实样本测试未通过"}
+	}
+	if res.Status != "fail" && warn {
+		res.Status = "warn"
+	}
+	if res.Status == "warn" && len(res.Errors) == 0 {
+		res.Errors = nil
+	}
+	return res
+}
+
+func (a *App) cancelPluginTest(id string) {
+	id = strings.TrimSpace(id)
+	if !a.pluginTesting[id] {
+		return
+	}
+	if cancel := a.pluginTestCancels[id]; cancel != nil {
+		cancel()
+	}
+	delete(a.pluginTesting, id)
+	delete(a.pluginTestCancels, id)
+	if a.pluginTestSeqs == nil {
+		a.pluginTestSeqs = map[string]uint64{}
+	}
+	a.pluginTestSeq++
+	a.pluginTestSeqs[id] = a.pluginTestSeq
+	a.refreshPluginsState()
+	a.m.settings.PluginStatusMsg = "已取消测试"
+}
+
+func (a *App) setPluginEnabled(id string, enabled bool) {
+	if a.svc == nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	if err := a.svc.SetPluginEnabled(context.Background(), id, enabled); err != nil {
+		a.m.settings.PluginStatusMsg = "更新插件状态失败：" + err.Error()
+		a.m.toasts.Show("更新插件状态失败", err.Error(), v.ToastError)
+		return
+	}
+	a.refreshPluginsState()
+	name := id
+	for _, pl := range a.m.settings.Plugins {
+		if pl.ID == id {
+			name = pl.Name
+			break
+		}
+	}
+	label := "已启用"
+	if !enabled {
+		label = "已停用"
+	}
+	a.m.settings.PluginStatusMsg = label + "插件：" + orDefaultStr(name, id)
+	a.m.toasts.Show(label+"插件", orDefaultStr(name, id), v.ToastSuccess)
+}
+
+func (a *App) uninstallPlugin(id string, purgeData bool) {
+	if a.svc == nil || strings.TrimSpace(id) == "" {
+		return
+	}
+	name := id
+	source := ""
+	for _, pl := range a.m.settings.Plugins {
+		if pl.ID == id {
+			name = pl.Name
+			source = pl.Source
+			break
+		}
+	}
+	var err error
+	if source == "managed" {
+		err = a.svc.UninstallPlugin(context.Background(), id, purgeData)
+	} else {
+		err = a.svc.RemovePlugin(context.Background(), id)
+	}
+	if err != nil {
+		a.m.settings.PluginStatusMsg = "卸载失败：" + err.Error()
+		a.m.toasts.Show("卸载插件失败", err.Error(), v.ToastError)
+		return
+	}
+	if a.pluginTestCancels != nil {
+		if cancel := a.pluginTestCancels[id]; cancel != nil {
+			cancel()
+		}
+	}
+	delete(a.pluginTesting, id)
+	delete(a.pluginTestCancels, id)
+	delete(a.pluginTests, id)
+	if a.pluginTestSeq == 0 {
+		a.pluginTestSeq = 1
+	}
+	a.pluginTestSeq++
+	if a.pluginTestSeqs != nil {
+		a.pluginTestSeqs[id] = a.pluginTestSeq
+	}
+	a.refreshPluginsState()
+	a.m.settings.PluginStatusMsg = "已卸载插件：" + orDefaultStr(name, id)
+	a.m.toasts.Show("插件已卸载", orDefaultStr(name, id), v.ToastSuccess)
+}
+
+func (a *App) openPluginConfig(id string) {
+	id = strings.TrimSpace(id)
+	if a.svc == nil || id == "" {
+		return
+	}
+	view, err := a.svc.GetPluginSettings(context.Background(), id)
+	if err != nil {
+		a.m.settings.PluginStatusMsg = "读取插件配置失败：" + err.Error()
+		a.m.toasts.Show("读取插件配置失败", err.Error(), v.ToastError)
+		return
+	}
+	name, version, base := id, "", ""
+	for _, pl := range a.m.settings.Plugins {
+		if pl.ID == id {
+			if strings.TrimSpace(pl.Name) != "" {
+				name = pl.Name
+			}
+			version = pl.Version
+			base = pl.Processing
+			break
+		}
+	}
+	if strings.TrimSpace(base) == "" {
+		base = view.EffectiveProcessing
+	}
+	if strings.TrimSpace(base) == "" {
+		base = "local"
+	}
+	a.m.settings.PluginGrantPrompt = nil
+	a.pendingGrantCfg = nil
+	a.m.settings.PluginConfig = pluginConfigPageFromView(view, id, name, version, base)
+	a.m.settings.PluginStatusMsg = ""
+}
+
+func (a *App) closePluginConfig() {
+	a.m.settings.PluginConfig = nil
+}
+
+func pluginConfigPageFromView(view *plugins.SettingsView, id, name, version, baseProcessing string) *views.PluginConfigPageState {
+	page := &views.PluginConfigPageState{
+		PluginID:            id,
+		PluginName:          name,
+		PluginVersion:       version,
+		ExpectedConfigRev:   view.ConfigRev,
+		EffectiveProcessing: view.EffectiveProcessing,
+		BaseProcessing:      baseProcessing,
+		ConfigStatus:        view.ConfigStatus,
+		ConfigTrustDigest:   view.ConfigTrustDigest,
+		Values:              map[string]any{},
+		SecretInputs:        map[string]string{},
+		ClearedSecrets:      map[string]bool{},
+	}
+	if strings.TrimSpace(page.PluginName) == "" {
+		page.PluginName = id
+	}
+	for _, spec := range view.Settings {
+		f := views.PluginConfigFieldState{
+			Key:          spec.Key,
+			Type:         spec.Type,
+			Label:        spec.Label,
+			Description:  spec.Description,
+			Placeholder:  spec.Placeholder,
+			Group:        spec.Group,
+			Required:     spec.Required,
+			Readonly:     spec.Readonly,
+			PathKind:     spec.PathKind,
+			Default:      spec.Default,
+			Error:        view.Errors[spec.Key],
+			SecretStatus: view.SecretStatus[spec.Key],
+		}
+		if spec.Min != nil {
+			min := *spec.Min
+			f.Min = &min
+		}
+		if spec.Max != nil {
+			max := *spec.Max
+			f.Max = &max
+		}
+		for _, o := range spec.Options {
+			f.Options = append(f.Options, views.PluginConfigOption{
+				Value: o.Value, Label: o.Label, Description: o.Description, Processing: o.Processing,
+			})
+		}
+		if spec.ShowWhen != nil {
+			f.ShowWhen = &views.PluginConfigCondition{Key: spec.ShowWhen.Key, Values: append([]string(nil), spec.ShowWhen.Values...)}
+		}
+		val, has := view.Values[spec.Key]
+		if !has && spec.Default != nil {
+			val, has = spec.Default, true
+		}
+		switch spec.Type {
+		case "secret":
+			if f.SecretStatus == "" {
+				f.SecretStatus = "unset"
+			}
+		case "select":
+			if has {
+				f.Choice = pluginConfigValueString(val)
+			}
+		case "bool":
+			if b, ok := val.(bool); ok {
+				f.Bool = b
+			}
+		default:
+			if has {
+				f.Text = pluginConfigValueString(val)
+			}
+		}
+		page.Fields = append(page.Fields, f)
+	}
+	if msg := strings.TrimSpace(view.Errors[""]); msg != "" {
+		page.SaveError = "配置异常：" + msg
+	}
+	page.RefreshDerived()
+	return page
+}
+
+func pluginConfigValueString(val any) string {
+	switch x := val.(type) {
+	case string:
+		return x
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case int:
+		return strconv.Itoa(x)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	case json.Number:
+		return x.String()
+	default:
+		if val == nil {
+			return ""
+		}
+		return fmt.Sprint(val)
+	}
+}
+
+func (a *App) savePluginConfig(testAfter bool) {
+	pc := a.m.settings.PluginConfig
+	if a.svc == nil || pc == nil || pc.Busy {
+		return
+	}
+	pc.RefreshDerived()
+	id := pc.PluginID
+	hadGrants := a.pluginHasAutoGrants(id)
+	oldTrust := pc.ConfigTrustDigest
+	oldProc := pc.EffectiveProcessing
+	var unset []string
+	for i := range pc.Fields {
+		f := &pc.Fields[i]
+		if f.Type == "secret" && pc.ClearedSecrets[f.Key] {
+			unset = append(unset, f.Key)
+		}
+	}
+	view, err := a.svc.SavePluginSettings(context.Background(), id, plugins.SaveSettingsInput{
+		ExpectedConfigRev: pc.ExpectedConfigRev,
+		Values:            pc.Values,
+		Secrets:           pc.SecretInputs,
+		UnsetKeys:         unset,
+	})
+	if err != nil {
+		pc.SaveError = "保存失败：" + err.Error()
+		pc.SaveStatus = ""
+		return
+	}
+	trustChanged := oldTrust != view.ConfigTrustDigest || oldProc != view.EffectiveProcessing
+	a.refreshPluginsState()
+	name, version, base := pc.PluginName, pc.PluginVersion, pc.BaseProcessing
+	for _, pl := range a.m.settings.Plugins {
+		if pl.ID == id {
+			if strings.TrimSpace(pl.Name) != "" {
+				name = pl.Name
+			}
+			version = pl.Version
+			if strings.TrimSpace(pl.Processing) != "" {
+				base = pl.Processing
+			}
+			break
+		}
+	}
+	newPC := pluginConfigPageFromView(view, id, name, version, base)
+	switch {
+	case hadGrants && trustChanged:
+		newPC.SaveStatus = "已保存；由于处理模式或目标地址变更，相关书库的自动使用授权已自动撤销，需重新确认"
+	case view.ConfigStatus == "invalid":
+		newPC.SaveStatus = "配置已保存，但存在需要修正的错误"
+	case view.ConfigStatus == "incomplete":
+		newPC.SaveStatus = "配置已保存，但仍有必填项未完成"
+	default:
+		newPC.SaveStatus = "配置已保存"
+	}
+	a.m.settings.PluginConfig = newPC
+	a.m.settings.PluginStatusMsg = "插件配置已保存：" + name
+	if testAfter && view.ConfigStatus == "ready" {
+		a.testPlugin(id)
+	}
+}
+
+func (a *App) pluginHasAutoGrants(id string) bool {
+	if a.svc == nil || strings.TrimSpace(id) == "" {
+		return false
+	}
+	path := ""
+	if mgr := a.svc.PluginManager(); mgr != nil {
+		path = mgr.ConfigPath
+	}
+	if strings.TrimSpace(path) == "" {
+		path, _ = library.DefaultPluginsConfigPath()
+	}
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	cfg, err := library.LoadMachinePlugins(path)
+	if err != nil {
+		return false
+	}
+	for _, g := range cfg.AutoGrants {
+		if g.PluginID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) pickPluginConfigPath(key string) {
+	pc := a.m.settings.PluginConfig
+	if pc == nil {
+		return
+	}
+	var field *views.PluginConfigFieldState
+	for i := range pc.Fields {
+		if pc.Fields[i].Key == key {
+			field = &pc.Fields[i]
+			break
+		}
+	}
+	if field == nil {
+		return
+	}
+	pluginID, kind, label := pc.PluginID, field.PathKind, field.Label
+	ctx, _, gen, done := a.beginBackground()
+	go func() {
+		defer done()
+		if ctx.Err() != nil {
+			return
+		}
+		chosen := ""
+		if kind == "dir" {
+			dir, err := app.OpenDirectory(app.OpenDirectoryOptions{Title: "选择" + label})
+			if err != nil || strings.TrimSpace(dir) == "" || ctx.Err() != nil {
+				return
+			}
+			chosen = dir
+		} else {
+			paths, err := app.OpenFiles(app.OpenFileOptions{Title: "选择" + label, AllowMultiple: false})
+			if err != nil || len(paths) == 0 || ctx.Err() != nil {
+				return
+			}
+			chosen = paths[0]
+		}
+		a.post(func() {
+			if a.libGenNow() != gen || a.isClosed() {
+				return
+			}
+			cur := a.m.settings.PluginConfig
+			if cur == nil || cur.PluginID != pluginID {
+				return
+			}
+			for i := range cur.Fields {
+				if cur.Fields[i].Key == key {
+					cur.Fields[i].Text = chosen
+					cur.SaveError = ""
+					cur.RefreshDerived()
+					break
+				}
+			}
+		})
+	}()
+}
+
+func (a *App) saveSceneParserPolicy(cfg model.ParsersConfig) {
+	if a.svc == nil || a.svc.Lib == nil {
+		a.m.settings.PluginStatusMsg = "保存失败：未打开书库"
+		a.m.toasts.Show("保存失败", "未打开书库", v.ToastError)
+		return
+	}
+	cfg.OCRFallback = strings.ToLower(strings.TrimSpace(cfg.OCRFallback))
+	if cfg.OCRFallback == "" {
+		cfg.OCRFallback = "prompt"
+	}
+	cfg.OCRParser = strings.TrimSpace(cfg.OCRParser)
+	prompt, err := a.nextMissingSceneGrant(cfg)
+	if err != nil {
+		a.m.settings.PluginStatusMsg = "读取授权状态失败：" + err.Error()
+		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
+		return
+	}
+	if prompt != nil {
+		a.pendingGrantCfg = &cfg
+		a.m.settings.PluginGrantPrompt = prompt
+		a.m.settings.PluginStatusMsg = "请确认当前书库的插件授权后保存"
+		return
+	}
+	a.pendingGrantCfg = nil
+	a.m.settings.PluginGrantPrompt = nil
+	a.persistSceneParserPolicy(cfg)
+}
+
+type sceneGrantNeed struct {
+	prompt *views.PluginGrantPrompt
+}
+
+type sceneGrantSpec struct {
+	pluginID     string
+	purpose      string
+	scope        string
+	trigger      string
+	localAction  string
+	remoteAction string
+}
+
+func (a *App) currentLibraryName() string {
+	if a.svc == nil || a.svc.Lib == nil {
+		return ""
+	}
+	if name := strings.TrimSpace(a.svc.Lib.Config.Library.Name); name != "" {
+		return name
+	}
+	return filepath.Base(a.svc.Lib.Root)
+}
+
+func pluginEndpointInsecure(endpoint string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(endpoint)), "http://")
+}
+
+func (a *App) nextMissingSceneGrant(cfg model.ParsersConfig) (*views.PluginGrantPrompt, error) {
+	mgr := a.svc.PluginManager()
+	path := ""
+	if mgr != nil {
+		path = mgr.ConfigPath
+	}
+	if strings.TrimSpace(path) == "" {
+		var err error
+		path, err = library.DefaultPluginsConfigPath()
+		if err != nil {
+			return nil, err
+		}
+	}
+	mcfg, err := library.LoadMachinePlugins(path)
+	if err != nil {
+		return nil, err
+	}
+	check := func(spec sceneGrantSpec) *views.PluginGrantPrompt {
+		pluginID := strings.TrimSpace(spec.pluginID)
+		if pluginID == "" {
+			return nil
+		}
+		entry, ok := mcfg.Parsers[pluginID]
+		if !ok || !entry.IsEnabled() {
+			return nil
+		}
+		if library.HasValidAutoGrantScoped(mcfg, a.svc.Lib.Root, pluginID, spec.purpose, spec.scope) {
+			return nil
+		}
+		name := strings.TrimSpace(entry.Name)
+		if name == "" {
+			for _, pl := range a.m.settings.Plugins {
+				if pl.ID == pluginID && strings.TrimSpace(pl.Name) != "" {
+					name = pl.Name
+					break
+				}
+			}
+		}
+		if name == "" {
+			name = pluginID
+		}
+		proc := strings.ToLower(strings.TrimSpace(entry.EffectiveProcessing))
+		if proc == "" {
+			proc = strings.ToLower(strings.TrimSpace(entry.Processing))
+		}
+		if proc == "" {
+			proc = "local"
+		}
+		action := spec.localAction
+		if proc == "remote_service" {
+			action = spec.remoteAction
+		}
+		endpoints := append([]string(nil), entry.ActiveEndpoints...)
+		insecure := false
+		for _, ep := range endpoints {
+			if pluginEndpointInsecure(ep) {
+				insecure = true
+				break
+			}
+		}
+		return &views.PluginGrantPrompt{
+			PluginID:            pluginID,
+			PluginName:          name,
+			Purposes:            []string{spec.purpose},
+			Message:             fmt.Sprintf("允许 %s %s？其他书库仍需单独确认。", name, action),
+			LibraryName:         a.currentLibraryName(),
+			Purpose:             spec.purpose,
+			Scope:               spec.scope,
+			Trigger:             spec.trigger,
+			Processing:          proc,
+			ActiveEndpoints:     endpoints,
+			HasInsecureHTTP:     insecure,
+			ExpectedDigest:      library.EffectiveDigest(entry),
+			ExpectedConfigRev:   entry.ConfigRev,
+			ExpectedTrustDigest: entry.ConfigTrustDigest,
+		}
+	}
+	if strings.EqualFold(cfg.OCRFallback, "auto") {
+		spec := sceneGrantSpec{
+			pluginID:     cfg.OCRParser,
+			purpose:      "ocr_fallback",
+			scope:        ".pdf",
+			trigger:      "自动识别扫描版 PDF",
+			localAction:  "在本机自动识别当前书库中的扫描文档",
+			remoteAction: "将当前书库中的扫描文档发送至远端服务自动识别",
+		}
+		if p := check(spec); p != nil {
+			return p, nil
+		}
+	}
+	seenDocx := map[string]bool{}
+	for _, key := range []string{".docx", "docx"} {
+		id := strings.TrimSpace(cfg.ByExt[key])
+		if id == "" || seenDocx[id] {
+			continue
+		}
+		seenDocx[id] = true
+		spec := sceneGrantSpec{
+			pluginID:     id,
+			purpose:      "by_extension",
+			scope:        ".docx",
+			trigger:      "解析 .docx 文档",
+			localAction:  "在本机解析当前书库中的 Word 文档 (.docx)",
+			remoteAction: "将当前书库中的 Word 文档 (.docx) 发送至远端服务解析",
+		}
+		if p := check(spec); p != nil {
+			return p, nil
+		}
+	}
+	if p := check(sceneGrantSpec{
+		pluginID:     cfg.ByProfile["academic"],
+		purpose:      "by_profile",
+		scope:        "academic",
+		trigger:      "自动识别学术 PDF",
+		localAction:  "在本机解析当前书库中的学术 PDF",
+		remoteAction: "将当前书库中的学术 PDF 发送至远端服务解析",
+	}); p != nil {
+		return p, nil
+	}
+	return nil, nil
+}
+
+func (a *App) confirmPluginGrant() {
+	prompt := a.m.settings.PluginGrantPrompt
+	if a.svc == nil || prompt == nil || a.pendingGrantCfg == nil {
+		return
+	}
+	ctx := context.Background()
+	purposes := append([]string(nil), prompt.Purposes...)
+	if len(purposes) == 0 && prompt.Purpose != "" {
+		purposes = []string{prompt.Purpose}
+	}
+	scope := prompt.Scope
+	exp := service.PluginGrantExpectation{
+		ExpectedDigest:      prompt.ExpectedDigest,
+		ExpectedConfigRev:   prompt.ExpectedConfigRev,
+		ExpectedTrustDigest: prompt.ExpectedTrustDigest,
+	}
+	for _, purpose := range purposes {
+		if err := a.svc.GrantLibraryPluginAutoScoped(ctx, prompt.PluginID, purpose, scope, exp); err != nil {
+			a.m.settings.PluginStatusMsg = "授权失败：" + err.Error()
+			a.m.toasts.Show("授权失败", err.Error(), v.ToastError)
+			return
+		}
+	}
+	if err := a.svc.SetPluginAllowAuto(ctx, prompt.PluginID, true); err != nil {
+		for _, purpose := range purposes {
+			_ = a.svc.RevokeLibraryPluginAuto(ctx, prompt.PluginID, purpose)
+		}
+		a.m.settings.PluginStatusMsg = "授权失败：" + err.Error()
+		a.m.toasts.Show("授权失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.settings.PluginGrantPrompt = nil
+	cfg := *a.pendingGrantCfg
+	a.refreshPluginsState()
+	next, err := a.nextMissingSceneGrant(cfg)
+	if err != nil {
+		a.m.settings.PluginStatusMsg = "读取授权状态失败：" + err.Error()
+		a.m.toasts.Show("授权失败", err.Error(), v.ToastError)
+		return
+	}
+	if next != nil {
+		a.pendingGrantCfg = &cfg
+		a.m.settings.PluginGrantPrompt = next
+		a.m.settings.PluginStatusMsg = "已授权 " + prompt.PluginName + "，还需确认下一项解析授权"
+		return
+	}
+	a.persistSceneParserPolicy(cfg)
+}
+
+func (a *App) cancelPluginGrant() {
+	a.pendingGrantCfg = nil
+	a.m.settings.PluginGrantPrompt = nil
+	if a.svc != nil && a.svc.Lib != nil {
+		a.m.applyLibraryConfig(a.svc.Lib)
+		a.refreshPluginsState()
+	}
+	a.m.settings.PluginStatusMsg = "已取消授权，未保存更改"
+}
+
+func (a *App) persistSceneParserPolicy(cfg model.ParsersConfig) {
+	if err := a.writeParsersConfig(cfg); err != nil {
+		a.m.settings.PluginStatusMsg = "保存解析设置失败：" + err.Error()
+		a.m.toasts.Show("保存解析设置失败", err.Error(), v.ToastError)
+		return
+	}
+	a.pendingGrantCfg = nil
+	a.m.settings.PluginGrantPrompt = nil
+	a.m.settings.PluginStatusMsg = "当前书库解析设置已保存"
+	a.m.toasts.Show("解析设置已保存", "仅对当前书库生效", v.ToastSuccess)
+}
+
+func (a *App) writeParsersConfig(cfg model.ParsersConfig) error {
+	if a.svc == nil || a.svc.Lib == nil {
+		return fmt.Errorf("未打开书库")
+	}
+	current, err := library.LoadDiskConfig(filepath.Join(a.svc.Lib.Root, "ardea.toml"))
+	if err != nil {
+		return err
+	}
+	current.Parsers = cfg
+	if err := configimport.SaveConfigAtomic(a.svc.Lib.Root, current); err != nil {
+		return err
+	}
+	if err := a.svc.ReloadConfig(); err != nil {
+		return fmt.Errorf("已写入配置但重载失败：%w", err)
+	}
+	if a.svc.Lib != nil {
+		a.m.applyLibraryConfig(a.svc.Lib)
+	}
+	a.refreshPluginsState()
+	return nil
+}
+
+func (a *App) openOCRPlugins() {
+	choice := a.selectOCRPlugin()
+	a.m.settings.Category = "plugins"
+	if choice.NeedsConfig && choice.ID != "" {
+		a.openPluginConfig(choice.ID)
+	} else {
+		a.m.settings.PluginConfig = nil
+	}
+	a.activateTab("settings")
+}
+
+func (a *App) resetOCRState() {
+	if a.ocrCancel != nil {
+		a.ocrCancel()
+		a.ocrCancel = nil
+	}
+	a.ocrSeq++
+	a.pendingOCR = nil
+	a.ocr = &views.BookOCRState{}
+	a.m.library.OCR = a.ocr
+	a.m.reader.OCR = a.ocr
+}
+
+func (a *App) cancelOCRFlow() {
+	a.resetOCRState()
+}
+
+func (a *App) startBookOCR(bookID string) {
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" || a.svc == nil || a.svc.Lib == nil {
+		return
+	}
+	choice := a.selectOCRPlugin()
+	if choice.ID == "" || choice.NeedsConfig {
+		a.openOCRPlugins()
+		return
+	}
+	pluginID, pluginName := choice.ID, choice.Name
+	title := ""
+	for _, b := range a.m.library.Books {
+		if b.ID == bookID {
+			title = b.Title
+			break
+		}
+	}
+	if title == "" && a.svc.Meta != nil {
+		if bk, err := a.svc.Meta.GetBook(context.Background(), bookID); err == nil && bk != nil {
+			title = bk.Title
+		}
+	}
+	a.resetOCRState()
+	seq := a.ocrSeq
+	state := &views.BookOCRState{
+		BookID:     bookID,
+		BookTitle:  title,
+		ParserID:   pluginID,
+		ParserName: pluginName,
+		Stage:      "previewing",
+		Busy:       true,
+		Progress:   0.25,
+		Status:     "正在分析扫描页并生成识别预览…",
+	}
+	a.ocr = state
+	a.m.library.OCR = state
+	a.m.reader.OCR = state
+	ctx, cancel, gen, done := a.beginBackground()
+	a.ocrCancel = cancel
+	go func() {
+		defer done()
+		pv, err := a.svc.PreviewBookOCR(ctx, bookID, pluginID, true)
+		if ctx.Err() != nil {
+			return
+		}
+		a.post(func() {
+			if a.libGenNow() != gen || a.isClosed() || seq != a.ocrSeq || a.ocr != state {
+				return
+			}
+			a.ocrCancel = nil
+			state.Busy = false
+			if err != nil {
+				state.Stage = "preview_failed"
+				state.Progress = 1
+				state.Status = ""
+				state.Error = err.Error()
+				a.m.status = "文字识别失败：" + err.Error()
+				return
+			}
+			a.pendingOCR = pv
+			state.Stage = "preview_ready"
+			state.Progress = 1
+			state.Status = ""
+			state.Error = ""
+			if strings.TrimSpace(state.BookTitle) == "" {
+				state.BookTitle = title
+			}
+			if pv != nil {
+				state.Preview = &views.BookOCRPreview{
+					AddedTextPages:             pv.AddedTextPages,
+					AddedTextChars:             pv.AddedTextChars,
+					ExactAnchors:               pv.ExactAnchors,
+					NeedsReviewAnchors:         pv.NeedsReviewAnchors,
+					OrphanedAnchors:            pv.OrphanedAnchors,
+					UnmappedSectionAnnotations: pv.UnmappedSectionAnnotations,
+					QualityOK:                  pv.QualityOK,
+					QualityReason:              pv.QualityReason,
+					RequiresConfirmation:       pv.RequiresConfirmation,
+				}
+			}
+		})
+	}()
+}
+
+func (a *App) adoptBookOCR() {
+	if a.svc == nil || a.pendingOCR == nil || a.ocr == nil || a.ocr.Busy {
+		return
+	}
+	preview := a.pendingOCR
+	state := a.ocr
+	seq := a.ocrSeq
+	state.Stage = "committing"
+	state.Busy = true
+	state.Progress = 0.8
+	state.Status = "正在写入识别后的新版本并迁移引用…"
+	state.Error = ""
+	state.Preview = nil
+	ctx, cancel, gen, done := a.beginBackground()
+	a.ocrCancel = cancel
+	go func() {
+		defer done()
+		_, err := a.svc.CommitBookOCR(ctx, preview, !preview.QualityOK)
+		if ctx.Err() != nil {
+			return
+		}
+		a.post(func() {
+			if a.libGenNow() != gen || a.isClosed() || seq != a.ocrSeq || a.ocr != state {
+				return
+			}
+			a.ocrCancel = nil
+			if err != nil {
+				state.Busy = false
+				state.Stage = "commit_failed"
+				state.Progress = 1
+				state.Status = ""
+				state.Error = err.Error()
+				a.m.status = "采用识别版本失败：" + err.Error()
+				a.m.toasts.Show("采用识别版本失败", err.Error(), v.ToastError)
+				return
+			}
+			bookID := preview.BookID
+			a.ocr = &views.BookOCRState{}
+			a.pendingOCR = nil
+			a.m.library.OCR = a.ocr
+			a.m.reader.OCR = a.ocr
+			a.m.status = "已采用识别后的新版本"
+			a.refreshAll()
+			if a.svc != nil && a.svc.Meta != nil && bookID != "" {
+				a.loadReaderBook(bookID, "", "")
+			}
+			a.m.toasts.Show("已采用识别后的新版本", "引用与批注已迁移", v.ToastSuccess)
+		})
+	}()
+}
+
+func (a *App) cancelBookOCR() {
+	if a.ocr == nil || !a.ocr.Active() {
+		return
+	}
+	a.resetOCRState()
+	a.m.status = "已取消文字识别"
+}
+
+func (a *App) keepBookOCR() {
+	if a.ocr == nil || !a.ocr.Active() {
+		return
+	}
+	a.resetOCRState()
+	a.m.status = "已保留当前版本"
+}
+
+func (a *App) saveParserPolicy(cfg model.ParsersConfig) {
+	if a.svc == nil || a.svc.Lib == nil {
+		a.m.settings.PluginStatusMsg = "保存解析器策略失败：未打开书库"
+		a.m.toasts.Show("保存解析器策略失败", "未打开书库", v.ToastError)
+		return
+	}
+	cfg.OCRFallback = strings.ToLower(strings.TrimSpace(cfg.OCRFallback))
+	if cfg.OCRFallback == "" {
+		cfg.OCRFallback = "prompt"
+	}
+	cfg.OCRParser = strings.TrimSpace(cfg.OCRParser)
+	current, err := library.LoadDiskConfig(filepath.Join(a.svc.Lib.Root, "ardea.toml"))
+	if err != nil {
+		a.m.settings.PluginStatusMsg = "读取配置失败：" + err.Error()
+		a.m.toasts.Show("读取配置失败", err.Error(), v.ToastError)
+		return
+	}
+	current.Parsers = cfg
+	if err := configimport.SaveConfigAtomic(a.svc.Lib.Root, current); err != nil {
+		a.m.settings.PluginStatusMsg = "保存解析器策略失败：" + err.Error()
+		a.m.toasts.Show("保存解析器策略失败", err.Error(), v.ToastError)
+		return
+	}
+	if err := a.svc.ReloadConfig(); err != nil {
+		a.m.settings.PluginStatusMsg = "已写入解析器策略但重载失败：" + err.Error()
+		a.m.toasts.Show("重载配置失败", err.Error(), v.ToastError)
+		return
+	}
+	if a.svc.Lib != nil {
+		a.m.applyLibraryConfig(a.svc.Lib)
+	}
+	a.refreshPluginsState()
+	a.m.settings.PluginStatusMsg = "已保存解析器策略至 ardea.toml [parsers]"
+	a.m.toasts.Show("解析器策略已保存", "已写入 ardea.toml", v.ToastSuccess)
+}
+
+func (a *App) runPluginDoctor(runCheck bool) {
+	if a.svc == nil {
+		a.m.settings.PluginStatusMsg = "插件检查失败：未打开书库"
+		a.m.toasts.Show("插件检查失败", "未打开书库", v.ToastError)
+		return
+	}
+	reports, err := a.svc.DoctorPlugins(context.Background(), "", runCheck)
+	a.m.settings.PluginDoctorRan = true
+	a.m.settings.PluginDoctorReal = runCheck
+	if err != nil {
+		a.m.settings.PluginDoctor = nil
+		a.m.settings.PluginStatusMsg = "插件检查失败：" + err.Error()
+		a.m.toasts.Show("插件检查失败", err.Error(), v.ToastError)
+		return
+	}
+	results := make([]views.PluginDoctorResult, 0, len(reports))
+	for _, rep := range reports {
+		results = append(results, views.PluginDoctorResult{
+			ID:         rep.ID,
+			Executable: rep.Executable,
+			OK:         rep.OK,
+			Ran:        rep.Ran,
+			DigitalOK:  rep.DigitalOK,
+			ScanOK:     rep.ScanOK,
+			Errors:     append([]string(nil), rep.Errors...),
+		})
+	}
+	a.m.settings.PluginDoctor = results
+	if len(results) == 0 {
+		a.m.settings.PluginStatusMsg = "未登记外部解析器插件（无需检查）"
+	} else if runCheck {
+		a.m.settings.PluginStatusMsg = fmt.Sprintf("真实样本自检完成：%d 个插件", len(results))
+	} else {
+		a.m.settings.PluginStatusMsg = fmt.Sprintf("静态检查完成：%d 个插件", len(results))
+	}
+	a.m.toasts.Show("插件检查完成", a.m.settings.PluginStatusMsg, v.ToastInfo)
+}
+
+func (a *App) registerMachinePlugin(in views.PluginRegisterInput) {
+	id := strings.TrimSpace(in.ID)
+	if err := library.ValidateParserID(id); err != nil {
+		a.m.settings.PluginStatusMsg = "登记失败：" + err.Error()
+		a.m.toasts.Show("登记失败", err.Error(), v.ToastError)
+		return
+	}
+	cmd := strings.TrimSpace(in.Command)
+	if cmd == "" {
+		a.m.settings.PluginStatusMsg = "登记失败：可执行命令不能为空"
+		a.m.toasts.Show("登记失败", "可执行命令不能为空", v.ToastError)
+		return
+	}
+	path, err := library.DefaultPluginsConfigPath()
+	if err != nil {
+		a.m.settings.PluginStatusMsg = "读取本机 plugins.toml 路径失败：" + err.Error()
+		a.m.toasts.Show("登记失败", err.Error(), v.ToastError)
+		return
+	}
+	exts := make([]string, 0, len(in.Extensions))
+	for _, e := range in.Extensions {
+		e = strings.ToLower(strings.TrimSpace(e))
+		if e == "" {
+			continue
+		}
+		if !strings.HasPrefix(e, ".") {
+			e = "." + e
+		}
+		exts = append(exts, e)
+	}
+	if len(exts) == 0 {
+		exts = []string{".pdf"}
+	}
+	timeout := in.TimeoutSec
+	if timeout <= 0 {
+		timeout = 1800
+	}
+	entry := library.MachineParserEntry{
+		Command:      cmd,
+		Args:         append([]string(nil), in.Args...),
+		Extensions:   exts,
+		Capabilities: append([]string(nil), in.Capabilities...),
+		AllowAuto:    in.AllowAuto,
+		TimeoutSec:   timeout,
+		EnvPass:      append([]string(nil), in.EnvPass...),
+	}
+	if a.svc == nil {
+		a.m.settings.PluginStatusMsg = "登记失败：未打开书库"
+		return
+	}
+	if err := a.svc.RegisterManualPlugin(context.Background(), id, entry); err != nil {
+		a.m.settings.PluginStatusMsg = "登记失败：" + err.Error()
+		a.m.toasts.Show("登记失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.settings.ShowAddPluginForm = false
+	a.m.settings.NewPluginID = ""
+	a.m.settings.NewPluginCommand = ""
+	a.m.settings.NewPluginArgs = ""
+	a.m.settings.NewPluginExts = ""
+	a.m.settings.NewPluginCaps = ""
+	a.m.settings.NewPluginEnvPass = ""
+	a.m.settings.NewPluginTimeout = ""
+	a.m.settings.NewPluginAllowAuto = false
+	a.refreshPluginsState()
+	a.m.settings.PluginStatusMsg = fmt.Sprintf("已登记外部解析器 %s（%s）", id, path)
+	a.m.toasts.Show("解析器已登记", id, v.ToastSuccess)
+}
+
+func (a *App) toggleMachinePluginAuto(id string, allowAuto bool) {
+	if a.svc == nil {
+		a.m.settings.PluginStatusMsg = "更新授权失败：未打开书库"
+		return
+	}
+	if err := a.svc.SetPluginAllowAuto(context.Background(), id, allowAuto); err != nil {
+		a.m.settings.PluginStatusMsg = "更新授权失败：" + err.Error()
+		a.m.toasts.Show("更新授权失败", err.Error(), v.ToastError)
+		return
+	}
+	a.refreshPluginsState()
+	stateLabel := "已撤销 allow_auto"
+	if allowAuto {
+		stateLabel = "已授权 allow_auto"
+	}
+	a.m.settings.PluginStatusMsg = fmt.Sprintf("%s：%s", id, stateLabel)
+	a.m.toasts.Show("插件授权已更新", a.m.settings.PluginStatusMsg, v.ToastSuccess)
+}
+
+func (a *App) removeMachinePlugin(id string) {
+	if a.svc == nil {
+		a.m.settings.PluginStatusMsg = "移除失败：未打开书库"
+		return
+	}
+	if err := a.svc.RemovePlugin(context.Background(), id); err != nil {
+		a.m.settings.PluginStatusMsg = "移除失败：" + err.Error()
+		a.m.toasts.Show("移除失败", err.Error(), v.ToastError)
+		return
+	}
+	a.refreshPluginsState()
+	a.m.settings.PluginStatusMsg = fmt.Sprintf("已移除本机解析器 %s", id)
+	a.m.toasts.Show("已移除解析器", id, v.ToastSuccess)
+}
+
+func (a *App) saveOutputMarkdown(id, md string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		a.m.status = "保存产出失败：未打开书库"
+		a.m.toasts.Show("保存产出失败", "未打开书库", v.ToastError)
+		return
+	}
+	for i := range a.m.workspace.Outputs {
+		if a.m.workspace.Outputs[i].ID != id {
+			continue
+		}
+		doc := a.m.workspace.Outputs[i]
+		doc.Markdown = md
+		doc.UpdatedAt = views.NowStamp()
+		if err := views.SaveOutput(a.svc.Lib.Root, &doc); err != nil {
+			a.m.status = "保存产出失败：" + err.Error()
+			a.m.toasts.Show("保存产出失败", err.Error(), v.ToastError)
+			return
+		}
+		a.m.workspace.Outputs[i] = doc
+		a.m.outputs.Items = a.m.workspace.Outputs
+		a.m.toasts.Show("产出已保存", "", v.ToastSuccess)
+		return
+	}
+	a.m.toasts.Show("保存产出失败", "未找到产出："+id, v.ToastError)
+}
+
+func (a *App) deleteOutput(id string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		a.m.status = "删除产出失败：未打开书库"
+		a.m.toasts.Show("删除产出失败", "未打开书库", v.ToastError)
+		return
+	}
+	if err := views.DeleteOutput(a.svc.Lib.Root, id); err != nil {
+		a.m.status = "删除产出失败：" + err.Error()
+		a.m.toasts.Show("删除产出失败", err.Error(), v.ToastError)
+		return
+	}
+	next := make([]views.OutputDoc, 0, len(a.m.workspace.Outputs))
+	for _, d := range a.m.workspace.Outputs {
+		if d.ID != id {
+			next = append(next, d)
+		}
+	}
+	a.m.workspace.Outputs = next
+	a.m.outputs.Items = next
+	a.m.outputs.SelectedID = ""
+	if len(next) > 0 {
+		a.m.outputs.SelectedID = next[0].ID
+	}
+	a.rebuildPaletteResults()
+	a.m.toasts.Show("已删除产出", views.TruncateLabel(id, 24), v.ToastSuccess)
+}
+
+func (a *App) importFiles(paths []string) {
+	svc := a.svc
+	if svc == nil || len(paths) == 0 {
+		return
+	}
+	ctx, cancel, gen, done := a.beginBackground()
+	a.mu.Lock()
+	a.importToken++
+	token := a.importToken
+	a.importCancel = cancel
+	a.mu.Unlock()
+
+	a.m.importing = true
+	a.m.importProgress = 0
+	a.m.status = fmt.Sprintf("正在导入 %d 个文件...", len(paths))
+
+	go func() {
+		defer done()
+		var imported, skipped int
+		var warnings, failures []string
+		canceled := false
+		for idx, p := range paths {
+			if ctx.Err() != nil {
+				canceled = true
+				break
+			}
+			base := filepath.Base(p)
+			progressFn := func(percent int, msg string) {
+				if ctx.Err() != nil {
+					return
+				}
+				pct := percent
+				if pct < 0 {
+					pct = 0
+				}
+				if pct > 100 {
+					pct = 100
+				}
+				stage := msg
+				a.post(func() {
+					if a.libGenNow() != gen {
+						return
+					}
+					a.m.importProgress = pct
+					if strings.TrimSpace(stage) != "" {
+						a.m.status = fmt.Sprintf("导入中 %d/%d · %s (%d%%)", idx+1, len(paths), stage, pct)
+					} else {
+						a.m.status = fmt.Sprintf("导入中 %d/%d (%d%%)", idx+1, len(paths), pct)
+					}
+				})
+			}
+			res, err := svc.AddBook(ctx, p, service.AddOptions{ProgressFn: progressFn})
+			if err != nil {
+				if ctx.Err() != nil {
+					canceled = true
+					break
+				}
+				failures = append(failures, fmt.Sprintf("%s: %v", base, err))
+				continue
+			}
+			if res == nil {
+				continue
+			}
+			if res.Skipped {
+				skipped++
 			} else {
 				imported++
 			}
+			for _, w := range res.Warnings {
+				if strings.TrimSpace(w) == "" {
+					continue
+				}
+				warnings = append(warnings, fmt.Sprintf("%s: %s", base, w))
+			}
 		}
 		a.post(func() {
-			a.refreshAll()
-			if lastErr != nil {
-				a.m.status = fmt.Sprintf("导入完成 %d/%d（部分失败：%v）", imported, len(paths), lastErr)
-				a.m.toasts.Show("导入部分失败", lastErr.Error(), v.ToastWarning)
+			if a.libGenNow() != gen {
+				return
+			}
+			a.m.importing = false
+			a.m.importProgress = 0
+			a.mu.Lock()
+			if a.importToken == token {
+				a.importCancel = nil
+			}
+			a.mu.Unlock()
+			if imported > 0 || skipped > 0 || len(warnings) > 0 || len(failures) > 0 {
+				a.refreshAll()
+			}
+			summary := fmt.Sprintf("新增 %d，跳过 %d，警告 %d，失败 %d", imported, skipped, len(warnings), len(failures))
+			if canceled {
+				a.m.status = "导入已取消：" + summary
+				a.m.toasts.Show("导入已取消", summary, v.ToastInfo)
 			} else {
-				a.m.status = fmt.Sprintf("成功导入 %d 本书", imported)
-				a.m.toasts.Show("导入完成", fmt.Sprintf("已导入 %d 本书到当前书库", imported), v.ToastSuccess)
+				a.m.status = "导入完成：" + summary
+				if len(failures) == 0 && len(warnings) == 0 {
+					if imported > 0 || skipped > 0 {
+						a.m.toasts.Show("导入完成", fmt.Sprintf("已导入 %d 本书（跳过 %d）", imported, skipped), v.ToastSuccess)
+					}
+				}
+			}
+			if len(warnings) > 0 {
+				a.m.toasts.Show("导入警告", views.TruncateLabel(strings.Join(warnings, "；"), 120), v.ToastWarning)
+			}
+			if len(failures) > 0 {
+				a.m.toasts.Show("导入失败", views.TruncateLabel(strings.Join(failures, "；"), 120), v.ToastError)
 			}
 		})
 	}()
@@ -840,16 +3152,99 @@ func (a *App) importFiles(paths []string) {
 
 func (a *App) switchLibrary(dir string) {
 	dir = strings.TrimSpace(dir)
-	if dir == "" {
+	if dir == "" || a.isClosed() {
 		return
 	}
+	a.cancelBackground()
+	a.mu.Lock()
+	a.libGen++
+	a.mu.Unlock()
+	// Wait for old-library background work to exit before clearing state or
+	// swapping the service. post() is non-blocking, so tasks cannot deadlock here.
+	a.bgWG.Wait()
+
+	// Clear the previous library's in-memory state before opening the next one.
+	a.m.workspace = views.WorkspaceData{}
+	a.m.wiki = views.WikiViewState{TypeFilter: "all"}
+	a.m.wikiPages = map[string]*model.WikiPage{}
+	a.m.mapState.AllNodes = nil
+	a.m.mapState.AllEdges = nil
+	a.m.mapState.Nodes = nil
+	a.m.mapState.Edges = nil
+	a.m.mapState.SelectedSlug = ""
+	a.m.reader = views.ReaderViewState{Window: 2}
+	a.m.outputs = views.OutputsViewState{FilterKind: "all"}
+	a.m.thread.ThreadID = ""
+	a.m.thread.Title = "新对话"
+	a.m.thread.Messages = nil
+	a.m.thread.BookNames = nil
+	a.m.thread.SelectedBookID = ""
+	a.m.thread.Busy = false
+	a.m.thread.BusyNote = ""
+	a.m.thread.OutOfScopeHints = nil
+	a.m.thread.ScopeLabel = ""
+	a.m.FocusScope = model.Scope{}
+	a.m.FocusLabel = ""
+	a.m.FocusBookIDs = nil
+	a.m.focusAnchorMap = nil
+	a.m.library.FocusScope = model.Scope{}
+	a.m.library.FocusLabel = ""
+	a.m.library.FocusActive = false
+	a.m.library.FocusBookIDs = nil
+	a.m.library.SelectedBookID = ""
+	a.m.library.ClassBookID = ""
+	a.m.library.ClassTags = nil
+	a.m.library.ClassTagInput = ""
+	a.m.library.ClassProfile = ""
+	a.m.library.ClassTagSource = ""
+	a.m.library.ClassSuggestedTags = nil
+	a.m.library.ClassSuggestedProfile = ""
+	a.m.library.ClassStatus = ""
+	a.m.settings.Plugins = nil
+	a.m.settings.PluginDoctor = nil
+	a.m.settings.PluginDoctorRan = false
+	a.m.settings.PluginDoctorReal = false
+	a.m.settings.PluginStatusMsg = ""
+	a.m.settings.PluginWarnings = nil
+	a.m.settings.PluginInstall = nil
+	a.m.settings.PluginInstallBusy = false
+	a.m.settings.PluginInstallErr = ""
+	a.m.settings.PluginGrantPrompt = nil
+	a.m.settings.PluginConfig = nil
+	a.m.settings.ShowDevPlugins = false
+	a.pendingPluginPath = ""
+	a.pendingGrantCfg = nil
+	a.pluginTests = nil
+	a.pluginTesting = nil
+	a.pluginTestCancels = nil
+	a.pluginTestSeqs = nil
+	a.pluginTestSeq++
+	a.lowTextCache = map[string]bool{}
+	a.ocrSeq++
+	a.ocr = &views.BookOCRState{}
+	a.pendingOCR = nil
+	a.ocrCancel = nil
+	a.m.library.OCR = a.ocr
+	a.m.reader.OCR = a.ocr
+	a.m.inspector = views.InspectorState{Tab: "source"}
+	a.m.importing = false
+	a.m.importProgress = 0
+
 	if _, err := library.Init(dir); err != nil {
 		a.m.status = fmt.Sprintf("初始化书库失败：%v", err)
+		a.m.toasts.Show("初始化书库失败", err.Error(), v.ToastError)
+		if a.svc != nil {
+			a.refreshAll()
+		}
 		return
 	}
 	svc, err := service.Open(dir)
 	if err != nil {
 		a.m.status = fmt.Sprintf("打开书库失败：%v", err)
+		a.m.toasts.Show("打开书库失败", err.Error(), v.ToastError)
+		if a.svc != nil {
+			a.refreshAll()
+		}
 		return
 	}
 	if a.svc != nil {
@@ -857,10 +3252,9 @@ func (a *App) switchLibrary(dir string) {
 	}
 	a.svc = svc
 	a.engine = pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, svc.Budget)
-	_ = library.SaveDesktopState(a.m.statePath, dir)
-	a.m.wiki.Slug = ""
-	a.m.reader.BookID = ""
-	a.m.outputs.SelectedID = ""
+	if err := library.SaveDesktopState(a.m.statePath, dir); err != nil {
+		a.m.toasts.Show("保存书库状态失败", err.Error(), v.ToastWarning)
+	}
 	a.refreshAll()
 	a.m.status = "已切换书库：" + filepath.Base(dir)
 	a.m.toasts.Show("已切换书库", dir, v.ToastInfo)
@@ -916,24 +3310,36 @@ func (a *App) toggleCurrentWikiLock() {
 	pg.Frontmatter.Locked = !pg.Frontmatter.Locked
 	rendered, err := wiki.RenderPage(pg.Frontmatter, pg.Body)
 	if err != nil {
+		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
 		return
 	}
 	fullPath := filepath.Join(a.svc.Lib.WikiDir(), filepath.FromSlash(pg.RelPath))
 	if err := os.WriteFile(fullPath, []byte(rendered), 0o644); err != nil {
+		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
 		return
 	}
 	a.loadWikiDirectory()
 }
 
 func (a *App) rebuildWikiPageAsync(slug string) {
-	if a.engine == nil || slug == "" {
+	eng := a.engine
+	if eng == nil || slug == "" {
 		return
 	}
+	ctx, _, gen, done := a.beginBackground()
 	a.m.status = "正在重编 Wiki：" + slug
 	go func() {
-		err := a.engine.RebuildPage(context.Background(), slug)
+		defer done()
+		err := eng.RebuildPage(ctx, slug)
 		a.post(func() {
+			if a.libGenNow() != gen {
+				return
+			}
 			if err != nil {
+				if ctx.Err() != nil {
+					a.m.status = "已取消重编 Wiki"
+					return
+				}
 				a.m.status = "重编失败：" + err.Error()
 				a.m.toasts.Show("重编失败", err.Error(), v.ToastError)
 				return
@@ -955,148 +3361,303 @@ func (a *App) addMergeRule(canonicalSlug, alias string) {
 		return
 	}
 	mergesPath := filepath.Join(a.svc.Lib.Root, "curation", "merges.yaml")
-	_ = os.MkdirAll(filepath.Dir(mergesPath), 0o755)
+	if err := os.MkdirAll(filepath.Dir(mergesPath), 0o755); err != nil {
+		a.m.toasts.Show("写入 merges.yaml 失败", err.Error(), v.ToastError)
+		return
+	}
 	f, err := os.OpenFile(mergesPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err == nil {
-		_, _ = fmt.Fprintf(f, "\n# desktop merge\n%s: %s\n", alias, canonicalSlug)
+	if err != nil {
+		a.m.toasts.Show("写入 merges.yaml 失败", err.Error(), v.ToastError)
+		return
+	}
+	if _, err := fmt.Fprintf(f, "\n# desktop merge\n%s: %s\n", alias, canonicalSlug); err != nil {
 		_ = f.Close()
+		a.m.toasts.Show("写入 merges.yaml 失败", err.Error(), v.ToastError)
+		return
+	}
+	if err := f.Close(); err != nil {
+		a.m.toasts.Show("写入 merges.yaml 失败", err.Error(), v.ToastError)
+		return
 	}
 	a.m.mapState.MergeAlias = ""
 	a.m.toasts.Show("已写入 merges.yaml", fmt.Sprintf("%s → %s", alias, canonicalSlug), v.ToastSuccess)
 }
 
-func (a *App) startNewThread() {
-	id := fmt.Sprintf("th-%d", len(a.m.workspace.Threads)+1)
+func (a *App) saveThreadState(root, threadID, title string, bookIDs []string, messages []views.ThreadMessage) error {
+	for i := range a.m.workspace.Threads {
+		if a.m.workspace.Threads[i].ID != threadID {
+			continue
+		}
+		th := a.m.workspace.Threads[i]
+		th.Title = title
+		th.BookIDs = bookIDs
+		th.Messages = append([]views.ThreadMessage(nil), messages...)
+		th.UpdatedAt = views.NowStamp()
+		if root != "" {
+			if err := views.SaveThread(root, &th); err != nil {
+				return err
+			}
+		}
+		a.m.workspace.Threads[i] = th
+		return nil
+	}
+	return fmt.Errorf("未找到对话：%s", threadID)
+}
+
+func (a *App) appendThreadMessage(root, threadID string, msg views.ThreadMessage) ([]views.ThreadMessage, error) {
+	for i := range a.m.workspace.Threads {
+		if a.m.workspace.Threads[i].ID != threadID {
+			continue
+		}
+		th := a.m.workspace.Threads[i]
+		msgs := append(append([]views.ThreadMessage(nil), th.Messages...), msg)
+		th.Messages = msgs
+		th.UpdatedAt = views.NowStamp()
+		if root != "" {
+			if err := views.SaveThread(root, &th); err != nil {
+				return nil, err
+			}
+		}
+		a.m.workspace.Threads[i] = th
+		return msgs, nil
+	}
+	return nil, fmt.Errorf("未找到对话：%s", threadID)
+}
+
+func (a *App) startNewThread() bool {
+	root := ""
+	if a.svc != nil && a.svc.Lib != nil {
+		root = a.svc.Lib.Root
+	}
 	th := views.Thread{
-		ID:        id,
+		ID:        workspace.NewID("thr"),
 		Title:     "新对话",
+		Messages:  []views.ThreadMessage{},
 		UpdatedAt: views.NowStamp(),
+	}
+	if root != "" {
+		if err := views.SaveThread(root, &th); err != nil {
+			a.m.status = "保存对话失败：" + err.Error()
+			a.m.toasts.Show("保存对话失败", err.Error(), v.ToastError)
+			return false
+		}
 	}
 	a.m.workspace.Threads = append([]views.Thread{th}, a.m.workspace.Threads...)
 	a.m.thread.ThreadID = th.ID
 	a.m.thread.Title = th.Title
 	a.m.thread.BookNames = nil
+	a.m.thread.SelectedBookID = ""
 	a.m.thread.Messages = nil
-	a.m.active = "thread"
-	if a.svc != nil && a.svc.Lib != nil {
-		_ = views.SaveWorkspaceData(a.svc.Lib.Root, a.m.workspace)
-	}
+	a.m.thread.Busy = false
+	a.m.thread.BusyNote = ""
+	a.m.thread.OutOfScopeHints = nil
+	a.activateTab("thread")
+	return true
 }
 
 func (a *App) startNewThreadForBook(bookID string) {
-	a.startNewThread()
+	if !a.startNewThread() {
+		return
+	}
+	a.m.thread.SelectedBookID = bookID
 	for _, b := range a.m.library.Books {
-		if b.ID == bookID {
-			a.m.thread.Title = "关于《" + views.TruncateLabel(b.Title, 18) + "》"
-			a.m.thread.BookNames = []string{b.Title}
-			if len(a.m.workspace.Threads) > 0 {
-				a.m.workspace.Threads[0].BookIDs = []string{bookID}
-				a.m.workspace.Threads[0].Title = a.m.thread.Title
+		if b.ID != bookID {
+			continue
+		}
+		title := "关于" + views.FormatBookTitle(views.TruncateLabel(b.Title, 18))
+		a.m.thread.Title = title
+		a.m.thread.BookNames = []string{b.Title}
+		for i := range a.m.workspace.Threads {
+			if a.m.workspace.Threads[i].ID != a.m.thread.ThreadID {
+				continue
 			}
+			th := a.m.workspace.Threads[i]
+			th.BookIDs = []string{bookID}
+			th.Title = title
+			if a.svc != nil && a.svc.Lib != nil {
+				if err := views.SaveThread(a.svc.Lib.Root, &th); err != nil {
+					a.m.status = "保存对话失败：" + err.Error()
+					a.m.toasts.Show("保存对话失败", err.Error(), v.ToastError)
+					a.m.thread.Title = "新对话"
+					a.m.thread.BookNames = nil
+					return
+				}
+			}
+			a.m.workspace.Threads[i] = th
 			break
 		}
+		break
 	}
 }
 
-func (a *App) sendThreadQueryAsync(prompt, outputMode string) {
+func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string) {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		return
 	}
 	if a.m.thread.ThreadID == "" {
-		a.startNewThread()
+		if !a.startNewThread() {
+			return
+		}
 	}
+	targetSvc := a.svc
+	targetEngine := a.engine
+	if targetSvc == nil || targetSvc.Lib == nil {
+		a.m.toasts.Show("无法发送", "未打开书库", v.ToastError)
+		return
+	}
+	if targetEngine == nil {
+		a.m.thread.Busy = false
+		a.m.toasts.Show("无法发送", "检索引擎未就绪", v.ToastError)
+		return
+	}
+	targetRoot := targetSvc.Lib.Root
+	targetThreadID := a.m.thread.ThreadID
+	bookIDs := []string(nil)
+	if strings.TrimSpace(bookID) != "" {
+		bookIDs = []string{strings.TrimSpace(bookID)}
+	}
+	focusScope := model.NormalizeScope(a.m.FocusScope)
+	usedModel := strings.TrimSpace(modelName)
+	if usedModel == "" {
+		usedModel = targetSvc.Lib.Config.LLM.StrongModel
+	}
+	hasOutput := outputMode == "md" || outputMode == "ppt" || outputMode == "outline"
+
 	userMsg := views.ThreadMessage{
-		ID:        fmt.Sprintf("msg-%d", len(a.m.thread.Messages)+1),
+		ID:        workspace.NewID("msg"),
 		Role:      "user",
 		Text:      prompt,
 		CreatedAt: views.NowStamp(),
 	}
-	a.m.thread.Messages = append(a.m.thread.Messages, userMsg)
+	prevMessages := a.m.thread.Messages
+	title := a.m.thread.Title
+	if title == "新对话" {
+		title = views.TruncateLabel(prompt, 22)
+	}
+	newMessages := append(append([]views.ThreadMessage(nil), prevMessages...), userMsg)
+	if err := a.saveThreadState(targetRoot, targetThreadID, title, bookIDs, newMessages); err != nil {
+		a.m.status = "保存对话失败：" + err.Error()
+		a.m.toasts.Show("保存对话失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.thread.Title = title
+	a.m.thread.Messages = newMessages
+	a.m.thread.OutOfScopeHints = nil
+	a.m.thread.RequestTurnJump(countUserTurns(newMessages) - 1)
 	a.m.thread.Input = ""
 	a.m.thread.Busy = true
 	a.m.thread.BusyNote = "正在检索原典并生成回答..."
-	if a.m.thread.Title == "新对话" {
-		a.m.thread.Title = views.TruncateLabel(prompt, 22)
-	}
 
-	if a.engine == nil {
-		a.m.thread.Busy = false
-		return
-	}
+	ctx, _, gen, done := a.beginBackground()
 	go func() {
-		res, err := a.engine.Query(context.Background(), pipeline.QueryOptions{
+		defer done()
+		res, err := targetEngine.Query(ctx, pipeline.QueryOptions{
 			Question: prompt,
+			BookIDs:  bookIDs,
+			Scope:    focusScope,
+			Model:    modelName,
 		})
-		a.post(func() {
-			a.m.thread.Busy = false
-			if err != nil {
-				a.m.thread.Messages = append(a.m.thread.Messages, views.ThreadMessage{
-					ID:        fmt.Sprintf("msg-%d", len(a.m.thread.Messages)+1),
-					Role:      "assistant",
-					Text:      "检索或模型调用失败：" + err.Error(),
-					CreatedAt: views.NowStamp(),
+		var generated *workspace.OutputDoc
+		var genErr error
+		if err == nil && res != nil && hasOutput {
+			if ctx.Err() != nil {
+				genErr = ctx.Err()
+			} else {
+				generated, genErr = targetEngine.GenerateStructuredOutput(ctx, pipeline.StructuredOutputOptions{
+					Question:       prompt,
+					Answer:         res.Answer,
+					Kind:           outputMode,
+					BookIDs:        bookIDs,
+					Scope:          focusScope,
+					CitedAnchorIDs: res.CitedAnchorIDs,
+					Model:          modelName,
 				})
+			}
+		}
+		a.post(func() {
+			if a.libGenNow() != gen {
 				return
 			}
-			var cites []string
-			for _, cid := range res.CitedAnchorIDs {
-				if cid != "" {
-					cites = append(cites, cid)
-				}
+			if a.m.thread.ThreadID == targetThreadID {
+				a.m.thread.Busy = false
 			}
-			outID := ""
-			if outputMode == "md" || outputMode == "ppt" || outputMode == "outline" {
-				outID = fmt.Sprintf("out-%d", len(a.m.workspace.Outputs)+1)
-				doc := views.OutputDoc{
-					ID:        outID,
-					Kind:      outputMode,
-					Title:     views.TruncateLabel(prompt, 30),
-					ThreadID:  a.m.thread.ThreadID,
-					Summary:   views.TruncateLabel(res.Answer, 64),
-					Markdown:  res.Answer,
-					Cites:     cites,
-					UpdatedAt: views.NowStamp(),
-				}
-				if outputMode == "ppt" {
-					doc.Slides = []views.OutputSlide{
-						{Title: doc.Title, Bullets: splitBullets(res.Answer, 4), Notes: "由 Ardea 问答自动生成", Cites: cites},
-					}
-				} else if outputMode == "outline" {
-					doc.Rows = []views.OutlineRow{
-						{Section: "核心结论", Claim: doc.Title, Support: res.Answer, Source: strings.Join(cites, ", ")},
-					}
-				}
-				a.m.workspace.Outputs = append([]views.OutputDoc{doc}, a.m.workspace.Outputs...)
-				a.m.outputs.Items = a.m.workspace.Outputs
-				a.m.outputs.SelectedID = outID
-			}
-			a.m.thread.Messages = append(a.m.thread.Messages, views.ThreadMessage{
-				ID:        fmt.Sprintf("msg-%d", len(a.m.thread.Messages)+1),
+			assistant := views.ThreadMessage{
+				ID:        workspace.NewID("msg"),
 				Role:      "assistant",
-				Text:      res.Answer,
-				Cites:     cites,
-				OutputID:  outID,
+				Model:     usedModel,
 				CreatedAt: views.NowStamp(),
-			})
-			for i := range a.m.workspace.Threads {
-				if a.m.workspace.Threads[i].ID == a.m.thread.ThreadID {
-					a.m.workspace.Threads[i].Title = a.m.thread.Title
-					a.m.workspace.Threads[i].Messages = a.m.thread.Messages
-					a.m.workspace.Threads[i].UpdatedAt = views.NowStamp()
-					break
+			}
+			if err != nil {
+				assistant.Text = "检索或模型调用失败：" + err.Error()
+			} else if res == nil {
+				a.m.status = "检索失败：空结果"
+				a.m.toasts.Show("检索失败", "模型返回了空结果", v.ToastError)
+				assistant.Text = "检索或模型调用失败：空结果"
+			} else {
+				var cites []string
+				for _, cid := range res.CitedAnchorIDs {
+					if cid != "" {
+						cites = append(cites, cid)
+					}
+				}
+				assistant.Text = res.Answer
+				assistant.Cites = cites
+				if a.m.thread.ThreadID == targetThreadID {
+					a.m.thread.OutOfScopeHints = append([]string(nil), res.OutOfScopeHints...)
+				}
+				if hasOutput {
+					if genErr != nil {
+						a.m.status = "生成结构化产出失败：" + genErr.Error()
+						a.m.toasts.Show("生成产出失败", genErr.Error(), v.ToastError)
+					} else if generated != nil {
+						doc := *generated
+						now := views.NowStamp()
+						doc.ThreadID = targetThreadID
+						doc.CreatedAt = now
+						doc.UpdatedAt = now
+						if strings.TrimSpace(doc.Title) == "" {
+							doc.Title = views.TruncateLabel(prompt, 30)
+						}
+						outID := doc.ID
+						if sErr := views.SaveOutput(targetRoot, &doc); sErr != nil {
+							a.m.status = "保存产出失败：" + sErr.Error()
+							a.m.toasts.Show("保存产出失败", sErr.Error(), v.ToastError)
+						} else {
+							a.m.workspace.Outputs = append([]views.OutputDoc{doc}, a.m.workspace.Outputs...)
+							a.m.outputs.Items = a.m.workspace.Outputs
+							a.m.outputs.SelectedID = outID
+							assistant.OutputID = outID
+							a.verifyOutputByID(outID)
+						}
+					}
 				}
 			}
-			if a.svc != nil && a.svc.Lib != nil {
-				_ = views.SaveWorkspaceData(a.svc.Lib.Root, a.m.workspace)
+			msgs, aErr := a.appendThreadMessage(targetRoot, targetThreadID, assistant)
+			if aErr != nil {
+				a.m.status = "保存对话失败：" + aErr.Error()
+				a.m.toasts.Show("保存对话失败", aErr.Error(), v.ToastError)
+			} else if a.m.thread.ThreadID == targetThreadID {
+				a.m.thread.Messages = msgs
 			}
 			a.rebuildPaletteResults()
 		})
 	}()
 }
 
+func countUserTurns(msgs []views.ThreadMessage) int {
+	n := 0
+	for _, m := range msgs {
+		if m.Role == "user" {
+			n++
+		}
+	}
+	return n
+}
+
 func (a *App) saveMessageToWiki(msg views.ThreadMessage) {
 	if a.svc == nil || a.svc.Lib == nil {
+		a.m.toasts.Show("保存失败", "未打开书库", v.ToastError)
 		return
 	}
 	slug := fmt.Sprintf("notes/thread-%s", msg.ID)
@@ -1106,10 +3667,14 @@ func (a *App) saveMessageToWiki(msg views.ThreadMessage) {
 	}
 	rendered, err := wiki.RenderPage(fm, msg.Text)
 	if err != nil {
+		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
 		return
 	}
 	fullPath := filepath.Join(a.svc.Lib.WikiDir(), filepath.FromSlash(slug+".md"))
-	_ = os.MkdirAll(filepath.Dir(fullPath), 0o755)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
+		return
+	}
 	if err := os.WriteFile(fullPath, []byte(rendered), 0o644); err != nil {
 		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
 		return
@@ -1119,46 +3684,140 @@ func (a *App) saveMessageToWiki(msg views.ThreadMessage) {
 }
 
 func (a *App) exportOutputDoc(doc views.OutputDoc) {
+	a.exportOutputMarp(doc)
+}
+
+func exportCitationWarning(ver *views.OutputVerifyState) string {
+	if ver == nil || !ver.Checked || ver.Valid || ver.Error != "" {
+		return ""
+	}
+	bad := 0
+	for _, it := range ver.Items {
+		if strings.ToLower(strings.TrimSpace(it.Status)) != "active" {
+			bad++
+		}
+	}
+	if bad == 0 {
+		return ""
+	}
+	return fmt.Sprintf("注意：含 %d 条非 active 引文（待复核/缺失），导出文件已生成，建议核对原典。", bad)
+}
+
+func (a *App) exportOutputMarp(doc views.OutputDoc) {
 	if a.svc == nil || a.svc.Lib == nil {
 		return
 	}
+	a.verifyOutputDoc(doc)
 	outDir := filepath.Join(a.svc.Lib.Root, "export", "outputs")
 	outPath := filepath.Join(outDir, doc.ID+".md")
 	if err := views.ExportOutputFile(doc, outPath); err != nil {
+		a.m.status = "导出 Marp Markdown 失败：" + err.Error()
+		a.m.outputs.ExportFeedback = &views.OutputExportFeedback{
+			OutputID: doc.ID,
+			Format:   "Marp Markdown",
+			OK:       false,
+			Error:    err.Error(),
+		}
 		a.m.toasts.Show("导出失败", err.Error(), v.ToastError)
 		return
+	}
+	warn := exportCitationWarning(a.m.outputs.Verify)
+	a.m.status = fmt.Sprintf("已导出 Marp Markdown：%s", outPath)
+	a.m.outputs.ExportFeedback = &views.OutputExportFeedback{
+		OutputID: doc.ID,
+		Format:   "Marp Markdown",
+		Path:     outPath,
+		OK:       true,
+		Warning:  warn,
 	}
 	a.m.toasts.Show("导出成功", views.TruncateLabel(outPath, 38), v.ToastSuccess)
 }
 
+func (a *App) exportOutputPPTX(doc views.OutputDoc) {
+	if a.svc == nil || a.svc.Lib == nil {
+		return
+	}
+	a.verifyOutputDoc(doc)
+	outDir := filepath.Join(a.svc.Lib.Root, "export", "outputs")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		a.m.status = "导出 PPTX 失败：" + err.Error()
+		a.m.outputs.ExportFeedback = &views.OutputExportFeedback{
+			OutputID: doc.ID,
+			Format:   ".pptx",
+			OK:       false,
+			Error:    err.Error(),
+		}
+		a.m.toasts.Show("导出失败", err.Error(), v.ToastError)
+		return
+	}
+	outPath := filepath.Join(outDir, doc.ID+".pptx")
+	if err := a.svc.ExportOutputPPTX(context.Background(), doc, outPath); err != nil {
+		a.m.status = "导出 PPTX 失败：" + err.Error()
+		a.m.outputs.ExportFeedback = &views.OutputExportFeedback{
+			OutputID: doc.ID,
+			Format:   ".pptx",
+			OK:       false,
+			Error:    err.Error(),
+		}
+		a.m.toasts.Show("导出失败", err.Error(), v.ToastError)
+		return
+	}
+	warn := exportCitationWarning(a.m.outputs.Verify)
+	a.m.status = fmt.Sprintf("已导出 .pptx：%s", outPath)
+	a.m.outputs.ExportFeedback = &views.OutputExportFeedback{
+		OutputID: doc.ID,
+		Format:   ".pptx",
+		Path:     outPath,
+		OK:       true,
+		Warning:  warn,
+	}
+	a.m.toasts.Show("已导出 PPTX", views.TruncateLabel(outPath, 38), v.ToastSuccess)
+}
+
 func (a *App) runBuildAsync(mode, budgetStr string, dryRun bool) {
-	if a.engine == nil {
+	eng := a.engine
+	if eng == nil {
 		return
 	}
 	budget, _ := strconv.ParseFloat(strings.TrimSpace(budgetStr), 64)
+	ctx, _, gen, done := a.beginBackground()
 	a.m.health.Building = true
 	a.m.health.BuildProgress = 0.1
 	a.m.health.BuildStage = "正在启动编译流水线..."
 	go func() {
-		res, err := a.engine.RunBuild(context.Background(), pipeline.BuildOptions{
+		defer done()
+		res, err := eng.RunBuild(ctx, pipeline.BuildOptions{
 			Mode:      mode,
 			BudgetUSD: budget,
 			DryRun:    dryRun,
-			ProgressFn: func(stage string, done, total int, msg string) {
+			ProgressFn: func(stage string, doneN, total int, msg string) {
+				if ctx.Err() != nil {
+					return
+				}
 				var frac float32 = 0.25
 				if total > 0 {
-					frac = float32(done) / float32(total)
+					frac = float32(doneN) / float32(total)
 				}
 				a.post(func() {
+					if a.libGenNow() != gen {
+						return
+					}
 					a.m.health.BuildProgress = frac
-					a.m.health.BuildStage = fmt.Sprintf("%s (%d/%d) %s", stage, done, total, msg)
+					a.m.health.BuildStage = fmt.Sprintf("%s (%d/%d) %s", stage, doneN, total, msg)
 				})
 			},
 		})
 		a.post(func() {
+			if a.libGenNow() != gen {
+				return
+			}
 			a.m.health.Building = false
 			a.m.health.BuildProgress = 1
 			if err != nil {
+				if ctx.Err() != nil {
+					a.m.health.BuildStage = "编译已取消"
+					return
+				}
 				a.m.health.BuildStage = "编译失败：" + err.Error()
 				a.m.toasts.Show("编译失败", err.Error(), v.ToastError)
 				return
@@ -1172,18 +3831,29 @@ func (a *App) runBuildAsync(mode, budgetStr string, dryRun bool) {
 }
 
 func (a *App) runReindexAsync() {
-	if a.svc == nil {
+	svc := a.svc
+	if svc == nil {
 		return
 	}
+	ctx, _, gen, done := a.beginBackground()
 	a.m.status = "正在重建向量索引..."
 	go func() {
-		res, err := a.svc.Reindex(context.Background())
+		defer done()
+		res, err := svc.Reindex(ctx)
 		a.post(func() {
+			if a.libGenNow() != gen {
+				return
+			}
 			if err != nil {
+				if ctx.Err() != nil {
+					a.m.status = "已取消重建索引"
+					return
+				}
 				a.m.status = "重建索引失败：" + err.Error()
 				a.m.toasts.Show("Reindex 失败", err.Error(), v.ToastError)
 				return
 			}
+			a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Vector, a.svc.Provider, a.svc.Budget)
 			a.refreshAll()
 			a.m.status = fmt.Sprintf("重建索引完成：%d 本书 / %d 章节 / %d 锚点", res.BooksIndexed, res.SectionsLoaded, res.AnchorsLoaded)
 			a.m.toasts.Show("索引已重建", a.m.status, v.ToastSuccess)
@@ -1192,24 +3862,37 @@ func (a *App) runReindexAsync() {
 }
 
 func (a *App) runLintAsync() {
-	if a.engine == nil {
+	eng := a.engine
+	if eng == nil {
 		return
 	}
+	ctx, _, gen, done := a.beginBackground()
 	a.m.health.LintRunning = true
 	go func() {
-		rep, err := a.engine.Lint(context.Background(), pipeline.LintOptions{})
+		defer done()
+		rep, err := eng.Lint(ctx, pipeline.LintOptions{})
 		a.post(func() {
+			if a.libGenNow() != gen {
+				return
+			}
 			a.m.health.LintRunning = false
 			if err != nil {
+				if ctx.Err() != nil {
+					a.m.health.LintSummary = "体检已取消"
+					return
+				}
 				a.m.health.LintSummary = "体检失败：" + err.Error()
+				a.m.toasts.Show("体检失败", err.Error(), v.ToastError)
 				return
 			}
 			var issues []views.LintIssueItem
 			for _, iss := range rep.Issues {
+				slug, target := a.resolveLintIssueTarget(iss.File)
 				issues = append(issues, views.LintIssueItem{
 					Kind:    iss.Kind,
-					Target:  iss.File,
+					Target:  target,
 					Message: iss.Message,
+					Slug:    slug,
 					Anchor:  iss.AnchorID,
 				})
 			}
@@ -1217,6 +3900,33 @@ func (a *App) runLintAsync() {
 			a.m.health.LintSummary = fmt.Sprintf("扫描 %d 页：%d 个错误，%d 个警告", rep.PagesChecked, rep.ErrorCount, rep.WarningCount)
 		})
 	}()
+}
+
+func (a *App) resolveLintIssueTarget(filePath string) (slug, title string) {
+	rel := filepath.ToSlash(strings.TrimSpace(filePath))
+	rel = strings.TrimPrefix(rel, "wiki/")
+	candSlug := strings.TrimSuffix(rel, ".md")
+	if pg, ok := a.m.wikiPages[candSlug]; ok && pg != nil {
+		if t := strings.TrimSpace(pg.Frontmatter.Title); t != "" {
+			return pg.Slug, t
+		}
+		return pg.Slug, pg.Slug
+	}
+	for _, pg := range a.m.wikiPages {
+		if pg == nil {
+			continue
+		}
+		if filepath.ToSlash(pg.RelPath) == rel || pg.Slug == candSlug {
+			if t := strings.TrimSpace(pg.Frontmatter.Title); t != "" {
+				return pg.Slug, t
+			}
+			return pg.Slug, pg.Slug
+		}
+	}
+	if candSlug != "" {
+		return candSlug, candSlug
+	}
+	return "", filePath
 }
 
 func (a *App) jumpToAnchorInReader(anchorID string) {
@@ -1241,7 +3951,11 @@ func (a *App) applyMagpie(idx int) {
 		return
 	}
 	src := a.m.settings.MagpieSources[idx]
-	cfg := a.svc.Lib.Config
+	cfg, err := library.LoadDiskConfig(filepath.Join(a.svc.Lib.Root, "ardea.toml"))
+	if err != nil {
+		a.m.toasts.Show("读取配置失败", err.Error(), v.ToastError)
+		return
+	}
 	configimport.ApplyMagpieSource(&cfg, src, src.DefaultFast, src.DefaultStrong)
 	a.m.settings.ChatProvider = cfg.LLM.Provider
 	a.m.settings.ChatBaseURL = cfg.LLM.BaseURL
@@ -1258,7 +3972,12 @@ func (a *App) saveSettingsConfig() {
 	if a.svc == nil || a.svc.Lib == nil {
 		return
 	}
-	cfg := a.svc.Lib.Config
+	cfg, err := library.LoadDiskConfig(filepath.Join(a.svc.Lib.Root, "ardea.toml"))
+	if err != nil {
+		a.m.settings.SaveStatus = "读取配置失败：" + err.Error()
+		a.m.toasts.Show("读取配置失败", err.Error(), v.ToastError)
+		return
+	}
 	cfg.LLM.Provider = strings.TrimSpace(a.m.settings.ChatProvider)
 	cfg.LLM.BaseURL = strings.TrimSpace(a.m.settings.ChatBaseURL)
 	cfg.LLM.StrongModel = strings.TrimSpace(a.m.settings.ChatModel)
@@ -1293,31 +4012,157 @@ func (a *App) saveSettingsConfig() {
 		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
 		return
 	}
-	_ = a.svc.ReloadConfig()
+	if err := a.svc.ReloadConfig(); err != nil {
+		a.m.settings.SaveStatus = "已写入配置但重载失败：" + err.Error()
+		a.m.toasts.Show("重载配置失败", err.Error(), v.ToastError)
+		return
+	}
 	a.m.settings.SaveStatus = "已安全保存至 ardea.toml 与 .ardea.credentials.toml (0600)"
 	a.m.toasts.Show("配置已保存", "密钥已隔离写入 .ardea.credentials.toml", v.ToastSuccess)
 }
 
-func (a *App) exportKnowledgeAsync(kind string) {
+func (a *App) reloadSchemaFromDisk(msg string) {
+	if a.svc != nil {
+		if err := a.svc.ReloadConfig(); err != nil {
+			a.m.settings.SchemaStatus = "重载失败：" + err.Error()
+			a.m.toasts.Show("重载配置失败", err.Error(), v.ToastError)
+			return
+		}
+		if a.svc.Lib != nil {
+			a.m.applyLibraryConfig(a.svc.Lib)
+		}
+	}
+	a.m.settings.SchemaStatus = msg
+	a.m.toasts.Show("Schema 已更新", msg, v.ToastSuccess)
+}
+
+func (a *App) savePageTypeSchema(pt model.PageTypeSchema) {
 	if a.svc == nil || a.svc.Lib == nil {
+		return
+	}
+	if err := library.SavePageType(a.svc.Lib.Root, pt); err != nil {
+		a.m.toasts.Show("保存类型失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.settings.NewPageTypeMode = false
+	a.m.settings.SelectedPageType = strings.TrimSpace(pt.Type)
+	a.reloadSchemaFromDisk("已保存 page-types/" + strings.TrimSpace(pt.Type) + ".toml")
+}
+
+func (a *App) deletePageTypeSchema(typeName string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		return
+	}
+	if err := library.DeletePageType(a.svc.Lib.Root, typeName); err != nil {
+		a.m.toasts.Show("删除失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.settings.SelectedPageType = ""
+	a.reloadSchemaFromDisk("已删除页面类型 " + typeName)
+}
+
+func (a *App) resetPageTypeSchema(typeName string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		return
+	}
+	raw, err := library.DefaultTemplate("schema/page-types/" + strings.TrimSpace(typeName) + ".toml")
+	if err != nil {
+		a.m.toasts.Show("无内置默认模板", typeName, v.ToastInfo)
+		return
+	}
+	if err := library.SavePageTypeRaw(a.svc.Lib.Root, typeName, raw); err != nil {
+		a.m.toasts.Show("恢复失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.settings.SelectedPageType = ""
+	a.reloadSchemaFromDisk("已恢复默认 " + typeName + ".toml")
+}
+
+func (a *App) savePromptTemplate(name, content string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		return
+	}
+	if err := library.SavePrompt(a.svc.Lib.Root, name, content); err != nil {
+		a.m.toasts.Show("保存提示词失败", err.Error(), v.ToastError)
+		return
+	}
+	a.reloadSchemaFromDisk("已保存 prompts/" + name)
+}
+
+func (a *App) resetPromptTemplate(name string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		return
+	}
+	raw, err := library.DefaultTemplate("schema/prompts/" + strings.TrimSpace(name))
+	if err != nil {
+		a.m.toasts.Show("无内置默认模板", name, v.ToastInfo)
+		return
+	}
+	if err := library.SavePrompt(a.svc.Lib.Root, name, string(raw)); err != nil {
+		a.m.toasts.Show("恢复失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.settings.EditPromptBody = string(raw)
+	a.reloadSchemaFromDisk("已恢复默认 prompts/" + name)
+}
+
+func (a *App) saveWikiSchemaRules(cfg model.SchemaWikiConfig) {
+	if a.svc == nil || a.svc.Lib == nil {
+		return
+	}
+	if err := library.SaveSchemaWiki(a.svc.Lib.Root, cfg); err != nil {
+		a.m.toasts.Show("保存规则失败", err.Error(), v.ToastError)
+		return
+	}
+	a.reloadSchemaFromDisk("已保存 schema/wiki.toml")
+}
+
+func (a *App) resetWikiSchemaRules() {
+	if a.svc == nil || a.svc.Lib == nil {
+		return
+	}
+	raw, err := library.DefaultTemplate("schema/wiki.toml")
+	if err != nil {
+		a.m.toasts.Show("恢复失败", err.Error(), v.ToastError)
+		return
+	}
+	if err := library.SaveSchemaWikiRaw(a.svc.Lib.Root, raw); err != nil {
+		a.m.toasts.Show("恢复失败", err.Error(), v.ToastError)
+		return
+	}
+	a.reloadSchemaFromDisk("已恢复默认 schema/wiki.toml")
+}
+
+func (a *App) exportKnowledgeAsync(kind string) {
+	svc := a.svc
+	if svc == nil || svc.Lib == nil {
 		return
 	}
 	outDir := strings.TrimSpace(a.m.settings.ExportDir)
 	if outDir == "" {
-		outDir = filepath.Join(a.svc.Lib.Root, "export", kind)
+		outDir = filepath.Join(svc.Lib.Root, "export", kind)
 	}
+	ctx, _, gen, done := a.beginBackground()
 	a.m.settings.ExportStatus = "正在导出..."
 	go func() {
-		ctx := context.Background()
+		defer done()
 		var err error
 		if kind == "obsidian" {
-			_, err = export.ExportObsidian(ctx, a.svc.Lib, a.svc.Meta, outDir)
+			_, err = export.ExportObsidian(ctx, svc.Lib, svc.Meta, outDir)
 		} else {
-			_, err = export.ExportHTML(ctx, a.svc.Lib, a.svc.Meta, outDir)
+			_, err = export.ExportHTML(ctx, svc.Lib, svc.Meta, outDir)
 		}
 		a.post(func() {
+			if a.libGenNow() != gen {
+				return
+			}
 			if err != nil {
+				if ctx.Err() != nil {
+					a.m.settings.ExportStatus = "导出已取消"
+					return
+				}
 				a.m.settings.ExportStatus = "导出失败：" + err.Error()
+				a.m.toasts.Show("导出失败", err.Error(), v.ToastError)
 				return
 			}
 			a.m.settings.ExportStatus = "导出完成：" + outDir
@@ -1349,23 +4194,4 @@ func (a *App) runPaletteItem(it views.PaletteItem) {
 			a.m.inspector.Open = !a.m.inspector.Open
 		}
 	}
-}
-
-func splitBullets(text string, max int) []string {
-	lines := strings.Split(text, "\n")
-	var out []string
-	for _, l := range lines {
-		l = strings.TrimSpace(strings.TrimLeft(l, "-*• "))
-		if l == "" {
-			continue
-		}
-		out = append(out, views.TruncateLabel(l, 64))
-		if len(out) >= max {
-			break
-		}
-	}
-	if len(out) == 0 {
-		out = append(out, views.TruncateLabel(text, 64))
-	}
-	return out
 }

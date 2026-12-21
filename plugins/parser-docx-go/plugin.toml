@@ -1,0 +1,21 @@
+manifest_version = 1
+protocol_version = 1
+id = "docx-go"
+name = "Ardea DOCX Go"
+version = "0.1.0"
+role = "parser"
+extensions = [".docx"]
+capabilities = ["layout"]
+processing = "local"
+
+[targets.darwin-arm64]
+entry = "bin/darwin-arm64/parser"
+
+[targets.darwin-amd64]
+entry = "bin/darwin-amd64/parser"
+
+[targets.linux-arm64]
+entry = "bin/linux-arm64/parser"
+
+[targets.linux-amd64]
+entry = "bin/linux-amd64/parser"

@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Lan-zk/ardea/internal/model"
 )
@@ -58,6 +59,124 @@ func MintAnchor(doc *model.CanonicalDocument, sectionID, evidenceQuote string) (
 		}
 	}
 	return nil, fmt.Errorf("quote not found in section %q", sectionID)
+}
+
+// MintAnchorAt mints an anchor for an exact raw byte range inside a specific block.
+// Unlike MintAnchor, it selects the requested occurrence instead of the first match.
+func MintAnchorAt(doc *model.CanonicalDocument, blockID string, rawStart, rawEnd int) (*model.Anchor, error) {
+	if doc == nil {
+		return nil, fmt.Errorf("missing document")
+	}
+	if strings.TrimSpace(blockID) == "" {
+		return nil, fmt.Errorf("empty block id")
+	}
+	targetIdx := -1
+	inFootnotes := false
+	for i := range doc.Blocks {
+		if doc.Blocks[i].BlockID == blockID {
+			targetIdx = i
+			break
+		}
+	}
+	if targetIdx < 0 {
+		for i := range doc.Footnotes {
+			if doc.Footnotes[i].BlockID == blockID {
+				targetIdx = i
+				inFootnotes = true
+				break
+			}
+		}
+	}
+	if targetIdx < 0 {
+		return nil, fmt.Errorf("block %q not found", blockID)
+	}
+	b := doc.Blocks[targetIdx]
+	if inFootnotes {
+		b = doc.Footnotes[targetIdx]
+	}
+	if rawStart < 0 || rawEnd > len(b.RawText) || rawStart >= rawEnd {
+		return nil, fmt.Errorf("invalid raw range [%d,%d) for block %q (len %d)", rawStart, rawEnd, blockID, len(b.RawText))
+	}
+	exact := b.RawText[rawStart:rawEnd]
+	if !utf8.ValidString(exact) ||
+		(rawStart > 0 && !utf8.RuneStart(b.RawText[rawStart])) ||
+		(rawEnd < len(b.RawText) && !utf8.RuneStart(b.RawText[rawEnd])) {
+		return nil, fmt.Errorf("raw range [%d,%d) in block %q is not on valid UTF-8 boundaries", rawStart, rawEnd, blockID)
+	}
+	q, _ := Normalize(exact)
+	if q == "" {
+		return nil, fmt.Errorf("selected text in block %q normalizes to empty quote", blockID)
+	}
+
+	localNorm, spans := Normalize(b.RawText)
+	startNorm, endNorm := -1, -1
+	for _, sp := range spans {
+		if sp.RawStart >= rawStart && sp.RawEnd <= rawEnd {
+			if startNorm < 0 {
+				startNorm = sp.NormStart
+			}
+			endNorm = sp.NormEnd
+		}
+	}
+	if startNorm < 0 || endNorm <= startNorm || endNorm > len(localNorm) || localNorm[startNorm:endNorm] != q {
+		return nil, fmt.Errorf("selected range [%d,%d) in block %q does not align with normalized text", rawStart, rawEnd, blockID)
+	}
+
+	var secText strings.Builder
+	base := -1
+	for i := range doc.Blocks {
+		blk := &doc.Blocks[i]
+		if blk.SectionID != b.SectionID {
+			continue
+		}
+		if !inFootnotes && i == targetIdx {
+			base = secText.Len()
+		}
+		secText.WriteString(blockNormText(*blk))
+	}
+	for i := range doc.Footnotes {
+		fn := &doc.Footnotes[i]
+		if fn.SectionID != b.SectionID {
+			continue
+		}
+		if inFootnotes && i == targetIdx {
+			base = secText.Len()
+		}
+		secText.WriteString(blockNormText(*fn))
+	}
+	if base < 0 {
+		return nil, fmt.Errorf("selected block %q not found in section text", blockID)
+	}
+	at := base + startNorm
+	sectionText := secText.String()
+	if at < 0 || at+len(q) > len(sectionText) || sectionText[at:at+len(q)] != q {
+		return nil, fmt.Errorf("selected range in block %q does not align with section normalized text", blockID)
+	}
+
+	var path []string
+	for _, s := range doc.Sections {
+		if s.SectionID == b.SectionID {
+			path = s.HeadingPath
+			break
+		}
+	}
+	before := []rune(sectionText[:at])
+	after := []rune(sectionText[at+len(q):])
+	hash := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d|%s", doc.Book.BookID, doc.Revision.RevisionID, b.SectionID, at, exact)))
+	return &model.Anchor{
+		AnchorID: fmt.Sprintf("a_%x", hash[:16]), BookID: doc.Book.BookID, RevisionID: doc.Revision.RevisionID,
+		SectionID: b.SectionID, BlockID: b.BlockID, SectionPath: slices.Clone(path), PageLabel: b.PageLabel,
+		Exact: exact, Prefix: string(before[max(0, len(before)-40):]), Suffix: string(after[:min(40, len(after))]),
+		NormOffsetHint: at, Status: model.AnchorActive, CreatedAt: time.Now().UTC(),
+	}, nil
+}
+
+func blockNormText(b model.Block) string {
+	if b.NormText != "" {
+		return b.NormText
+	}
+	norm, _ := Normalize(b.RawText)
+	return norm
 }
 
 // A compatibility expansion such as ﬃ may contain a partial match that

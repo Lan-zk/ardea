@@ -23,6 +23,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 
 	"github.com/Lan-zk/ardea/internal/configimport"
+	"github.com/Lan-zk/ardea/internal/export"
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
@@ -124,6 +125,85 @@ type clientError struct{ error }
 
 func invalid(msg string) error { return clientError{errors.New(msg)} }
 
+// stringList accepts either a JSON string or an array of strings.
+type stringList []string
+
+func (s *stringList) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*s = nil
+		return nil
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var v string
+		if err := json.Unmarshal(data, &v); err != nil {
+			return err
+		}
+		*s = []string{v}
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err != nil {
+		return err
+	}
+	*s = list
+	return nil
+}
+
+type ScopeFields struct {
+	Scope       model.Scope `json:"scope"`
+	Tag         stringList  `json:"tag"`
+	AnyTag      stringList  `json:"any_tag"`
+	ExcludeTag  stringList  `json:"exclude_tag"`
+	Profile     stringList  `json:"profile"`
+	TagsAll     stringList  `json:"tags_all"`
+	TagsAny     stringList  `json:"tags_any"`
+	ExcludeTags stringList  `json:"exclude_tags"`
+	Profiles    stringList  `json:"profiles"`
+}
+
+func (f ScopeFields) scope() model.Scope {
+	s := f.Scope
+	s.TagsAll = append(append(s.TagsAll, f.Tag...), f.TagsAll...)
+	s.TagsAny = append(append(s.TagsAny, f.AnyTag...), f.TagsAny...)
+	s.ExcludeTags = append(append(s.ExcludeTags, f.ExcludeTag...), f.ExcludeTags...)
+	s.Profiles = append(append(s.Profiles, f.Profile...), f.Profiles...)
+	return model.NormalizeScope(s)
+}
+
+func queryScope(q url.Values) model.Scope {
+	return model.NormalizeScope(model.Scope{
+		TagsAll:     append(append([]string{}, q["tag"]...), q["tags_all"]...),
+		TagsAny:     append(append([]string{}, q["any_tag"]...), q["tags_any"]...),
+		ExcludeTags: append(append([]string{}, q["exclude_tag"]...), q["exclude_tags"]...),
+		Profiles:    append(append([]string{}, q["profile"]...), q["profiles"]...),
+	})
+}
+
+func resolveScopedBookIDs(ctx context.Context, svc *service.Service, scope model.Scope, bookIDs []string) ([]string, error) {
+	if scope.IsEmpty() {
+		return bookIDs, nil
+	}
+	ids, err := svc.ResolveScope(ctx, scope)
+	if err != nil {
+		return nil, err
+	}
+	if len(bookIDs) == 0 {
+		return ids, nil
+	}
+	allowed := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		allowed[id] = true
+	}
+	merged := []string{}
+	for _, id := range bookIDs {
+		if allowed[id] {
+			merged = append(merged, id)
+		}
+	}
+	return merged, nil
+}
+
 func respond(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -181,14 +261,37 @@ func localOrigin(origin string) bool {
 	return u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()
 }
 
+// Expose only public metadata. Doctor paths and lookup errors can reveal local commands.
+func publicPlugin(p service.PluginStatus) map[string]any {
+	return map[string]any{
+		"id": p.ID, "name": p.Name, "description": p.Description, "version": p.Version,
+		"source": p.Source, "processing": p.Processing, "enabled": p.Enabled,
+		"config_status": p.ConfigStatus, "effective_processing": p.EffectiveProcessing, "has_settings": p.HasSettings,
+		"extensions": p.Extensions, "capabilities": p.Capabilities, "timeout_sec": p.TimeoutSec,
+		"allow_auto": p.AllowAuto, "library_granted": p.LibraryGranted,
+		"ocr_fallback": p.OCRFallback, "ocr_target": p.OCRTarget,
+		"by_profile": p.ByProfile, "by_ext": p.ByExt,
+	}
+}
+
 // Handler shares build state across HTTP connections to this library.
 func (s *Server) Handler() http.Handler {
+	type pagePNG []byte
+	const doctorRoute = "POST /api/v1/plugins/{id}/doctor"
 	const buildRoute = "POST /api/v1/build"
+	const classificationRoute = "PUT /api/v1/books/{id}/classification"
 	mux := http.NewServeMux()
 	svc := s.svc
 	route := func(pattern string, fn func(*http.Request) (any, error)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == "POST" || r.Method == "PUT" || r.Method == "DELETE" {
+			if pattern == doctorRoute {
+				if run, _ := strconv.ParseBool(r.URL.Query().Get("run")); run {
+					fail(w, http.StatusForbidden, "plugin execution via HTTP doctor is forbidden")
+					return
+				}
+			}
+			importing := pattern == "POST /api/v1/books"
+			if !importing && (r.Method == "POST" || r.Method == "PUT" || r.Method == "DELETE") {
 				if !s.writer.TryLock() {
 					fail(w, 409, "library is busy")
 					return
@@ -198,12 +301,20 @@ func (s *Server) Handler() http.Handler {
 					defer s.writer.Unlock()
 				}
 			}
-			if pattern == "POST /api/v1/reindex" || pattern == "PUT /api/v1/config" || pattern == "POST /api/v1/config/import-magpie" {
+			if pattern == "POST /api/v1/reindex" || pattern == "PUT /api/v1/config" || pattern == "POST /api/v1/config/import-magpie" || pattern == classificationRoute {
 				s.stores.Lock()
 				defer s.stores.Unlock()
-			} else {
+			} else if !importing {
 				s.stores.RLock()
 				defer s.stores.RUnlock()
+			}
+			if pattern == "PUT /api/v1/config" || pattern == "POST /api/v1/config/import-magpie" {
+				unlock, err := library.AcquireLock(r.Context(), svc.Lib.Root)
+				if err != nil {
+					fail(w, 409, err.Error())
+					return
+				}
+				defer unlock()
 			}
 			result, err := fn(r)
 			status := http.StatusOK
@@ -217,6 +328,8 @@ func (s *Server) Handler() http.Handler {
 				switch {
 				case errors.Is(err, os.ErrNotExist), errors.Is(err, sql.ErrNoRows):
 					status = 404
+				case errors.Is(err, service.ErrBookImportBusy), errors.Is(err, service.ErrConcurrentBookMutation):
+					status = 409
 				case errors.As(err, new(clientError)):
 					status = 400
 				default:
@@ -225,9 +338,57 @@ func (s *Server) Handler() http.Handler {
 				fail(w, status, err.Error())
 				return
 			}
+			if data, ok := result.(pagePNG); ok {
+				w.Header().Set("Content-Type", "image/png")
+				w.Header().Set("Cache-Control", "no-store")
+				_, _ = w.Write(data)
+				return
+			}
 			respond(w, status, result)
 		})
 	}
+	route("GET /api/v1/books/{id}/pages/{page}", func(r *http.Request) (any, error) {
+		page, err := strconv.Atoi(r.PathValue("page"))
+		if err != nil || page < 1 {
+			return nil, invalid("expected positive page number")
+		}
+		dpi := 150
+		if raw := r.URL.Query().Get("dpi"); raw != "" {
+			dpi, err = strconv.Atoi(raw)
+			if err != nil {
+				return nil, invalid("expected integer dpi")
+			}
+		}
+		data, _, _, err := svc.RenderBookPage(r.Context(), r.PathValue("id"), page, dpi)
+		if errors.Is(err, service.ErrInvalidBookPage) {
+			return nil, invalid(err.Error())
+		}
+		return pagePNG(data), err
+	})
+	route("GET /api/v1/plugins", func(r *http.Request) (any, error) {
+		items, err := svc.ListPlugins()
+		if err != nil {
+			return nil, errors.New("plugin registry unavailable")
+		}
+		out := make([]map[string]any, len(items))
+		for i, item := range items {
+			out[i] = publicPlugin(item)
+		}
+		return out, nil
+	})
+	route(doctorRoute, func(r *http.Request) (any, error) {
+		reports, err := svc.DoctorPlugins(r.Context(), r.PathValue("id"), false)
+		if err != nil {
+			return nil, invalid("plugin diagnostics unavailable")
+		}
+		out := make([]map[string]any, len(reports))
+		for i, report := range reports {
+			item := publicPlugin(report.PluginStatus)
+			item["ok"], item["ran"] = report.OK, false
+			out[i] = item
+		}
+		return out, nil
+	})
 	route("GET /api/v1/health", func(r *http.Request) (any, error) {
 		return map[string]string{"status": "ok", "library": svc.Lib.Config.Library.Name}, nil
 	})
@@ -244,10 +405,50 @@ func (s *Server) Handler() http.Handler {
 		if strings.TrimSpace(in.Path) == "" {
 			return nil, invalid("missing path")
 		}
-		return svc.AddBook(r.Context(), in.Path, in.AddOptions)
+		path, err := s.externalPath(in.Path)
+		if err != nil {
+			return nil, err
+		}
+		in.AddOptions.FromAPI = true
+		return svc.AddBook(r.Context(), path, in.AddOptions)
 	})
 	route("DELETE /api/v1/books/{id}", func(r *http.Request) (any, error) {
 		return svc.RemoveBook(r.Context(), r.PathValue("id"))
+	})
+	route("PUT /api/v1/books/{id}/classification", func(r *http.Request) (any, error) {
+		var in struct {
+			Profile          string     `json:"profile"`
+			Tags             stringList `json:"tags"`
+			Tag              stringList `json:"tag"`
+			ParserHint       string     `json:"parser_hint"`
+			TagSource        string     `json:"tag_source"`
+			SuggestedTags    stringList `json:"suggested_tags"`
+			SuggestedProfile string     `json:"suggested_profile"`
+			ClearTags        bool       `json:"clear_tags"`
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		tags := []string(in.Tags)
+		if len(tags) == 0 {
+			tags = append(tags, in.Tag...)
+		}
+		if in.ClearTags {
+			tags = nil
+		}
+		id := r.PathValue("id")
+		c := model.BookClassification{
+			Profile:          in.Profile,
+			Tags:             tags,
+			ParserHint:       in.ParserHint,
+			TagSource:        in.TagSource,
+			SuggestedTags:    in.SuggestedTags,
+			SuggestedProfile: in.SuggestedProfile,
+		}
+		if err := svc.SetBookClassification(r.Context(), id, c); err != nil {
+			return nil, err
+		}
+		return svc.Meta.GetBook(r.Context(), id)
 	})
 	route("GET /api/v1/map", func(r *http.Request) (any, error) { return s.engine().LoadMap(r.Context()) })
 	route("GET /api/v1/wiki", func(r *http.Request) (any, error) { return pipeline.ListWikiPages(svc.Lib) })
@@ -289,16 +490,19 @@ func (s *Server) Handler() http.Handler {
 		default:
 			return nil, invalid("invalid search mode")
 		}
-		return svc.Search(r.Context(), storage.SearchQuery{Query: q.Get("q"), Mode: mode, BookIDs: q["book"], Genres: q["genre"], Limit: limit})
+		return svc.Search(r.Context(), storage.SearchQuery{
+			Query: q.Get("q"), Mode: mode, BookIDs: q["book"], Genres: q["genre"], Scope: queryScope(q), Limit: limit,
+		})
 	})
 	route("POST /api/v1/query", func(r *http.Request) (any, error) {
 		var in struct {
-			Question  string
+			ScopeFields
+			Question  string   `json:"question"`
 			BookIDs   []string `json:"book_ids"`
-			Save      bool
-			SaveSlug  string `json:"save_slug"`
-			PageType  string `json:"page_type"`
-			MaxWindow int    `json:"max_window"`
+			Save      bool     `json:"save"`
+			SaveSlug  string   `json:"save_slug"`
+			PageType  string   `json:"page_type"`
+			MaxWindow int      `json:"max_window"`
 		}
 		if err := decode(r, &in); err != nil {
 			return nil, err
@@ -306,12 +510,30 @@ func (s *Server) Handler() http.Handler {
 		if strings.TrimSpace(in.Question) == "" || in.MaxWindow < 0 {
 			return nil, invalid("invalid question or max_window")
 		}
+		scopeVal := in.scope()
+		bookIDs := in.BookIDs
+		if !scopeVal.IsEmpty() {
+			resolved, err := resolveScopedBookIDs(r.Context(), svc, scopeVal, bookIDs)
+			if err != nil {
+				return nil, err
+			}
+			if len(resolved) == 0 {
+				return nil, invalid("no books match scope")
+			}
+			bookIDs = resolved
+		}
 		return s.engine().Query(r.Context(), pipeline.QueryOptions{
-			Question: in.Question, BookIDs: in.BookIDs, Save: in.Save, SaveSlug: in.SaveSlug,
+			Question: in.Question, BookIDs: bookIDs, Save: in.Save, SaveSlug: in.SaveSlug,
 			PageType: in.PageType, MaxWindow: in.MaxWindow,
 		})
 	})
 	route(buildRoute, s.startBuild)
+	route("POST /api/v1/export", func(r *http.Request) (any, error) {
+		return s.handleExport(r, "")
+	})
+	route("POST /api/v1/export/{format}", func(r *http.Request) (any, error) {
+		return s.handleExport(r, r.PathValue("format"))
+	})
 	route("POST /api/v1/lint", func(r *http.Request) (any, error) {
 		var opts pipeline.LintOptions
 		if err := decodeOptional(r, &opts); err != nil {
@@ -368,6 +590,7 @@ func (w errorWriter) Write(p []byte) (int, error) { return len(p), nil }
 func publicConfig(cfg model.LibraryConfig) model.LibraryConfig {
 	cfg.LLM.APIKey = ""
 	cfg.Embedding.APIKey = ""
+	cfg.Plugins = nil
 	return cfg
 }
 
@@ -490,9 +713,13 @@ func (s *Server) updateConfig(r *http.Request) (any, error) {
 	oldEmbProv, oldEmbBase, oldEmbEnv := cfg.Embedding.Provider, cfg.Embedding.BaseURL, cfg.Embedding.APIKeyEnv
 	cfg.LLM.APIKey, cfg.Embedding.APIKey = "", ""
 	cfg.LLM.APIKeyEnv, cfg.Embedding.APIKeyEnv = "", ""
+	// Decode into fresh maps so a request cannot mutate legacy commands in place.
+	legacy := cfg.Plugins
+	cfg.Plugins = nil
 	if err = decode(r, &cfg); err != nil {
 		return nil, err
 	}
+	cfg.Plugins = legacy
 	if sameProviderEndpoint(oldLLMProv, oldLLMBase, cfg.LLM.Provider, cfg.LLM.BaseURL) {
 		if cfg.LLM.APIKey == "" && cfg.LLM.APIKeyEnv == "" {
 			cfg.LLM.APIKey = llmKey
@@ -516,7 +743,7 @@ func (s *Server) updateConfig(r *http.Request) (any, error) {
 	if err = configimport.SaveConfigAtomic(lib.Root, cfg); err != nil {
 		return nil, err
 	}
-	if err = s.svc.ReloadConfig(); err != nil {
+	if err = s.svc.ReloadLibraryConfig(); err != nil {
 		return nil, err
 	}
 	return publicConfig(s.svc.Lib.Config), nil
@@ -546,7 +773,7 @@ func normalizeEndpointURL(raw string) string {
 
 func (s *Server) discoverMagpie(r *http.Request) (any, error) {
 	dir := r.URL.Query().Get("dir")
-	snap, err := configimport.DiscoverMagpie(dir)
+	snap, err := s.externalMagpie(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -564,7 +791,7 @@ func (s *Server) importMagpie(r *http.Request) (any, error) {
 	if err := decode(r, &req); err != nil {
 		return nil, err
 	}
-	snap, err := configimport.DiscoverMagpie(req.Dir)
+	snap, err := s.externalMagpie(req.Dir)
 	if err != nil {
 		return nil, err
 	}
@@ -606,7 +833,7 @@ func (s *Server) importMagpie(r *http.Request) (any, error) {
 	if err := configimport.SaveConfigAtomic(s.svc.Lib.Root, cfg); err != nil {
 		return nil, err
 	}
-	if err := s.svc.ReloadConfig(); err != nil {
+	if err := s.svc.ReloadLibraryConfig(); err != nil {
 		return nil, err
 	}
 	return publicConfig(s.svc.Lib.Config), nil
@@ -681,10 +908,76 @@ func (b *stream) publish(kind string, data any) {
 	b.changed = make(chan struct{})
 }
 
+func (s *Server) handleExport(r *http.Request, pathFormat string) (any, error) {
+	var in struct {
+		ScopeFields
+		Format  string     `json:"format"`
+		OutDir  string     `json:"out_dir"`
+		BookIDs []string   `json:"book_ids"`
+		Tag2    stringList `json:"tags"`
+	}
+	if err := decodeOptional(r, &in); err != nil {
+		return nil, err
+	}
+	format := strings.ToLower(strings.TrimSpace(pathFormat))
+	if format == "" {
+		format = strings.ToLower(strings.TrimSpace(in.Format))
+	}
+	if format == "" {
+		format = "obsidian"
+	}
+	outDir := strings.TrimSpace(in.OutDir)
+	if outDir == "" {
+		outDir = filepath.Join(s.svc.Lib.Root, "export", format)
+	}
+	destination, err := s.externalPath(outDir)
+	if err != nil {
+		return nil, err
+	}
+	scopeVal := in.scope()
+	// "tags" is an alias for "tag" for client convenience.
+	if len(in.Tag2) > 0 {
+		scopeVal = model.NormalizeScope(model.Scope{
+			BookIDs:     scopeVal.BookIDs,
+			TagsAll:     append(scopeVal.TagsAll, []string(in.Tag2)...),
+			TagsAny:     scopeVal.TagsAny,
+			ExcludeTags: scopeVal.ExcludeTags,
+			Profiles:    scopeVal.Profiles,
+		})
+	}
+	resolved, err := resolveScopedBookIDs(r.Context(), s.svc, scopeVal, in.BookIDs)
+	if err != nil {
+		return nil, err
+	}
+	var exportOpts []any
+	if !scopeVal.IsEmpty() || in.BookIDs != nil {
+		if resolved == nil {
+			resolved = []string{}
+		}
+		exportOpts = append(exportOpts, export.ExportOptions{BookIDs: resolved})
+	}
+	var result *export.ExportResult
+	switch format {
+	case "obsidian", "md":
+		result, err = export.ExportObsidian(r.Context(), s.svc.Lib, s.svc.Meta, destination, exportOpts...)
+	case "html":
+		result, err = export.ExportHTML(r.Context(), s.svc.Lib, s.svc.Meta, destination, exportOpts...)
+	default:
+		return nil, invalid("unsupported export format")
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Keep the client-facing path even when the OS resolves a directory alias.
+	result.OutDir = outDir
+	return result, nil
+}
+
 func (s *Server) startBuild(r *http.Request) (any, error) {
 	// Accept both Go field names and snake_case clients.
 	var in struct {
 		pipeline.BuildOptions
+		ScopeFields
 		Budget *float64 `json:"budget_usd"`
 		Dry    *bool    `json:"dry_run"`
 		Books  []string `json:"book_ids"`
@@ -705,6 +998,16 @@ func (s *Server) startBuild(r *http.Request) (any, error) {
 	}
 	if in.Force != nil {
 		opts.ForceRebuild = *in.Force
+	}
+	if scopeVal := in.scope(); !scopeVal.IsEmpty() {
+		resolved, err := resolveScopedBookIDs(r.Context(), s.svc, scopeVal, opts.BookIDs)
+		if err != nil {
+			return nil, err
+		}
+		if len(resolved) == 0 {
+			return nil, invalid("no books match scope")
+		}
+		opts.BookIDs = resolved
 	}
 	if opts.Mode == "" {
 		opts.Mode = s.svc.Lib.Config.Build.DefaultMode

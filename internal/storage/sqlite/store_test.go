@@ -357,3 +357,164 @@ func TestFootnoteAttributionWindowAndAnchorStatusConstraint(t *testing.T) {
 		t.Fatal("expected trigger on legacy anchors table to reject bogus status")
 	}
 }
+
+func taggedDoc(bookID string, tags []string, profile, genre, text string) *model.CanonicalDocument {
+	now := time.Date(2026, 12, 15, 1, 2, 3, 0, time.UTC)
+	return &model.CanonicalDocument{
+		Book: model.Book{
+			BookID: bookID, Title: "书" + bookID, Genre: genre, Profile: profile, Tags: tags,
+			TagSource: model.TagSourceHuman, ParserHint: "markdown", Format: "md",
+			SHA256: "sha-" + bookID, SourcePath: bookID + ".md", ActiveRevID: "rev-" + bookID,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		Revision: model.Revision{RevisionID: "rev-" + bookID, BookID: bookID, ParserName: "markdown", DocIRPath: bookID + ".json", CharCount: len(text), CreatedAt: now},
+		Sections: []model.Section{{SectionID: "sec-" + bookID, BookID: bookID, RevisionID: "rev-" + bookID, Seq: 1, Title: "章", BlockIDs: []string{"blk-" + bookID}}},
+		Blocks: []model.Block{{
+			BlockID: "blk-" + bookID, BookID: bookID, RevisionID: "rev-" + bookID, SectionID: "sec-" + bookID,
+			Seq: 1, Kind: model.BlockParagraph, PageLabel: "p. 1", RawText: text, NormText: text,
+		}},
+	}
+}
+
+func TestBookTagsLocationsAndScopeResolution(t *testing.T) {
+	ctx := t.Context()
+	s := openTest(t, filepath.Join(t.TempDir(), "meta.sqlite"))
+
+	bbox := [4]float64{1, 2, 3, 4}
+	textRange := [2]int{0, 5}
+	rome := taggedDoc("b_rome", []string{"信仰", "历史/罗马史"}, "nonfiction", "history", "恩典与罗马")
+	rome.Blocks[0].Locations = []model.BlockLocation{{PageIndex: 2, BBox: &bbox, TextRange: &textRange}}
+	modern := taggedDoc("b_modern", []string{"历史/近代"}, "academic", "history", "恩典与近代")
+	tech := taggedDoc("b_tech", nil, "", "essay", "恩典与技术")
+	check(t, s.UpsertDocument(ctx, rome))
+	check(t, s.UpsertDocument(ctx, modern))
+	check(t, s.UpsertDocument(ctx, tech))
+
+	got, err := s.GetBook(ctx, "b_rome")
+	check(t, err)
+	equal(t, got, &rome.Book)
+	bySHA, err := s.FindBookBySHA256(ctx, "sha-b_rome")
+	check(t, err)
+	equal(t, bySHA, &rome.Book)
+	books, err := s.ListBooks(ctx)
+	check(t, err)
+	if len(books) != 3 {
+		t.Fatalf("books = %d, want 3", len(books))
+	}
+	block, err := s.GetBlock(ctx, "blk-b_rome")
+	check(t, err)
+	if len(block.Locations) != 1 || block.Locations[0].PageIndex != 2 || *block.Locations[0].BBox != bbox || *block.Locations[0].TextRange != textRange {
+		t.Fatalf("locations = %+v", block.Locations)
+	}
+	win, err := s.GetAttributionWindow(ctx, "blk-b_rome", 1)
+	check(t, err)
+	if len(win.Target.Locations) != 1 || len(win.Book.Tags) != 2 {
+		t.Fatalf("window = %+v", win)
+	}
+
+	empty, err := s.ResolveBookIDsByScope(ctx, model.Scope{})
+	check(t, err)
+	if empty != nil {
+		t.Fatalf("empty scope = %#v, want nil", empty)
+	}
+	cases := []struct {
+		name  string
+		scope model.Scope
+		want  []string
+	}{
+		{"tag exact", model.Scope{TagsAll: []string{"信仰"}}, []string{"b_rome"}},
+		{"tag parent prefix", model.Scope{TagsAll: []string{"历史"}}, []string{"b_modern", "b_rome"}},
+		{"tag child", model.Scope{TagsAll: []string{"历史/罗马史"}}, []string{"b_rome"}},
+		{"tags and", model.Scope{TagsAll: []string{"信仰", "历史"}}, []string{"b_rome"}},
+		{"tags and miss", model.Scope{TagsAll: []string{"信仰", "技术"}}, []string{}},
+		{"tags any", model.Scope{TagsAny: []string{"信仰", "历史/近代"}}, []string{"b_modern", "b_rome"}},
+		{"exclude", model.Scope{ExcludeTags: []string{"历史"}}, []string{"b_tech"}},
+		{"profile", model.Scope{Profiles: []string{"academic"}}, []string{"b_modern"}},
+		{"legacy genre as tag", model.Scope{TagsAll: []string{"essay"}}, []string{"b_tech"}},
+		{"book ids intersect", model.Scope{BookIDs: []string{"b_rome", "b_tech"}, TagsAll: []string{"历史"}}, []string{"b_rome"}},
+		{"no match", model.Scope{TagsAll: []string{"不存在"}}, []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ids, err := s.ResolveBookIDsByScope(ctx, tc.scope)
+			check(t, err)
+			if ids == nil || !reflect.DeepEqual(ids, tc.want) {
+				t.Fatalf("ids = %#v, want %#v", ids, tc.want)
+			}
+		})
+	}
+
+	// UpdateBookClassification replaces profile and tags atomically.
+	check(t, s.UpdateBookClassification(ctx, "b_rome", model.BookClassification{
+		Profile: "fiction", Tags: []string{"技术/Go"}, TagSource: model.TagSourceAISuggested, ParserHint: "docling",
+	}))
+	got, err = s.GetBook(ctx, "b_rome")
+	check(t, err)
+	if got.Profile != "fiction" || got.TagSource != model.TagSourceAISuggested || got.ParserHint != "docling" || !reflect.DeepEqual(got.Tags, []string{"技术/Go"}) {
+		t.Fatalf("updated book = %+v", got)
+	}
+	ids, err := s.ResolveBookIDsByScope(ctx, model.Scope{TagsAll: []string{"信仰"}})
+	check(t, err)
+	equal(t, ids, []string{})
+	ids, err = s.ResolveBookIDsByScope(ctx, model.Scope{TagsAll: []string{"技术"}})
+	check(t, err)
+	equal(t, ids, []string{"b_rome"})
+
+	if err := s.UpdateBookClassification(ctx, "missing", model.BookClassification{}); err != sql.ErrNoRows {
+		t.Fatalf("missing update err = %v, want sql.ErrNoRows", err)
+	}
+	check(t, s.DeleteBook(ctx, "b_rome"))
+	ids, err = s.ResolveBookIDsByScope(ctx, model.Scope{TagsAll: []string{"技术"}})
+	check(t, err)
+	equal(t, ids, []string{})
+}
+
+func TestLegacySchemaMigrationAddsClassificationAndLocations(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "legacy.sqlite")
+	rawDB, err := openSQLiteDB(path)
+	check(t, err)
+	_, err = rawDB.Exec(`
+CREATE TABLE books (
+ book_id TEXT PRIMARY KEY, title TEXT, author TEXT, language TEXT, genre TEXT, format TEXT,
+ sha256 TEXT UNIQUE, source_path TEXT, active_rev_id TEXT, created_at DATETIME, updated_at DATETIME
+);
+CREATE TABLE revisions (
+ revision_id TEXT PRIMARY KEY, book_id TEXT, parser_name TEXT, parser_ver TEXT,
+ doc_ir_path TEXT, char_count INTEGER, created_at DATETIME
+);
+CREATE TABLE sections (
+ section_id TEXT PRIMARY KEY, book_id TEXT, revision_id TEXT,
+ seq INTEGER, heading_path_json TEXT, title TEXT, page_start TEXT, page_end TEXT, rune_count INTEGER, block_ids_json TEXT
+);
+CREATE TABLE blocks (
+ block_id TEXT PRIMARY KEY, book_id TEXT, revision_id TEXT,
+ section_id TEXT, seq INTEGER, kind TEXT, heading_level INTEGER, page_label TEXT, raw_text TEXT,
+ norm_text TEXT, norm_to_raw_json TEXT, footnote_refs_json TEXT, ref_by_block_id TEXT
+);
+INSERT INTO books (book_id,title,author,language,genre,format,sha256,source_path,active_rev_id,created_at,updated_at) VALUES ('old','旧书','','zh','history','md','sha-old','old.md','r1','2026-01-01','2026-01-01');
+INSERT INTO blocks (block_id,book_id,revision_id,section_id,seq,kind,heading_level,page_label,raw_text,norm_text,norm_to_raw_json,footnote_refs_json,ref_by_block_id) VALUES ('blk-old','old','r1','sec-old',1,'paragraph',0,'p.1','旧文','旧文','[]','[]','');
+`)
+	check(t, err)
+	check(t, rawDB.Close())
+
+	s, err := Open(path)
+	check(t, err)
+	defer s.Close()
+	book, err := s.GetBook(ctx, "old")
+	check(t, err)
+	if book.Genre != "history" || book.Profile != "" || book.TagSource != "" || book.Tags != nil {
+		t.Fatalf("migrated book = %+v", book)
+	}
+	block, err := s.GetBlock(ctx, "blk-old")
+	check(t, err)
+	if block.Locations != nil {
+		t.Fatalf("migrated locations = %+v, want nil", block.Locations)
+	}
+	if err := s.UpdateBookClassification(ctx, "old", model.BookClassification{Profile: "nonfiction", Tags: []string{"信仰"}, TagSource: "human"}); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := s.ResolveBookIDsByScope(ctx, model.Scope{TagsAll: []string{"信仰"}})
+	check(t, err)
+	equal(t, ids, []string{"old"})
+}

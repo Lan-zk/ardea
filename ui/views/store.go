@@ -1,118 +1,138 @@
 package views
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Lan-zk/ardea/internal/workspace"
 )
 
-// ThreadMessage represents one turn in a library Q&A conversation.
-type ThreadMessage struct {
-	ID        string   `json:"id"`
-	Role      string   `json:"role"` // "user" | "assistant"
-	Text      string   `json:"text"`
-	Cites     []string `json:"cites,omitempty"`
-	OutputID  string   `json:"output_id,omitempty"`
-	CreatedAt string   `json:"created_at"`
-}
+// Workspace persistence types are aliases of internal/workspace so the UI and
+// the kernel share one on-disk schema (per-object JSON files under workspace/).
+type (
+	ThreadMessage = workspace.ThreadMessage
+	Thread        = workspace.Thread
+	OutputSlide   = workspace.OutputSlide
+	OutlineRow    = workspace.OutlineRow
+	OutputDoc     = workspace.OutputDoc
+	Annotation    = workspace.Annotation
+	WorkspaceData = workspace.WorkspaceData
+)
 
-// Thread represents a multi-turn Q&A session scoped to a library (and optional book subset).
-type Thread struct {
-	ID        string          `json:"id"`
-	Title     string          `json:"title"`
-	BookIDs   []string        `json:"book_ids,omitempty"`
-	Messages  []ThreadMessage `json:"messages"`
-	UpdatedAt string          `json:"updated_at"`
-}
-
-// OutputSlide represents a single slide in a PPT-style deck artifact.
-type OutputSlide struct {
-	Title   string   `json:"title"`
-	Bullets []string `json:"bullets"`
-	Notes   string   `json:"notes,omitempty"`
-	Cites   []string `json:"cites,omitempty"`
-}
-
-// OutlineRow represents a structured comparison row in an outline artifact.
-type OutlineRow struct {
-	Section string `json:"section"`
-	Claim   string `json:"claim"`
-	Support string `json:"support"`
-	Source  string `json:"source"`
-}
-
-// OutputDoc represents a generated deliverable (Markdown, PPT Deck, or Outline) with source citations.
-type OutputDoc struct {
-	ID        string        `json:"id"`
-	Kind      string        `json:"kind"` // "md" | "ppt" | "outline"
-	Title     string        `json:"title"`
-	ThreadID  string        `json:"thread_id,omitempty"`
-	Summary   string        `json:"summary"`
-	Markdown  string        `json:"markdown,omitempty"`
-	Slides    []OutputSlide `json:"slides,omitempty"`
-	Rows      []OutlineRow  `json:"rows,omitempty"`
-	Cites     []string      `json:"cites,omitempty"`
-	UpdatedAt string        `json:"updated_at"`
-}
-
-// Annotation represents a user reading note anchored to a book passage.
-type Annotation struct {
-	ID           string   `json:"id"`
-	BookID       string   `json:"book_id"`
-	SectionID    string   `json:"section_id"`
-	ParagraphIdx int      `json:"paragraph_idx"`
-	Quote        string   `json:"quote"`
-	Note         string   `json:"note"`
-	Tags         []string `json:"tags,omitempty"`
-	CreatedAt    string   `json:"created_at"`
-}
-
-// WorkspaceData stores per-library threads, generated outputs, and reader annotations.
-type WorkspaceData struct {
-	Threads     []Thread     `json:"threads"`
-	Outputs     []OutputDoc  `json:"outputs"`
-	Annotations []Annotation `json:"annotations"`
-}
-
-func workspaceDataPath(libDir string) string {
-	return filepath.Join(libDir, ".ardea", "workspace.json")
-}
-
-// LoadWorkspaceData loads threads, outputs, and annotations from <libDir>/.ardea/workspace.json.
-func LoadWorkspaceData(libDir string) WorkspaceData {
-	var data WorkspaceData
+// LoadWorkspaceData migrates any legacy .ardea/workspace.json payload and loads
+// all threads, outputs, and annotations for the library.
+func LoadWorkspaceData(libDir string) (WorkspaceData, error) {
 	if strings.TrimSpace(libDir) == "" {
-		return data
+		return WorkspaceData{}, fmt.Errorf("workspace: empty library root")
 	}
-	raw, err := os.ReadFile(workspaceDataPath(libDir))
-	if err != nil {
-		return data
+	if _, err := workspace.MigrateLegacyWorkspace(libDir); err != nil {
+		return WorkspaceData{}, err
 	}
-	_ = json.Unmarshal(raw, &data)
-	return data
+	return workspace.LoadWorkspaceData(libDir)
 }
 
-// SaveWorkspaceData persists threads, outputs, and annotations atomically.
+// SaveThread persists a single thread atomically with optimistic concurrency.
+func SaveThread(libDir string, th *Thread) error {
+	return workspace.SaveThread(libDir, th)
+}
+
+// DeleteThread removes a thread file.
+func DeleteThread(libDir, id string) error {
+	return workspace.DeleteThread(libDir, id)
+}
+
+// SaveOutput persists a single output document atomically.
+func SaveOutput(libDir string, doc *OutputDoc) error {
+	return workspace.SaveOutput(libDir, doc)
+}
+
+// DeleteOutput removes an output document file.
+func DeleteOutput(libDir, id string) error {
+	return workspace.DeleteOutput(libDir, id)
+}
+
+// SaveBookAnnotations atomically replaces the annotations stored for one book.
+func SaveBookAnnotations(libDir, bookID string, anns []Annotation) error {
+	return workspace.SaveBookAnnotations(libDir, bookID, anns)
+}
+
+// SaveWorkspaceData persists a full workspace snapshot per object through
+// internal/workspace and removes objects that are no longer present.
 func SaveWorkspaceData(libDir string, data WorkspaceData) error {
 	if strings.TrimSpace(libDir) == "" {
-		return nil
+		return fmt.Errorf("workspace: empty library root")
 	}
-	p := workspaceDataPath(libDir)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	if _, err := workspace.MigrateLegacyWorkspace(libDir); err != nil {
 		return err
 	}
-	raw, err := json.MarshalIndent(data, "", "  ")
+	existing, err := workspace.LoadWorkspaceData(libDir)
 	if err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
+
+	keepThreads := make(map[string]bool, len(data.Threads))
+	for i := range data.Threads {
+		if err := workspace.SaveThread(libDir, &data.Threads[i]); err != nil {
+			return err
+		}
+		keepThreads[data.Threads[i].ID] = true
 	}
-	return os.Rename(tmp, p)
+	for _, old := range existing.Threads {
+		if !keepThreads[old.ID] {
+			if err := workspace.DeleteThread(libDir, old.ID); err != nil {
+				return err
+			}
+		}
+	}
+
+	keepOutputs := make(map[string]bool, len(data.Outputs))
+	for i := range data.Outputs {
+		if err := workspace.SaveOutput(libDir, &data.Outputs[i]); err != nil {
+			return err
+		}
+		keepOutputs[data.Outputs[i].ID] = true
+	}
+	for _, old := range existing.Outputs {
+		if !keepOutputs[old.ID] {
+			if err := workspace.DeleteOutput(libDir, old.ID); err != nil {
+				return err
+			}
+		}
+	}
+
+	byBook := make(map[string][]workspace.Annotation)
+	var books []string
+	keepBooks := make(map[string]bool)
+	for _, a := range data.Annotations {
+		if strings.TrimSpace(a.BookID) == "" {
+			return fmt.Errorf("workspace: annotation %q has empty book_id", a.ID)
+		}
+		if !keepBooks[a.BookID] {
+			keepBooks[a.BookID] = true
+			books = append(books, a.BookID)
+		}
+		byBook[a.BookID] = append(byBook[a.BookID], a)
+	}
+	for _, bookID := range books {
+		if err := workspace.SaveBookAnnotations(libDir, bookID, byBook[bookID]); err != nil {
+			return err
+		}
+	}
+	oldBooks := make(map[string]bool)
+	for _, a := range existing.Annotations {
+		if a.BookID != "" && !keepBooks[a.BookID] {
+			oldBooks[a.BookID] = true
+		}
+	}
+	for bookID := range oldBooks {
+		if err := workspace.SaveBookAnnotations(libDir, bookID, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ExportOutputFile writes an OutputDoc to disk as Markdown (including Marp slide frontmatter for PPT).
@@ -135,8 +155,41 @@ func ExportOutputFile(doc OutputDoc, outPath string) error {
 			for _, pt := range sl.Bullets {
 				b.WriteString("- " + pt + "\n")
 			}
+			if len(sl.Cites) > 0 {
+				b.WriteString("\n引用：")
+				for _, cid := range sl.Cites {
+					if cid = strings.TrimSpace(cid); cid != "" {
+						b.WriteString(" [^" + cid + "]")
+					}
+				}
+				b.WriteString("\n")
+			}
 			if sl.Notes != "" {
 				b.WriteString("\n<!-- " + sl.Notes + " -->\n")
+			}
+		}
+		cites := make([]string, 0, len(doc.Cites))
+		seenCite := map[string]bool{}
+		addCite := func(cid string) {
+			cid = strings.TrimSpace(cid)
+			if cid == "" || seenCite[cid] {
+				return
+			}
+			seenCite[cid] = true
+			cites = append(cites, cid)
+		}
+		for _, cid := range doc.Cites {
+			addCite(cid)
+		}
+		for _, sl := range doc.Slides {
+			for _, cid := range sl.Cites {
+				addCite(cid)
+			}
+		}
+		if len(cites) > 0 {
+			b.WriteString("\n---\n\n# 原典引文汇总\n\n")
+			for _, cid := range cites {
+				b.WriteString("- [^" + cid + "]\n")
 			}
 		}
 	case "outline":

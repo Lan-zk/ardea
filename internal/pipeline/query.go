@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -23,19 +25,22 @@ import (
 type QueryOptions struct {
 	Question  string
 	BookIDs   []string
+	Scope     model.Scope
 	Save      bool
 	SaveSlug  string
 	PageType  string
 	MaxWindow int
+	Model     string
 }
 
 type QueryResult struct {
-	Question       string   `json:"question"`
-	Answer         string   `json:"answer"`
-	CitedAnchorIDs []string `json:"cited_anchor_ids,omitempty"`
-	SavedSlug      string   `json:"saved_slug,omitempty"`
-	SavedPath      string   `json:"saved_path,omitempty"`
-	SpentUSD       float64  `json:"spent_usd"`
+	Question        string   `json:"question"`
+	Answer          string   `json:"answer"`
+	CitedAnchorIDs  []string `json:"cited_anchor_ids,omitempty"`
+	OutOfScopeHints []string `json:"out_of_scope_hints,omitempty"`
+	SavedSlug       string   `json:"saved_slug,omitempty"`
+	SavedPath       string   `json:"saved_path,omitempty"`
+	SpentUSD        float64  `json:"spent_usd"`
 }
 
 // Query answers a question from existing Wiki pages, section cards, and
@@ -60,6 +65,44 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	}
 
 	terms := queryTerms(question)
+	bookIDs := make([]string, 0, len(opts.BookIDs))
+	seenBook := map[string]bool{}
+	for _, id := range opts.BookIDs {
+		if id = strings.TrimSpace(id); id != "" && !seenBook[id] {
+			seenBook[id] = true
+			bookIDs = append(bookIDs, id)
+		}
+	}
+	restricted := len(bookIDs) > 0
+	if !opts.Scope.IsEmpty() {
+		restricted = true
+		if e.Meta == nil {
+			return nil, errors.New("query: metadata store unavailable for scope")
+		}
+		scopeIDs, err := e.Meta.ResolveBookIDsByScope(ctx, model.NormalizeScope(opts.Scope))
+		if err != nil {
+			return nil, err
+		}
+		if len(bookIDs) == 0 {
+			bookIDs = append([]string(nil), scopeIDs...)
+		} else {
+			allowed := map[string]bool{}
+			for _, id := range scopeIDs {
+				allowed[id] = true
+			}
+			var merged []string
+			for _, id := range bookIDs {
+				if allowed[id] {
+					merged = append(merged, id)
+				}
+			}
+			bookIDs = merged
+		}
+	}
+	allCards, err := e.readCards(ctx)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
 	lexicalQuery := question
 	if e.Meta != nil {
 		if concepts, cErr := e.Meta.ListConcepts(ctx); cErr == nil && len(concepts) > 0 {
@@ -94,62 +137,83 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 			}
 		}
 	}
-	wikiSections, err := e.queryWikiPages(terms, opts.BookIDs)
-	if err != nil {
-		return nil, err
-	}
-	cards, err := e.readCards(ctx)
-	if err != nil && !os.IsNotExist(err) {
-		return nil, err
-	}
-	if len(opts.BookIDs) > 0 {
-		wantedBooks := make(map[string]bool, len(opts.BookIDs))
-		for _, id := range opts.BookIDs {
-			if id = strings.TrimSpace(id); id != "" {
-				wantedBooks[id] = true
-			}
-		}
-		var filtered []model.SectionCard
-		for _, c := range cards {
-			if wantedBooks[c.BookID] {
-				filtered = append(filtered, c)
-			}
-		}
-		cards = filtered
-	}
-	selectedCards := selectQueryCards(cards, terms, 5)
-	blockIDs, err := e.queryBlockIDs(ctx, lexicalQuery, opts.BookIDs)
-	if err != nil {
-		return nil, err
-	}
-	if len(blockIDs) == 0 {
-		blockIDs = e.blockIDsFromCards(ctx, selectedCards)
-	}
+	var wikiSections []string
+	var cards []model.SectionCard
+	relevantCards := 0
+	var selectedCards []model.SectionCard
+	var blockIDs []string
 	var windows []*storage.AttributionWindow
-	for _, blockID := range blockIDs {
-		if err := ctx.Err(); err != nil {
+	searchable := !restricted || len(bookIDs) > 0
+	if searchable {
+		wikiSections, err = e.queryWikiPagesScoped(terms, bookIDs, restricted)
+		if err != nil {
 			return nil, err
 		}
-		w, err := e.Meta.GetAttributionWindow(ctx, blockID, window)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+		cards = allCards
+		if restricted {
+			wantedBooks := make(map[string]bool, len(bookIDs))
+			for _, id := range bookIDs {
+				wantedBooks[id] = true
 			}
-			continue
+			var filtered []model.SectionCard
+			for _, c := range allCards {
+				if wantedBooks[c.BookID] {
+					filtered = append(filtered, c)
+				}
+			}
+			cards = filtered
 		}
-		if w != nil {
-			windows = append(windows, w)
+		for _, c := range cards {
+			if cardQueryScore(c, terms) > 0 {
+				relevantCards++
+			}
 		}
+		selectedCards = selectQueryCards(cards, terms, 5)
+		blockIDs, err = e.queryBlockIDsScoped(ctx, lexicalQuery, bookIDs, restricted)
+		if err != nil {
+			return nil, err
+		}
+		if len(blockIDs) == 0 {
+			blockIDs = e.blockIDsFromCards(ctx, selectedCards)
+		}
+		for _, blockID := range blockIDs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			w, err := e.Meta.GetAttributionWindow(ctx, blockID, window)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			if w != nil {
+				windows = append(windows, w)
+			}
+		}
+	}
+	var outOfScopeHints []string
+	if restricted && len(wikiSections)+relevantCards < 2 {
+		outOfScopeHints = e.probeOutOfScope(ctx, allCards, bookIDs, terms)
 	}
 
 	prompt := e.Lib.Prompts["query.md"]
 	if strings.TrimSpace(prompt) == "" {
 		return nil, errors.New("missing prompt query.md")
 	}
-	evidenceContext := e.queryPromptContext(ctx, opts.BookIDs, cards, wikiSections, selectedCards, windows)
+	evidenceContext := e.queryPromptContextScoped(ctx, bookIDs, restricted, cards, wikiSections, selectedCards, windows)
+	if len(outOfScopeHints) > 0 {
+		evidenceContext += "\n## 范围外提示（Out-of-Scope）\n" + strings.Join(outOfScopeHints, "\n") + "\n"
+	}
 	userPrompt := fmt.Sprintf("问题：%s\n%s", question, evidenceContext)
+	if len(outOfScopeHints) > 0 {
+		userPrompt += "\n请在回答中明确区分“当前筛选范围内未充分覆盖”与“全库空白”，不得将筛选范围外内容误报为库中空白。\n"
+	}
 	cfg := e.Lib.Config.LLM
-	modelName := cfg.StrongModel
+	modelName := strings.TrimSpace(opts.Model)
+	if modelName == "" {
+		modelName = cfg.StrongModel
+	}
 	if modelName == "" {
 		modelName = cfg.FastModel
 	}
@@ -169,10 +233,8 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 		return nil, errors.New("query: empty answer")
 	}
 	wantedBooks := map[string]bool{}
-	for _, id := range opts.BookIDs {
-		if id = strings.TrimSpace(id); id != "" {
-			wantedBooks[id] = true
-		}
+	for _, id := range bookIDs {
+		wantedBooks[id] = true
 	}
 	allowedAnchors := map[string]bool{}
 	for _, id := range wiki.ExtractAnchorIDs(evidenceContext) {
@@ -181,7 +243,7 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 			if err != nil || a == nil {
 				continue
 			}
-			if len(wantedBooks) > 0 && !wantedBooks[a.BookID] {
+			if restricted && !wantedBooks[a.BookID] {
 				continue
 			}
 		}
@@ -197,7 +259,7 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(wantedBooks) > 0 && !wantedBooks[a.BookID] {
+		if restricted && !wantedBooks[a.BookID] {
 			return nil, nil, fmt.Errorf("out-of-scope book citation %s", id)
 		}
 		book, err := e.Meta.GetBook(ctx, a.BookID)
@@ -207,10 +269,11 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 		return nil, err
 	}
 	result := &QueryResult{
-		Question:       question,
-		Answer:         filled,
-		CitedAnchorIDs: wiki.ExtractAnchorIDs(filled),
-		SpentUSD:       resp.CostUSD,
+		Question:        question,
+		Answer:          filled,
+		CitedAnchorIDs:  wiki.ExtractAnchorIDs(filled),
+		OutOfScopeHints: outOfScopeHints,
+		SpentUSD:        resp.CostUSD,
 	}
 	if opts.Save {
 		if err := e.saveQueryPage(ctx, opts, question, filled, result); err != nil {
@@ -278,6 +341,10 @@ func queryScore(text string, terms []string) int {
 }
 
 func (e *Engine) queryWikiPages(terms []string, bookIDs []string) ([]string, error) {
+	return e.queryWikiPagesScoped(terms, bookIDs, len(bookIDs) > 0)
+}
+
+func (e *Engine) queryWikiPagesScoped(terms []string, bookIDs []string, restricted bool) ([]string, error) {
 	pages, err := ListWikiPages(e.Lib)
 	if err != nil {
 		return nil, err
@@ -299,7 +366,7 @@ func (e *Engine) queryWikiPages(terms []string, bookIDs []string) ([]string, err
 		if filepath.Base(p.RelPath) == "index.md" || filepath.Base(p.RelPath) == "log.md" {
 			continue
 		}
-		if len(wantedBooks) > 0 && (p.Frontmatter.PageType != "source" || !wantedBooks[p.Slug]) {
+		if restricted && (p.Frontmatter.PageType != "source" || !wantedBooks[p.Slug]) {
 			continue
 		}
 		expanded := anchor.ExpandNumberedCitations(p.Body, p.Frontmatter.Anchors)
@@ -345,6 +412,17 @@ func (e *Engine) queryWikiPages(terms []string, bookIDs []string) ([]string, err
 	return out, nil
 }
 
+func cardQueryScore(c model.SectionCard, terms []string) int {
+	fields := []string{c.CardID, c.BookID, c.Summary, strings.Join(c.HeadingPath, " ")}
+	for _, m := range c.Mentions {
+		fields = append(fields, m.Surface)
+	}
+	for _, cl := range c.Claims {
+		fields = append(fields, cl.Proposition, cl.EvidenceQuote, cl.Proposer)
+	}
+	return queryScore(strings.Join(fields, " "), terms)
+}
+
 func selectQueryCards(cards []model.SectionCard, terms []string, limit int) []model.SectionCard {
 	type scoredCard struct {
 		card  model.SectionCard
@@ -352,14 +430,7 @@ func selectQueryCards(cards []model.SectionCard, terms []string, limit int) []mo
 	}
 	var matched []scoredCard
 	for _, c := range cards {
-		fields := []string{c.CardID, c.BookID, c.Summary, strings.Join(c.HeadingPath, " ")}
-		for _, m := range c.Mentions {
-			fields = append(fields, m.Surface)
-		}
-		for _, cl := range c.Claims {
-			fields = append(fields, cl.Proposition, cl.EvidenceQuote, cl.Proposer)
-		}
-		score := queryScore(strings.Join(fields, " "), terms)
+		score := cardQueryScore(c, terms)
 		if score > 0 {
 			matched = append(matched, scoredCard{card: c, score: score})
 		}
@@ -398,6 +469,13 @@ func selectQueryCards(cards []model.SectionCard, terms []string, limit int) []mo
 }
 
 func (e *Engine) queryBlockIDs(ctx context.Context, question string, bookIDs []string) ([]string, error) {
+	return e.queryBlockIDsScoped(ctx, question, bookIDs, len(bookIDs) > 0)
+}
+
+func (e *Engine) queryBlockIDsScoped(ctx context.Context, question string, bookIDs []string, restricted bool) ([]string, error) {
+	if restricted && len(bookIDs) == 0 {
+		return nil, nil
+	}
 	var hitLists [][]storage.SearchHit
 	if e.Lexical != nil {
 		hits, err := e.Lexical.Search(ctx, storage.SearchQuery{Query: question, BookIDs: bookIDs, Limit: 10})
@@ -627,6 +705,10 @@ func containsString(list []string, target string) bool {
 }
 
 func (e *Engine) queryPromptContext(ctx context.Context, bookIDs []string, allCards []model.SectionCard, wikiSections []string, cards []model.SectionCard, windows []*storage.AttributionWindow) string {
+	return e.queryPromptContextScoped(ctx, bookIDs, len(bookIDs) > 0, allCards, wikiSections, cards, windows)
+}
+
+func (e *Engine) queryPromptContextScoped(ctx context.Context, bookIDs []string, restricted bool, allCards []model.SectionCard, wikiSections []string, cards []model.SectionCard, windows []*storage.AttributionWindow) string {
 	var b strings.Builder
 	if e.Meta != nil {
 		if books, err := e.Meta.ListBooks(ctx); err == nil && len(books) > 0 {
@@ -647,16 +729,21 @@ func (e *Engine) queryPromptContext(ctx context.Context, bookIDs []string, allCa
 				}
 			}
 			b.WriteString("\n## 检索覆盖范围（Coverage）\n")
+			written := 0
 			for _, bk := range books {
-				if len(wanted) > 0 && !wanted[bk.BookID] {
+				if restricted && !wanted[bk.BookID] {
 					continue
 				}
+				written++
 				secs, secErr := e.Meta.ListSections(ctx, bk.BookID, bk.ActiveRevID)
 				if secErr != nil {
 					fmt.Fprintf(&b, "- 《%s》(%s): 已抽取 %d/未知 节\n", bk.Title, bk.BookID, len(extractedSecs[bk.BookID]))
 					continue
 				}
 				fmt.Fprintf(&b, "- 《%s》(%s): 已抽取 %d/%d 节\n", bk.Title, bk.BookID, len(extractedSecs[bk.BookID]), len(secs))
+			}
+			if restricted && written == 0 {
+				b.WriteString("- 当前筛选范围内没有匹配的书目；不能据此推断全库空白。\n")
 			}
 		}
 	}
@@ -748,6 +835,71 @@ func (e *Engine) queryPromptContext(ctx context.Context, bookIDs []string, allCa
 		b.WriteString(wb.String())
 	}
 	return b.String()
+}
+
+// probeOutOfScope performs a lightweight local card probe over books outside
+// the active scope so callers can distinguish "not covered by current filter"
+// from "empty library".
+func (e *Engine) probeOutOfScope(ctx context.Context, allCards []model.SectionCard, inScope []string, terms []string) []string {
+	if len(allCards) == 0 {
+		return nil
+	}
+	inScopeSet := map[string]bool{}
+	for _, id := range inScope {
+		inScopeSet[id] = true
+	}
+	matched := map[string]bool{}
+	for _, c := range allCards {
+		if inScopeSet[c.BookID] {
+			continue
+		}
+		if cardQueryScore(c, terms) > 0 {
+			matched[c.BookID] = true
+		}
+	}
+	if len(matched) == 0 {
+		return nil
+	}
+	booksByID := map[string]model.Book{}
+	if e.Meta != nil {
+		if books, err := e.Meta.ListBooks(ctx); err == nil {
+			for _, bk := range books {
+				booksByID[bk.BookID] = bk
+			}
+		}
+	}
+	tagCounts := map[string]int{}
+	for bookID := range matched {
+		tags := []string(nil)
+		if bk, ok := booksByID[bookID]; ok {
+			tags = model.NormalizeTags(e.effectiveBookClassification(bk).Tags)
+		}
+		if len(tags) == 0 {
+			tags = []string{"未分类"}
+		}
+		seenTop := map[string]bool{}
+		for _, tag := range tags {
+			if top := tagTop(tag); top != "" && !seenTop[top] {
+				seenTop[top] = true
+				tagCounts[top]++
+			}
+		}
+	}
+	categories := slices.Sorted(maps.Keys(tagCounts))
+	slices.SortStableFunc(categories, func(a, b string) int {
+		if tagCounts[a] != tagCounts[b] {
+			return tagCounts[b] - tagCounts[a]
+		}
+		return strings.Compare(a, b)
+	})
+	if len(categories) > 3 {
+		categories = categories[:3]
+	}
+	labels := make([]string, len(categories))
+	for i, c := range categories {
+		labels[i] = "『" + c + "』"
+	}
+	return []string{fmt.Sprintf("当前筛选范围内未充分覆盖；全库其他分类（如%s）另有 %d 本书提及相关内容。", strings.Join(labels, "、"), len(matched))}
 }
 
 func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question, body string, result *QueryResult) error {

@@ -4,14 +4,11 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Lan-zk/ardea/internal/model"
 )
@@ -26,7 +23,7 @@ func parseFixture(t *testing.T, ext string, data []byte) *model.CanonicalDocumen
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validatePlugin(d, ParseOptions{}); err != nil {
+	if err := validateDocument(d, ParseOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	return d
@@ -134,56 +131,6 @@ func TestPDFium(t *testing.T) {
 		t.Fatal(d.Blocks)
 	}
 }
-func TestPlugin(t *testing.T) {
-	d := parseFixture(t, "txt", []byte("Hello"))
-	data, err := json.Marshal(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	script := `read -r a
-case "$a" in *plugin.describe*) ;; *) exit 1;; esac
-echo '{"jsonrpc":"2.0","id":1,"result":{"name":"mock"}}'
-read -r b
-case "$b" in *plugin.parse*) ;; *) exit 1;; esac
-echo working >&2
-echo '{"jsonrpc":"2.0","id":2,"result":` + string(data) + `}'`
-	p := NewStdioPlugin("mock", model.PluginEntry{Command: "/bin/sh", Args: []string{"-c", script}})
-	var progress string
-	got, err := p.Parse(t.Context(), ParseOptions{BookID: "b", RevisionID: "r", ProgressFn: func(_ int, s string) { progress = s }})
-	if err != nil || got.Blocks[0].RawText != "Hello" || progress != "working" {
-		t.Fatal(got, progress, err)
-	}
-	file := filepath.Join(t.TempDir(), "document.json")
-	if err := os.WriteFile(file, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	pathJSON, err := json.Marshal(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.Args = []string{"-c", strings.Replace(script, string(data), string(pathJSON), 1)}
-	if _, err := p.Parse(t.Context(), ParseOptions{BookID: "b"}); err != nil {
-		t.Fatal(err)
-	}
-	d.Sections[0].BlockIDs = []string{"missing"}
-	bad, err := json.Marshal(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(file, bad, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := p.Parse(t.Context(), ParseOptions{}); err == nil {
-		t.Fatal("accepted missing block")
-	}
-	p.Args = []string{"-c", "exec sleep 10"}
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
-	if _, err := p.Parse(ctx, ParseOptions{}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatal(err)
-	}
-}
-
 func TestUnreferencedFootnote(t *testing.T) {
 	d := parseFixture(t, "md", []byte("Body\n\n[^7]: Unused.\n"))
 	if len(d.Footnotes) != 1 || d.Footnotes[0].RawText != "Unused." || d.Footnotes[0].RefByBlockID != "" {

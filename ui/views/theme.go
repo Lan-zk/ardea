@@ -51,13 +51,15 @@ type Tokens struct {
 	Purple     gfx.Color
 	PurpleSoft gfx.Color
 
-	Gap      float32
-	Pad      float32
-	Radius   float32
-	FontSize float32
+	Gap         float32
+	Pad         float32
+	Radius      float32
+	FontSize    float32
+	ReadingFace gfx.FontFace
+	MonoFace    gfx.MonoFace
 }
 
-// LightTokens returns the crisp light tokens matching ardea-workbench-b.html.
+// LightTokens returns the Heron Parchment light tokens for the Heron Study design system.
 func LightTokens(density string, fontSize float32) Tokens {
 	if fontSize <= 0 {
 		fontSize = 13.5
@@ -68,44 +70,44 @@ func LightTokens(density string, fontSize float32) Tokens {
 	}
 	return Tokens{
 		Dark:       false,
-		Bg:         gfx.RGB(255, 255, 255),
-		Rail:       gfx.RGB(247, 247, 248),
+		Bg:         gfx.RGB(252, 251, 248),
+		Rail:       gfx.RGB(244, 241, 234),
 		Surface:    gfx.RGB(255, 255, 255),
 		Card:       gfx.RGB(255, 255, 255),
-		CardAlt:    gfx.RGB(247, 247, 248),
-		Active:     gfx.RGB(232, 232, 236),
-		Border:     gfx.RGB(230, 230, 233),
-		BorderSub:  gfx.RGB(237, 237, 240),
-		Hover:      gfx.RGB(240, 240, 243),
-		Text:       gfx.RGB(20, 20, 23),
-		TextMuted:  gfx.RGB(108, 109, 118),
-		TextFaint:  gfx.RGB(151, 152, 161),
-		Accent:     gfx.RGB(41, 93, 102),
+		CardAlt:    gfx.RGB(241, 237, 228),
+		Active:     gfx.RGB(228, 223, 212),
+		Border:     gfx.RGB(227, 222, 211),
+		BorderSub:  gfx.RGB(236, 232, 223),
+		Hover:      gfx.RGB(235, 230, 219),
+		Text:       gfx.RGB(27, 35, 39),
+		TextMuted:  gfx.RGB(90, 101, 107),
+		TextFaint:  gfx.RGB(134, 144, 150),
+		Accent:     gfx.RGB(51, 88, 104),
 		AccentFg:   gfx.RGB(255, 255, 255),
-		AccentSoft: gfx.RGB(234, 241, 242),
-		AccentText: gfx.RGB(41, 93, 102),
+		AccentSoft: gfx.RGB(230, 239, 241),
+		AccentText: gfx.RGB(39, 72, 87),
 
-		DirectBg: gfx.RGB(243, 248, 246),
-		DirectFg: gfx.RGB(43, 107, 92),
-		SynthBg:  gfx.RGB(243, 246, 250),
-		SynthFg:  gfx.RGB(54, 89, 115),
-		GapBg:    gfx.RGB(252, 247, 238),
-		GapFg:    gfx.RGB(155, 98, 25),
-		WarnBg:   gfx.RGB(253, 245, 230),
-		WarnFg:   gfx.RGB(168, 98, 16),
-		DangerBg: gfx.RGB(253, 240, 240),
-		DangerFg: gfx.RGB(192, 57, 57),
+		DirectBg: gfx.RGB(237, 245, 242),
+		DirectFg: gfx.RGB(47, 110, 97),
+		SynthBg:  gfx.RGB(238, 243, 248),
+		SynthFg:  gfx.RGB(55, 91, 120),
+		GapBg:    gfx.RGB(251, 243, 228),
+		GapFg:    gfx.RGB(158, 99, 25),
+		WarnBg:   gfx.RGB(251, 243, 228),
+		WarnFg:   gfx.RGB(158, 99, 25),
+		DangerBg: gfx.RGB(252, 238, 238),
+		DangerFg: gfx.RGB(185, 59, 59),
 
-		Green:      gfx.RGB(43, 107, 92),
-		GreenSoft:  gfx.RGB(234, 245, 241),
-		Amber:      gfx.RGB(168, 98, 16),
-		AmberSoft:  gfx.RGB(253, 245, 230),
-		Blue:       gfx.RGB(54, 89, 115),
-		BlueSoft:   gfx.RGB(243, 246, 250),
-		Red:        gfx.RGB(192, 57, 57),
-		RedSoft:    gfx.RGB(253, 240, 240),
-		Purple:     gfx.RGB(109, 40, 217),
-		PurpleSoft: gfx.RGB(242, 236, 254),
+		Green:      gfx.RGB(47, 110, 97),
+		GreenSoft:  gfx.RGB(237, 245, 242),
+		Amber:      gfx.RGB(158, 99, 25),
+		AmberSoft:  gfx.RGB(251, 243, 228),
+		Blue:       gfx.RGB(55, 91, 120),
+		BlueSoft:   gfx.RGB(238, 243, 248),
+		Red:        gfx.RGB(185, 59, 59),
+		RedSoft:    gfx.RGB(252, 238, 238),
+		Purple:     gfx.RGB(109, 74, 158),
+		PurpleSoft: gfx.RGB(243, 239, 250),
 
 		Gap:      gap,
 		Pad:      pad,
@@ -114,7 +116,7 @@ func LightTokens(density string, fontSize float32) Tokens {
 	}
 }
 
-// DarkTokens returns the Charcoal Ink dark tokens matching ardea-workbench-b.html.
+// DarkTokens returns the Heron Slate Ink dark tokens for the Heron Study design system.
 func DarkTokens(density string, fontSize float32) Tokens {
 	if fontSize <= 0 {
 		fontSize = 13.5
@@ -125,44 +127,44 @@ func DarkTokens(density string, fontSize float32) Tokens {
 	}
 	return Tokens{
 		Dark:       true,
-		Bg:         gfx.RGB(17, 18, 21),
-		Rail:       gfx.RGB(22, 23, 27),
-		Surface:    gfx.RGB(17, 18, 21),
-		Card:       gfx.RGB(22, 23, 27),
-		CardAlt:    gfx.RGB(30, 32, 38),
-		Active:     gfx.RGB(37, 40, 48),
-		Border:     gfx.RGB(37, 39, 48),
-		BorderSub:  gfx.RGB(31, 33, 41),
-		Hover:      gfx.RGB(30, 32, 38),
-		Text:       gfx.RGB(236, 236, 240),
-		TextMuted:  gfx.RGB(140, 142, 153),
-		TextFaint:  gfx.RGB(93, 95, 106),
-		Accent:     gfx.RGB(92, 179, 167),
-		AccentFg:   gfx.RGB(11, 22, 21),
-		AccentSoft: gfx.RGB(26, 45, 44),
-		AccentText: gfx.RGB(92, 179, 167),
+		Bg:         gfx.RGB(20, 24, 27),
+		Rail:       gfx.RGB(26, 31, 35),
+		Surface:    gfx.RGB(30, 36, 41),
+		Card:       gfx.RGB(26, 32, 37),
+		CardAlt:    gfx.RGB(35, 42, 48),
+		Active:     gfx.RGB(46, 56, 64),
+		Border:     gfx.RGB(45, 53, 60),
+		BorderSub:  gfx.RGB(35, 42, 48),
+		Hover:      gfx.RGB(40, 48, 55),
+		Text:       gfx.RGB(236, 234, 228),
+		TextMuted:  gfx.RGB(155, 165, 172),
+		TextFaint:  gfx.RGB(104, 115, 122),
+		Accent:     gfx.RGB(107, 169, 159),
+		AccentFg:   gfx.RGB(15, 26, 26),
+		AccentSoft: gfx.RGB(29, 49, 49),
+		AccentText: gfx.RGB(132, 196, 186),
 
-		DirectBg: gfx.RGB(20, 33, 30),
-		DirectFg: gfx.RGB(100, 191, 168),
-		SynthBg:  gfx.RGB(22, 29, 38),
-		SynthFg:  gfx.RGB(120, 169, 204),
-		GapBg:    gfx.RGB(35, 29, 20),
-		GapFg:    gfx.RGB(217, 155, 74),
-		WarnBg:   gfx.RGB(40, 32, 19),
-		WarnFg:   gfx.RGB(224, 163, 77),
-		DangerBg: gfx.RGB(40, 23, 24),
-		DangerFg: gfx.RGB(229, 107, 107),
+		DirectBg: gfx.RGB(24, 44, 39),
+		DirectFg: gfx.RGB(110, 194, 172),
+		SynthBg:  gfx.RGB(27, 39, 52),
+		SynthFg:  gfx.RGB(124, 176, 214),
+		GapBg:    gfx.RGB(51, 40, 26),
+		GapFg:    gfx.RGB(223, 162, 85),
+		WarnBg:   gfx.RGB(51, 40, 26),
+		WarnFg:   gfx.RGB(223, 162, 85),
+		DangerBg: gfx.RGB(52, 30, 32),
+		DangerFg: gfx.RGB(229, 115, 115),
 
-		Green:      gfx.RGB(100, 191, 168),
-		GreenSoft:  gfx.RGB(20, 33, 30),
-		Amber:      gfx.RGB(224, 163, 77),
-		AmberSoft:  gfx.RGB(40, 32, 19),
-		Blue:       gfx.RGB(120, 169, 204),
-		BlueSoft:   gfx.RGB(22, 29, 38),
-		Red:        gfx.RGB(229, 107, 107),
-		RedSoft:    gfx.RGB(40, 23, 24),
-		Purple:     gfx.RGB(192, 132, 252),
-		PurpleSoft: gfx.RGB(49, 33, 72),
+		Green:      gfx.RGB(110, 194, 172),
+		GreenSoft:  gfx.RGB(24, 44, 39),
+		Amber:      gfx.RGB(223, 162, 85),
+		AmberSoft:  gfx.RGB(51, 40, 26),
+		Blue:       gfx.RGB(124, 176, 214),
+		BlueSoft:   gfx.RGB(27, 39, 52),
+		Red:        gfx.RGB(229, 115, 115),
+		RedSoft:    gfx.RGB(52, 30, 32),
+		Purple:     gfx.RGB(185, 149, 236),
+		PurpleSoft: gfx.RGB(41, 33, 58),
 
 		Gap:      gap,
 		Pad:      pad,
@@ -234,9 +236,48 @@ func TruncateLabel(s string, maxUnits int) string {
 }
 
 // Pill renders a compact status/type badge without overflowing its bounds.
-func Pill(c v.C, text string, bg, fg gfx.Color) v.Box {
-	return v.Row(c).Background(bg).Radius(999).PadX(8).PadY(3).Items(v.Center).Children(func() {
-		v.Text(c, text).FontSize(11).Color(fg).Bold()
+func Pill(text string, bg, fg gfx.Color) v.Box {
+	return v.Row().Background(bg).Radius(999).PadX(8).PadY(3).Items(v.Center).Children(func() {
+		v.Text(text).FontSize(11).Color(fg).Bold()
+	})
+}
+
+// Keycap renders a subtle monospace keyboard shortcut badge.
+func Keycap(tok Tokens, text string) v.Box {
+	return v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(5).PadX(6).PadY(2).Items(v.Center).Children(func() {
+		v.Text(text).FontSize(10.5).Mono().Color(tok.TextMuted)
+	})
+}
+
+// CiteChip renders Ardea's signature provenance citation badge ([^n]).
+func CiteChip(tok Tokens, key, anchorID string, active bool) bool {
+	cBg, cFg, cBd := tok.AccentSoft, tok.AccentText, tok.Border
+	if active {
+		cBg, cFg, cBd = tok.WarnBg, tok.WarnFg, tok.WarnFg
+	}
+	v.Key(key)
+	chip := v.Row().Background(cBg).Border(1, cBd).Radius(5).PadX(7).PadY(2).Items(v.Center).Hit(v.ID(), anchorID).Children(func() {
+		v.Text("[^"+TruncateLabel(anchorID, 12)+"]").FontSize(11).Mono().Bold().Color(cFg)
+	})
+	return chip.Clicked()
+}
+
+// StatusDot renders a compact 6px circular status indicator.
+func StatusDot(color gfx.Color) v.Box {
+	return v.Row().Size(6, 6).Radius(999).Background(color)
+}
+
+// EmptyState renders a calm, centered empty-state panel with optional action controls.
+func EmptyState(tok Tokens, icon gfx.Icon, title, desc string, actions func()) {
+	v.Column().Background(tok.Surface).Border(1, tok.Border).Radius(12).Pad(28).Gap(10).Grow(1).Children(func() {
+		v.Row().Gap(8).Items(v.Center).Children(func() {
+			v.Icon(icon).Size(18, 18).Color(tok.Accent)
+			v.Text(title).FontSize(15).Bold().Color(tok.Text)
+		})
+		v.Wrap(desc).FontSize(13).Color(tok.TextMuted).MaxWidth(540)
+		if actions != nil {
+			v.Row().Gap(8).PadTop(4).Children(actions)
+		}
 	})
 }
 
