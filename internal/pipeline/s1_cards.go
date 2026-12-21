@@ -111,6 +111,20 @@ func (t sectionTask) input() string {
 	if genre := bookGenreLabel(t.doc.Book); genre != "" {
 		parts = append(parts, "体裁: "+genre)
 	}
+	if zone := strings.TrimSpace(t.sec.Zone); zone != "" && zone != "body" {
+		parts = append(parts, "区域: "+zone)
+	}
+	if contrib := strings.TrimSpace(t.sec.Contributor); contrib != "" {
+		if t.sec.ContributorRole != "" {
+			parts = append(parts, fmt.Sprintf("责任主体: %s (%s)", contrib, t.sec.ContributorRole))
+		} else {
+			parts = append(parts, "责任主体: "+contrib)
+		}
+	} else if t.sec.ContributorRole != "" {
+		parts = append(parts, "责任角色: "+t.sec.ContributorRole)
+	} else if author := strings.TrimSpace(t.doc.Book.Author); author != "" {
+		parts = append(parts, "作者: "+author)
+	}
 	if len(t.sec.HeadingPath) > 0 {
 		parts = append(parts, strings.Join(t.sec.HeadingPath, " / "))
 	}
@@ -295,6 +309,9 @@ func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]se
 		promptHash := wiki.HashText(b.Lib.Prompts[promptFile] + cardFormat)
 		fastModel := b.Lib.Config.LLM.FastModel
 		for _, sec := range selected(doc.Sections, b.opts.Mode) {
+			if sec.Zone == "bibliography" || sec.Zone == "index" || model.IsNonContentSection(sec.HeadingPath, sec.Title, 0) {
+				continue
+			}
 			t := sectionTask{doc: doc, sec: sec, text: strings.Join(texts[sec.SectionID], "\n"), cards: cards}
 			existingCard, exists := cards[sec.SectionID]
 			nonEmpty := existingCard.Summary != "" || len(existingCard.Claims) > 0
@@ -374,6 +391,9 @@ func (b *build) extract(ctx context.Context, tasks []sectionTask) (err error) {
 			return err
 		}
 		if err := b.Meta.SaveAnchors(work, anchors); err != nil {
+			return err
+		}
+		if err := b.Meta.UpsertCard(work, c, t.sec.Contributor); err != nil {
 			return err
 		}
 		// Snapshot the upserted rows under the same lock as the card checkpoint.

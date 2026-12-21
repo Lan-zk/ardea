@@ -84,6 +84,7 @@ type WikiActions struct {
 	OnToggleLock   func()
 	OnRebuildPage  func(slug string)
 	OnAskAboutPage func(slug string)
+	OnPinCite      func(anchorID string)
 }
 
 var wikiTypeFilters = []WikiTypeFilter{
@@ -355,27 +356,7 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 						}
 					}
 					if len(cites) > 0 {
-						v.Row().Height(1).FillWidth().Background(tok.BorderSub)
-						v.Row().Gap(8).Items(v.Center).Children(func() {
-							v.Text("原典引文").FontSize(11.5).Bold().Color(tok.TextMuted)
-							v.Flow().Gap(6).Grow(1).Children(func() {
-								seen := map[string]bool{}
-								for ci, cid := range cites {
-									if cid == "" || seen[cid] {
-										continue
-									}
-									seen[cid] = true
-									anchorID := cid
-									active := st.ActiveCite == anchorID
-									if CiteChip(tok, "cite:"+anchorID+strconv.Itoa(ci), anchorID, active) {
-										st.ActiveCite = anchorID
-										if act.OnSelectCite != nil {
-											act.OnSelectCite(anchorID)
-										}
-									}
-								}
-							})
-						})
+						renderWikiCitationStrip(tok, st, cites, act)
 					}
 
 					if len(st.Backlinks) > 0 {
@@ -504,27 +485,7 @@ func renderWikiReading(tok Tokens, st *WikiViewState, act WikiActions, openWiki 
 						}
 					}
 					if len(cites) > 0 {
-						v.Row().Height(1).FillWidth().Background(tok.BorderSub)
-						v.Row().Gap(8).Items(v.Center).Children(func() {
-							v.Text("原典引文").FontSize(11.5).Bold().Color(tok.TextMuted)
-							v.Flow().Gap(6).Grow(1).Children(func() {
-								seen := map[string]bool{}
-								for ci, cid := range cites {
-									if cid == "" || seen[cid] {
-										continue
-									}
-									seen[cid] = true
-									anchorID := cid
-									active := st.ActiveCite == anchorID
-									if CiteChip(tok, "cite:"+anchorID+strconv.Itoa(ci), anchorID, active) {
-										st.ActiveCite = anchorID
-										if act.OnSelectCite != nil {
-											act.OnSelectCite(anchorID)
-										}
-									}
-								}
-							})
-						})
+						renderWikiCitationStrip(tok, st, cites, act)
 					}
 
 					renderWikiBacklinkSections(tok, st, openWiki)
@@ -539,6 +500,36 @@ func renderWikiReading(tok Tokens, st *WikiViewState, act WikiActions, openWiki 
 					st.LastTOCJumpY = y
 				}
 				st.TOCJumpPending = false
+			}
+		})
+	})
+}
+
+func renderWikiCitationStrip(tok Tokens, st *WikiViewState, cites []string, act WikiActions) {
+	v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+	v.Row().Gap(8).Items(v.Center).Children(func() {
+		v.Text("原典引文").FontSize(11.5).Bold().Color(tok.TextMuted)
+		v.Flow().Gap(6).Grow(1).Items(v.Center).Children(func() {
+			seen := map[string]bool{}
+			for ci, cid := range cites {
+				if cid == "" || seen[cid] {
+					continue
+				}
+				seen[cid] = true
+				anchorID := cid
+				active := st.ActiveCite == anchorID
+				v.Key("wikicite:" + anchorID + strconv.Itoa(ci))
+				v.Row().Gap(2).Items(v.Center).Children(func() {
+					if CiteChip(tok, "cite:"+anchorID+strconv.Itoa(ci), anchorID, active) {
+						st.ActiveCite = anchorID
+						if act.OnSelectCite != nil {
+							act.OnSelectCite(anchorID)
+						}
+					}
+					if v.Button("钉入证据板").XSmall().Ghost().Clicked() && act.OnPinCite != nil {
+						act.OnPinCite(anchorID)
+					}
+				})
 			}
 		})
 	})

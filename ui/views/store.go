@@ -20,6 +20,9 @@ type (
 	OutputDoc     = workspace.OutputDoc
 	Annotation    = workspace.Annotation
 	WorkspaceData = workspace.WorkspaceData
+	QueryRef      = workspace.QueryRef
+	PinboardItem  = workspace.PinboardItem
+	Pinboard      = workspace.Pinboard
 )
 
 // LoadWorkspaceData migrates any legacy .ardea/workspace.json payload and loads
@@ -52,6 +55,16 @@ func SaveOutput(libDir string, doc *OutputDoc) error {
 // DeleteOutput removes an output document file.
 func DeleteOutput(libDir, id string) error {
 	return workspace.DeleteOutput(libDir, id)
+}
+
+// LoadPinboard loads pinned evidence passages from workspace/pinboard.json.
+func LoadPinboard(libDir string) (Pinboard, error) {
+	return workspace.LoadPinboard(libDir)
+}
+
+// SavePinboard persists the evidence pinboard atomically with optimistic concurrency.
+func SavePinboard(libDir string, pb *Pinboard) error {
+	return workspace.SavePinboard(libDir, pb)
 }
 
 // SaveBookAnnotations atomically replaces the annotations stored for one book.

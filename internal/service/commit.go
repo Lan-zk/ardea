@@ -372,6 +372,9 @@ func (s *Service) syncImport(ctx context.Context, doc *model.CanonicalDocument, 
 		return err
 	}
 	if reparse {
+		if err = s.Meta.DeleteBookCards(ctx, id); err != nil {
+			return err
+		}
 		if err = s.Vector.DeleteByBook(id); err != nil {
 			return err
 		}

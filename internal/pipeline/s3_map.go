@@ -137,7 +137,8 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	lookup := conceptLookup(concepts)
 	rules := loadDisambiguateRules(b.Lib)
 	classes := b.bookClassifications(ctx)
-	counts := map[[2]string]int{}
+	workIDs := b.workIDMap(ctx)
+	workCounts := map[[2]string]map[string]int{}
 	frequency := map[string]int{}
 	summary := map[string]string{}
 	conceptTagBooks := map[string]map[string]map[string]bool{}
@@ -145,6 +146,10 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 		ids := cardConceptsWithRulesAndSplits(card, lookup, rules, b.surfaceSplits[card.BookID])
 		if len(ids) > 0 {
 			tree.CardConcepts[card.CardID] = append(tree.CardConcepts[card.CardID], ids...)
+		}
+		workKey := workIDs[card.BookID]
+		if workKey == "" {
+			workKey = card.BookID
 		}
 		tags := classes[card.BookID].Tags
 		for i, a := range ids {
@@ -162,7 +167,18 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 				conceptTagBooks[a][tag][card.BookID] = true
 			}
 			for _, other := range ids[i+1:] {
-				counts[[2]string{a, other}]++
+				x, y := a, other
+				if x == y {
+					continue
+				}
+				if x > y {
+					x, y = y, x
+				}
+				pair := [2]string{x, y}
+				if workCounts[pair] == nil {
+					workCounts[pair] = map[string]int{}
+				}
+				workCounts[pair][workKey]++
 			}
 		}
 	}
@@ -172,22 +188,22 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 		names[c.ConceptID] = c.Canonical
 	}
 	edgeMap := map[[2]string]*model.Link{}
-	for pair, cnt := range counts {
-		if cnt <= 0 {
+	for pair, byWork := range workCounts {
+		sat := 0
+		for _, cnt := range byWork {
+			sat += min(cnt, 3)
+		}
+		if sat <= 0 {
 			continue
 		}
 		a, c := pair[0], pair[1]
-		if a > c {
-			a, c = c, a
-		}
-		key := [2]string{a, c}
 		if _, ok := vectors[a]; !ok {
 			continue
 		}
 		if _, ok := vectors[c]; !ok {
 			continue
 		}
-		edgeMap[key] = &model.Link{SourceSlug: a, TargetSlug: c, Weight: float64(cnt), Kind: "cooccur"}
+		edgeMap[pair] = &model.Link{SourceSlug: a, TargetSlug: c, Weight: min(float64(sat)/6.0, 1.0), Kind: "cooccur"}
 	}
 	idVecs := make([][]float32, len(ids))
 	for i, id := range ids {
@@ -197,13 +213,21 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	if err != nil {
 		return nil, err
 	}
+	seenSemantic := map[[2]string]bool{}
 	for _, a := range ids {
 		for _, h := range neighbors[a] {
 			x, y := a, h.ID
+			if x == y {
+				continue
+			}
 			if x > y {
 				x, y = y, x
 			}
 			key := [2]string{x, y}
+			if seenSemantic[key] {
+				continue
+			}
+			seenSemantic[key] = true
 			if existing, ok := edgeMap[key]; ok {
 				existing.Weight += h.Sim
 			} else {
@@ -222,16 +246,24 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	levels := ClusterLouvain(ids, tree.Edges)
 	subgroups := levels[max(0, len(levels)-2)]
 	topGroups := mergeOrphanClusters(levels[len(levels)-1], vectors, frequency, summary)
+	var priorTopics []TopicCluster
+	if rawMap, mErr := os.ReadFile(b.mapPath()); mErr == nil {
+		var prevTree MapTree
+		if json.Unmarshal(rawMap, &prevTree) == nil {
+			priorTopics = prevTree.Topics
+		}
+	}
+	topicIDs := assignTopicIDs(topGroups, priorTopics)
 	topicOf := map[string]string{}
-	for _, group := range topGroups {
-		tid := shortID("t", strings.Join(group, ","))
+	for idx, group := range topGroups {
+		tid := topicIDs[idx]
 		for _, id := range group {
 			topicOf[id] = tid
 		}
 	}
 
-	for _, group := range topGroups {
-		topic := TopicCluster{TopicID: shortID("t", strings.Join(group, ",")), ConceptIDs: group}
+	for idx, group := range topGroups {
+		topic := TopicCluster{TopicID: topicIDs[idx], ConceptIDs: group}
 		var examples []string
 		for _, id := range group {
 			example := names[id]
@@ -436,7 +468,121 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	if err = b.savePage(ctx, "index.md", old, fm, index.String(), nil); err != nil {
 		return nil, err
 	}
+	if b.Meta != nil {
+		conceptByID := make(map[string]model.Concept, len(concepts))
+		for _, c := range concepts {
+			conceptByID[c.ConceptID] = c
+		}
+		directMatches := map[string]map[string]bool{}
+		for _, card := range cards {
+			for _, cid := range tree.CardConcepts[card.CardID] {
+				c, ok := conceptByID[cid]
+				if !ok {
+					continue
+				}
+				if conceptDirectEvidenceCountWithMap(c, []model.SectionCard{card}, tree.CardConcepts) > 0 {
+					if directMatches[card.CardID] == nil {
+						directMatches[card.CardID] = map[string]bool{}
+					}
+					directMatches[card.CardID][cid] = true
+				}
+			}
+		}
+		if err := b.Meta.ReplaceCardConcepts(ctx, tree.CardConcepts, directMatches); err != nil {
+			return nil, err
+		}
+	}
 	return tree, nil
+}
+
+func assignTopicIDs(topGroups [][]string, prior []TopicCluster) []string {
+	out := make([]string, len(topGroups))
+	if len(prior) > 0 {
+		type candidate struct {
+			groupIdx int
+			topicID  string
+			jaccard  float64
+		}
+		var bestForGroup []candidate
+		for gi, group := range topGroups {
+			if len(group) == 0 {
+				continue
+			}
+			gSet := make(map[string]bool, len(group))
+			for _, id := range group {
+				gSet[id] = true
+			}
+			bestSim := 0.0
+			bestID := ""
+			tied := false
+			for _, pt := range prior {
+				if pt.TopicID == "" || len(pt.ConceptIDs) == 0 {
+					continue
+				}
+				inter := 0
+				pSet := make(map[string]bool, len(pt.ConceptIDs))
+				for _, id := range pt.ConceptIDs {
+					if pSet[id] {
+						continue
+					}
+					pSet[id] = true
+					if gSet[id] {
+						inter++
+					}
+				}
+				union := len(gSet) + len(pSet) - inter
+				if union == 0 {
+					continue
+				}
+				sim := float64(inter) / float64(union)
+				if sim > bestSim+1e-9 {
+					bestSim = sim
+					bestID = pt.TopicID
+					tied = false
+				} else if bestSim > 0 && sim >= bestSim-1e-9 {
+					tied = true
+				}
+			}
+			if !tied && bestSim >= 0.6 && bestID != "" {
+				bestForGroup = append(bestForGroup, candidate{groupIdx: gi, topicID: bestID, jaccard: bestSim})
+			}
+		}
+		slices.SortFunc(bestForGroup, func(a, b candidate) int {
+			if a.jaccard > b.jaccard+1e-9 {
+				return -1
+			}
+			if b.jaccard > a.jaccard+1e-9 {
+				return 1
+			}
+			return a.groupIdx - b.groupIdx
+		})
+		usedPrior := map[string]bool{}
+		for _, c := range bestForGroup {
+			if usedPrior[c.topicID] || out[c.groupIdx] != "" {
+				continue
+			}
+			out[c.groupIdx] = c.topicID
+			usedPrior[c.topicID] = true
+		}
+	}
+	used := map[string]bool{}
+	for _, id := range out {
+		if id != "" {
+			used[id] = true
+		}
+	}
+	for i, group := range topGroups {
+		if out[i] != "" {
+			continue
+		}
+		tid := shortID("t", strings.Join(group, ","))
+		for used[tid] {
+			tid = shortID("t", tid)
+		}
+		out[i] = tid
+		used[tid] = true
+	}
+	return out
 }
 
 func (b *build) refreshIndexFromDisk(ctx context.Context, tree *MapTree) error {

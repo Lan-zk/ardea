@@ -39,6 +39,7 @@ type SearchViewState struct {
 type SearchActions struct {
 	OnSearch     func(query string)
 	OnOpenHit    func(hit SearchHitItem)
+	OnPinHit     func(hit SearchHitItem)
 	OnClearScope func()
 }
 
@@ -227,8 +228,13 @@ func RenderSearch(tok Tokens, st *SearchViewState, act SearchActions) {
 						if strings.TrimSpace(hit.Snippet) != "" {
 							v.Wrap(strings.TrimSpace(hit.Snippet)).FontSize(12).Color(tok.TextMuted)
 						}
-						v.Row().Children(func() {
+						v.Row().Gap(6).Items(v.Center).Children(func() {
 							v.Spacer()
+							if (hit.Kind == "passage" || strings.TrimSpace(hit.BlockID) != "") && act.OnPinHit != nil {
+								if v.Button("钉入证据板").XSmall().Ghost().Clicked() {
+									act.OnPinHit(hit)
+								}
+							}
 							actionLbl := searchHitActionLabel(hit.Kind)
 							if v.Button(actionLbl).XSmall().Outline().Clicked() && act.OnOpenHit != nil {
 								act.OnOpenHit(hit)

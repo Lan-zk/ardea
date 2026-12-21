@@ -22,10 +22,11 @@ type ExtractedDocument struct {
 }
 
 type ExtractedMetadata struct {
-	Title    string `json:"title"`
-	Author   string `json:"author"`
-	Language string `json:"language"`
-	Genre    string `json:"genre"`
+	Title        string              `json:"title"`
+	Author       string              `json:"author"`
+	Contributors []model.Contributor `json:"contributors,omitempty"`
+	Language     string              `json:"language"`
+	Genre        string              `json:"genre"`
 }
 
 type ExtractedDiagnostics struct {
@@ -121,6 +122,9 @@ func AssembleCanonicalDocument(ext *ExtractedDocument, o ParseOptions) (*model.C
 	}
 	d := document(o, name)
 	d.Book.Language = ext.Metadata.Language
+	if len(ext.Metadata.Contributors) > 0 {
+		d.Book.Contributors = slices.Clone(ext.Metadata.Contributors)
+	}
 	d.Revision.ParserVer = ext.ParserVersion
 	d.Warnings = slices.Clone(ext.Warnings)
 	notes := map[string]model.FootnoteRef{}

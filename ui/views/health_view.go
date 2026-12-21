@@ -35,23 +35,33 @@ type CurationReviewItem struct {
 	Detail string
 }
 
+// UnmatchedWorkItem is a frequently cited external work missing from the library.
+type UnmatchedWorkItem struct {
+	Surface      string
+	BookCount    int
+	MentionCount int
+	SampleBooks  []string
+}
+
 // HealthViewState holds Build, VectorSpace, and Lint diagnostic state.
 type HealthViewState struct {
-	BookCount     int
-	WikiCount     int
-	BuildMode     string // "preview" | "full"
-	BudgetUSD     string
-	Building      bool
-	BuildStage    string
-	BuildProgress float32
-	BuildSummary  string
-	VectorOK      bool
-	VectorMessage string
-	LintRunning   bool
-	LintSummary   string
-	LintIssues    []LintIssueItem
-	ReviewItems   []HealthReviewItem
-	CurationItems []CurationReviewItem
+	BookCount          int
+	WikiCount          int
+	BuildMode          string // "preview" | "full"
+	BudgetUSD          string
+	Building           bool
+	BuildStage         string
+	BuildProgress      float32
+	BuildSummary       string
+	VectorOK           bool
+	VectorMessage      string
+	LintRunning        bool
+	LintSummary        string
+	LintIssues         []LintIssueItem
+	ReviewItems        []HealthReviewItem
+	CurationItems      []CurationReviewItem
+	UnmatchedWorks     []UnmatchedWorkItem
+	UnmatchedCollapsed bool
 }
 
 // HealthActions wires Build, Reindex, and Lint controls to the app controller.
@@ -234,6 +244,40 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 							v.Text(TruncateLabel(item.Title, 40)).FontSize(12).Bold().Color(tok.Text).Ellipsis()
 							if strings.TrimSpace(item.Detail) != "" {
 								v.Wrap(item.Detail).FontSize(11).Color(tok.TextMuted)
+							}
+						})
+					})
+				}
+			})
+
+			v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(18).Gap(10).Children(func() {
+				v.Row().Gap(8).Items(v.Center).Children(func() {
+					v.Text("库外高频引用著作").FontSize(14).Bold().Color(tok.Text).Grow(1)
+					Pill(fmt.Sprintf("%d 部未入库", len(st.UnmatchedWorks)), tok.CardAlt, tok.TextMuted)
+					toggle := "收起"
+					if st.UnmatchedCollapsed {
+						toggle = "展开"
+					}
+					if v.Button(toggle).XSmall().Ghost().Clicked() {
+						st.UnmatchedCollapsed = !st.UnmatchedCollapsed
+					}
+				})
+				if st.UnmatchedCollapsed {
+					return
+				}
+				if len(st.UnmatchedWorks) == 0 {
+					v.Wrap("当前书库的章节卡片中暂未发现跨书高频提及但尚未入库的外部著作。").FontSize(12).Color(tok.TextMuted)
+					return
+				}
+				for i, uw := range st.UnmatchedWorks {
+					item := uw
+					v.Key("unmatched:" + fmt.Sprintf("%d", i))
+					v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(7).PadX(12).PadY(8).Gap(8).Items(v.Center).Children(func() {
+						Pill(fmt.Sprintf("%d 本书 · %d 次提及", item.BookCount, item.MentionCount), tok.WarnBg, tok.WarnFg)
+						v.Column().Gap(2).Grow(1).Shrink(1).Children(func() {
+							v.Text(TruncateLabel(item.Surface, 40)).FontSize(12).Bold().Color(tok.Text).Ellipsis()
+							if len(item.SampleBooks) > 0 {
+								v.Wrap("提及书目：" + strings.Join(item.SampleBooks, "、")).FontSize(11).Color(tok.TextMuted)
 							}
 						})
 					})

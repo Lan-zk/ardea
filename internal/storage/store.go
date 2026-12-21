@@ -57,6 +57,32 @@ type BookStats struct {
 	CardCount         int    `json:"card_count"`
 }
 
+// ClaimRecord is a rebuildable SQLite-indexed claim joined with book, section, and anchor metadata.
+type ClaimRecord struct {
+	ClaimID       string `json:"claim_id"`
+	CardID        string `json:"card_id"`
+	BookID        string `json:"book_id"`
+	BookTitle     string `json:"book_title,omitempty"`
+	SectionID     string `json:"section_id"`
+	AnchorID      string `json:"anchor_id"`
+	AnchorStatus  string `json:"anchor_status,omitempty"`
+	Proposer      string `json:"proposer"`
+	Contributor   string `json:"contributor,omitempty"`
+	AuthorStance  string `json:"author_stance"`
+	Modality      string `json:"modality"`
+	Proposition   string `json:"proposition"`
+	EvidenceQuote string `json:"evidence_quote"`
+	DirectMatch   bool   `json:"direct_match"`
+}
+
+// WorkMentionCandidate is a work surface mentioned across books that has not matched a library book.
+type WorkMentionCandidate struct {
+	Surface      string   `json:"surface"`
+	BookCount    int      `json:"book_count"`
+	MentionCount int      `json:"mention_count"`
+	SampleBooks  []string `json:"sample_books,omitempty"`
+}
+
 // AttributionWindow returns a target passage with surrounding context, footnotes, and backlinks.
 type AttributionWindow struct {
 	Book      model.Book       `json:"book"`
@@ -107,6 +133,15 @@ type MetaStore interface {
 	ListLinks(ctx context.Context) ([]model.Link, error)
 	ListBacklinksForAnchor(ctx context.Context, anchorID string) ([]model.Backlink, error)
 	ListBacklinksForBlock(ctx context.Context, blockID string) ([]model.Backlink, error)
+
+	// Rebuildable Derived Card & Claim Indexes
+	UpsertCard(ctx context.Context, card model.SectionCard, contributor string) error
+	ReplaceBookCards(ctx context.Context, bookID string, cards []model.SectionCard, contributorBySection map[string]string) error
+	DeleteBookCards(ctx context.Context, bookID string) error
+	ReplaceCardConcepts(ctx context.Context, cardConcepts map[string][]string, directMatches map[string]map[string]bool) error
+	ListClaimsByConcept(ctx context.Context, conceptID string) ([]ClaimRecord, error)
+	ListClaimsBySection(ctx context.Context, sectionID string) ([]ClaimRecord, error)
+	ListUnmatchedWorkMentions(ctx context.Context, limit int) ([]WorkMentionCandidate, error)
 
 	// Resumable Jobs
 	UpsertJob(ctx context.Context, job *model.Job) error

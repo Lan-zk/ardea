@@ -388,8 +388,8 @@ func (s *Store) Search(query []float32, topK int, filterBookIDs []string) ([]sto
 	} else {
 		k := topK
 		if filter != nil {
-			// Filtered queries need enough candidates so filtering still yields topK hits.
-			k = s.graph.Len()
+			// Bounded over-fetch on large graphs instead of scanning all N nodes unconditionally.
+			k = max(topK*16, 256)
 		}
 		if k > s.graph.Len() {
 			k = s.graph.Len()
@@ -401,6 +401,21 @@ func (s *Store) Search(query []float32, topK int, filterBookIDs []string) ([]sto
 		key string
 		hit storage.SearchHit
 	}
+	makeHit := func(id string, meta map[string]string, vec []float32) storage.SearchHit {
+		return storage.SearchHit{
+			DocID:     firstNonEmpty(meta["doc_id"], id),
+			Kind:      firstNonEmpty(meta["kind"], "section"),
+			BookID:    meta["book_id"],
+			BookTitle: meta["book_title"],
+			SectionID: firstNonEmpty(meta["section_id"], id),
+			BlockID:   meta["block_id"],
+			AnchorID:  meta["anchor_id"],
+			PageLabel: meta["page_label"],
+			Snippet:   meta["snippet"],
+			Score:     1 - float64(distance(query, vec)),
+			Source:    "semantic",
+		}
+	}
 	matched := make([]ranked, 0, len(nodes))
 	for _, node := range nodes {
 		meta := s.meta[node.Key]
@@ -409,20 +424,18 @@ func (s *Store) Search(query []float32, topK int, filterBookIDs []string) ([]sto
 				continue
 			}
 		}
-		hit := storage.SearchHit{
-			DocID:     firstNonEmpty(meta["doc_id"], node.Key),
-			Kind:      firstNonEmpty(meta["kind"], "section"),
-			BookID:    meta["book_id"],
-			BookTitle: meta["book_title"],
-			SectionID: firstNonEmpty(meta["section_id"], node.Key),
-			BlockID:   meta["block_id"],
-			AnchorID:  meta["anchor_id"],
-			PageLabel: meta["page_label"],
-			Snippet:   meta["snippet"],
-			Score:     1 - float64(distance(query, node.Value)),
-			Source:    "semantic",
+		matched = append(matched, ranked{key: node.Key, hit: makeHit(node.Key, meta, node.Value)})
+	}
+	if filter != nil && s.graph.Len() > 5000 && len(matched) < topK {
+		matched = matched[:0]
+		for id, meta := range s.meta {
+			if _, ok := filter[meta["book_id"]]; !ok {
+				continue
+			}
+			if vec, ok := s.graph.Lookup(id); ok {
+				matched = append(matched, ranked{key: id, hit: makeHit(id, meta, vec)})
+			}
 		}
-		matched = append(matched, ranked{key: node.Key, hit: hit})
 	}
 	sort.SliceStable(matched, func(i, j int) bool {
 		if matched[i].hit.Score == matched[j].hit.Score {

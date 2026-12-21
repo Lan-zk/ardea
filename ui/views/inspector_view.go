@@ -16,6 +16,22 @@ type StanceItem struct {
 	AnchorID  string
 }
 
+// ClaimItem represents one extracted proposition shown in the Inspector 观点 tab.
+type ClaimItem struct {
+	ClaimID       string
+	BookID        string
+	BookTitle     string
+	SectionID     string
+	AnchorID      string
+	Proposer      string
+	Contributor   string
+	AuthorStance  string
+	Modality      string
+	Proposition   string
+	EvidenceQuote string
+	DirectMatch   bool
+}
+
 // BacklinkItem represents a Wiki page referencing the currently read section.
 type BacklinkItem struct {
 	Slug     string
@@ -27,7 +43,7 @@ type BacklinkItem struct {
 // InspectorState holds state for the context-aware Right Companion Inspector.
 type InspectorState struct {
 	Open bool
-	Tab  string // "source" | "stances" | "backlinks" | "annotations"
+	Tab  string // "source" | "claims" | "stances" | "backlinks" | "annotations" | "pinboard"
 
 	AnchorID     string
 	BookTitle    string
@@ -37,12 +53,18 @@ type InspectorState struct {
 	OldExcerpt   string
 	Similarity   float64
 
-	Stances            []StanceItem
-	Backlinks          []BacklinkItem
-	Annotations        []Annotation
-	NewNote            string
-	SelectedPassageNum int
-	SelectedQuote      string
+	Stances               []StanceItem
+	Claims                []ClaimItem
+	ClaimsShowSameSection bool
+	ClaimsForSection      bool
+	ClaimsContext         string
+	Pinboard              []PinboardItem
+	PinboardStatus        map[string]string
+	Backlinks             []BacklinkItem
+	Annotations           []Annotation
+	NewNote               string
+	SelectedPassageNum    int
+	SelectedQuote         string
 }
 
 // InspectorActions wires Companion Inspector interactions to the app controller.
@@ -56,6 +78,13 @@ type InspectorActions struct {
 	OnAddAnnotation    func(note string)
 	OnDeleteAnnotation func(id string)
 	OnClearQuote       func()
+	OnJumpClaim        func(claim ClaimItem)
+	OnPinboardRemove   func(id string)
+	OnPinboardMove     func(id string, delta int)
+	OnPinboardNote     func(id, note string)
+	OnPinboardVerify   func(id string)
+	OnPinboardJump     func(ref QueryRef)
+	OnPinboardAsk      func()
 }
 
 // RenderInspector renders the seamless Right Companion Inspector.
@@ -67,35 +96,36 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 			v.Row().PadX(12).PadY(8).Gap(6).Items(v.Center).Children(func() {
 				v.Row().Background(tok.CardAlt).Radius(7).Pad(2).Gap(2).Grow(1).Children(func() {
 					if isReader {
-						if st.Tab != "backlinks" && st.Tab != "annotations" {
+						if st.Tab != "backlinks" && st.Tab != "annotations" && st.Tab != "claims" && st.Tab != "pinboard" {
 							st.Tab = "backlinks"
 						}
-						if segBtnGrow(tok, "反链", st.Tab == "backlinks") {
-							st.Tab = "backlinks"
-							if act.OnSelectTab != nil {
-								act.OnSelectTab("backlinks")
-							}
-						}
-						if segBtnGrow(tok, "批注", st.Tab == "annotations") {
-							st.Tab = "annotations"
-							if act.OnSelectTab != nil {
-								act.OnSelectTab("annotations")
+						for _, tab := range []struct{ key, label string }{
+							{"backlinks", "反链"}, {"annotations", "批注"}, {"claims", "观点"}, {"pinboard", "证据板"},
+						} {
+							t := tab
+							if segBtnGrow(tok, t.label, st.Tab == t.key) {
+								st.Tab = t.key
+								if act.OnSelectTab != nil {
+									act.OnSelectTab(t.key)
+								}
 							}
 						}
 					} else {
-						if st.Tab != "source" && st.Tab != "stances" {
+						if st.Tab == "stances" {
+							st.Tab = "claims"
+						}
+						if st.Tab != "source" && st.Tab != "claims" && st.Tab != "pinboard" {
 							st.Tab = "source"
 						}
-						if segBtnGrow(tok, "原文", st.Tab == "source") {
-							st.Tab = "source"
-							if act.OnSelectTab != nil {
-								act.OnSelectTab("source")
-							}
-						}
-						if segBtnGrow(tok, "观点", st.Tab == "stances") {
-							st.Tab = "stances"
-							if act.OnSelectTab != nil {
-								act.OnSelectTab("stances")
+						for _, tab := range []struct{ key, label string }{
+							{"source", "原文"}, {"claims", "观点"}, {"pinboard", "证据板"},
+						} {
+							t := tab
+							if segBtnGrow(tok, t.label, st.Tab == t.key) {
+								st.Tab = t.key
+								if act.OnSelectTab != nil {
+									act.OnSelectTab(t.key)
+								}
 							}
 						}
 					}
@@ -108,34 +138,11 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 
 			v.Column().Pad(14).Gap(10).Grow(1).Children(func() {
 				switch st.Tab {
-				case "stances":
-					if len(st.Stances) == 0 {
-						v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(12).Children(func() {
-							v.Wrap("当前页面暂无已抽取的分书立场对比。点击段落引文或重编此页可生成。").FontSize(12).Color(tok.TextMuted)
-						})
-						return
-					}
-					v.Scroll().Grow(1).Children(func() {
-						v.Column().Gap(8).Children(func() {
-							for i, sc := range st.Stances {
-								item := sc
-								v.KeyInt(i)
-								v.Column().Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(12).PadY(10).Gap(6).Children(func() {
-									v.Row().Gap(6).Items(v.Center).Children(func() {
-										Pill(TruncateLabel(orDefault(item.Author, "未知作者"), 14), tok.AccentSoft, tok.AccentText)
-										v.Text(TruncateLabel(item.BookTitle, 16)).FontSize(11).Color(tok.TextMuted)
-									})
-									v.Wrap(item.Position).FontSize(12).Color(tok.Text)
-									v.Row().Children(func() {
-										v.Spacer()
-										if v.Button("定位原文").Small().Ghost().Clicked() && act.OnJumpReader != nil {
-											act.OnJumpReader(item.AnchorID)
-										}
-									})
-								})
-							}
-						})
-					})
+				case "pinboard":
+					renderInspectorPinboard(tok, st, act)
+
+				case "claims", "stances":
+					renderInspectorClaims(tok, st, act)
 
 				case "backlinks":
 					if len(st.Backlinks) == 0 {
@@ -314,6 +321,199 @@ func segBtnGrow(tok Tokens, label string, active bool) bool {
 		}
 	})
 	return r.Clicked()
+}
+
+// qrefStatusBadge maps QueryRef verification statuses to shared provenance colors.
+func qrefStatusBadge(tok Tokens, status string) (label string, bg, fg gfx.Color, show bool) {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "active":
+		return "active · 已验证", tok.DirectBg, tok.DirectFg, true
+	case "needs_review":
+		return "needs_review · 待复核", tok.WarnBg, tok.WarnFg, true
+	case "source_removed":
+		return "source_removed · 来源已移除", tok.DangerBg, tok.DangerFg, true
+	case "orphaned":
+		return "orphaned · 已孤立", tok.DangerBg, tok.DangerFg, true
+	case "":
+		return "未校验", tok.CardAlt, tok.TextMuted, false
+	default:
+		return status, tok.WarnBg, tok.WarnFg, true
+	}
+}
+
+func stanceBadge(tok Tokens, stance string) (label string, bg, fg gfx.Color) {
+	switch strings.ToLower(strings.TrimSpace(stance)) {
+	case "endorse":
+		return "支持 · endorse", tok.DirectBg, tok.DirectFg
+	case "refute":
+		return "反驳 · refute", tok.DangerBg, tok.DangerFg
+	case "ironic":
+		return "反讽 · ironic", tok.WarnBg, tok.WarnFg
+	case "uncertain":
+		return "存疑 · uncertain", tok.WarnBg, tok.WarnFg
+	case "report", "":
+		return "转述 · report", tok.CardAlt, tok.TextMuted
+	default:
+		return strings.TrimSpace(stance), tok.CardAlt, tok.TextMuted
+	}
+}
+
+func renderInspectorClaims(tok Tokens, st *InspectorState, act InspectorActions) {
+	if len(st.Claims) == 0 {
+		msg := "当前页面暂无已抽取的命题观点。运行全量编译后可在此核对提出者、立场与原文依据。"
+		if st.ClaimsForSection {
+			msg = "当前章节暂无已抽取的命题观点。运行全量编译后可在此核对提出者、立场与原文依据。"
+		}
+		v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(12).Children(func() {
+			v.Wrap(msg).FontSize(12).Color(tok.TextMuted)
+		})
+		return
+	}
+	var direct, same []ClaimItem
+	for _, c := range st.Claims {
+		if c.DirectMatch {
+			direct = append(direct, c)
+		} else {
+			same = append(same, c)
+		}
+	}
+	v.Scroll().Grow(1).Children(func() {
+		v.Column().Gap(8).Children(func() {
+			if len(direct) == 0 {
+				v.Wrap("当前页面暂无直接命题；下方同节非直接命题可作为语境参考。").FontSize(11.5).Color(tok.TextMuted)
+			}
+			for i, c := range direct {
+				renderClaimCard(tok, i, c, act)
+			}
+			if len(same) > 0 {
+				label := fmt.Sprintf("显示同节非直接命题 (%d)", len(same))
+				if st.ClaimsShowSameSection {
+					label = fmt.Sprintf("收起同节非直接命题 (%d)", len(same))
+				}
+				v.Key("claims-toggle")
+				if v.Button(label).XSmall().Outline().FillWidth().Clicked() {
+					st.ClaimsShowSameSection = !st.ClaimsShowSameSection
+				}
+				if st.ClaimsShowSameSection {
+					for i, c := range same {
+						renderClaimCard(tok, len(direct)+i, c, act)
+					}
+				}
+			}
+		})
+	})
+}
+
+func renderClaimCard(tok Tokens, idx int, item ClaimItem, act InspectorActions) {
+	v.Key("claim:" + orDefault(item.ClaimID, fmt.Sprintf("%d", idx)))
+	sLabel, sBg, sFg := stanceBadge(tok, item.AuthorStance)
+	v.Column().Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(12).PadY(10).Gap(6).Children(func() {
+		v.Flow().Gap(4).Items(v.Center).Children(func() {
+			Pill("提出者："+TruncateLabel(orDefault(item.Proposer, "未知"), 14), tok.AccentSoft, tok.AccentText)
+			if strings.TrimSpace(item.Contributor) != "" {
+				Pill("贡献者："+TruncateLabel(item.Contributor, 14), tok.CardAlt, tok.TextMuted)
+			}
+			Pill(sLabel, sBg, sFg)
+		})
+		v.Row().Gap(6).Items(v.Center).Children(func() {
+			v.Text(TruncateLabel(orDefault(item.BookTitle, item.BookID), 20)).FontSize(11).Color(tok.TextMuted).Grow(1).Ellipsis()
+			if item.AnchorID != "" {
+				v.Text(TruncateLabel(item.AnchorID, 10)).FontSize(10).Mono().Color(tok.TextFaint)
+			}
+		})
+		v.Wrap(item.Proposition).FontSize(12.5).Color(tok.Text)
+		if strings.TrimSpace(item.EvidenceQuote) != "" {
+			v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(6).PadX(8).PadY(5).Children(func() {
+				v.Wrap("“" + TruncateLabel(item.EvidenceQuote, 140) + "”").FontSize(11.5).Color(tok.TextMuted)
+			})
+		}
+		v.Row().Gap(6).Items(v.Center).Children(func() {
+			if item.Modality != "" {
+				v.Text("模态：" + item.Modality).FontSize(10.5).Color(tok.TextFaint).Grow(1)
+			} else {
+				v.Spacer()
+			}
+			if v.Button("定位原文").Small().Ghost().Clicked() && act.OnJumpClaim != nil {
+				act.OnJumpClaim(item)
+			}
+		})
+	})
+}
+
+func renderInspectorPinboard(tok Tokens, st *InspectorState, act InspectorActions) {
+	total := len(st.Pinboard)
+	v.Row().Gap(6).Items(v.Center).Children(func() {
+		v.Text(fmt.Sprintf("证据板 (%d)", total)).FontSize(12).Bold().Color(tok.Text).Grow(1)
+		if v.Button("校验全部").XSmall().Ghost().Disabled(total == 0).Clicked() && act.OnPinboardVerify != nil {
+			act.OnPinboardVerify("")
+		}
+	})
+	if total == 0 {
+		v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(12).Children(func() {
+			v.Wrap("尚无钉入证据。在精读器段落、Wiki 引文或搜索结果中点击「钉入证据板」，即可在此校验、备注并限定范围提问。").FontSize(12).Color(tok.TextMuted)
+		})
+		return
+	}
+	items := append([]PinboardItem(nil), st.Pinboard...)
+	v.Scroll().Grow(1).Children(func() {
+		v.Column().Gap(8).Children(func() {
+			for i, it := range items {
+				item := it
+				v.Key("pin:" + orDefault(item.ID, fmt.Sprintf("%d", i)))
+				status := ""
+				if st.PinboardStatus != nil {
+					status = st.PinboardStatus[item.ID]
+				}
+				sLabel, sBg, sFg, _ := qrefStatusBadge(tok, status)
+				v.Column().Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(10).PadY(8).Gap(5).Children(func() {
+					v.Row().Gap(6).Items(v.Center).Children(func() {
+						v.Text(TruncateLabel(orDefault(item.BookTitle, item.Ref.BookID), 18)).FontSize(11.5).Bold().Color(tok.Text).Grow(1).Ellipsis()
+						Pill(sLabel, sBg, sFg)
+					})
+					secLine := strings.Join(item.Ref.SectionPath, " / ")
+					if item.Ref.PageLabel != "" {
+						if secLine != "" {
+							secLine += " · "
+						}
+						secLine += "页标 " + item.Ref.PageLabel
+					}
+					if secLine != "" {
+						v.Text(TruncateLabel(secLine, 40)).FontSize(10.5).Color(tok.TextFaint).Ellipsis()
+					}
+					v.Wrap("“" + TruncateLabel(item.Ref.Exact, 140) + "”").FontSize(11.5).Color(tok.TextMuted)
+					note := item.Note
+					field := v.TextField(&note, "", "简短备注...")
+					if field.Changed() || field.Submitted() {
+						if act.OnPinboardNote != nil {
+							act.OnPinboardNote(item.ID, note)
+						}
+					}
+					v.Row().Gap(4).Items(v.Center).Children(func() {
+						if v.Button("上移").XSmall().Ghost().Disabled(i == 0).Clicked() && act.OnPinboardMove != nil {
+							act.OnPinboardMove(item.ID, -1)
+						}
+						if v.Button("下移").XSmall().Ghost().Disabled(i == len(items)-1).Clicked() && act.OnPinboardMove != nil {
+							act.OnPinboardMove(item.ID, 1)
+						}
+						if v.Button("校验").XSmall().Ghost().Clicked() && act.OnPinboardVerify != nil {
+							act.OnPinboardVerify(item.ID)
+						}
+						if v.Button("定位").XSmall().Ghost().Clicked() && act.OnPinboardJump != nil {
+							act.OnPinboardJump(item.Ref)
+						}
+						v.Spacer()
+						if v.Button("删除").XSmall().Ghost().Clicked() && act.OnPinboardRemove != nil {
+							act.OnPinboardRemove(item.ID)
+						}
+					})
+				})
+			}
+		})
+	})
+	v.Divider()
+	if v.Button("仅基于证据板提问").Small().Secondary().FillWidth().Disabled(total == 0).Clicked() && act.OnPinboardAsk != nil {
+		act.OnPinboardAsk()
+	}
 }
 
 func annotationStatusBadge(tok Tokens, ann Annotation) (label string, bg, fg gfx.Color, show bool) {

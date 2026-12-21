@@ -14,27 +14,34 @@ const (
 	BlockFootnote  BlockKind = "footnote"
 )
 
+// Contributor represents an author, translator, editor, or preface writer.
+type Contributor struct {
+	Name string `json:"name" yaml:"name"`
+	Role string `json:"role,omitempty" yaml:"role,omitempty"` // author | translator | editor | preface_author
+}
+
 // Book represents a source book registered in the library.
 type Book struct {
-	BookID           string    `json:"book_id" yaml:"book_id"`
-	Title            string    `json:"title" yaml:"title"`
-	Author           string    `json:"author,omitempty" yaml:"author,omitempty"`
-	Language         string    `json:"language,omitempty" yaml:"language,omitempty"`
-	Genre            string    `json:"genre,omitempty" yaml:"genre,omitempty"`
-	Profile          string    `json:"profile,omitempty" yaml:"profile,omitempty"`
-	Tags             []string  `json:"tags,omitempty" yaml:"tags,omitempty"`
-	TagSource        string    `json:"tag_source,omitempty" yaml:"tag_source,omitempty"`
-	SuggestedTags    []string  `json:"suggested_tags,omitempty" yaml:"suggested_tags,omitempty"`
-	SuggestedProfile string    `json:"suggested_profile,omitempty" yaml:"suggested_profile,omitempty"`
-	ParserHint       string    `json:"parser_hint,omitempty" yaml:"parser_hint,omitempty"`
-	WorkID           string    `json:"work_id,omitempty" yaml:"work_id,omitempty"`
-	IndexOnly        bool      `json:"index_only,omitempty" yaml:"index_only,omitempty"`
-	Format           string    `json:"format" yaml:"format"`
-	SHA256           string    `json:"sha256" yaml:"sha256"`
-	SourcePath       string    `json:"source_path" yaml:"source_path"`
-	ActiveRevID      string    `json:"active_rev_id" yaml:"active_rev_id"`
-	CreatedAt        time.Time `json:"created_at" yaml:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at" yaml:"updated_at"`
+	BookID           string        `json:"book_id" yaml:"book_id"`
+	Title            string        `json:"title" yaml:"title"`
+	Author           string        `json:"author,omitempty" yaml:"author,omitempty"`
+	Contributors     []Contributor `json:"contributors,omitempty" yaml:"contributors,omitempty"`
+	Language         string        `json:"language,omitempty" yaml:"language,omitempty"`
+	Genre            string        `json:"genre,omitempty" yaml:"genre,omitempty"`
+	Profile          string        `json:"profile,omitempty" yaml:"profile,omitempty"`
+	Tags             []string      `json:"tags,omitempty" yaml:"tags,omitempty"`
+	TagSource        string        `json:"tag_source,omitempty" yaml:"tag_source,omitempty"`
+	SuggestedTags    []string      `json:"suggested_tags,omitempty" yaml:"suggested_tags,omitempty"`
+	SuggestedProfile string        `json:"suggested_profile,omitempty" yaml:"suggested_profile,omitempty"`
+	ParserHint       string        `json:"parser_hint,omitempty" yaml:"parser_hint,omitempty"`
+	WorkID           string        `json:"work_id,omitempty" yaml:"work_id,omitempty"`
+	IndexOnly        bool          `json:"index_only,omitempty" yaml:"index_only,omitempty"`
+	Format           string        `json:"format" yaml:"format"`
+	SHA256           string        `json:"sha256" yaml:"sha256"`
+	SourcePath       string        `json:"source_path" yaml:"source_path"`
+	ActiveRevID      string        `json:"active_rev_id" yaml:"active_rev_id"`
+	CreatedAt        time.Time     `json:"created_at" yaml:"created_at"`
+	UpdatedAt        time.Time     `json:"updated_at" yaml:"updated_at"`
 }
 
 // Revision represents a specific parsed version of a book (e.g., pdfium vs docling).
@@ -50,16 +57,19 @@ type Revision struct {
 
 // Section is a logical reading/card unit (typically 3,000-6,000 runes).
 type Section struct {
-	SectionID   string   `json:"section_id"`
-	BookID      string   `json:"book_id"`
-	RevisionID  string   `json:"revision_id"`
-	Seq         int      `json:"seq"`
-	HeadingPath []string `json:"heading_path"`
-	Title       string   `json:"title"`
-	PageStart   string   `json:"page_start,omitempty"`
-	PageEnd     string   `json:"page_end,omitempty"`
-	RuneCount   int      `json:"rune_count"`
-	BlockIDs    []string `json:"block_ids,omitempty"`
+	SectionID       string   `json:"section_id"`
+	BookID          string   `json:"book_id"`
+	RevisionID      string   `json:"revision_id"`
+	Seq             int      `json:"seq"`
+	HeadingPath     []string `json:"heading_path"`
+	Title           string   `json:"title"`
+	Zone            string   `json:"zone,omitempty"`             // body | front_paratext | back_matter | bibliography | index | unknown
+	Contributor     string   `json:"contributor,omitempty"`      // section-level author/translator/editor if distinct from book author
+	ContributorRole string   `json:"contributor_role,omitempty"` // author | translator | editor | preface_author
+	PageStart       string   `json:"page_start,omitempty"`
+	PageEnd         string   `json:"page_end,omitempty"`
+	RuneCount       int      `json:"rune_count"`
+	BlockIDs        []string `json:"block_ids,omitempty"`
 }
 
 // FootnoteRef links a body block to a footnote block ID.

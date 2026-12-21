@@ -500,6 +500,7 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		b.surfaceSplits = bookSplits
 	}
 	kinds, summaries := map[string]string{}, map[string]string{}
+	kindVotes := map[string]map[string]int{}
 	surfaceSnippets := map[string][]string{}
 	surfaceBooks := map[string]map[string]bool{}
 	surfaceTags := map[string]map[string]bool{}
@@ -512,7 +513,15 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 			}
 		}
 		g.parent[s] = s
-		kinds[s] = occ.kind
+		if _, ok := kinds[s]; !ok {
+			kinds[s] = ""
+		}
+		if k := strings.TrimSpace(occ.kind); k != "" {
+			if kindVotes[s] == nil {
+				kindVotes[s] = map[string]int{}
+			}
+			kindVotes[s][k]++
+		}
 		if tags := classes[occ.bookID].Tags; len(tags) > 0 {
 			if surfaceTags[s] == nil {
 				surfaceTags[s] = map[string]bool{}
@@ -534,6 +543,17 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 				summaries[s] = strings.Join(surfaceSnippets[s], " | ")
 			}
 		}
+	}
+	for s, votes := range kindVotes {
+		bestKind := ""
+		bestVotes := -1
+		for _, k := range slices.Sorted(maps.Keys(votes)) {
+			if votes[k] > bestVotes {
+				bestVotes = votes[k]
+				bestKind = k
+			}
+		}
+		kinds[s] = bestKind
 	}
 	// Keep compound mentions searchable while presenting their two names for adjudication.
 	for _, surface := range slices.Sorted(maps.Keys(kinds)) {
@@ -887,6 +907,7 @@ func matchDisambigSense(rule model.ConceptDisambiguateRule, text string) string 
 	lower := strings.ToLower(text)
 	bestSlug := ""
 	bestHits := 0
+	tied := false
 	for _, sense := range rule.Senses {
 		slug := strings.TrimSpace(sense.Slug)
 		if slug == "" {
@@ -894,15 +915,20 @@ func matchDisambigSense(rule model.ConceptDisambiguateRule, text string) string 
 		}
 		hits := 0
 		for _, kw := range sense.Context {
-			kw = strings.TrimSpace(kw)
-			if kw != "" && strings.Contains(lower, strings.ToLower(kw)) {
+			if kw = strings.TrimSpace(kw); kw != "" && strings.Contains(lower, strings.ToLower(kw)) {
 				hits++
 			}
 		}
 		if hits > bestHits {
 			bestHits = hits
 			bestSlug = slug
+			tied = false
+		} else if hits > 0 && hits == bestHits {
+			tied = true
 		}
+	}
+	if bestHits == 0 || tied {
+		return ""
 	}
 	return bestSlug
 }

@@ -1,0 +1,12 @@
+type = "work"
+directory = "works"
+title_prefix = ""
+description = "单部著作、原典或重要参考文献的跨书引述、定位与核心论点"
+sections = [
+  "基本档案",
+  "核心论点与结构",
+  "原文明示",
+  "跨书引述与评价",
+  "关联概念与延伸"
+]
+prompt_file = "s4_compile.md"

@@ -171,6 +171,8 @@ type ReaderActions struct {
 	OnPrevChapter     func()
 	OnNextChapter     func()
 	OnJumpPassage     func(index int)
+	OnPinPassage      func(index int)
+	OnAskPassage      func(index int)
 	OnRenderPage      func(pageIndex int)
 	OnStartBookOCR    func(bookID string)
 	OnAdoptBookOCR    func()
@@ -466,6 +468,16 @@ func RenderReader(tok Tokens, st *ReaderViewState, act ReaderActions) {
 							}
 						}
 					})
+					if st.SelectedPassage == r.Index {
+						v.Row().Gap(6).Items(v.Center).Children(func() {
+							if v.Button("钉入证据板").XSmall().Outline().Clicked() && act.OnPinPassage != nil {
+								act.OnPinPassage(idx)
+							}
+							if v.Button("基于选中段落继续提问").XSmall().Secondary().Clicked() && act.OnAskPassage != nil {
+								act.OnAskPassage(idx)
+							}
+						})
+					}
 				})
 			}).Grow(1)
 			if len(st.Footnotes) > 0 {

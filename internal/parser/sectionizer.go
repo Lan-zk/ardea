@@ -154,7 +154,61 @@ func Sectionize(d *model.CanonicalDocument, minRunes, maxRunes int) {
 				start++
 			}
 			total -= s.RuneCount
+			if s.Zone == "" {
+				s.Zone, s.Contributor, s.ContributorRole = ClassifySectionZone(s.HeadingPath, s.Title, d.Book.Contributors)
+			}
 			d.Sections = append(d.Sections, s)
 		}
 	}
+}
+
+// ClassifySectionZone deterministically classifies a section into a TEI-inspired
+// document zone and optional contributor role from its heading path and book metadata.
+func ClassifySectionZone(headingPath []string, title string, contributors []model.Contributor) (zone, contributor, role string) {
+	joined := strings.ToLower(strings.TrimSpace(strings.Join(append(append([]string(nil), headingPath...), title), " ")))
+	if joined == "" {
+		return "unknown", "", ""
+	}
+	findRole := func(targetRole string) string {
+		for _, c := range contributors {
+			if strings.EqualFold(c.Role, targetRole) && strings.TrimSpace(c.Name) != "" {
+				return strings.TrimSpace(c.Name)
+			}
+		}
+		return ""
+	}
+	for _, kw := range []string{"参考文献", "引用文献", "bibliography", "references", "works cited"} {
+		if strings.Contains(joined, kw) {
+			return "bibliography", "", ""
+		}
+	}
+	for _, kw := range []string{"索引", "subject index", "name index", "index of "} {
+		if strings.Contains(joined, kw) {
+			return "index", "", ""
+		}
+	}
+	for _, kw := range []string{"译序", "译者序", "译者前言", "译后记", "译注", "translator's preface", "translator's introduction", "translator's note"} {
+		if strings.Contains(joined, kw) {
+			return "front_paratext", findRole("translator"), "translator"
+		}
+	}
+	for _, kw := range []string{"编者序", "编者导言", "编者按", "editor's preface", "editor's introduction"} {
+		if strings.Contains(joined, kw) {
+			return "front_paratext", findRole("editor"), "editor"
+		}
+	}
+	for _, kw := range []string{"前言", "序言", "自序", "导言", "引言", "封面", "扉页", "版权", "目录", "致谢", "preface", "foreword", "introduction", "table of contents", "contents", "copyright", "acknowledgment"} {
+		if strings.Contains(joined, kw) {
+			if strings.Contains(joined, "序") || strings.Contains(joined, "foreword") || strings.Contains(joined, "preface") {
+				return "front_paratext", findRole("preface_author"), "preface_author"
+			}
+			return "front_paratext", "", ""
+		}
+	}
+	for _, kw := range []string{"后记", "跋", "附录", "术语表", "glossary", "appendix", "afterword", "epilogue"} {
+		if strings.Contains(joined, kw) {
+			return "back_matter", "", ""
+		}
+	}
+	return "body", "", ""
 }

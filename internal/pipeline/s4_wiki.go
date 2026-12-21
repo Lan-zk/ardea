@@ -228,7 +228,7 @@ func scopeCardsForConcept(c model.Concept, cards []model.SectionCard) []model.Se
 		}
 	}
 	if len(scoped) == 0 {
-		return cards
+		return nil
 	}
 	return scoped
 }
@@ -505,14 +505,21 @@ func sample(cards []model.SectionCard, limit int) []model.SectionCard {
 }
 
 func sampleWithWorkIDs(cards []model.SectionCard, limit int, workIDByBook map[string]string) []model.SectionCard {
+	return sampleWithWorkZones(cards, limit, workIDByBook, nil)
+}
+
+func sampleWithWorkZones(cards []model.SectionCard, limit int, workIDByBook, zoneBySection map[string]string) []model.SectionCard {
 	if limit <= 0 || len(cards) <= limit {
 		return cards
 	}
-	workKey := func(bookID string) string {
-		if w := strings.TrimSpace(workIDByBook[bookID]); w != "" {
+	workKey := func(c model.SectionCard) string {
+		if zone := strings.TrimSpace(zoneBySection[c.SectionID]); zone != "" && zone != "body" {
+			return "paratext:" + c.BookID + ":" + c.SectionID
+		}
+		if w := strings.TrimSpace(workIDByBook[c.BookID]); w != "" {
 			return "work:" + w
 		}
-		return bookID
+		return c.BookID
 	}
 	remaining := slices.Clone(cards)
 	works := map[string]int{}
@@ -527,14 +534,14 @@ func sampleWithWorkIDs(cards []model.SectionCard, limit int, workIDByBook map[st
 					fresh[claim.AuthorStance] = true
 				}
 			}
-			count, lowest := works[workKey(c.BookID)], works[workKey(remaining[best].BookID)]
+			count, lowest := works[workKey(c)], works[workKey(remaining[best])]
 			if count < lowest || (count == lowest && len(fresh) > gain) {
 				best, gain = i, len(fresh)
 			}
 		}
 		c := remaining[best]
 		out = append(out, c)
-		works[workKey(c.BookID)]++
+		works[workKey(c)]++
 		for _, claim := range c.Claims {
 			seen[claim.AuthorStance] = true
 		}
@@ -543,15 +550,40 @@ func sampleWithWorkIDs(cards []model.SectionCard, limit int, workIDByBook map[st
 	return out
 }
 
-func (b *build) workIDMap(ctx context.Context) map[string]string {
-	out := map[string]string{}
-	if b.Meta != nil {
-		if books, err := b.Meta.ListBooks(ctx); err == nil {
-			for _, bk := range books {
-				if w := strings.TrimSpace(bk.WorkID); w != "" {
-					out[bk.BookID] = w
+func (b *build) libraryMetaCache(ctx context.Context) ([]model.Book, map[string]int, map[string]string) {
+	b.metaCacheOnce.Do(func() {
+		b.cachedSecCounts = map[string]int{}
+		b.cachedSecZones = map[string]string{}
+		if b.Meta == nil {
+			return
+		}
+		books, err := b.Meta.ListBooks(ctx)
+		if err != nil {
+			return
+		}
+		b.cachedBooks = books
+		for _, bk := range books {
+			secs, sErr := b.Meta.ListSections(ctx, bk.BookID, bk.ActiveRevID)
+			if sErr != nil {
+				continue
+			}
+			b.cachedSecCounts[bk.BookID] = len(secs)
+			for _, sec := range secs {
+				if sec.Zone != "" {
+					b.cachedSecZones[sec.SectionID] = sec.Zone
 				}
 			}
+		}
+	})
+	return b.cachedBooks, b.cachedSecCounts, b.cachedSecZones
+}
+
+func (b *build) workIDMap(ctx context.Context) map[string]string {
+	out := map[string]string{}
+	books, _, _ := b.libraryMetaCache(ctx)
+	for _, bk := range books {
+		if w := strings.TrimSpace(bk.WorkID); w != "" {
+			out[bk.BookID] = w
 		}
 	}
 	if b.Lib != nil {
@@ -619,7 +651,7 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 		if seen[p.Slug] {
 			continue
 		}
-		if slug == "" && !scoped && (p.Frontmatter.PageType == "topic" || p.Frontmatter.PageType == "concept" || p.Frontmatter.PageType == "entity") && !wiki.HasHumanEdits(&p) {
+		if slug == "" && !scoped && (p.Frontmatter.PageType == "topic" || p.Frontmatter.PageType == "concept" || p.Frontmatter.PageType == "entity" || p.Frontmatter.PageType == "work") && !wiki.HasHumanEdits(&p) {
 			if base, ok := splitSubpageSlug(p.Slug); !ok || !seen[base] {
 				continue
 			}
@@ -694,7 +726,7 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 				continue
 			}
 			switch p.Frontmatter.PageType {
-			case "topic", "concept", "entity":
+			case "topic", "concept", "entity", "work":
 				if wiki.HasHumanEdits(&p) {
 					continue
 				}
@@ -946,9 +978,15 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		var subNames []string
 		if fm.PageType == "source" && b.opts.Mode == "full" {
 			subgroups, subNames = splitSourceCards(fm.Title, allCards, maxCards)
-		} else if fm.PageType == "concept" || fm.PageType == "entity" || fm.PageType == "topic" {
+		} else if fm.PageType == "concept" || fm.PageType == "entity" || fm.PageType == "topic" || fm.PageType == "work" {
+			scopedForSplit := allCards
+			if p.concept != nil && (fm.PageType == "concept" || fm.PageType == "entity" || fm.PageType == "work") {
+				if narrowed := scopeCardsForConcept(*p.concept, allCards); len(narrowed) > 0 {
+					scopedForSplit = narrowed
+				}
+			}
 			var splitErr error
-			subgroups, subNames, splitErr = b.splitCardsBySubdimension(ctx, fm.Title, allCards, maxCards)
+			subgroups, subNames, splitErr = b.splitCardsBySubdimension(ctx, fm.Title, scopedForSplit, maxCards)
 			if splitErr != nil {
 				return splitErr
 			}
@@ -1012,7 +1050,8 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		}
 	}
 	workIDs := b.workIDMap(ctx)
-	p.cards = sampleWithWorkIDs(allCards, maxCards, workIDs)
+	libraryBooks, secCounts, zones := b.libraryMetaCache(ctx)
+	p.cards = sampleWithWorkZones(allCards, maxCards, workIDs, zones)
 	var existing string
 	var removedAnchors []string
 	var removedCardsCount int
@@ -1054,14 +1093,16 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 				}
 			}
 			if len(changed) > 0 {
-				inputs = sampleWithWorkIDs(changed, maxCards, workIDs)
+				inputs = sampleWithWorkZones(changed, maxCards, workIDs, zones)
 			} else {
 				inputs = p.cards
 			}
 		}
 	}
-	if p.concept != nil && (fm.PageType == "concept" || fm.PageType == "entity") {
-		inputs = scopeCardsForConcept(*p.concept, inputs)
+	if p.concept != nil && (fm.PageType == "concept" || fm.PageType == "entity" || fm.PageType == "work") {
+		if narrowed := scopeCardsForConcept(*p.concept, inputs); len(narrowed) > 0 {
+			inputs = narrowed
+		}
 	}
 	inputs = filterCardsToActiveAnchors(inputs, dbActiveAnchors, b.Lib.WikiRules.RequireAnchorInClaim)
 	type bookCoverage struct {
@@ -1071,12 +1112,6 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		ExtractedSections int    `json:"extracted_sections"`
 		RelevantSections  int    `json:"relevant_sections"`
 		InputSections     int    `json:"input_sections"`
-	}
-	var libraryBooks []model.Book
-	if b.Meta != nil {
-		if books, bErr := b.Meta.ListBooks(ctx); bErr == nil {
-			libraryBooks = books
-		}
 	}
 	var coverage []bookCoverage
 	{
@@ -1089,11 +1124,10 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 			sampled[c.BookID]++
 		}
 		for _, bk := range libraryBooks {
-			secs, _ := b.Meta.ListSections(ctx, bk.BookID, bk.ActiveRevID)
 			coverage = append(coverage, bookCoverage{
 				BookID:            bk.BookID,
 				Title:             bk.Title,
-				TotalSections:     len(secs),
+				TotalSections:     secCounts[bk.BookID],
 				ExtractedSections: extractedByBook[bk.BookID],
 				RelevantSections:  relevant[bk.BookID],
 				InputSections:     sampled[bk.BookID],

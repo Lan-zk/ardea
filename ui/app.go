@@ -324,6 +324,9 @@ func (a *App) draw() {
 								OnClose: func() {
 									a.m.inspector.Open = false
 								},
+								OnSelectTab: func(tab string) {
+									a.onInspectorTab(tab)
+								},
 								OnConfirmAnchor: func(anchorID string) {
 									a.confirmAnchor(anchorID)
 								},
@@ -347,6 +350,27 @@ func (a *App) draw() {
 									a.m.inspector.SelectedQuote = ""
 									a.m.inspector.SelectedPassageNum = 0
 									a.m.status = "已取消段落选段，当前将保存为章节级批注"
+								},
+								OnJumpClaim: func(claim views.ClaimItem) {
+									a.jumpToClaimSource(claim)
+								},
+								OnPinboardRemove: func(id string) {
+									a.removePinboardItem(id)
+								},
+								OnPinboardMove: func(id string, delta int) {
+									a.movePinboardItem(id, delta)
+								},
+								OnPinboardNote: func(id, note string) {
+									a.editPinboardNote(id, note)
+								},
+								OnPinboardVerify: func(id string) {
+									a.verifyPinboardItem(id)
+								},
+								OnPinboardJump: func(ref views.QueryRef) {
+									a.openQueryRef(ref)
+								},
+								OnPinboardAsk: func() {
+									a.askPinboard()
 								},
 							})
 						} else {
@@ -390,7 +414,7 @@ func (a *App) setActiveTab(key string) {
 	if !viewSupportsInspector(key) {
 		a.m.inspector.Open = false
 	}
-	if key == "health" && len(a.m.health.ReviewItems) == 0 && len(a.m.health.CurationItems) == 0 {
+	if key == "health" {
 		a.refreshHealthQueues()
 	}
 	for _, t := range a.m.openTabs {
@@ -410,6 +434,7 @@ func (a *App) refreshHealthQueues() {
 	stats, _ := a.svc.ListBookStats(ctx)
 	a.refreshReviewQueues(ctx, books, stats)
 	a.refreshCurationItems(a.svc.Lib)
+	a.refreshUnmatchedWorks(ctx)
 }
 
 func viewSupportsInspector(key string) bool {
@@ -837,6 +862,9 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnOpenHit: func(hit views.SearchHitItem) {
 				a.openSearchHit(hit)
 			},
+			OnPinHit: func(hit views.SearchHitItem) {
+				a.pinSearchHit(hit)
+			},
 			OnClearScope: func() {
 				a.clearFocusScope()
 				a.runSearch(a.m.search.Query)
@@ -884,6 +912,9 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnAskAboutPage: func(slug string) {
 				a.startNewThread()
 				a.m.thread.Input = fmt.Sprintf("结合当前书库，深入解析「%s」并列出不同书籍的观点分歧：", a.m.wiki.Title)
+			},
+			OnPinCite: func(anchorID string) {
+				a.pinWikiCitation(anchorID)
 			},
 		})
 
@@ -1003,6 +1034,12 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnQuotePassage: func(index int) {
 				a.selectPassageForQuote(index)
 			},
+			OnPinPassage: func(index int) {
+				a.pinReaderPassage(index)
+			},
+			OnAskPassage: func(index int) {
+				a.askAboutPassage(index)
+			},
 			OnRenderPage: func(pageIndex int) {
 				a.renderReaderPageAsync(pageIndex)
 			},
@@ -1042,6 +1079,15 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 			OnSaveToWiki: func(msg views.ThreadMessage) {
 				a.saveMessageToWiki(msg)
+			},
+			OnSelectQueryRef: func(ref views.QueryRef) {
+				a.openQueryRef(ref)
+			},
+			OnPreflight: func() {
+				a.runThreadPreflight()
+			},
+			OnClearEvidence: func() {
+				a.clearThreadEvidence()
 			},
 		})
 
@@ -3281,6 +3327,7 @@ func (a *App) switchLibrary(dir string) {
 
 	// Clear the previous library's in-memory state before opening the next one.
 	a.m.workspace = views.WorkspaceData{}
+	a.m.pinboard = views.Pinboard{}
 	a.m.wiki = views.WikiViewState{TypeFilter: "all"}
 	a.m.wikiPages = map[string]*model.WikiPage{}
 	a.m.mapState.AllNodes = nil
@@ -3299,6 +3346,12 @@ func (a *App) switchLibrary(dir string) {
 	a.m.thread.BusyNote = ""
 	a.m.thread.OutOfScopeHints = nil
 	a.m.thread.ScopeLabel = ""
+	a.m.thread.SelectedEvidence = nil
+	a.m.thread.Scope = model.Scope{}
+	a.m.thread.ScopeShelfIDs = nil
+	a.m.thread.ScopeOpen = false
+	a.m.thread.Preflight = nil
+	a.m.thread.QueryRefStatus = map[string]string{}
 	a.m.FocusScope = model.Scope{}
 	a.m.FocusLabel = ""
 	a.m.FocusBookIDs = nil
@@ -3557,6 +3610,12 @@ func (a *App) startNewThread() bool {
 	a.m.thread.Busy = false
 	a.m.thread.BusyNote = ""
 	a.m.thread.OutOfScopeHints = nil
+	a.m.thread.SelectedEvidence = nil
+	a.m.thread.Scope = model.Scope{}
+	a.m.thread.ScopeShelfIDs = nil
+	a.m.thread.ScopeOpen = false
+	a.m.thread.Preflight = nil
+	a.m.thread.QueryRefStatus = map[string]string{}
 	a.activateTab("thread")
 	return true
 }
@@ -3623,7 +3682,8 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 	if strings.TrimSpace(bookID) != "" {
 		bookIDs = []string{strings.TrimSpace(bookID)}
 	}
-	focusScope := model.NormalizeScope(a.m.FocusScope)
+	scope, scopeSummary, scopeBookIDs := a.threadQueryScope(bookIDs)
+	selectedEvidence := append([]views.QueryRef(nil), a.m.thread.SelectedEvidence...)
 	usedModel := strings.TrimSpace(modelName)
 	if usedModel == "" {
 		usedModel = targetSvc.Lib.Config.LLM.StrongModel
@@ -3631,10 +3691,12 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 	hasOutput := outputMode == "md" || outputMode == "ppt" || outputMode == "outline"
 
 	userMsg := views.ThreadMessage{
-		ID:        workspace.NewID("msg"),
-		Role:      "user",
-		Text:      prompt,
-		CreatedAt: views.NowStamp(),
+		ID:           workspace.NewID("msg"),
+		Role:         "user",
+		Text:         prompt,
+		ScopeSummary: scopeSummary,
+		ScopeBookIDs: append([]string(nil), scopeBookIDs...),
+		CreatedAt:    views.NowStamp(),
 	}
 	prevMessages := a.m.thread.Messages
 	title := a.m.thread.Title
@@ -3659,10 +3721,11 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 	go func() {
 		defer done()
 		res, err := targetEngine.Query(ctx, pipeline.QueryOptions{
-			Question: prompt,
-			BookIDs:  bookIDs,
-			Scope:    focusScope,
-			Model:    modelName,
+			Question:         prompt,
+			BookIDs:          bookIDs,
+			Scope:            scope,
+			SelectedEvidence: selectedEvidence,
+			Model:            modelName,
 		})
 		var generated *workspace.OutputDoc
 		var genErr error
@@ -3675,7 +3738,7 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 					Answer:         res.Answer,
 					Kind:           outputMode,
 					BookIDs:        bookIDs,
-					Scope:          focusScope,
+					Scope:          scope,
 					CitedAnchorIDs: res.CitedAnchorIDs,
 					Model:          modelName,
 				})
@@ -3689,10 +3752,12 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 				a.m.thread.Busy = false
 			}
 			assistant := views.ThreadMessage{
-				ID:        workspace.NewID("msg"),
-				Role:      "assistant",
-				Model:     usedModel,
-				CreatedAt: views.NowStamp(),
+				ID:           workspace.NewID("msg"),
+				Role:         "assistant",
+				Model:        usedModel,
+				ScopeSummary: scopeSummary,
+				ScopeBookIDs: append([]string(nil), scopeBookIDs...),
+				CreatedAt:    views.NowStamp(),
 			}
 			if err != nil {
 				assistant.Text = "检索或模型调用失败：" + err.Error()
@@ -3709,6 +3774,7 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 				}
 				assistant.Text = res.Answer
 				assistant.Cites = cites
+				assistant.QueryRefs = append([]views.QueryRef(nil), res.QueryRefs...)
 				if a.m.thread.ThreadID == targetThreadID {
 					a.m.thread.OutOfScopeHints = append([]string(nil), res.OutOfScopeHints...)
 				}
@@ -3767,7 +3833,13 @@ func (a *App) saveMessageToWiki(msg views.ThreadMessage) {
 		return
 	}
 	title := views.TruncateLabel(a.m.thread.Title, 28)
-	page, err := a.svc.SaveThreadNoteToWiki(context.Background(), a.m.thread.ThreadID, msg.ID, title, msg.Text)
+	var page *model.WikiPage
+	var err error
+	if len(msg.QueryRefs) > 0 {
+		page, err = a.svc.PromoteQueryRefsAndSaveNote(context.Background(), a.m.thread.ThreadID, msg.ID, title, msg.Text, msg.QueryRefs)
+	} else {
+		page, err = a.svc.SaveThreadNoteToWiki(context.Background(), a.m.thread.ThreadID, msg.ID, title, msg.Text)
+	}
 	if err != nil {
 		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
 		return

@@ -72,6 +72,38 @@ type OutlineRow struct {
 	Source  string `json:"source"`
 }
 
+// QueryRef is a workspace-private, self-contained verbatim citation minted for
+// ordinary Q&A or the Evidence Pinboard without mutating shared build/anchors/.
+type QueryRef struct {
+	QRefID      string   `json:"qref_id"`
+	BookID      string   `json:"book_id"`
+	RevisionID  string   `json:"revision_id"`
+	BlockID     string   `json:"block_id"`
+	RawStart    int      `json:"raw_start"`
+	RawEnd      int      `json:"raw_end"`
+	Exact       string   `json:"exact"`
+	Prefix      string   `json:"prefix,omitempty"`
+	Suffix      string   `json:"suffix,omitempty"`
+	SectionPath []string `json:"section_path,omitempty"`
+	PageLabel   string   `json:"page_label,omitempty"`
+}
+
+// PinboardItem represents one evidence passage pinned by the user for focused Q&A or outputs.
+type PinboardItem struct {
+	ID        string   `json:"id"`
+	BookTitle string   `json:"book_title,omitempty"`
+	Note      string   `json:"note,omitempty"`
+	Ref       QueryRef `json:"ref"`
+	AddedAt   string   `json:"added_at"`
+}
+
+// Pinboard stores user-pinned evidence passages in workspace/pinboard.json.
+type Pinboard struct {
+	Items     []PinboardItem `json:"items"`
+	Version   int64          `json:"version"`
+	UpdatedAt string         `json:"updated_at"`
+}
+
 // OutputDoc represents a generated deliverable (Markdown, PPT Deck, or Outline) with source citations.
 type OutputDoc struct {
 	ID        string        `json:"id"`
@@ -83,6 +115,7 @@ type OutputDoc struct {
 	Slides    []OutputSlide `json:"slides,omitempty"`
 	Rows      []OutlineRow  `json:"rows,omitempty"`
 	Cites     []string      `json:"cites,omitempty"`
+	QueryRefs []QueryRef    `json:"query_refs,omitempty"`
 	Version   int64         `json:"version"`
 	CreatedAt string        `json:"created_at,omitempty"`
 	UpdatedAt string        `json:"updated_at"`
@@ -90,13 +123,16 @@ type OutputDoc struct {
 
 // ThreadMessage represents one turn in a library Q&A conversation.
 type ThreadMessage struct {
-	ID        string   `json:"id"`
-	Role      string   `json:"role"` // "user" | "assistant"
-	Text      string   `json:"text"`
-	Model     string   `json:"model,omitempty"`
-	Cites     []string `json:"cites,omitempty"`
-	OutputID  string   `json:"output_id,omitempty"`
-	CreatedAt string   `json:"created_at"`
+	ID           string     `json:"id"`
+	Role         string     `json:"role"` // "user" | "assistant"
+	Text         string     `json:"text"`
+	Model        string     `json:"model,omitempty"`
+	Cites        []string   `json:"cites,omitempty"`
+	QueryRefs    []QueryRef `json:"query_refs,omitempty"`
+	ScopeSummary string     `json:"scope_summary,omitempty"`
+	ScopeBookIDs []string   `json:"scope_book_ids,omitempty"`
+	OutputID     string     `json:"output_id,omitempty"`
+	CreatedAt    string     `json:"created_at"`
 }
 
 // Thread represents a multi-turn Q&A session scoped to a library (and optional book subset).
@@ -569,4 +605,56 @@ func loadAllAnnotations(libRoot string) ([]Annotation, error) {
 		out = append(out, anns...)
 	}
 	return out, nil
+}
+
+func pinboardPath(libRoot string) string {
+	return filepath.Join(workspaceDir(libRoot), "pinboard.json")
+}
+
+// LoadPinboard loads workspace/pinboard.json. Missing file returns empty Pinboard.
+func LoadPinboard(libRoot string) (Pinboard, error) {
+	var pb Pinboard
+	if err := validateRoot(libRoot); err != nil {
+		return pb, err
+	}
+	raw, err := os.ReadFile(pinboardPath(libRoot))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return pb, nil
+		}
+		return pb, fmt.Errorf("workspace: read pinboard: %w", err)
+	}
+	if err := json.Unmarshal(raw, &pb); err != nil {
+		return Pinboard{}, fmt.Errorf("workspace: decode pinboard: %w", err)
+	}
+	return pb, nil
+}
+
+// SavePinboard atomically persists workspace/pinboard.json with optimistic concurrency.
+func SavePinboard(libRoot string, pb *Pinboard) error {
+	if pb == nil {
+		return fmt.Errorf("workspace: nil pinboard")
+	}
+	if err := validateRoot(libRoot); err != nil {
+		return err
+	}
+	p := pinboardPath(libRoot)
+	diskVer, exists, err := existingVersion(p)
+	if err != nil {
+		return err
+	}
+	if exists && diskVer > pb.Version {
+		return &VersionConflictError{Kind: "pinboard", ID: "pinboard", LocalVersion: pb.Version, DiskVersion: diskVer}
+	}
+	next := pb.Version + 1
+	if exists && diskVer >= next {
+		next = diskVer + 1
+	}
+	out := *pb
+	out.Version = next
+	if err := writeJSONAtomic(p, &out); err != nil {
+		return err
+	}
+	pb.Version = next
+	return nil
 }

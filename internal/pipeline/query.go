@@ -2,11 +2,15 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -19,27 +23,30 @@ import (
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/wiki"
+	"github.com/Lan-zk/ardea/internal/workspace"
 )
 
 type QueryOptions struct {
-	Question  string
-	BookIDs   []string
-	Scope     model.Scope
-	Save      bool
-	SaveSlug  string
-	PageType  string
-	MaxWindow int
-	Model     string
+	Question         string
+	BookIDs          []string
+	Scope            model.Scope
+	SelectedEvidence []workspace.QueryRef
+	Save             bool
+	SaveSlug         string
+	PageType         string
+	MaxWindow        int
+	Model            string
 }
 
 type QueryResult struct {
-	Question        string   `json:"question"`
-	Answer          string   `json:"answer"`
-	CitedAnchorIDs  []string `json:"cited_anchor_ids,omitempty"`
-	OutOfScopeHints []string `json:"out_of_scope_hints,omitempty"`
-	SavedSlug       string   `json:"saved_slug,omitempty"`
-	SavedPath       string   `json:"saved_path,omitempty"`
-	SpentUSD        float64  `json:"spent_usd"`
+	Question        string               `json:"question"`
+	Answer          string               `json:"answer"`
+	CitedAnchorIDs  []string             `json:"cited_anchor_ids,omitempty"`
+	QueryRefs       []workspace.QueryRef `json:"query_refs,omitempty"`
+	OutOfScopeHints []string             `json:"out_of_scope_hints,omitempty"`
+	SavedSlug       string               `json:"saved_slug,omitempty"`
+	SavedPath       string               `json:"saved_path,omitempty"`
+	SpentUSD        float64              `json:"spent_usd"`
 }
 
 // Query answers a question from existing Wiki pages, section cards, and
@@ -61,6 +68,9 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	}
 	if window <= 0 {
 		window = 1
+	}
+	if len(opts.SelectedEvidence) > 0 {
+		return e.querySelectedEvidence(ctx, question, opts, window)
 	}
 
 	terms := queryTerms(question)
@@ -200,7 +210,9 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	if strings.TrimSpace(prompt) == "" {
 		return nil, errors.New("missing prompt query.md")
 	}
-	evidenceContext := e.queryPromptContextScoped(ctx, bookIDs, restricted, cards, wikiSections, selectedCards, windows)
+	ephemeralQRefs := map[string]workspace.QueryRef{}
+	qrefTitles := map[string]string{}
+	evidenceContext := e.queryPromptContextScopedWithQRefs(ctx, bookIDs, restricted, cards, wikiSections, selectedCards, windows, ephemeralQRefs, qrefTitles)
 	if len(outOfScopeHints) > 0 {
 		evidenceContext += "\n## 范围外提示（Out-of-Scope）\n" + strings.Join(outOfScopeHints, "\n") + "\n"
 	}
@@ -250,6 +262,7 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	}
 	normalized := anchor.NormalizeCitationTags(resp.Content)
 	content := quarantineInvalidAnchors(normalized, allowedAnchors)
+	content = quarantineInvalidQRefs(content, ephemeralQRefs)
 	filled, _, err := anchor.BackfillMarkdown(content, func(id string) (*model.Anchor, *model.Book, error) {
 		if !allowedAnchors[id] {
 			return nil, nil, fmt.Errorf("unauthorized citation %s", id)
@@ -267,10 +280,12 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	if err != nil {
 		return nil, err
 	}
+	filled, citedQRefs := finalizeQRefs(filled, ephemeralQRefs, qrefTitles)
 	result := &QueryResult{
 		Question:        question,
 		Answer:          filled,
 		CitedAnchorIDs:  wiki.ExtractAnchorIDs(filled),
+		QueryRefs:       citedQRefs,
 		OutOfScopeHints: outOfScopeHints,
 		SpentUSD:        resp.CostUSD,
 	}
@@ -707,6 +722,10 @@ func (e *Engine) queryPromptContext(ctx context.Context, bookIDs []string, allCa
 }
 
 func (e *Engine) queryPromptContextScoped(ctx context.Context, bookIDs []string, restricted bool, allCards []model.SectionCard, wikiSections []string, cards []model.SectionCard, windows []*storage.AttributionWindow) string {
+	return e.queryPromptContextScopedWithQRefs(ctx, bookIDs, restricted, allCards, wikiSections, cards, windows, nil, nil)
+}
+
+func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs []string, restricted bool, allCards []model.SectionCard, wikiSections []string, cards []model.SectionCard, windows []*storage.AttributionWindow, ephemeralQRefs map[string]workspace.QueryRef, qrefTitles map[string]string) string {
 	var b strings.Builder
 	if e.Meta != nil {
 		if books, err := e.Meta.ListBooks(ctx); err == nil && len(books) > 0 {
@@ -795,6 +814,7 @@ func (e *Engine) queryPromptContextScoped(ctx context.Context, bookIDs []string,
 	}
 	if len(windows) > 0 {
 		anchorCache := map[string][]model.Anchor{}
+		docCache := map[string]*model.CanonicalDocument{}
 		var wb strings.Builder
 		wb.WriteString("\n## 原典归因窗口（Attribution Windows）\n")
 		for _, w := range windows {
@@ -814,6 +834,15 @@ func (e *Engine) queryPromptContextScoped(ctx context.Context, bookIDs []string,
 				}
 				seenAnchors[a.AnchorID] = true
 				fmt.Fprintf(&entry, "可用锚点：[^%s] 原文：%q\n", a.AnchorID, a.Exact)
+			}
+			if len(seenAnchors) == 0 && ephemeralQRefs != nil {
+				if qref, ok := e.mintEphemeralQRef(w, docCache); ok {
+					ephemeralQRefs[qref.QRefID] = qref
+					if qrefTitles != nil {
+						qrefTitles[qref.QRefID] = w.Book.Title
+					}
+					fmt.Fprintf(&entry, "可用临时引用：[^%s] 原文：%q\n", qref.QRefID, qref.Exact)
+				}
 			}
 			for _, blk := range w.Before {
 				fmt.Fprintf(&entry, "前文：%s\n", blk.RawText)
@@ -952,6 +981,39 @@ func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question,
 	if old != nil && len(old.Frontmatter.Anchors) > 0 {
 		merged = anchor.ExpandNumberedCitations(merged, old.Frontmatter.Anchors)
 	}
+	if len(result.QueryRefs) > 0 && e.Meta != nil {
+		docCache := map[string]*model.CanonicalDocument{}
+		for _, ref := range result.QueryRefs {
+			if ref.QRefID == "" || !strings.Contains(merged, ref.QRefID) {
+				continue
+			}
+			bk, bErr := e.Meta.GetBook(ctx, ref.BookID)
+			if bErr != nil {
+				return fmt.Errorf("promote %s: source book missing: %w", ref.QRefID, bErr)
+			}
+			if ref.RevisionID != "" && bk.ActiveRevID != ref.RevisionID {
+				return fmt.Errorf("promote %s: source revision changed (%s -> %s)", ref.QRefID, ref.RevisionID, bk.ActiveRevID)
+			}
+			doc := e.loadDocIRForQRef(bk.BookID, bk.ActiveRevID, docCache)
+			if doc == nil {
+				return fmt.Errorf("promote %s: load doc-ir failed", ref.QRefID)
+			}
+			a, mErr := anchor.MintAnchorAt(doc, ref.BlockID, ref.RawStart, ref.RawEnd)
+			if mErr != nil {
+				return fmt.Errorf("promote %s: %w", ref.QRefID, mErr)
+			}
+			if ref.Exact != "" && a.Exact != ref.Exact {
+				return fmt.Errorf("promote %s: quote mismatch", ref.QRefID)
+			}
+			if err := e.Meta.SaveAnchor(ctx, a); err != nil {
+				return err
+			}
+			if err := appendBookAnchorJSONL(e.Lib.Root, bk.BookID, *a); err != nil {
+				return err
+			}
+			merged = strings.ReplaceAll(merged, ref.QRefID, a.AnchorID)
+		}
+	}
 	filled, anchorMap, _, err := anchor.BackfillNumberedMarkdown(merged, func(id string) (*model.Anchor, *model.Book, error) {
 		a, err := e.activeAnchor(ctx, id)
 		if err != nil {
@@ -1075,4 +1137,306 @@ func queryScopeKey(scope model.Scope, bookIDs []string) string {
 		parts = append(parts, "profiles="+strings.Join(profs, ","))
 	}
 	return strings.Join(parts, ";")
+}
+
+var reQRefTag = regexp.MustCompile(`\[\^(qref_[\w-]+)\]`)
+
+func makeQRefID(bookID, blockID string, rawStart, rawEnd int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%d", bookID, blockID, rawStart, rawEnd)))
+	return "qref_" + hex.EncodeToString(sum[:])[:12]
+}
+
+func (e *Engine) loadDocIRForQRef(bookID, revID string, cache map[string]*model.CanonicalDocument) *model.CanonicalDocument {
+	if e.Lib == nil || bookID == "" || revID == "" {
+		return nil
+	}
+	key := bookID + "@" + revID
+	if doc, ok := cache[key]; ok {
+		return doc
+	}
+	data, err := os.ReadFile(e.Lib.DocIRPath(bookID, revID))
+	if err != nil {
+		cache[key] = nil
+		return nil
+	}
+	var doc model.CanonicalDocument
+	if err := json.Unmarshal(data, &doc); err != nil {
+		cache[key] = nil
+		return nil
+	}
+	cache[key] = &doc
+	return &doc
+}
+
+// mintEphemeralQRef mints an in-memory workspace-private QueryRef for a recalled block
+// without persisting to shared build/anchors/ or SQLite anchors.
+func (e *Engine) mintEphemeralQRef(w *storage.AttributionWindow, docCache map[string]*model.CanonicalDocument) (workspace.QueryRef, bool) {
+	if w == nil || strings.TrimSpace(w.Target.RawText) == "" {
+		return workspace.QueryRef{}, false
+	}
+	if doc := e.loadDocIRForQRef(w.Book.BookID, w.Book.ActiveRevID, docCache); doc != nil {
+		if a, err := anchor.MintAnchorAt(doc, w.Target.BlockID, 0, len(w.Target.RawText)); err == nil && a != nil {
+			return workspace.QueryRef{
+				QRefID:      makeQRefID(w.Book.BookID, w.Target.BlockID, 0, len(w.Target.RawText)),
+				BookID:      w.Book.BookID,
+				RevisionID:  w.Book.ActiveRevID,
+				BlockID:     w.Target.BlockID,
+				RawStart:    0,
+				RawEnd:      len(w.Target.RawText),
+				Exact:       a.Exact,
+				Prefix:      a.Prefix,
+				Suffix:      a.Suffix,
+				SectionPath: append([]string(nil), w.Section.HeadingPath...),
+				PageLabel:   w.Target.PageLabel,
+			}, true
+		}
+	}
+	return workspace.QueryRef{
+		QRefID:      makeQRefID(w.Book.BookID, w.Target.BlockID, 0, len(w.Target.RawText)),
+		BookID:      w.Book.BookID,
+		RevisionID:  w.Book.ActiveRevID,
+		BlockID:     w.Target.BlockID,
+		RawStart:    0,
+		RawEnd:      len(w.Target.RawText),
+		Exact:       w.Target.RawText,
+		SectionPath: append([]string(nil), w.Section.HeadingPath...),
+		PageLabel:   w.Target.PageLabel,
+	}, true
+}
+
+func quarantineInvalidQRefs(body string, allowed map[string]workspace.QueryRef) string {
+	if !strings.Contains(body, "[^qref_") {
+		return body
+	}
+	lines := strings.SplitAfter(body, "\n")
+	var out strings.Builder
+	for _, line := range lines {
+		hadInvalid := false
+		hasValid := false
+		cleaned := reQRefTag.ReplaceAllStringFunc(line, func(tok string) string {
+			m := reQRefTag.FindStringSubmatch(tok)
+			id := ""
+			if len(m) > 1 {
+				id = m[1]
+			}
+			if _, ok := allowed[id]; ok {
+				hasValid = true
+				return tok
+			}
+			hadInvalid = true
+			return ""
+		})
+		if hadInvalid && !hasValid {
+			trimmed := strings.TrimSpace(cleaned)
+			if trimmed != "" &&
+				!strings.HasPrefix(trimmed, "#") &&
+				!reTableSeparator.MatchString(trimmed) &&
+				!strings.HasPrefix(trimmed, "---") &&
+				!strings.Contains(trimmed, quarantineMarker) {
+				if strings.HasSuffix(cleaned, "\n") {
+					cleaned = strings.TrimRight(cleaned, "\r\n") + " " + quarantineMarker + "\n"
+				} else {
+					cleaned = strings.TrimRight(cleaned, "\r\n") + " " + quarantineMarker
+				}
+			}
+		}
+		out.WriteString(cleaned)
+	}
+	return out.String()
+}
+
+func finalizeQRefs(md string, allowed map[string]workspace.QueryRef, titles map[string]string) (string, []workspace.QueryRef) {
+	if len(allowed) == 0 {
+		return md, nil
+	}
+	seen := map[string]bool{}
+	var cited []workspace.QueryRef
+	for _, m := range reQRefTag.FindAllStringSubmatch(md, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		id := m[1]
+		if seen[id] {
+			continue
+		}
+		ref, ok := allowed[id]
+		if !ok {
+			continue
+		}
+		seen[id] = true
+		cited = append(cited, ref)
+	}
+	if len(cited) == 0 {
+		return md, nil
+	}
+	var defs []string
+	for _, ref := range cited {
+		defPrefix := "[^" + ref.QRefID + "]:"
+		if strings.Contains(md, defPrefix) {
+			continue
+		}
+		title := titles[ref.QRefID]
+		if title == "" {
+			title = ref.BookID
+		}
+		loc := strings.Join(ref.SectionPath, " / ")
+		if ref.PageLabel != "" {
+			if loc != "" {
+				loc += " · "
+			}
+			loc += ref.PageLabel
+		}
+		header := anchor.FormatBookTitle(title)
+		if loc != "" {
+			header += " · " + loc
+		}
+		defs = append(defs, fmt.Sprintf("%s %s\n    > %q", defPrefix, header, ref.Exact))
+	}
+	if len(defs) == 0 {
+		return md, cited
+	}
+	return strings.TrimRight(md, "\n") + "\n\n" + strings.Join(defs, "\n\n") + "\n", cited
+}
+
+func (e *Engine) querySelectedEvidence(ctx context.Context, question string, opts QueryOptions, window int) (*QueryResult, error) {
+	prompt := e.Lib.Prompts["query.md"]
+	if strings.TrimSpace(prompt) == "" {
+		return nil, errors.New("missing prompt query.md")
+	}
+	verified := map[string]workspace.QueryRef{}
+	titles := map[string]string{}
+	var ctxBuf strings.Builder
+	ctxBuf.WriteString("\n## 用户指定证据片段（Selected Evidence Only）\n")
+	verifiedCount := 0
+	for _, ref := range opts.SelectedEvidence {
+		if e.Meta == nil || strings.TrimSpace(ref.BlockID) == "" {
+			continue
+		}
+		w, err := e.Meta.GetAttributionWindow(ctx, ref.BlockID, window)
+		if err != nil || w == nil {
+			continue
+		}
+		if ref.BookID != "" && w.Book.BookID != ref.BookID {
+			continue
+		}
+		if ref.RevisionID != "" && w.Book.ActiveRevID != "" && w.Book.ActiveRevID != ref.RevisionID {
+			continue
+		}
+		if strings.TrimSpace(ref.Exact) != "" && !strings.Contains(w.Target.RawText, ref.Exact) {
+			continue
+		}
+		normalized := ref
+		if normalized.BookID == "" {
+			normalized.BookID = w.Book.BookID
+		}
+		if normalized.RevisionID == "" {
+			normalized.RevisionID = w.Book.ActiveRevID
+		}
+		if strings.TrimSpace(normalized.Exact) == "" {
+			normalized.Exact = w.Target.RawText
+			normalized.RawStart = 0
+			normalized.RawEnd = len(w.Target.RawText)
+		}
+		if len(normalized.SectionPath) == 0 {
+			normalized.SectionPath = append([]string(nil), w.Section.HeadingPath...)
+		}
+		if normalized.PageLabel == "" {
+			normalized.PageLabel = w.Target.PageLabel
+		}
+		if strings.TrimSpace(normalized.QRefID) == "" {
+			normalized.QRefID = makeQRefID(normalized.BookID, normalized.BlockID, normalized.RawStart, normalized.RawEnd)
+		}
+		verified[normalized.QRefID] = normalized
+		titles[normalized.QRefID] = w.Book.Title
+		verifiedCount++
+
+		fmt.Fprintf(&ctxBuf, "\n### 证据 [^%s] | 《%s》 — %s\n",
+			normalized.QRefID, w.Book.Title, strings.Join(normalized.SectionPath, " / "))
+		if normalized.PageLabel != "" {
+			fmt.Fprintf(&ctxBuf, "页码：%s\n", normalized.PageLabel)
+		}
+		fmt.Fprintf(&ctxBuf, "引用原文：%q\n", normalized.Exact)
+		for _, blk := range w.Before {
+			fmt.Fprintf(&ctxBuf, "前文：%s\n", blk.RawText)
+		}
+		fmt.Fprintf(&ctxBuf, "所在段：%s\n", w.Target.RawText)
+		for _, blk := range w.After {
+			fmt.Fprintf(&ctxBuf, "后文：%s\n", blk.RawText)
+		}
+	}
+	if verifiedCount == 0 {
+		return &QueryResult{
+			Question: question,
+			Answer:   "当前所选证据未能通过原典逐字核验（可能已随版本变更或被移除），因此无法基于这些片段作答。",
+		}, nil
+	}
+	userPrompt := fmt.Sprintf("问题：%s\n%s\n请仅基于上方用户指定的证据片段作答，严禁引入未提供的全库知识或脑补；如果所选证据不足以回答问题，必须明确说明“当前所选证据不足以回答……”并指出缺少哪类依据。引用必须使用 [^qref_...] 标记。\n", question, ctxBuf.String())
+	cfg := e.Lib.Config.LLM
+	modelName := strings.TrimSpace(opts.Model)
+	if modelName == "" {
+		modelName = cfg.StrongModel
+	}
+	if modelName == "" {
+		modelName = cfg.FastModel
+	}
+	resp, err := e.Provider.ChatText(ctx, llm.ChatRequest{
+		Model:       modelName,
+		Temperature: cfg.Temperature,
+		MaxTokens:   4096,
+		Messages: []llm.Message{
+			{Role: "system", Content: prompt},
+			{Role: "user", Content: userPrompt},
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil || strings.TrimSpace(resp.Content) == "" {
+		return nil, errors.New("query: empty answer")
+	}
+	normalized := anchor.NormalizeCitationTags(resp.Content)
+	content := quarantineInvalidAnchors(normalized, map[string]bool{})
+	content = quarantineInvalidQRefs(content, verified)
+	filled, citedQRefs := finalizeQRefs(content, verified, titles)
+	result := &QueryResult{
+		Question:  question,
+		Answer:    filled,
+		QueryRefs: citedQRefs,
+		SpentUSD:  resp.CostUSD,
+	}
+	if opts.Save {
+		if err := e.saveQueryPage(ctx, opts, question, filled, result); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func appendBookAnchorJSONL(libRoot, bookID string, a model.Anchor) error {
+	path := filepath.Join(libRoot, "build", "anchors", bookID+".jsonl")
+	raw, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var lines []string
+	for _, ln := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		var existing model.Anchor
+		if json.Unmarshal([]byte(ln), &existing) == nil && existing.AnchorID == a.AnchorID {
+			return nil
+		}
+		lines = append(lines, ln)
+	}
+	encoded, err := json.Marshal(a)
+	if err != nil {
+		return err
+	}
+	lines = append(lines, string(encoded))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return writeAtomic(path, []byte(strings.Join(lines, "\n")+"\n"))
 }

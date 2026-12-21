@@ -72,6 +72,10 @@ type build struct {
 	s4Mu                 sync.Mutex
 	activeSlugs          map[string]bool
 	surfaceSplits        map[string]map[string]string
+	metaCacheOnce        sync.Once
+	cachedBooks          []model.Book
+	cachedSecCounts      map[string]int
+	cachedSecZones       map[string]string
 }
 
 func (e *Engine) newBuild(opts BuildOptions) *build {

@@ -36,7 +36,8 @@ CREATE TABLE IF NOT EXISTS revisions (
 );
 CREATE TABLE IF NOT EXISTS sections (
  section_id TEXT PRIMARY KEY, book_id TEXT REFERENCES books, revision_id TEXT REFERENCES revisions,
- seq INTEGER, heading_path_json TEXT, title TEXT, page_start TEXT, page_end TEXT, rune_count INTEGER, block_ids_json TEXT
+ seq INTEGER, heading_path_json TEXT, title TEXT, page_start TEXT, page_end TEXT, rune_count INTEGER, block_ids_json TEXT,
+ zone TEXT NOT NULL DEFAULT '', contributor TEXT NOT NULL DEFAULT '', contributor_role TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS blocks (
  block_id TEXT PRIMARY KEY, book_id TEXT REFERENCES books, revision_id TEXT REFERENCES revisions,
@@ -60,6 +61,25 @@ CREATE TABLE IF NOT EXISTS links (
 CREATE TABLE IF NOT EXISTS backlinks (
  anchor_id TEXT, block_id TEXT, book_id TEXT, wiki_slug TEXT, wiki_title TEXT, PRIMARY KEY(anchor_id,wiki_slug)
 );
+CREATE TABLE IF NOT EXISTS cards (
+ card_id TEXT PRIMARY KEY, book_id TEXT, revision_id TEXT, section_id TEXT,
+ summary TEXT, claims_count INTEGER NOT NULL DEFAULT 0, updated_at DATETIME
+);
+CREATE TABLE IF NOT EXISTS card_mentions (
+ card_id TEXT, book_id TEXT, surface TEXT, kind TEXT, PRIMARY KEY(card_id, surface, kind)
+);
+CREATE TABLE IF NOT EXISTS claims (
+ claim_id TEXT PRIMARY KEY, card_id TEXT, book_id TEXT, section_id TEXT, anchor_id TEXT,
+ proposer TEXT, contributor TEXT, author_stance TEXT, modality TEXT, proposition TEXT, evidence_quote TEXT
+);
+CREATE TABLE IF NOT EXISTS card_concepts (
+ card_id TEXT, concept_id TEXT, direct_match INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(card_id, concept_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cards_book_rev ON cards(book_id, revision_id);
+CREATE INDEX IF NOT EXISTS idx_card_mentions_kind_surface ON card_mentions(kind, surface);
+CREATE INDEX IF NOT EXISTS idx_claims_section ON claims(section_id);
+CREATE INDEX IF NOT EXISTS idx_claims_book ON claims(book_id);
+CREATE INDEX IF NOT EXISTS idx_card_concepts_concept ON card_concepts(concept_id);
 CREATE TABLE IF NOT EXISTS jobs (
  job_id TEXT PRIMARY KEY, kind TEXT, mode TEXT, status TEXT, budget_usd REAL, spent_usd REAL,
  total_items INTEGER, done_items INTEGER, error_msg TEXT, created_at DATETIME, updated_at DATETIME
@@ -99,6 +119,10 @@ func Open(dbPath string) (*Store, error) {
 	if err = ensureColumnDef(db, "books", "index_only", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate sqlite books index_only: %w", err)
+	}
+	if err = ensureColumns(db, "sections", []string{"zone", "contributor", "contributor_role"}); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate sqlite sections: %w", err)
 	}
 	if err = ensureColumns(db, "blocks", []string{"locations_json"}); err != nil {
 		db.Close()
@@ -284,7 +308,7 @@ func list[T any](ctx context.Context, q queryer, scan func(scanner) (*T, error),
 }
 
 const bookCols = "book_id,title,author,language,genre,format,sha256,source_path,active_rev_id,profile,parser_hint,tag_source,work_id,index_only,created_at,updated_at"
-const sectionCols = "section_id,book_id,revision_id,seq,heading_path_json,title,page_start,page_end,rune_count,block_ids_json"
+const sectionCols = "section_id,book_id,revision_id,seq,heading_path_json,title,page_start,page_end,rune_count,block_ids_json,zone,contributor,contributor_role"
 const blockCols = "block_id,book_id,revision_id,section_id,seq,kind,heading_level,page_label,raw_text,norm_text,norm_to_raw_json,footnote_refs_json,ref_by_block_id,locations_json"
 
 func (s *Store) UpsertDocument(ctx context.Context, doc *model.CanonicalDocument) error {
@@ -334,7 +358,7 @@ func (s *Store) UpsertDocument(ctx context.Context, doc *model.CanonicalDocument
 			return err
 		}
 		for _, v := range doc.Sections {
-			_, err := tx.ExecContext(ctx, "INSERT INTO sections ("+sectionCols+") VALUES (?,?,?,?,?,?,?,?,?,?)", v.SectionID, b.BookID, r.RevisionID, v.Seq, jsonField{v.HeadingPath}, v.Title, v.PageStart, v.PageEnd, v.RuneCount, jsonField{v.BlockIDs})
+			_, err := tx.ExecContext(ctx, "INSERT INTO sections ("+sectionCols+") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", v.SectionID, b.BookID, r.RevisionID, v.Seq, jsonField{v.HeadingPath}, v.Title, v.PageStart, v.PageEnd, v.RuneCount, jsonField{v.BlockIDs}, v.Zone, v.Contributor, v.ContributorRole)
 			if err != nil {
 				return err
 			}
@@ -403,6 +427,10 @@ func (s *Store) getBook(ctx context.Context, q querier, query string, args ...an
 func (s *Store) DeleteBook(ctx context.Context, bookID string) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
 		for _, q := range []string{
+			"DELETE FROM card_concepts WHERE card_id IN (SELECT card_id FROM cards WHERE book_id=?)",
+			"DELETE FROM claims WHERE book_id=?",
+			"DELETE FROM card_mentions WHERE book_id=?",
+			"DELETE FROM cards WHERE book_id=?",
 			"DELETE FROM backlinks WHERE book_id=?",
 			"DELETE FROM anchors WHERE book_id=?",
 			"DELETE FROM blocks WHERE book_id=?",
@@ -549,7 +577,7 @@ func (s *Store) UpdateBookClassification(ctx context.Context, bookID string, c m
 
 func scanSection(row scanner) (*model.Section, error) {
 	var v model.Section
-	err := row.Scan(&v.SectionID, &v.BookID, &v.RevisionID, &v.Seq, jsonField{&v.HeadingPath}, &v.Title, &v.PageStart, &v.PageEnd, &v.RuneCount, jsonField{&v.BlockIDs})
+	err := row.Scan(&v.SectionID, &v.BookID, &v.RevisionID, &v.Seq, jsonField{&v.HeadingPath}, &v.Title, &v.PageStart, &v.PageEnd, &v.RuneCount, jsonField{&v.BlockIDs}, &v.Zone, &v.Contributor, &v.ContributorRole)
 	if err != nil {
 		return nil, err
 	}

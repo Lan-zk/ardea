@@ -205,7 +205,25 @@ func TestTranslatorPrefaceAttribution(t *testing.T) {
 	if book.Author != "原作者" {
 		t.Fatal(book)
 	}
-	// TODO(S3): assert the preface's paratext contributor independently of the scripted proposer.
+	secs, err := f.s.Meta.ListSections(t.Context(), id, book.ActiveRevID)
+	check(t, err)
+	zoneByTitle := map[string]string{}
+	secIDByTitle := map[string]string{}
+	for _, s := range secs {
+		zoneByTitle[s.Title] = s.Zone
+		secIDByTitle[s.Title] = s.SectionID
+	}
+	if zoneByTitle["译者序"] != "front_paratext" {
+		t.Fatalf("expected 译者序 zone=front_paratext, got %q", zoneByTitle["译者序"])
+	}
+	if zoneByTitle["正文"] != "body" {
+		t.Fatalf("expected 正文 zone=body, got %q", zoneByTitle["正文"])
+	}
+	prefaceClaims, err := f.s.Meta.ListClaimsBySection(t.Context(), secIDByTitle["译者序"])
+	check(t, err)
+	if len(prefaceClaims) == 0 || prefaceClaims[0].Proposer != "译者" {
+		t.Fatalf("expected preface claim with proposer=译者, got %+v", prefaceClaims)
+	}
 	page := f.page(id)
 	f.grounded(page, id, book.Title, "礼物必须偿还。", "译者", "endorse")
 	f.grounded(page, id, book.Title, "礼物无需偿还。", "author", "endorse")
@@ -216,12 +234,20 @@ func TestThreeTranslationsOfOneWork(t *testing.T) {
 	editions := map[string]string{}
 	for _, version := range []string{"甲", "乙", "丙"} {
 		title := "论礼物·" + version + "译"
-		editions[f.add(title, "# 恩典\n\n恩典：“"+version+"译本称礼物无价。”\n")] = version
+		bid := f.add(title, "# 恩典\n\n恩典：“"+version+"译本称礼物无价。”\n")
+		check(t, f.s.SetBookClassification(t.Context(), bid, model.BookClassification{WorkID: "work_gift"}))
+		editions[bid] = version
 	}
 	f.compile("full", false)
-	// TODO(S2/S3): retain all edition citations but count one independent work.
 	if len(editions) != 3 {
 		t.Fatal(editions)
+	}
+	for bid := range editions {
+		bk, err := f.s.Meta.GetBook(t.Context(), bid)
+		check(t, err)
+		if bk.WorkID != "work_gift" {
+			t.Fatalf("expected WorkID=work_gift on %s, got %q", bid, bk.WorkID)
+		}
 	}
 	page := f.concept("恩典")
 	for id, v := range editions {

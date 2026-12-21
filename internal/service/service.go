@@ -1625,6 +1625,7 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 	syncBleveDisambiguation(s.Lib, stageSvc.Lexical)
 
 	var res ReindexResult
+	var allActiveCards []model.SectionCard
 	for _, doc := range latestByBook {
 		stageSvc.applyClassificationToBook(&doc.Book)
 		if err := stageSvc.Meta.UpsertDocument(ctx, doc); err != nil {
@@ -1644,6 +1645,30 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 			return nil, err
 		}
 		res.AnchorsLoaded += anchorsLoaded
+
+		if cards, cErr := readCardsFile(s.Lib.CardsPath(doc.Book.BookID)); cErr == nil && len(cards) > 0 {
+			contribBySec := make(map[string]string, len(doc.Sections))
+			for _, sec := range doc.Sections {
+				if sec.Contributor != "" {
+					contribBySec[sec.SectionID] = sec.Contributor
+				}
+			}
+			var activeCards []model.SectionCard
+			for _, c := range cards {
+				if c.RevisionID == doc.Revision.RevisionID {
+					activeCards = append(activeCards, c)
+				}
+			}
+			allActiveCards = append(allActiveCards, activeCards...)
+			if err := stageSvc.Meta.ReplaceBookCards(ctx, doc.Book.BookID, activeCards, contribBySec); err != nil {
+				_ = stageSvc.Close()
+				return nil, fmt.Errorf("reindex cards %s: %w", doc.Book.BookID, err)
+			}
+		}
+	}
+	if err := stageSvc.restoreCardConcepts(ctx, allActiveCards); err != nil {
+		_ = stageSvc.Close()
+		return nil, err
 	}
 	if err := stageSvc.reloadWikiLinks(ctx); err != nil {
 		_ = stageSvc.Close()
@@ -1708,7 +1733,8 @@ func (s *Service) restoreConcepts(ctx context.Context) (map[string][]string, err
 		return s.buildConceptMap(ctx), nil
 	}
 	var tree struct {
-		Concepts []model.Concept `json:"concepts"`
+		Concepts     []model.Concept     `json:"concepts"`
+		CardConcepts map[string][]string `json:"card_concepts"`
 	}
 	if err := json.Unmarshal(data, &tree); err != nil {
 		return nil, fmt.Errorf("decode map.json: %w", err)
@@ -1727,6 +1753,82 @@ func (s *Service) restoreConcepts(ctx context.Context) (map[string][]string, err
 		}
 	}
 	return s.buildConceptMap(ctx), nil
+}
+
+func (s *Service) restoreCardConcepts(ctx context.Context, cards []model.SectionCard) error {
+	data, err := os.ReadFile(filepath.Join(s.Lib.Root, "build", "map.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read map.json: %w", err)
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil
+	}
+	var tree struct {
+		Concepts     []model.Concept     `json:"concepts"`
+		CardConcepts map[string][]string `json:"card_concepts"`
+	}
+	if err := json.Unmarshal(data, &tree); err != nil {
+		return fmt.Errorf("decode map.json: %w", err)
+	}
+	if len(tree.CardConcepts) == 0 {
+		return nil
+	}
+	conceptByID := make(map[string]model.Concept, len(tree.Concepts))
+	for _, c := range tree.Concepts {
+		conceptByID[c.ConceptID] = c
+	}
+	cardByID := make(map[string]model.SectionCard, len(cards))
+	for _, c := range cards {
+		cardByID[c.CardID] = c
+	}
+	directMatches := map[string]map[string]bool{}
+	for cardID, conceptIDs := range tree.CardConcepts {
+		card, ok := cardByID[cardID]
+		if !ok {
+			continue
+		}
+		for _, cid := range conceptIDs {
+			c, ok := conceptByID[cid]
+			if !ok {
+				continue
+			}
+			terms := make([]string, 0, 1+len(c.Aliases))
+			if t := strings.ToLower(strings.TrimSpace(c.Canonical)); t != "" {
+				terms = append(terms, t)
+			}
+			for _, al := range c.Aliases {
+				if t := strings.ToLower(strings.TrimSpace(al)); t != "" {
+					terms = append(terms, t)
+				}
+			}
+			matched := false
+			for _, cl := range card.Claims {
+				hay := strings.ToLower(cl.Proposition + "\n" + cl.EvidenceQuote)
+				for _, t := range terms {
+					if strings.Contains(hay, t) {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					break
+				}
+			}
+			if matched {
+				if directMatches[cardID] == nil {
+					directMatches[cardID] = map[string]bool{}
+				}
+				directMatches[cardID][cid] = true
+			}
+		}
+	}
+	if err := s.Meta.ReplaceCardConcepts(ctx, tree.CardConcepts, directMatches); err != nil {
+		return fmt.Errorf("restore card concepts: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) reloadAnchors(ctx context.Context, doc *model.CanonicalDocument) (int, error) {

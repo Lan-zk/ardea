@@ -2,6 +2,8 @@ package bleve
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -96,6 +98,11 @@ func ensureAnalyzers() error {
 		})
 	})
 	return registerErr
+}
+
+func shortConceptID(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return "c_" + hex.EncodeToString(sum[:8])
 }
 
 type tokenAnalyzer struct {
@@ -553,6 +560,7 @@ func (ix *Index) IndexDocument(ctx context.Context, doc *model.CanonicalDocument
 			if slug := strings.TrimSpace(sense.Slug); slug != "" {
 				homonymSenseIDs[slug] = true
 				homonymSenseIDs["c_"+strings.ToLower(strings.ReplaceAll(slug, " ", "_"))] = true
+				homonymSenseIDs[shortConceptID(slug)] = true
 			}
 		}
 	}

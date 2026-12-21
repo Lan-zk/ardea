@@ -2,11 +2,21 @@ package views
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/Lan-zk/ardea/internal/model"
 	v "github.com/vivaui/viva/ui"
 )
+
+// PreflightInfo summarizes a local-only preflight probe before sending a question.
+type PreflightInfo struct {
+	TotalHits          int
+	TagCounts          map[string]int
+	CrossDomainWarning string
+	OutOfScopeCount    int
+}
 
 // ModelChoice represents a selectable reasoning/chat model in the Thread composer.
 type ModelChoice struct {
@@ -38,6 +48,17 @@ type ThreadViewState struct {
 	ScopeLabel      string
 	OutOfScopeHints []string
 
+	// Multi-select scope picker, pinboard evidence mode, and preflight probe.
+	ScopeOpen        bool
+	Scope            model.Scope
+	ScopeShelfIDs    []string
+	TagChoices       []string
+	ProfileChoices   []string
+	ShelfChoices     []ShelfOption
+	SelectedEvidence []QueryRef
+	Preflight        *PreflightInfo
+	QueryRefStatus   map[string]string
+
 	ActiveTurnIdx     int
 	pendingScrollTurn int
 	hasPendingScroll  bool
@@ -47,12 +68,15 @@ type ThreadViewState struct {
 
 // ThreadActions wires Q&A Thread interactions to the app controller.
 type ThreadActions struct {
-	OnSend         func(prompt, outputMode, model, bookID string)
-	OnNewThread    func()
-	OnSelectCite   func(anchorID string)
-	OnOpenWikiLink func(slug string)
-	OnOpenOutput   func(outputID string)
-	OnSaveToWiki   func(msg ThreadMessage)
+	OnSend           func(prompt, outputMode, model, bookID string)
+	OnNewThread      func()
+	OnSelectCite     func(anchorID string)
+	OnOpenWikiLink   func(slug string)
+	OnOpenOutput     func(outputID string)
+	OnSaveToWiki     func(msg ThreadMessage)
+	OnSelectQueryRef func(ref QueryRef)
+	OnPreflight      func()
+	OnClearEvidence  func()
 }
 
 var threadOutputModes = []struct {
@@ -220,8 +244,11 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 									v.KeyInt(i)
 									tb := v.Row().FillWidth().Children(func() {
 										v.Spacer()
-										v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(14).PadX(16).PadY(11).MaxWidth(560).Children(func() {
+										v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(14).PadX(16).PadY(11).MaxWidth(560).Gap(4).Children(func() {
 											v.Wrap(msg.Text).FontSize(13.5).Color(tok.Text)
+											if line := threadScopeSummaryLine(msg); line != "" {
+												v.Text(line).FontSize(10.5).Color(tok.TextFaint).Ellipsis()
+											}
 										})
 									})
 									turnBoxes = append(turnBoxes, tb)
@@ -239,10 +266,20 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 											Pill(TruncateLabel(msg.Model, 22), tok.CardAlt, tok.TextFaint)
 										}
 										v.Text("· " + msg.CreatedAt).FontSize(11).Color(tok.TextFaint)
+										if line := threadScopeSummaryLine(msg); line != "" {
+											v.Text(TruncateLabel("· "+line, 40)).FontSize(10.5).Color(tok.TextFaint).Shrink(1).Ellipsis()
+										}
 									})
 
 									RenderMarkdownBlock(tok, st.mdState(orDefault(msg.ID, strconv.Itoa(i))), "回答正文 "+strconv.Itoa(i), msg.Text, MarkdownBlockOpts{
 										OnClickCite: func(anchorID string) {
+											if ref, ok := findMessageQueryRef(msg, anchorID); ok {
+												st.ActiveCite = ref.QRefID
+												if act.OnSelectQueryRef != nil {
+													act.OnSelectQueryRef(ref)
+												}
+												return
+											}
 											st.ActiveCite = anchorID
 											if act.OnSelectCite != nil {
 												act.OnSelectCite(anchorID)
@@ -251,8 +288,8 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 										OnClickWiki: act.OnOpenWikiLink,
 									})
 
-									if len(msg.Cites) > 0 {
-										v.Flow().Gap(6).Children(func() {
+									if len(msg.Cites) > 0 || len(msg.QueryRefs) > 0 {
+										v.Flow().Gap(6).Items(v.Center).Children(func() {
 											for ci, cid := range msg.Cites {
 												anchorID := cid
 												active := st.ActiveCite == anchorID
@@ -261,6 +298,20 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 													if act.OnSelectCite != nil {
 														act.OnSelectCite(anchorID)
 													}
+												}
+											}
+											for qi, ref := range msg.QueryRefs {
+												qref := ref
+												active := st.ActiveCite == qref.QRefID
+												if CiteChip(tok, "tqref:"+msg.ID+":"+orDefault(qref.QRefID, "q")+strconv.Itoa(qi), qref.QRefID, active) {
+													st.ActiveCite = qref.QRefID
+													if act.OnSelectQueryRef != nil {
+														act.OnSelectQueryRef(qref)
+													}
+												}
+												if status := st.QueryRefStatus[qref.QRefID]; status != "" {
+													label, bg, fg, _ := qrefStatusBadge(tok, status)
+													Pill(label, bg, fg)
 												}
 											}
 										})
@@ -280,7 +331,7 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 									v.Row().Items(v.Center).Children(func() {
 										v.Text("已锚定原典引文").FontSize(11).Color(tok.TextFaint)
 										v.Spacer()
-										if v.Button("沉淀为专题 Wiki").Icon(IconSparkles).Small().Outline().Clicked() && act.OnSaveToWiki != nil {
+										if v.Button("保存为笔记").Icon(IconSparkles).Small().Outline().Clicked() && act.OnSaveToWiki != nil {
 											act.OnSaveToWiki(msg)
 										}
 									})
@@ -325,6 +376,21 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 							v.Text("问答复用书库专注范围，命中不足时提示范围外结果").FontSize(11).Color(tok.TextFaint).Grow(1).Ellipsis()
 						})
 					}
+					if len(st.SelectedEvidence) > 0 {
+						v.Row().Gap(6).Items(v.Center).Children(func() {
+							Pill(fmt.Sprintf("仅基于证据板提问 (%d 条)", len(st.SelectedEvidence)), tok.AccentSoft, tok.AccentText)
+							v.Text("已限定证据片段，回答仅依据所选证据").FontSize(11).Color(tok.TextMuted).Grow(1).Ellipsis()
+							if v.Button("清除证据限定").XSmall().Ghost().Clicked() && act.OnClearEvidence != nil {
+								act.OnClearEvidence()
+							}
+						})
+					}
+					if st.Preflight != nil {
+						renderThreadPreflight(tok, st.Preflight)
+					}
+					if st.ScopeOpen {
+						renderThreadScopePicker(tok, st)
+					}
 					v.Row().Gap(6).Children(func() {
 						for _, om := range threadOutputModes {
 							mode := om
@@ -347,7 +413,23 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 					})
 
 					v.Column().Background(tok.Card).Border(1, tok.Border).Radius(16).PadX(14).PadY(10).Gap(8).Children(func() {
-						v.TextArea(&st.Input, "对话输入框", fmt.Sprintf("向当前书库提问，或生成结构化产出（%s）...", outputModeLabel(st.OutputMode))).Height(58).FillWidth()
+						ta := v.TextArea(&st.Input, "对话输入框", fmt.Sprintf("向当前书库提问，或生成结构化产出（%s）...", outputModeLabel(st.OutputMode))).Height(58).FillWidth()
+						if ta.Changed() && act.OnPreflight != nil && strings.TrimSpace(st.Input) != "" {
+							act.OnPreflight()
+						}
+						scopeLbl := "多选范围"
+						if n := threadScopeCount(st); n > 0 {
+							scopeLbl = fmt.Sprintf("多选范围 (%d)", n)
+						}
+						v.Row().Gap(6).Items(v.Center).Children(func() {
+							if v.Button(scopeLbl).XSmall().Outline().Clicked() {
+								st.ScopeOpen = !st.ScopeOpen
+							}
+							if v.Button("范围预检").XSmall().Outline().Clicked() && act.OnPreflight != nil {
+								act.OnPreflight()
+							}
+							v.Text(threadScopeSelectionSummary(st)).FontSize(10.5).Color(tok.TextFaint).Grow(1).Ellipsis()
+						})
 						v.Row().Gap(8).Items(v.Center).Children(func() {
 							v.Select(&st.SelectedModel, modelIDs, modelLabelFn).Width(172)
 							v.Select(&st.SelectedBookID, bookIDs, bookLabelFn).Width(156)
@@ -362,6 +444,197 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 				})
 			})
 		})
+	})
+}
+
+func findMessageQueryRef(msg ThreadMessage, qrefID string) (QueryRef, bool) {
+	qrefID = strings.TrimSpace(qrefID)
+	if qrefID == "" {
+		return QueryRef{}, false
+	}
+	for _, ref := range msg.QueryRefs {
+		if ref.QRefID == qrefID {
+			return ref, true
+		}
+	}
+	return QueryRef{}, false
+}
+
+func threadScopeSummaryLine(msg ThreadMessage) string {
+	if s := strings.TrimSpace(msg.ScopeSummary); s != "" {
+		return "范围：" + s
+	}
+	if len(msg.ScopeBookIDs) > 0 {
+		return "范围书目：" + strings.Join(msg.ScopeBookIDs, "、")
+	}
+	return ""
+}
+
+func threadScopeCount(st *ThreadViewState) int {
+	return len(st.Scope.BookIDs) + len(st.Scope.TagsAny) + len(st.Scope.TagsAll) + len(st.Scope.ExcludeTags) + len(st.Scope.Profiles) + len(st.ScopeShelfIDs)
+}
+
+func threadScopeSelectionSummary(st *ThreadViewState) string {
+	if threadScopeCount(st) == 0 {
+		return "可多选叠加书籍 / 标签 / 画像 / 书架"
+	}
+	return fmt.Sprintf("已选：书籍 %d · 标签 %d · 画像 %d · 书架 %d",
+		len(st.Scope.BookIDs), len(st.Scope.TagsAny), len(st.Scope.Profiles), len(st.ScopeShelfIDs))
+}
+
+func containsString(list []string, target string) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func toggleString(list []string, target string) []string {
+	for i, v := range list {
+		if v == target {
+			out := append([]string(nil), list[:i]...)
+			return append(out, list[i+1:]...)
+		}
+	}
+	return append(append([]string(nil), list...), target)
+}
+
+func scopeChip(tok Tokens, key, label string, active bool) bool {
+	bg, bd, fg := tok.Bg, tok.BorderSub, tok.TextMuted
+	if active {
+		bg, bd, fg = tok.AccentSoft, tok.Accent, tok.AccentText
+	}
+	v.Key(key)
+	chip := v.Row().Background(bg).Border(1, bd).Radius(6).PadX(8).PadY(4).Items(v.Center).Hit(v.ID(), label).Children(func() {
+		t := v.Text(label).FontSize(11).Color(fg)
+		if active {
+			t.Bold()
+		}
+	})
+	return chip.Clicked()
+}
+
+func renderThreadScopePicker(tok Tokens, st *ThreadViewState) {
+	v.Key("thread-scope-picker")
+	v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).PadX(12).PadY(10).Gap(8).Children(func() {
+		v.Row().Gap(6).Items(v.Center).Children(func() {
+			v.Text("多选范围（书籍 / 标签 / 画像 / 书架，可叠加）").FontSize(11.5).Bold().Color(tok.TextMuted).Grow(1)
+			if threadScopeCount(st) > 0 {
+				if v.Button("清空范围").XSmall().Ghost().Clicked() {
+					st.Scope = model.Scope{}
+					st.ScopeShelfIDs = nil
+				}
+			}
+		})
+		hasBooks := false
+		for _, bc := range st.BookChoices {
+			if strings.TrimSpace(bc.ID) != "" {
+				hasBooks = true
+				break
+			}
+		}
+		if hasBooks {
+			v.Column().Gap(3).Children(func() {
+				v.Text("书籍").FontSize(10.5).Bold().Color(tok.TextFaint)
+				v.Flow().Gap(4).Children(func() {
+					for _, bc := range st.BookChoices {
+						choice := bc
+						if strings.TrimSpace(choice.ID) == "" {
+							continue
+						}
+						active := containsString(st.Scope.BookIDs, choice.ID)
+						if scopeChip(tok, "scope-book:"+choice.ID, TruncateLabel(choice.Title, 16), active) {
+							st.Scope.BookIDs = toggleString(st.Scope.BookIDs, choice.ID)
+						}
+					}
+				})
+			})
+		}
+		if len(st.TagChoices) > 0 {
+			v.Column().Gap(3).Children(func() {
+				v.Text("标签").FontSize(10.5).Bold().Color(tok.TextFaint)
+				v.Flow().Gap(4).Children(func() {
+					for _, tag := range st.TagChoices {
+						tg := tag
+						active := containsString(st.Scope.TagsAny, tg)
+						if scopeChip(tok, "scope-tag:"+tg, TruncateLabel(tg, 16), active) {
+							st.Scope.TagsAny = toggleString(st.Scope.TagsAny, tg)
+						}
+					}
+				})
+			})
+		}
+		if len(st.ProfileChoices) > 0 {
+			v.Column().Gap(3).Children(func() {
+				v.Text("画像").FontSize(10.5).Bold().Color(tok.TextFaint)
+				v.Flow().Gap(4).Children(func() {
+					for _, profile := range st.ProfileChoices {
+						pf := profile
+						active := containsString(st.Scope.Profiles, pf)
+						if scopeChip(tok, "scope-profile:"+pf, TruncateLabel(pf, 16), active) {
+							st.Scope.Profiles = toggleString(st.Scope.Profiles, pf)
+						}
+					}
+				})
+			})
+		}
+		if len(st.ShelfChoices) > 0 {
+			v.Column().Gap(3).Children(func() {
+				v.Text("书架").FontSize(10.5).Bold().Color(tok.TextFaint)
+				v.Flow().Gap(4).Children(func() {
+					for _, sh := range st.ShelfChoices {
+						shelf := sh
+						if strings.TrimSpace(shelf.ID) == "" {
+							continue
+						}
+						active := containsString(st.ScopeShelfIDs, shelf.ID)
+						if scopeChip(tok, "scope-shelf:"+shelf.ID, TruncateLabel(orDefault(shelf.Name, shelf.ID), 16), active) {
+							st.ScopeShelfIDs = toggleString(st.ScopeShelfIDs, shelf.ID)
+						}
+					}
+				})
+			})
+		}
+		if !hasBooks && len(st.TagChoices) == 0 && len(st.ProfileChoices) == 0 && len(st.ShelfChoices) == 0 {
+			v.Text("当前书库尚未设置标签、画像或书架。").FontSize(11).Color(tok.TextMuted)
+		}
+	})
+}
+
+func renderThreadPreflight(tok Tokens, pf *PreflightInfo) {
+	if pf == nil {
+		return
+	}
+	v.Key("thread-preflight")
+	v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).PadX(10).PadY(7).Gap(4).Children(func() {
+		v.Row().Gap(6).Items(v.Center).Children(func() {
+			v.Text(fmt.Sprintf("本地预检 · 命中 %d 条", pf.TotalHits)).FontSize(11.5).Bold().Color(tok.Text)
+			if pf.OutOfScopeCount > 0 {
+				Pill(fmt.Sprintf("范围外命中 %d 条", pf.OutOfScopeCount), tok.WarnBg, tok.WarnFg)
+			}
+			v.Spacer()
+			if strings.TrimSpace(pf.CrossDomainWarning) != "" {
+				Pill("跨领域命中", tok.WarnBg, tok.WarnFg)
+			}
+		})
+		if len(pf.TagCounts) > 0 {
+			tags := make([]string, 0, len(pf.TagCounts))
+			for k := range pf.TagCounts {
+				tags = append(tags, k)
+			}
+			sort.Strings(tags)
+			v.Flow().Gap(4).Children(func() {
+				for _, tg := range tags {
+					v.Key("preflight-tag:" + tg)
+					Pill(fmt.Sprintf("%s: %d", tg, pf.TagCounts[tg]), tok.AccentSoft, tok.AccentText)
+				}
+			})
+		}
+		if strings.TrimSpace(pf.CrossDomainWarning) != "" {
+			v.Wrap(pf.CrossDomainWarning).FontSize(11.5).Color(tok.WarnFg)
+		}
 	})
 }
 

@@ -49,6 +49,7 @@ type uiState struct {
 
 	libraries   []LibraryEntry
 	workspace   views.WorkspaceData
+	pinboard    views.Pinboard
 	wikiPages   map[string]*model.WikiPage
 	wikiPreview map[string]bool
 
@@ -353,6 +354,15 @@ func (a *App) refreshAll() {
 	} else {
 		a.m.workspace = ws
 	}
+	if pb, pbErr := views.LoadPinboard(lib.Root); pbErr != nil {
+		a.m.pinboard = views.Pinboard{}
+		a.m.status = "加载证据板失败：" + pbErr.Error()
+		a.m.toasts.Show("加载证据板失败", pbErr.Error(), v.ToastError)
+	} else {
+		a.m.pinboard = pb
+	}
+	a.syncPinboardView()
+	a.verifyPinboardStatuses()
 
 	// Load libraries list for the Codex-style sidebar, filtering stale or temp-dir entries.
 	ds, _ := library.LoadDesktopState(a.m.statePath)
@@ -456,6 +466,7 @@ func (a *App) refreshAll() {
 	}
 	a.m.library.Shelves = shelves
 	a.refreshCurationItems(lib)
+	a.refreshUnmatchedWorks(ctx)
 
 	a.syncThreadBookChoices(cards)
 	a.m.onboarding.HasBooks = len(cards) > 0
@@ -869,6 +880,7 @@ func (a *App) selectWikiPage(slug string) {
 		}
 	}
 	a.m.wiki.Paragraphs = paras
+	a.loadConceptClaims(pg.Slug)
 }
 
 func (a *App) wikiIncomingBacklinks(slug string) []string {
@@ -1361,6 +1373,7 @@ func (a *App) loadReaderBookCore(bookID, sectionID, highlight, targetBlockID str
 	// Sync annotations and real inspector backlinks for this section.
 	a.syncReaderAnnotations()
 	a.refreshReaderBacklinks(ctx, bk.BookID, sectionID, blocks)
+	a.loadSectionClaims(sectionID)
 	if len(passages) > 0 {
 		a.persistReaderPosition(bk.BookID, sectionID, selected)
 	}
@@ -1904,7 +1917,17 @@ func (a *App) syncThreadBookChoices(cards []views.BookCard) {
 	scopeSet := a.activeFocusBookSet()
 	choices := []views.BookChoice{{ID: "", Title: "全部书目"}}
 	allowed := map[string]bool{}
+	tagSet := map[string]bool{}
+	profileSet := map[string]bool{}
 	for _, c := range cards {
+		for _, tag := range c.Tags {
+			if tag = strings.TrimSpace(tag); tag != "" {
+				tagSet[tag] = true
+			}
+		}
+		if pf := strings.TrimSpace(c.Profile); pf != "" {
+			profileSet[pf] = true
+		}
 		if scopeSet != nil && !scopeSet[c.ID] {
 			continue
 		}
@@ -1915,6 +1938,19 @@ func (a *App) syncThreadBookChoices(cards []views.BookCard) {
 	if a.m.thread.SelectedBookID != "" && !allowed[a.m.thread.SelectedBookID] {
 		a.m.thread.SelectedBookID = ""
 	}
+	tags := make([]string, 0, len(tagSet))
+	for tag := range tagSet {
+		tags = append(tags, tag)
+	}
+	sort.Strings(tags)
+	a.m.thread.TagChoices = tags
+	profiles := make([]string, 0, len(profileSet))
+	for pf := range profileSet {
+		profiles = append(profiles, pf)
+	}
+	sort.Strings(profiles)
+	a.m.thread.ProfileChoices = profiles
+	a.m.thread.ShelfChoices = append([]views.ShelfOption(nil), a.m.library.Shelves...)
 }
 
 func (a *App) setFocusScope(scope model.Scope, label string) {
@@ -2519,6 +2555,11 @@ func (a *App) openThreadByID(threadID string, recordHistory bool) {
 		a.m.thread.Busy = false
 		a.m.thread.BusyNote = ""
 		a.m.thread.OutOfScopeHints = nil
+		a.m.thread.SelectedEvidence = nil
+		a.m.thread.Scope = model.Scope{}
+		a.m.thread.ScopeShelfIDs = nil
+		a.m.thread.Preflight = nil
+		a.m.thread.ScopeOpen = false
 		if len(th.BookIDs) > 0 {
 			a.m.thread.SelectedBookID = th.BookIDs[0]
 		}

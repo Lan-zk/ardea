@@ -34,10 +34,10 @@ func TestInitAndOpen(t *testing.T) {
 	if lib.Config.Version != 1 {
 		t.Fatalf("unexpected config version: %d", lib.Config.Version)
 	}
-	if len(lib.PageTypes) != 6 {
-		t.Fatalf("expected 6 page types, got %d", len(lib.PageTypes))
+	if len(lib.PageTypes) != 7 {
+		t.Fatalf("expected 7 page types, got %d", len(lib.PageTypes))
 	}
-	for _, pt := range []string{"source", "concept", "entity", "topic", "synthesis", "question"} {
+	for _, pt := range []string{"source", "concept", "entity", "work", "topic", "synthesis", "question"} {
 		if _, ok := lib.PageTypes[pt]; !ok {
 			t.Errorf("missing page type %q", pt)
 		}

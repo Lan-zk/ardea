@@ -28,12 +28,17 @@ type manifestItem struct {
 	Properties string `xml:"properties,attr"`
 	Media      string `xml:"media-type,attr"`
 }
+type epubContributor struct {
+	Name string `xml:",chardata"`
+	Role string `xml:"role,attr"`
+}
 type epubPackage struct {
-	Title    string         `xml:"metadata>title"`
-	Creator  string         `xml:"metadata>creator"`
-	Language string         `xml:"metadata>language"`
-	Items    []manifestItem `xml:"manifest>item"`
-	Spine    []struct {
+	Title        string            `xml:"metadata>title"`
+	Creators     []epubContributor `xml:"metadata>creator"`
+	Contributors []epubContributor `xml:"metadata>contributor"`
+	Language     string            `xml:"metadata>language"`
+	Items        []manifestItem    `xml:"manifest>item"`
+	Spine        []struct {
 		ID string `xml:"idref,attr"`
 	} `xml:"spine>itemref"`
 }
@@ -210,8 +215,43 @@ func (p EPUBParser) Parse(ctx context.Context, o ParseOptions) (*model.Canonical
 	if o.TitleOverride == "" && pkg.Title != "" {
 		d.Book.Title = pkg.Title
 	}
-	if o.AuthorOverride == "" {
-		d.Book.Author = pkg.Creator
+	var authors []string
+	var contribs []model.Contributor
+	for _, c := range pkg.Creators {
+		name := strings.TrimSpace(c.Name)
+		if name == "" {
+			continue
+		}
+		role := strings.TrimSpace(c.Role)
+		if role == "" || strings.EqualFold(role, "aut") {
+			role = "author"
+		}
+		contribs = append(contribs, model.Contributor{Name: name, Role: role})
+		authors = append(authors, name)
+	}
+	for _, c := range pkg.Contributors {
+		name := strings.TrimSpace(c.Name)
+		if name == "" {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(c.Role))
+		switch role {
+		case "trl":
+			role = "translator"
+		case "edt":
+			role = "editor"
+		case "aui", "aft":
+			role = "preface_author"
+		case "":
+			role = "contributor"
+		}
+		contribs = append(contribs, model.Contributor{Name: name, Role: role})
+	}
+	if len(contribs) > 0 {
+		d.Book.Contributors = contribs
+	}
+	if o.AuthorOverride == "" && len(authors) > 0 {
+		d.Book.Author = strings.Join(authors, ", ")
 	}
 	d.Book.Language = pkg.Language
 	files := map[string]string{}
