@@ -687,13 +687,8 @@ func newQueryCmd(opts *cliOptions) *cobra.Command {
 			defer svc.Close()
 
 			ctx := context.Background()
-			resolvedBooks, err := resolveScopeBookIDs(ctx, svc, scope.scope(), bookIDs)
-			if err != nil {
-				return err
-			}
 			res, err := newEngine(svc).Query(ctx, pipeline.QueryOptions{
-				Question:  strings.Join(args, " "),
-				BookIDs:   resolvedBooks,
+				Question: strings.Join(args, " "), BookIDs: bookIDs, Scope: scope.scope(),
 				Save:      save || saveSlug != "",
 				SaveSlug:  saveSlug,
 				PageType:  pageType,

@@ -108,9 +108,9 @@ type candidate struct {
 }
 
 var (
-	reColonVerseRef    = regexp.MustCompile(`[\p{Han}A-Za-z]+\s*\d+\s*[：:︰]\s*\d+`)
-	reHanNumVerseRef   = regexp.MustCompile(`^[\p{Han}]{1,4}[一二三四五六七八九十百]+\d+(?:[-–—]\d+)?$`)
-	reSectionLocator   = regexp.MustCompile(`^第\s*[0-9一二三四五六七八九十百千]+\s*[章节篇卷回条款页]$`)
+	reColonVerseRef  = regexp.MustCompile(`[\p{Han}A-Za-z]+\s*\d+\s*[：:︰]\s*\d+`)
+	reHanNumVerseRef = regexp.MustCompile(`^[\p{Han}]{1,4}[一二三四五六七八九十百]+\d+(?:[-–—]\d+)?$`)
+	reSectionLocator = regexp.MustCompile(`^第\s*[0-9一二三四五六七八九十百千]+\s*[章节篇卷回条款页]$`)
 )
 
 func isNoisyConceptSurface(s string) bool {
@@ -449,6 +449,13 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	bans := append(slices.Clone(merges.DoNotMerge), extraBans...)
 	g := groups{parent: map[string]string{}, bans: bans}
 	classes := b.bookClassifications(ctx)
+	// Inferred mentions are not independent evidence for blocking cross-book aliases.
+	for id, c := range classes {
+		if c.TagSource == model.TagSourceAISuggested {
+			c.Tags = nil
+			classes[id] = c
+		}
+	}
 	var occurrences []mentionOccurrence
 	for _, c := range cards {
 		cardText := c.Summary

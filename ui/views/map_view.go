@@ -38,7 +38,7 @@ type MapNode struct {
 type MapEdge struct {
 	From          string
 	To            string
-	Kind          string // "wikilink" | "cooccur" | "concept"
+	Kind          string // "wikilink" | "cooccur" | "concept" | "semantic"
 	Weight        float32
 	Bidirectional bool
 }
@@ -165,24 +165,28 @@ func (st *MapViewState) RebuildVisibleAndLayout() {
 	}
 
 	// Step 2: edge filtering (co-occurrence pruned to top-4 per node so dense books stay readable).
-	var wikilinkEdges []MapEdge
+	var wikilinkEdges, semanticEdges []MapEdge
 	cooccurByNode := make(map[string][]MapEdge)
 	for _, e := range srcEdges {
 		if !keepNode[e.From] || !keepNode[e.To] || e.From == e.To {
 			continue
 		}
-		if e.Kind == "cooccur" || e.Kind == "concept" {
+		switch e.Kind {
+		case "cooccur", "concept":
 			if !st.ShowCooccur {
 				continue
 			}
 			cooccurByNode[e.From] = append(cooccurByNode[e.From], e)
-		} else {
+		case "semantic":
+			semanticEdges = append(semanticEdges, e)
+		default:
 			wikilinkEdges = append(wikilinkEdges, e)
 		}
 	}
 
 	var filteredEdges []MapEdge
 	filteredEdges = append(filteredEdges, wikilinkEdges...)
+	filteredEdges = append(filteredEdges, semanticEdges...)
 	if st.ShowCooccur {
 		seenCo := make(map[string]bool)
 		for slug, list := range cooccurByNode {
@@ -758,7 +762,7 @@ func drawObsidianGraph(dc *v.DrawContext, tok Tokens, st *MapViewState) {
 	}
 
 	// Batched Pass 1: Background edges.
-	var bgPath, hiPath, arrowPath gfx.PathBuilder
+	var bgPath, hiPath, semanticPath, semanticHiPath, arrowPath gfx.PathBuilder
 	for _, e := range st.Edges {
 		u, okU := idxBySlug[e.From]
 		vIdx, okV := idxBySlug[e.To]
@@ -779,6 +783,16 @@ func drawObsidianGraph(dc *v.DrawContext, tok Tokens, st *MapViewState) {
 		lx1, ly1 := p1.X-dc.Rect.X, p1.Y-dc.Rect.Y
 		lx2, ly2 := p2.X-dc.Rect.X, p2.Y-dc.Rect.Y
 
+		if e.Kind == "semantic" {
+			if isHighlighted {
+				semanticHiPath.MoveTo(lx1, ly1)
+				semanticHiPath.LineTo(lx2, ly2)
+			} else {
+				semanticPath.MoveTo(lx1, ly1)
+				semanticPath.LineTo(lx2, ly2)
+			}
+			continue
+		}
 		if isHighlighted {
 			hiPath.MoveTo(lx1, ly1)
 			hiPath.LineTo(lx2, ly2)
@@ -819,6 +833,24 @@ func drawObsidianGraph(dc *v.DrawContext, tok Tokens, st *MapViewState) {
 		dc.Canvas.DrawPath(hiPath.Path(w, h), dc.Rect, gfx.PathStyle{
 			Stroke:      tok.Accent.WithAlpha(0.85),
 			StrokeWidth: 1.6,
+		})
+	}
+	if semanticPath.Len() > 0 {
+		semAlpha := float32(0.55)
+		if focusIdx >= 0 {
+			semAlpha = 0.16
+		}
+		dc.Canvas.DrawPath(semanticPath.Path(w, h), dc.Rect, gfx.PathStyle{
+			Stroke:      tok.SynthFg.WithAlpha(semAlpha),
+			StrokeWidth: 1.0,
+			Dashed:      true,
+		})
+	}
+	if semanticHiPath.Len() > 0 {
+		dc.Canvas.DrawPath(semanticHiPath.Path(w, h), dc.Rect, gfx.PathStyle{
+			Stroke:      tok.SynthFg.WithAlpha(0.9),
+			StrokeWidth: 1.4,
+			Dashed:      true,
 		})
 	}
 	if arrowPath.Len() > 0 {
@@ -968,6 +1000,70 @@ func drawObsidianGraph(dc *v.DrawContext, tok Tokens, st *MapViewState) {
 		dc.Canvas.LabelCenter(label, box, gfx.TextStyle{
 			Size:  fontSize,
 			Color: tok.Text.WithAlpha(txtAlpha),
+		})
+	}
+	drawMapEdgeLegend(dc, tok, st, w, h)
+}
+
+func drawMapEdgeLegend(dc *v.DrawContext, tok Tokens, st *MapViewState, w, h float32) {
+	if w < 190 || h < 100 {
+		return
+	}
+	linkLabel := "引用链接"
+	if st.ShowCooccur {
+		linkLabel = "引用 / 共现"
+	}
+	rows := []struct {
+		label  string
+		dashed bool
+	}{
+		{linkLabel, false},
+		{"语义关联", true},
+	}
+	const (
+		rowH   = float32(17)
+		boxW   = float32(132)
+		margin = float32(10)
+	)
+	boxH := float32(len(rows))*rowH + 10
+	box := gfx.Rect{
+		X:      dc.Rect.X + margin,
+		Y:      dc.Rect.Y + h - boxH - margin,
+		Width:  boxW,
+		Height: boxH,
+	}
+	dc.Canvas.Rounded(box, 6, tok.Card.WithAlpha(0.9))
+	dc.Canvas.RoundedOutline(box, 6, 1, tok.BorderSub)
+	var lines, dashed gfx.PathBuilder
+	for i, row := range rows {
+		y := box.Y + 5 + float32(i)*rowH + rowH*0.5
+		x0 := box.X + 9
+		x1 := box.X + 29
+		if row.dashed {
+			dashed.MoveTo(x0-dc.Rect.X, y-dc.Rect.Y)
+			dashed.LineTo(x1-dc.Rect.X, y-dc.Rect.Y)
+		} else {
+			lines.MoveTo(x0-dc.Rect.X, y-dc.Rect.Y)
+			lines.LineTo(x1-dc.Rect.X, y-dc.Rect.Y)
+		}
+		dc.Canvas.Label(row.label, gfx.Rect{
+			X:      x1 + 6,
+			Y:      y - rowH*0.5,
+			Width:  boxW - 42,
+			Height: rowH,
+		}, gfx.TextStyle{Size: 10.5, Color: tok.TextMuted})
+	}
+	if lines.Len() > 0 {
+		dc.Canvas.DrawPath(lines.Path(w, h), dc.Rect, gfx.PathStyle{
+			Stroke:      tok.TextMuted.WithAlpha(0.65),
+			StrokeWidth: 1.1,
+		})
+	}
+	if dashed.Len() > 0 {
+		dc.Canvas.DrawPath(dashed.Path(w, h), dc.Rect, gfx.PathStyle{
+			Stroke:      tok.SynthFg.WithAlpha(0.8),
+			StrokeWidth: 1.1,
+			Dashed:      true,
 		})
 	}
 }

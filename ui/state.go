@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -43,9 +44,10 @@ type uiState struct {
 	FocusBookIDs   []string
 	focusAnchorMap map[string]string // anchorID -> bookID for scoped Wiki/Map filtering
 
-	libraries []LibraryEntry
-	workspace views.WorkspaceData
-	wikiPages map[string]*model.WikiPage
+	libraries   []LibraryEntry
+	workspace   views.WorkspaceData
+	wikiPages   map[string]*model.WikiPage
+	wikiPreview map[string]bool
 
 	library        views.LibraryViewState
 	wiki           views.WikiViewState
@@ -252,6 +254,7 @@ func (st *uiState) applyLibraryConfig(lib *library.Library) {
 	st.settings.WikiMaxCards = fmt.Sprintf("%d", maxCards)
 	st.settings.WikiEpistemicLabels = strings.Join(lib.WikiRules.EpistemicLabels, ", ")
 	st.settings.WikiStanceValues = strings.Join(lib.WikiRules.StanceValues, ", ")
+	st.settings.WikiPinnedPages = append([]string(nil), lib.WikiRules.PinnedPages...)
 
 	modelOpts := []views.ModelChoice{{ID: "", Label: "默认模型 (Auto)"}}
 	seenModel := map[string]bool{"": true}
@@ -483,7 +486,16 @@ func (a *App) loadWikiDirectory() {
 	var items []views.WikiItem
 
 	_ = filepath.WalkDir(wikiDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path != wikiDir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".md") {
 			return nil
 		}
 		rel, err := filepath.Rel(wikiDir, path)
@@ -503,20 +515,23 @@ func (a *App) loadWikiDirectory() {
 		if scopeSet := a.activeFocusBookSet(); scopeSet != nil && !a.wikiCitesInScope(cites, scopeSet) {
 			return nil
 		}
-		status := "active"
-		if strings.Contains(strings.ToLower(pg.Frontmatter.BuildFingerprint), "preview") {
-			status = "preview"
-		}
 		items = append(items, views.WikiItem{
 			Slug:      pg.Slug,
 			Title:     pg.Frontmatter.Title,
 			PageType:  pg.Frontmatter.PageType,
-			Status:    status,
 			Locked:    pg.Frontmatter.Locked,
 			CiteCount: len(cites),
 		})
 		return nil
 	})
+	a.m.wikiPreview = a.computeWikiPreview(context.Background())
+	for i := range items {
+		if a.m.wikiPreview[items[i].Slug] {
+			items[i].Status = "preview"
+		} else {
+			items[i].Status = "active"
+		}
+	}
 	sort.Slice(items, func(i, j int) bool { return items[i].Slug < items[j].Slug })
 	disambiguateWikiItemTitles(items)
 	a.m.wiki.Items = items
@@ -536,6 +551,101 @@ func (a *App) loadWikiDirectory() {
 	}
 }
 
+// incompleteExtractionBooks reports books whose active revision has sections
+// without an S1 card, so preview status reflects real coverage instead of a
+// fingerprint string.
+func (a *App) incompleteExtractionBooks(ctx context.Context) map[string]bool {
+	out := map[string]bool{}
+	if a.svc == nil || a.svc.Lib == nil || a.svc.Meta == nil {
+		return out
+	}
+	books, err := a.svc.Meta.ListBooks(ctx)
+	if err != nil {
+		return out
+	}
+	for _, bk := range books {
+		secs, err := a.svc.Meta.ListSections(ctx, bk.BookID, bk.ActiveRevID)
+		if err != nil || len(secs) == 0 {
+			continue
+		}
+		valid := make(map[string]bool, len(secs))
+		for _, sec := range secs {
+			valid[sec.SectionID] = true
+		}
+		extracted := map[string]bool{}
+		if f, err := os.Open(a.svc.Lib.CardsPath(bk.BookID)); err == nil {
+			dec := json.NewDecoder(f)
+			for {
+				var card struct {
+					SectionID  string `json:"section_id"`
+					RevisionID string `json:"revision_id"`
+				}
+				if err := dec.Decode(&card); err != nil {
+					break
+				}
+				if card.RevisionID == bk.ActiveRevID && valid[card.SectionID] {
+					extracted[card.SectionID] = true
+				}
+			}
+			_ = f.Close()
+		}
+		if len(extracted) < len(valid) {
+			out[bk.BookID] = true
+		}
+	}
+	return out
+}
+
+func (a *App) computeWikiPreview(ctx context.Context) map[string]bool {
+	flags := map[string]bool{}
+	incomplete := a.incompleteExtractionBooks(ctx)
+	if len(incomplete) == 0 {
+		return flags
+	}
+	bookForAnchor := map[string]string{}
+	resolveBook := func(anchorID string) string {
+		if id, ok := bookForAnchor[anchorID]; ok {
+			return id
+		}
+		bookID := a.m.focusAnchorMap[anchorID]
+		if bookID == "" && a.svc != nil && a.svc.Meta != nil {
+			if anc, err := a.svc.Meta.GetAnchor(ctx, anchorID); err == nil && anc != nil {
+				bookID = anc.BookID
+			}
+		}
+		bookForAnchor[anchorID] = bookID
+		return bookID
+	}
+	for slug, pg := range a.m.wikiPages {
+		if pg == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(pg.Frontmatter.PageType), "source") {
+			if incomplete[pg.Slug] {
+				flags[slug] = true
+			}
+			continue
+		}
+		cites := wiki.ExtractAnchorIDsWithMap(pg.Body, pg.Frontmatter.Anchors)
+		checked := false
+		for _, id := range cites {
+			bookID := resolveBook(id)
+			if bookID == "" {
+				continue
+			}
+			checked = true
+			if incomplete[bookID] {
+				flags[slug] = true
+				break
+			}
+		}
+		if !checked && !flags[slug] && strings.TrimSpace(pg.Frontmatter.SourceCardsHash) == "" {
+			flags[slug] = true
+		}
+	}
+	return flags
+}
+
 func (a *App) selectWikiPage(slug string) {
 	pg, ok := a.m.wikiPages[slug]
 	if !ok {
@@ -545,7 +655,7 @@ func (a *App) selectWikiPage(slug string) {
 	a.m.wiki.Title = pg.Frontmatter.Title
 	a.m.wiki.PageType = pg.Frontmatter.PageType
 	a.m.wiki.Locked = pg.Frontmatter.Locked
-	a.m.wiki.Preview = strings.Contains(strings.ToLower(pg.Frontmatter.BuildFingerprint), "preview")
+	a.m.wiki.Preview = a.m.wikiPreview[pg.Slug]
 	a.m.wiki.Markdown = pg.Body
 	a.m.wiki.AnchorMap = pg.Frontmatter.Anchors
 	a.m.wiki.EditBody = pg.Body
@@ -635,7 +745,7 @@ func (a *App) loadMapTree(ctx context.Context) {
 			Radius:      10,
 			Active:      true,
 			Locked:      pg.Frontmatter.Locked,
-			Preview:     strings.Contains(strings.ToLower(pg.Frontmatter.BuildFingerprint), "preview"),
+			Preview:     a.m.wikiPreview[slug],
 			IsIndex:     isIdx,
 			AnchorRatio: 1.0,
 		}
@@ -933,8 +1043,13 @@ func (a *App) inspectAnchor(anchorID string) {
 	if bk == nil {
 		a.m.inspector.Status = "source_removed"
 	}
-	a.m.inspector.Excerpt = anc.Exact
-	a.m.inspector.OldExcerpt = anc.CandidateExact
+	if strings.TrimSpace(anc.CandidateExact) != "" {
+		a.m.inspector.OldExcerpt = anc.Exact
+		a.m.inspector.Excerpt = anc.CandidateExact
+	} else {
+		a.m.inspector.OldExcerpt = ""
+		a.m.inspector.Excerpt = anc.Exact
+	}
 }
 
 func (a *App) rebuildPaletteResults() {

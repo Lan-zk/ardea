@@ -411,7 +411,7 @@ func escapeLike(s string) string {
 func tagMatchClause(alias string, tag string) (string, []any) {
 	esc := escapeLike(tag)
 	prefix := esc + "/%"
-	return `(LOWER(` + alias + `.genre) = LOWER(?) OR LOWER(` + alias + `.genre) LIKE LOWER(?) ESCAPE '\' OR EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_id=` + alias + `.book_id AND (bt.tag = ? OR bt.tag LIKE ? ESCAPE '\')))`,
+	return `(LOWER(` + alias + `.genre) = LOWER(?) OR LOWER(` + alias + `.genre) LIKE LOWER(?) ESCAPE '\' OR EXISTS (SELECT 1 FROM book_tags bt WHERE bt.book_id=` + alias + `.book_id AND (LOWER(bt.tag) = LOWER(?) OR LOWER(bt.tag) LIKE LOWER(?) ESCAPE '\')))`,
 		[]any{tag, prefix, tag, prefix}
 }
 

@@ -510,20 +510,8 @@ func (s *Server) Handler() http.Handler {
 		if strings.TrimSpace(in.Question) == "" || in.MaxWindow < 0 {
 			return nil, invalid("invalid question or max_window")
 		}
-		scopeVal := in.scope()
-		bookIDs := in.BookIDs
-		if !scopeVal.IsEmpty() {
-			resolved, err := resolveScopedBookIDs(r.Context(), svc, scopeVal, bookIDs)
-			if err != nil {
-				return nil, err
-			}
-			if len(resolved) == 0 {
-				return nil, invalid("no books match scope")
-			}
-			bookIDs = resolved
-		}
 		return s.engine().Query(r.Context(), pipeline.QueryOptions{
-			Question: in.Question, BookIDs: bookIDs, Save: in.Save, SaveSlug: in.SaveSlug,
+			Question: in.Question, BookIDs: in.BookIDs, Scope: in.scope(), Save: in.Save, SaveSlug: in.SaveSlug,
 			PageType: in.PageType, MaxWindow: in.MaxWindow,
 		})
 	})
@@ -610,7 +598,7 @@ func (s *Server) libraryInfo(r *http.Request) (any, error) {
 	}
 	return map[string]any{
 		"config": publicConfig(v.Lib.Config), "book_count": len(books), "concept_count": len(concepts), "wiki_count": len(pages),
-		"curation": map[string]any{"aliases": v.Lib.Aliases.Aliases, "merges": v.Lib.Merges, "pins": v.Lib.Pins},
+		"curation": map[string]any{"aliases": v.Lib.Aliases.Aliases, "merges": v.Lib.Merges, "pins": v.Lib.Pins, "books": v.Lib.Books, "taxonomy": v.Lib.Taxonomy},
 	}, nil
 }
 
@@ -642,6 +630,11 @@ func (s *Server) editWiki(r *http.Request) (any, error) {
 		return nil, invalid("missing markdown")
 	}
 	lib := s.svc.Lib
+	unlock, err := library.AcquireLock(r.Context(), lib.Root)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	old, err := pipeline.ReadWikiPage(lib, r.PathValue("slug"))
 	if err != nil {
 		return nil, err
@@ -658,11 +651,14 @@ func (s *Server) editWiki(r *http.Request) (any, error) {
 	if page.Slug != old.Slug {
 		return nil, invalid("cannot change page slug")
 	}
-	unlock, err := library.AcquireLock(r.Context(), lib.Root)
+	rendered, err := wiki.RenderHumanEditedPage(old, page.Frontmatter, page.Body)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
+	page, err = wiki.ParsePage(old.RelPath, rendered)
+	if err != nil {
+		return nil, err
+	}
 	if err := replace(lib.WikiDir(), page.RelPath, []byte(page.RawMarkdown)); err != nil {
 		return nil, err
 	}

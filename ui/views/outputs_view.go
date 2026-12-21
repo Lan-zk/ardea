@@ -2,6 +2,7 @@ package views
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/vivaui/viva/gfx"
@@ -171,37 +172,41 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 				docCopy := *selected
 				kBg, kFg := outputKindBadgeColors(tok, docCopy.Kind)
 
-				v.Row().Gap(8).Items(v.Center).Children(func() {
-					Pill(outputKindShort(docCopy.Kind), kBg, kFg)
-					v.Text(TruncateLabel(docCopy.Title, 32)).FontSize(18).Bold().Color(tok.Text).Grow(1)
-					if docCopy.Kind == "md" {
-						editLabel := "编辑"
-						if st.EditingMD {
-							editLabel = "预览"
-						}
-						if v.Button(editLabel).Small().Outline().Clicked() {
-							st.EditingMD = !st.EditingMD
+				v.Column().Gap(8).Children(func() {
+					v.Row().Gap(8).Items(v.Center).Children(func() {
+						Pill(outputKindShort(docCopy.Kind), kBg, kFg)
+						v.Text(TruncateLabel(docCopy.Title, 32)).FontSize(18).Bold().Color(tok.Text).Grow(1).Shrink(1).Ellipsis()
+					})
+					v.Flow().Gap(6).Items(v.Center).Children(func() {
+						if docCopy.Kind == "md" {
+							editLabel := "编辑"
 							if st.EditingMD {
-								st.EditBody = docCopy.Markdown
+								editLabel = "预览"
+							}
+							if v.Button(editLabel).Small().Outline().Clicked() {
+								st.EditingMD = !st.EditingMD
+								if st.EditingMD {
+									st.EditBody = docCopy.Markdown
+								}
 							}
 						}
-					}
-					if v.Button("核验引文").Small().Outline().Clicked() && act.OnVerifyDoc != nil {
-						act.OnVerifyDoc(docCopy)
-					}
-					if docCopy.Kind == "ppt" {
-						if v.Button("导出 .pptx").Icon(IconDownload).Small().Clicked() && act.OnExportPPTX != nil {
-							act.OnExportPPTX(docCopy)
+						if v.Button("核验引文").Small().Outline().Clicked() && act.OnVerifyDoc != nil {
+							act.OnVerifyDoc(docCopy)
 						}
-						if v.Button("导出 Marp Markdown").Small().Outline().Clicked() && act.OnExportMarp != nil {
-							act.OnExportMarp(docCopy)
+						if docCopy.Kind == "ppt" {
+							if v.Button("导出 .pptx").Icon(IconDownload).Small().Clicked() && act.OnExportPPTX != nil {
+								act.OnExportPPTX(docCopy)
+							}
+							if v.Button("导出 Marp Markdown").Small().Outline().Clicked() && act.OnExportMarp != nil {
+								act.OnExportMarp(docCopy)
+							}
+						} else if v.Button("导出文件").Icon(IconDownload).Small().Clicked() && act.OnExportDoc != nil {
+							act.OnExportDoc(docCopy)
 						}
-					} else if v.Button("导出文件").Icon(IconDownload).Small().Clicked() && act.OnExportDoc != nil {
-						act.OnExportDoc(docCopy)
-					}
-					if v.Button("删除").Small().Ghost().Clicked() && act.OnDeleteDoc != nil {
-						act.OnDeleteDoc(docCopy.ID)
-					}
+						if v.Button("删除").Small().Ghost().Clicked() && act.OnDeleteDoc != nil {
+							act.OnDeleteDoc(docCopy.ID)
+						}
+					})
 				})
 
 				if fb := st.ExportFeedback; fb != nil && fb.OutputID == docCopy.ID {
@@ -253,7 +258,7 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 							v.Flow().Gap(6).Children(func() {
 								for ci, cid := range sl.Cites {
 									anchorID := cid
-									if CiteChip(tok, "scite:"+anchorID+fmtInt(ci), anchorID, st.ActiveCite == anchorID) {
+									if CiteChip(tok, "scite:"+anchorID+strconv.Itoa(ci), anchorID, st.ActiveCite == anchorID) {
 										st.ActiveCite = anchorID
 										if act.OnSelectCite != nil {
 											act.OnSelectCite(anchorID)
@@ -327,7 +332,7 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 							v.Flow().Gap(6).Children(func() {
 								for ci, cid := range docCopy.Cites {
 									anchorID := cid
-									if CiteChip(tok, "mcite:"+anchorID+fmtInt(ci), anchorID, st.ActiveCite == anchorID) {
+									if CiteChip(tok, "mcite:"+anchorID+strconv.Itoa(ci), anchorID, st.ActiveCite == anchorID) {
 										st.ActiveCite = anchorID
 										if act.OnSelectCite != nil {
 											act.OnSelectCite(anchorID)

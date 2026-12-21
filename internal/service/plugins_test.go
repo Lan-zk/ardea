@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -242,9 +243,10 @@ func TestBrokenPluginRegistryKeepsBuiltins(t *testing.T) {
 	if _, err := s.AddBook(t.Context(), path, AddOptions{Parser: "mock", Reparse: true}); err == nil {
 		t.Fatal("missing explicit parser silently replaced")
 	}
+	before := s.Lib.Books.Books[result.BookID]
 	phaseCheck(t, s.ResetBookParserHint(t.Context(), result.BookID))
-	if _, ok := s.Lib.Books.Books[result.BookID]; ok {
-		t.Fatal("reset created an empty classification")
+	if !reflect.DeepEqual(before, s.Lib.Books.Books[result.BookID]) {
+		t.Fatal("reset changed the imported classification")
 	}
 	phaseCheck(t, s.SetBookClassification(t.Context(), result.BookID, model.BookClassification{ParserHint: "mock", Tags: []string{"keep"}}))
 	phaseCheck(t, s.ResetBookParserHint(t.Context(), result.BookID))

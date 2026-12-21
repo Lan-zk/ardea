@@ -79,14 +79,33 @@ func sectionHashKey(heading string, occurrence int) string {
 
 // RenderPage serializes a WikiPage with deterministic YAML frontmatter and updated section hashes.
 func RenderPage(fm model.WikiFrontmatter, body string) (string, error) {
-	if fm.SectionHashes == nil {
-		fm.SectionHashes = make(map[string]string)
-	}
 	if fm.UpdatedAt.IsZero() {
 		fm.UpdatedAt = time.Now().UTC()
 	}
 
-	// Recompute section hashes from the final body so untouched sections match on next run.
+	fm.SectionHashes = sectionHashes(body)
+	return MarshalPage(fm, strings.TrimSpace(body))
+}
+
+// RenderHumanEditedPage retains the original baseline only for unchanged sections.
+func RenderHumanEditedPage(existing *model.WikiPage, fm model.WikiFrontmatter, body string) (string, error) {
+	var old map[string]string
+	if existing != nil {
+		old = sectionHashes(existing.Body)
+	}
+	fm.SectionHashes = sectionHashes(body)
+	for key, hash := range fm.SectionHashes {
+		owner := "human"
+		if existing != nil && old[key] == hash && existing.Frontmatter.SectionHashes[key] != "" {
+			owner = existing.Frontmatter.SectionHashes[key]
+		}
+		fm.SectionHashes[key] = owner
+	}
+	fm.UpdatedAt = time.Now().UTC()
+	return MarshalPage(fm, body)
+}
+
+func sectionHashes(body string) map[string]string {
 	pre, secs := SplitSections(body)
 	newHashes := make(map[string]string, len(secs)+1)
 	if pre != "" {
@@ -98,8 +117,11 @@ func RenderPage(fm model.WikiFrontmatter, body string) (string, error) {
 		seen[s.Heading] = occ + 1
 		newHashes[sectionHashKey(s.Heading, occ)] = HashText(s.Body)
 	}
-	fm.SectionHashes = newHashes
+	return newHashes
+}
 
+// MarshalPage writes frontmatter without changing section ownership.
+func MarshalPage(fm model.WikiFrontmatter, body string) (string, error) {
 	yamlBytes, err := yaml.Marshal(&fm)
 	if err != nil {
 		return "", fmt.Errorf("marshal frontmatter: %w", err)
@@ -109,8 +131,10 @@ func RenderPage(fm model.WikiFrontmatter, body string) (string, error) {
 	b.WriteString("---\n")
 	b.Write(yamlBytes)
 	b.WriteString("---\n\n")
-	b.WriteString(strings.TrimSpace(body))
-	b.WriteString("\n")
+	b.WriteString(body)
+	if !strings.HasSuffix(body, "\n") {
+		b.WriteString("\n")
+	}
 	return b.String(), nil
 }
 

@@ -406,6 +406,7 @@ type SettingsViewState struct {
 	WikiMaxCards        string
 	WikiEpistemicLabels string
 	WikiStanceValues    string
+	WikiPinnedPages     []string
 	SchemaStatus        string
 
 	// Parser plugin management state.
@@ -632,7 +633,7 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 
 				case "outputs":
 					settingRow(tok, "导出目标目录", "默认导出路径", func() {
-						v.TextField(&st.ExportDir, "", "<书库>/export").Mono().Width(340)
+						v.TextField(&st.ExportDir, "", "<书库>/export").Mono().Width(300)
 					})
 					settingRow(tok, "导出格式操作", "一键导出知识库", func() {
 						v.Row().Gap(8).Children(func() {
@@ -875,6 +876,7 @@ func renderSettingsSchema(tok Tokens, st *SettingsViewState, act SettingsActions
 						MaxCardsPerPage:      maxCards,
 						EpistemicLabels:      splitCSVTokens(st.WikiEpistemicLabels),
 						StanceValues:         splitCSVTokens(st.WikiStanceValues),
+						PinnedPages:          append([]string(nil), st.WikiPinnedPages...),
 					})
 				}
 			})
@@ -1019,11 +1021,11 @@ func truncatePathMiddle(p string, maxRunes int) string {
 func settingRow(tok Tokens, label, sub string, right func()) {
 	v.Column().Children(func() {
 		v.Row().PadY(10).Gap(16).Items(v.Center).Children(func() {
-			v.Column().Gap(2).Width(240).Shrink(0).Children(func() {
+			v.Column().Gap(2).Grow(1).Shrink(1).Width(0).Children(func() {
 				v.Text(label).FontSize(13).Bold().Color(tok.Text)
 				v.Text(sub).FontSize(11).Mono().Color(tok.TextFaint)
 			})
-			v.Row().Grow(1).Justify(v.End).Children(func() {
+			v.Row().Shrink(0).Items(v.Center).Children(func() {
 				right()
 			})
 		})
@@ -1866,8 +1868,8 @@ func renderPluginConfigField(tok Tokens, pc *PluginConfigPageState, f *PluginCon
 	v.Key("plugin-setting:" + f.Key)
 	v.Column().Children(func() {
 		v.Row().PadY(10).Gap(16).Items(v.Start).Children(func() {
-			v.Column().Gap(2).Width(240).Shrink(0).Children(func() {
-				v.Text(label).FontSize(13).Bold().Color(tok.Text)
+			v.Column().Gap(2).Grow(1).Shrink(1).Width(0).Children(func() {
+				v.Text(label).FontSize(13).Bold().Color(tok.Text).Ellipsis()
 				if desc := strings.TrimSpace(f.Description); desc != "" {
 					v.Wrap(desc).FontSize(11).Color(tok.TextFaint)
 				}
@@ -1881,7 +1883,7 @@ func renderPluginConfigField(tok Tokens, pc *PluginConfigPageState, f *PluginCon
 						choices = append(choices, o.Value)
 						labels[o.Value] = o.Label
 					}
-					sel := v.Select(&f.Choice, choices, func(k string) string { return labels[k] }).Width(280)
+					sel := v.Select(&f.Choice, choices, func(k string) string { return labels[k] }).FillWidth()
 					if strings.TrimSpace(f.Choice) == "" {
 						sel = sel.Placeholder("请选择")
 					}
@@ -1914,7 +1916,7 @@ func renderPluginConfigField(tok Tokens, pc *PluginConfigPageState, f *PluginCon
 						placeholder = "请重新填写"
 					}
 					v.Row().Gap(8).Items(v.Center).Children(func() {
-						v.TextField(&f.Secret, f.Label, placeholder).Secure().Width(260)
+						v.TextField(&f.Secret, f.Label, placeholder).Secure().Grow(1)
 						if status == "set" || status == "detached" {
 							if v.Button("清除密钥").XSmall().Outline().Shrink(0).Clicked() {
 								pc.ClearedSecrets[f.Key] = true
@@ -1929,7 +1931,7 @@ func renderPluginConfigField(tok Tokens, pc *PluginConfigPageState, f *PluginCon
 					}
 				case "path":
 					v.Row().Gap(8).Items(v.Center).Children(func() {
-						v.TextField(&f.Text, f.Label, f.Placeholder).Mono().Width(260)
+						v.TextField(&f.Text, f.Label, f.Placeholder).Mono().Grow(1)
 						if v.Button("选择…").XSmall().Outline().Shrink(0).Clicked() && act.OnPickPluginConfigPath != nil {
 							act.OnPickPluginConfigPath(f.Key)
 						}
@@ -1945,7 +1947,7 @@ func renderPluginConfigField(tok Tokens, pc *PluginConfigPageState, f *PluginCon
 						v.Text(hint).FontSize(11).Color(tok.TextFaint)
 					}
 				default: // string, url
-					field := v.TextField(&f.Text, f.Label, f.Placeholder).Width(320)
+					field := v.TextField(&f.Text, f.Label, f.Placeholder).FillWidth()
 					if f.Readonly {
 						field = field.ReadOnly(true)
 					}

@@ -39,7 +39,9 @@ func (p *CompositeProvider) EmbedIdentity() (provider, baseURL, model string) {
 	if target == nil {
 		target = p.Chat
 	}
-	if id, ok := target.(interface{ EmbedIdentity() (string, string, string) }); ok {
+	if id, ok := target.(interface {
+		EmbedIdentity() (string, string, string)
+	}); ok {
 		return id.EmbedIdentity()
 	}
 	return "", "", ""

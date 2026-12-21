@@ -64,12 +64,77 @@ type ReaderViewState struct {
 	PDFCanPreview   bool
 	PagePreview     PagePreviewState
 
-	LowText         bool
-	OCRPluginID     string
-	OCRPluginName   string
-	OCRPluginHint   string
-	OCRNeedsConfig  bool
-	OCR             *BookOCRState
+	LowText        bool
+	OCRPluginID    string
+	OCRPluginName  string
+	OCRPluginHint  string
+	OCRNeedsConfig bool
+	OCR            *BookOCRState
+
+	previewLayout pdfPreviewLayout
+}
+
+type pdfPreviewLayout struct {
+	aspect float32
+	maxH   float32
+	availW float32
+	boxW   float32
+	boxH   float32
+}
+
+func (l *pdfPreviewLayout) fit(availW float32) {
+	if l.aspect <= 0 {
+		l.aspect = 1
+	}
+	if availW <= 0 {
+		availW = l.availW
+	}
+	if availW <= 0 {
+		availW = 1
+	}
+	l.availW = availW
+	maxH := l.maxH
+	if maxH <= 0 {
+		maxH = 160
+	}
+	w := availW
+	h := w / l.aspect
+	if h > maxH {
+		h = maxH
+		w = h * l.aspect
+	}
+	if w < 1 {
+		w = 1
+	}
+	if h < 1 {
+		h = 1
+	}
+	l.boxW, l.boxH = w, h
+}
+
+func (l *pdfPreviewLayout) MeasureWidth(*v.LayoutContext) float32 { return 0 }
+
+func (l *pdfPreviewLayout) PlaceWidth(ctx *v.LayoutContext, b v.Rect) {
+	l.fit(b.Width)
+	if ctx.Count() > 0 {
+		ctx.SetWidth(0, l.boxW)
+		ctx.SetX(0, b.X+max((b.Width-l.boxW)*0.5, 0))
+	}
+}
+
+func (l *pdfPreviewLayout) MeasureHeight(ctx *v.LayoutContext) float32 {
+	if w := ctx.ContentWidth(); w > 0 {
+		l.fit(w)
+	}
+	return l.boxH
+}
+
+func (l *pdfPreviewLayout) PlaceHeight(ctx *v.LayoutContext, b v.Rect) {
+	if ctx.Count() > 0 {
+		ctx.SetY(0, b.Y)
+		ctx.SetHeight(0, l.boxH)
+		ctx.SetX(0, b.X+max((b.Width-l.boxW)*0.5, 0))
+	}
 }
 
 // ReaderActions wires Reader interactions to the app controller.
@@ -301,40 +366,26 @@ func renderPagePreview(tok Tokens, st *ReaderViewState, act ReaderActions) {
 		}
 		if pv.Ready && BitmapValid(pv.Bitmap) {
 			w, h := float32(pv.Bitmap.Width), float32(pv.Bitmap.Height)
-			maxW, maxH := float32(300), float32(220)
+			maxH := float32(200)
 			if zoom >= 1.9 {
-				maxW, maxH = 620, 380
+				maxH = 310
 			} else if zoom >= 1.4 {
-				maxW, maxH = 460, 300
+				maxH = 250
 			}
-			scale := float32(1)
-			if w > maxW {
-				scale = maxW / w
+			pageH := float32(680)
+			if b := v.PageBounds(); b.Height > 0 {
+				pageH = b.Height
 			}
-			if h*scale > maxH {
-				scale = maxH / h
+			if capH := pageH * 0.34; maxH > capH {
+				maxH = capH
 			}
-			dw, dh := w*scale, h*scale
-			if dw < 1 {
-				dw = 1
+			if maxH < 120 {
+				maxH = 120
 			}
-			if dh < 1 {
-				dh = 1
-			}
-			if zoom >= 1.4 {
-				boxH := min(dh+8, float32(280))
-				v.Column().Height(boxH).FillWidth().Children(func() {
-					v.Scroll().Grow(1).Children(func() {
-						v.Row().Justify(v.Center).Children(func() {
-							v.Image(pv.Bitmap).Size(dw, dh).Radius(4)
-						})
-					})
-				})
-			} else {
-				v.Row().Justify(v.Center).Children(func() {
-					v.Image(pv.Bitmap).Size(dw, dh).Radius(4)
-				})
-			}
+			st.previewLayout = pdfPreviewLayout{aspect: w / h, maxH: maxH}
+			v.CustomLayout(&st.previewLayout).FillWidth().Children(func() {
+				v.Image(pv.Bitmap).Radius(4)
+			})
 		} else if pv.Ready {
 			v.Text("原页图像为空或无法安全显示。").FontSize(11.5).Color(tok.DangerFg)
 		}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 
@@ -246,6 +247,9 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	allCards, err := e.readCards(ctx)
 	if err != nil {
 		return b.result, err
+	}
+	if err := e.suggestClassifications(ctx, docs, allCards); err != nil {
+		return b.result, fmt.Errorf("S1 classification: %w", err)
 	}
 	concepts, vectors, err := b.mergeConcepts(ctx, allCards)
 	if err != nil {
@@ -508,6 +512,48 @@ func (b *build) paidEmbedding() bool {
 	return provider != "local" && provider != "none"
 }
 
+// RunBuild holds the library lock. Persist suggestions together before S2 refreshes Bleve.
+func (e *Engine) suggestClassifications(ctx context.Context, docs []*model.CanonicalDocument, cards []model.SectionCard) error {
+	cb, err := library.LoadCurationBooks(filepath.Join(e.Lib.Root, "curation"))
+	if err != nil {
+		return err
+	}
+	byBook := map[string][]model.SectionCard{}
+	for _, card := range cards {
+		byBook[card.BookID] = append(byBook[card.BookID], card)
+	}
+	changed := map[string]model.BookClassification{}
+	for _, doc := range docs {
+		id := doc.Book.BookID
+		cur, ok := cb.Books[id]
+		if doc.Book.TagSource == model.TagSourceHuman || cur.TagSource == model.TagSourceHuman {
+			continue
+		}
+		if !ok {
+			cur = e.effectiveBookClassification(doc.Book)
+		}
+		tags, profile := SuggestBookClassification(doc, byBook[id])
+		next := library.MergeAISuggestedClassification(cur, tags, profile)
+		if ok && reflect.DeepEqual(next, cur) {
+			continue
+		}
+		cb.Books[id] = next
+		changed[id] = next
+	}
+	if len(changed) > 0 {
+		if err := library.SaveCurationBooks(e.Lib.Root, cb); err != nil {
+			return err
+		}
+	}
+	e.Lib.Books = cb
+	for id, c := range changed {
+		if err := e.Meta.UpdateBookClassification(ctx, id, c); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // effectiveBookClassification overlays curation/books.yaml onto a book row.
 func (e *Engine) effectiveBookClassification(book model.Book) model.BookClassification {
 	c := model.BookClassification{
@@ -520,7 +566,10 @@ func (e *Engine) effectiveBookClassification(book model.Book) model.BookClassifi
 		if cur.Profile != "" {
 			c.Profile = model.NormalizeProfile(cur.Profile)
 		}
-		if len(cur.Tags) > 0 {
+		if cur.TagSource != "" {
+			c.TagSource = cur.TagSource
+		}
+		if len(cur.Tags) > 0 || cur.TagSource == model.TagSourceHuman {
 			c.Tags = model.NormalizeTags(cur.Tags)
 		}
 	}
@@ -535,7 +584,8 @@ func (e *Engine) overlayBookClassification(doc *model.CanonicalDocument, book mo
 	if c.Profile != "" {
 		doc.Book.Profile = c.Profile
 	}
-	if len(c.Tags) > 0 {
+	doc.Book.TagSource = c.TagSource
+	if len(c.Tags) > 0 || c.TagSource == model.TagSourceHuman {
 		doc.Book.Tags = c.Tags
 	}
 }

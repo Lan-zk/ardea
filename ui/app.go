@@ -21,7 +21,6 @@ import (
 	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/plugins"
 	"github.com/Lan-zk/ardea/internal/service"
-	"github.com/Lan-zk/ardea/internal/wiki"
 	"github.com/Lan-zk/ardea/internal/workspace"
 	"github.com/Lan-zk/ardea/ui/views"
 	"github.com/vivaui/viva/app"
@@ -314,6 +313,9 @@ func (a *App) draw() {
 								OnConfirmAnchor: func(anchorID string) {
 									a.confirmAnchor(anchorID)
 								},
+								OnRejectAnchor: func(anchorID string) {
+									a.rejectAnchor(anchorID)
+								},
 								OnJumpReader: func(anchorID string) {
 									a.jumpToAnchorInReader(anchorID)
 								},
@@ -392,7 +394,7 @@ func (a *App) closeTab(tabKey string) {
 	}
 	a.m.openTabs = next
 	if a.m.active == tabKey && len(next) > 0 {
-		a.m.active = next[len(next)-1]
+		a.activateTab(next[len(next)-1])
 	}
 }
 
@@ -413,7 +415,7 @@ func (a *App) cycleTab(delta int) {
 	}
 	n := len(a.m.openTabs)
 	nextIdx := (idx + delta + n) % n
-	a.m.active = a.m.openTabs[nextIdx]
+	a.activateTab(a.m.openTabs[nextIdx])
 }
 
 func tabIcon(key string) gfx.Icon {
@@ -532,7 +534,7 @@ func (a *App) drawTopTabsBar(tok views.Tokens) {
 					}
 				})
 				if pill.Clicked() {
-					a.m.active = tabKey
+					a.activateTab(tabKey)
 				}
 			}
 			if hiddenTabs > 0 {
@@ -836,7 +838,7 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 			OnOpenWiki: func(slug string) {
 				a.selectWikiPage(slug)
-				a.m.active = "wiki"
+				a.activateTab("wiki")
 			},
 			OnAskNode: func(slug, title string) {
 				a.startNewThread()
@@ -895,7 +897,7 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 			OnOpenWiki: func(slug string) {
 				a.selectWikiPage(slug)
-				a.m.active = "wiki"
+				a.activateTab("wiki")
 			},
 			OnOpenAnchor: func(anchorID string) {
 				a.inspectAnchor(anchorID)
@@ -918,7 +920,7 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 				a.m.reader.Window = w
 			},
 			OnBackToLibrary: func() {
-				a.m.active = "library"
+				a.activateTab("library")
 			},
 			OnToggleInspector: func() {
 				a.m.inspector.Open = !a.m.inspector.Open
@@ -969,7 +971,7 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 			OnOpenOutput: func(outputID string) {
 				a.m.outputs.SelectedID = outputID
-				a.m.active = "outputs"
+				a.activateTab("outputs")
 			},
 			OnSaveToWiki: func(msg views.ThreadMessage) {
 				a.saveMessageToWiki(msg)
@@ -991,13 +993,13 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 			OnOpenSettings: func() {
 				a.m.settings.Category = "models"
-				a.m.active = "settings"
+				a.activateTab("settings")
 			},
 			OnImportBook: func() {
 				a.openBookPicker()
 			},
 			OnFinish: func() {
-				a.m.active = "library"
+				a.activateTab("library")
 			},
 		})
 
@@ -1124,7 +1126,7 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 			OnReadBook: func(bookID string) {
 				a.loadReaderBook(bookID, "", "")
-				a.m.active = "reader"
+				a.activateTab("reader")
 			},
 			OnAskBook: func(bookID string) {
 				a.startNewThreadForBook(bookID)
@@ -1321,6 +1323,28 @@ func (a *App) confirmAnchor(anchorID string) {
 	a.m.toasts.Show("锚点已确认", "状态已更新为 "+string(status), v.ToastSuccess)
 }
 
+func (a *App) rejectAnchor(anchorID string) {
+	if a.svc == nil || a.svc.Meta == nil || strings.TrimSpace(anchorID) == "" {
+		a.m.toasts.Show("拒绝失败", "书库或锚点未就绪", v.ToastError)
+		return
+	}
+	updated, err := a.svc.ResolveNeedsReviewAnchor(context.Background(), anchorID, false)
+	if err != nil {
+		a.m.status = "标记失锚失败：" + err.Error()
+		a.m.toasts.Show("拒绝失败", err.Error(), v.ToastError)
+		return
+	}
+	a.inspectAnchor(anchorID)
+	a.loadWikiDirectory()
+	a.rebuildPaletteResults()
+	status := model.AnchorOrphaned
+	if updated != nil && updated.Status != "" {
+		status = updated.Status
+	}
+	a.m.status = fmt.Sprintf("锚点 %s 已标记失锚：状态 %s", anchorID, status)
+	a.m.toasts.Show("已标记失锚", "状态已更新为 "+string(status), v.ToastSuccess)
+}
+
 func (a *App) persistBookAnnotations(bookID string, all []views.Annotation) error {
 	if a.svc == nil || a.svc.Lib == nil {
 		return fmt.Errorf("未打开书库")
@@ -1440,7 +1464,7 @@ func (a *App) deleteAnnotation(id string) {
 		return
 	}
 	a.m.workspace.Annotations = next
-	a.loadReaderBook(a.m.reader.BookID, a.m.reader.SectionID, a.m.reader.Highlight)
+	a.syncReaderAnnotations()
 	a.m.toasts.Show("已删除批注", "", v.ToastSuccess)
 }
 
@@ -3280,23 +3304,18 @@ func (a *App) saveCurrentWikiEdit() {
 	if a.svc == nil || a.svc.Lib == nil || a.m.wiki.Slug == "" {
 		return
 	}
-	pg, ok := a.m.wikiPages[a.m.wiki.Slug]
-	if !ok {
-		return
-	}
-	rendered, err := wiki.RenderPage(pg.Frontmatter, a.m.wiki.EditBody)
+	page, err := a.svc.SaveWikiPage(context.Background(), a.m.wiki.Slug, a.m.wiki.EditBody)
 	if err != nil {
 		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
 		return
 	}
-	fullPath := filepath.Join(a.svc.Lib.WikiDir(), filepath.FromSlash(pg.RelPath))
-	if err := os.WriteFile(fullPath, []byte(rendered), 0o644); err != nil {
-		a.m.toasts.Show("写入失败", err.Error(), v.ToastError)
-		return
-	}
 	a.m.wiki.Editing = false
 	a.loadWikiDirectory()
-	a.m.toasts.Show("已保存 Wiki", a.m.wiki.Title, v.ToastSuccess)
+	title := a.m.wiki.Title
+	if page != nil && strings.TrimSpace(page.Frontmatter.Title) != "" {
+		title = page.Frontmatter.Title
+	}
+	a.m.toasts.Show("已保存 Wiki", title, v.ToastSuccess)
 }
 
 func (a *App) toggleCurrentWikiLock() {
@@ -3307,14 +3326,7 @@ func (a *App) toggleCurrentWikiLock() {
 	if !ok {
 		return
 	}
-	pg.Frontmatter.Locked = !pg.Frontmatter.Locked
-	rendered, err := wiki.RenderPage(pg.Frontmatter, pg.Body)
-	if err != nil {
-		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
-		return
-	}
-	fullPath := filepath.Join(a.svc.Lib.WikiDir(), filepath.FromSlash(pg.RelPath))
-	if err := os.WriteFile(fullPath, []byte(rendered), 0o644); err != nil {
+	if _, err := a.svc.ToggleWikiLock(context.Background(), a.m.wiki.Slug, !pg.Frontmatter.Locked); err != nil {
 		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
 		return
 	}
@@ -3352,6 +3364,22 @@ func (a *App) rebuildWikiPageAsync(slug string) {
 	}()
 }
 
+func (a *App) mergeCanonicalName(slug string) string {
+	for _, nodes := range [][]views.MapNode{a.m.mapState.AllNodes, a.m.mapState.Nodes} {
+		for _, n := range nodes {
+			if n.Slug == slug || n.WikiSlug == slug {
+				if title := strings.TrimSpace(n.Title); title != "" {
+					return title
+				}
+			}
+		}
+	}
+	if pg := a.m.wikiPages[slug]; pg != nil && strings.TrimSpace(pg.Frontmatter.Title) != "" {
+		return strings.TrimSpace(pg.Frontmatter.Title)
+	}
+	return slug
+}
+
 func (a *App) addMergeRule(canonicalSlug, alias string) {
 	if a.svc == nil || a.svc.Lib == nil {
 		return
@@ -3360,27 +3388,13 @@ func (a *App) addMergeRule(canonicalSlug, alias string) {
 	if alias == "" {
 		return
 	}
-	mergesPath := filepath.Join(a.svc.Lib.Root, "curation", "merges.yaml")
-	if err := os.MkdirAll(filepath.Dir(mergesPath), 0o755); err != nil {
-		a.m.toasts.Show("写入 merges.yaml 失败", err.Error(), v.ToastError)
-		return
-	}
-	f, err := os.OpenFile(mergesPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		a.m.toasts.Show("写入 merges.yaml 失败", err.Error(), v.ToastError)
-		return
-	}
-	if _, err := fmt.Fprintf(f, "\n# desktop merge\n%s: %s\n", alias, canonicalSlug); err != nil {
-		_ = f.Close()
-		a.m.toasts.Show("写入 merges.yaml 失败", err.Error(), v.ToastError)
-		return
-	}
-	if err := f.Close(); err != nil {
+	canonical := a.mergeCanonicalName(canonicalSlug)
+	if err := a.svc.AddCurationMerge(context.Background(), canonical, alias); err != nil {
 		a.m.toasts.Show("写入 merges.yaml 失败", err.Error(), v.ToastError)
 		return
 	}
 	a.m.mapState.MergeAlias = ""
-	a.m.toasts.Show("已写入 merges.yaml", fmt.Sprintf("%s → %s", alias, canonicalSlug), v.ToastSuccess)
+	a.m.toasts.Show("已写入 merges.yaml", fmt.Sprintf("%s → %s", alias, canonical), v.ToastSuccess)
 }
 
 func (a *App) saveThreadState(root, threadID, title string, bookIDs []string, messages []views.ThreadMessage) error {
@@ -3660,27 +3674,18 @@ func (a *App) saveMessageToWiki(msg views.ThreadMessage) {
 		a.m.toasts.Show("保存失败", "未打开书库", v.ToastError)
 		return
 	}
-	slug := fmt.Sprintf("notes/thread-%s", msg.ID)
-	fm := model.WikiFrontmatter{
-		Title:    views.TruncateLabel(a.m.thread.Title, 28),
-		PageType: "topic",
-	}
-	rendered, err := wiki.RenderPage(fm, msg.Text)
+	title := views.TruncateLabel(a.m.thread.Title, 28)
+	page, err := a.svc.SaveThreadNoteToWiki(context.Background(), a.m.thread.ThreadID, msg.ID, title, msg.Text)
 	if err != nil {
 		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
 		return
 	}
-	fullPath := filepath.Join(a.svc.Lib.WikiDir(), filepath.FromSlash(slug+".md"))
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
-		return
-	}
-	if err := os.WriteFile(fullPath, []byte(rendered), 0o644); err != nil {
-		a.m.toasts.Show("保存失败", err.Error(), v.ToastError)
-		return
-	}
 	a.loadWikiDirectory()
-	a.m.toasts.Show("已沉淀为 Wiki", fm.Title, v.ToastSuccess)
+	a.rebuildPaletteResults()
+	if page != nil && strings.TrimSpace(page.Frontmatter.Title) != "" {
+		title = page.Frontmatter.Title
+	}
+	a.m.toasts.Show("已沉淀为 Wiki", title, v.ToastSuccess)
 }
 
 func (a *App) exportOutputDoc(doc views.OutputDoc) {
@@ -3943,7 +3948,7 @@ func (a *App) jumpToAnchorInReader(anchorID string) {
 		secID = blk.SectionID
 	}
 	a.loadReaderBook(anc.BookID, secID, anc.Exact)
-	a.m.active = "reader"
+	a.activateTab("reader")
 }
 
 func (a *App) applyMagpie(idx int) {
@@ -4110,6 +4115,9 @@ func (a *App) saveWikiSchemaRules(cfg model.SchemaWikiConfig) {
 	if a.svc == nil || a.svc.Lib == nil {
 		return
 	}
+	if len(cfg.PinnedPages) == 0 {
+		cfg.PinnedPages = append([]string(nil), a.svc.Lib.WikiRules.PinnedPages...)
+	}
 	if err := library.SaveSchemaWiki(a.svc.Lib.Root, cfg); err != nil {
 		a.m.toasts.Show("保存规则失败", err.Error(), v.ToastError)
 		return
@@ -4175,16 +4183,16 @@ func (a *App) runPaletteItem(it views.PaletteItem) {
 	a.m.palette.Open = false
 	switch it.Kind {
 	case "view":
-		a.m.active = it.ID
+		a.activateTab(it.ID)
 	case "book":
 		a.loadReaderBook(it.ID, "", "")
-		a.m.active = "reader"
+		a.activateTab("reader")
 	case "wiki":
 		a.selectWikiPage(it.ID)
-		a.m.active = "wiki"
+		a.activateTab("wiki")
 	case "output":
 		a.m.outputs.SelectedID = it.ID
-		a.m.active = "outputs"
+		a.activateTab("outputs")
 	case "action":
 		if it.ID == "toggle_theme" {
 			a.m.settings.DarkMode = !a.m.settings.DarkMode

@@ -241,7 +241,7 @@ func TestLibraryAPI(t *testing.T) {
 	}
 	edited := strings.Replace(page.RawMarkdown, "Machine prose.", "Human notes.", 1)
 	call("PUT", wikiPath, map[string]string{"markdown": edited}, &page)
-	if page.RawMarkdown != edited {
+	if !strings.Contains(page.Body, "Human notes.") || !strings.Contains(page.RawMarkdown, "human") {
 		t.Fatal(page)
 	}
 	call("POST", wikiPath+"/rebuild", nil, &page)

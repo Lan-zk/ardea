@@ -154,7 +154,10 @@ func (s *Service) ApplyAISuggestedTags(ctx context.Context, bookID string, tags 
 		return err
 	}
 	defer unlock()
+	return s.applyAISuggestedTagsLocked(ctx, bookID, tags, profile)
+}
 
+func (s *Service) applyAISuggestedTagsLocked(ctx context.Context, bookID string, tags []string, profile string) error {
 	cb, err := s.refreshCurationBooksLocked()
 	if err != nil {
 		return err

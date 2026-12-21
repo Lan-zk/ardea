@@ -19,7 +19,6 @@ import (
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/wiki"
-	"gopkg.in/yaml.v3"
 )
 
 type QueryOptions struct {
@@ -366,8 +365,11 @@ func (e *Engine) queryWikiPagesScoped(terms []string, bookIDs []string, restrict
 		if filepath.Base(p.RelPath) == "index.md" || filepath.Base(p.RelPath) == "log.md" {
 			continue
 		}
-		if restricted && (p.Frontmatter.PageType != "source" || !wantedBooks[p.Slug]) {
-			continue
+		if restricted {
+			base, sub := splitSubpageSlug(p.Slug)
+			if p.Frontmatter.PageType != "source" || !(wantedBooks[p.Slug] || sub && wantedBooks[base]) {
+				continue
+			}
 		}
 		expanded := anchor.ExpandNumberedCitations(p.Body, p.Frontmatter.Anchors)
 		titleScore := queryScore(p.Frontmatter.Title, terms)*3 + queryScore(p.Slug, terms)*2
@@ -446,23 +448,6 @@ func selectQueryCards(cards []model.SectionCard, terms []string, limit int) []mo
 		out = append(out, m.card)
 		if len(out) >= limit {
 			break
-		}
-	}
-	// Keep some card context even when the question and cards use different languages.
-	minCards := min(2, len(cards))
-	if len(out) < minCards {
-		seen := map[string]bool{}
-		for _, c := range out {
-			seen[c.CardID] = true
-		}
-		for _, c := range cards {
-			if len(out) >= minCards {
-				break
-			}
-			if !seen[c.CardID] {
-				out = append(out, c)
-				seen[c.CardID] = true
-			}
 		}
 	}
 	return out
@@ -967,25 +952,11 @@ func (e *Engine) saveQueryPage(ctx context.Context, opts QueryOptions, question,
 		Anchors:   anchorMap,
 		UpdatedAt: time.Now().UTC(),
 	}
-	raw, err := wiki.RenderPage(fm, filled)
+	page, err := renderCompiledPage(rel, fm, filled, human)
 	if err != nil {
 		return err
 	}
-	page, err := wiki.ParsePage(rel, raw)
-	if err != nil {
-		return err
-	}
-	if len(human) > 0 && old != nil {
-		for _, h := range human {
-			page.Frontmatter.SectionHashes[h] = "human"
-		}
-		header, err := yaml.Marshal(page.Frontmatter)
-		if err != nil {
-			return err
-		}
-		raw = "---\n" + string(header) + "---\n\n" + page.Body
-	}
-	if err := writeAtomic(filepath.Join(e.Lib.WikiDir(), rel), []byte(raw)); err != nil {
+	if err := writeAtomic(filepath.Join(e.Lib.WikiDir(), rel), []byte(page.RawMarkdown)); err != nil {
 		return err
 	}
 	if err := e.syncPage(ctx, page); err != nil {

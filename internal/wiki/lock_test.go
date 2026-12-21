@@ -154,3 +154,27 @@ func TestHasHumanEdits(t *testing.T) {
 		t.Fatal("hand-authored page with empty section_hashes must be protected")
 	}
 }
+
+func TestHumanRenderRepeatedHeadings(t *testing.T) {
+	raw, err := wiki.RenderPage(model.WikiFrontmatter{Slug: "mixed"}, "Intro\n## A\nFirst\n## A\nSecond\n## B\nThird")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := wiki.ParsePage("mixed.md", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.Frontmatter.SectionHashes["B"] = "human"
+	raw, err = wiki.RenderHumanEditedPage(old, old.Frontmatter, "Edited\n## A\nFirst\n## A\nRevised\n## B\nThird\n## C\nNew")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := wiki.ParsePage("mixed.md", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := got.Frontmatter.SectionHashes
+	if h["__preamble__"] != "human" || h["A"] != wiki.HashText("First") || h["A#2"] != "human" || h["B"] != "human" || h["C"] != "human" {
+		t.Fatal(h)
+	}
+}

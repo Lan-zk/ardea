@@ -11,7 +11,7 @@ import (
 
 type TXTParser struct{}
 
-func (TXTParser) Name() string             { return "txt" }
+func (TXTParser) Name() string { return "txt" }
 func (TXTParser) Supports(ext string) bool {
 	return strings.EqualFold(ext, ".txt") || strings.EqualFold(ext, ".md") || strings.EqualFold(ext, ".markdown")
 }

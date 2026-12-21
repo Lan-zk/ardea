@@ -366,33 +366,33 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 					Message: fmt.Sprintf("读取节卡片失败：%v", cErr),
 				})
 			} else {
-			for _, card := range allCards {
-				for _, cl := range card.Claims {
-					if cl.VerificationStatus == model.ClaimUnverifiedAnchor ||
-						cl.VerificationStatus == model.ClaimStanceMismatch ||
-						cl.VerificationStatus == model.ClaimNeedsHumanReview {
-						addIssue(LintIssue{
-							Severity: "warning", Kind: "unverified_claim",
-							File:     filepath.Join("build", "cards", card.BookID+".jsonl"),
-							Message:  fmt.Sprintf("节 %s 存在待复核断言（%s）：%s", card.SectionID, cl.VerificationStatus, cl.Proposition),
-							AnchorID: cl.AnchorID,
-						})
-					} else if e.Lib.WikiRules.RequireAnchorInClaim && cl.AnchorID == "" {
-						addIssue(LintIssue{
-							Severity: "warning", Kind: "unverified_claim",
-							File:    filepath.Join("build", "cards", card.BookID+".jsonl"),
-							Message: fmt.Sprintf("节 %s 存在缺少锚点的断言：%s", card.SectionID, cl.Proposition),
-						})
-					} else if len(e.Lib.WikiRules.StanceValues) > 0 && !slices.Contains(e.Lib.WikiRules.StanceValues, string(cl.AuthorStance)) {
-						addIssue(LintIssue{
-							Severity: "warning", Kind: "unverified_claim",
-							File:     filepath.Join("build", "cards", card.BookID+".jsonl"),
-							Message:  fmt.Sprintf("节 %s 断言立场 %q 不在 wiki.toml 允许列表内", card.SectionID, cl.AuthorStance),
-							AnchorID: cl.AnchorID,
-						})
+				for _, card := range allCards {
+					for _, cl := range card.Claims {
+						if cl.VerificationStatus == model.ClaimUnverifiedAnchor ||
+							cl.VerificationStatus == model.ClaimStanceMismatch ||
+							cl.VerificationStatus == model.ClaimNeedsHumanReview {
+							addIssue(LintIssue{
+								Severity: "warning", Kind: "unverified_claim",
+								File:     filepath.Join("build", "cards", card.BookID+".jsonl"),
+								Message:  fmt.Sprintf("节 %s 存在待复核断言（%s）：%s", card.SectionID, cl.VerificationStatus, cl.Proposition),
+								AnchorID: cl.AnchorID,
+							})
+						} else if e.Lib.WikiRules.RequireAnchorInClaim && cl.AnchorID == "" {
+							addIssue(LintIssue{
+								Severity: "warning", Kind: "unverified_claim",
+								File:    filepath.Join("build", "cards", card.BookID+".jsonl"),
+								Message: fmt.Sprintf("节 %s 存在缺少锚点的断言：%s", card.SectionID, cl.Proposition),
+							})
+						} else if len(e.Lib.WikiRules.StanceValues) > 0 && !slices.Contains(e.Lib.WikiRules.StanceValues, string(cl.AuthorStance)) {
+							addIssue(LintIssue{
+								Severity: "warning", Kind: "unverified_claim",
+								File:     filepath.Join("build", "cards", card.BookID+".jsonl"),
+								Message:  fmt.Sprintf("节 %s 断言立场 %q 不在 wiki.toml 允许列表内", card.SectionID, cl.AuthorStance),
+								AnchorID: cl.AnchorID,
+							})
+						}
 					}
 				}
-			}
 			}
 		}
 	}

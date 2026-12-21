@@ -537,6 +537,11 @@ func (s *Service) AddBook(ctx context.Context, srcPath string, opts AddOptions) 
 	if err != nil {
 		return nil, err
 	}
+	if doc.Book.TagSource != model.TagSourceHuman {
+		if err := s.applyAISuggestedTagsLocked(ctx, bookID, nil, library.SuggestBookProfile(doc)); err != nil {
+			return nil, fmt.Errorf("classify imported book: %w", err)
+		}
+	}
 	return &AddResult{
 		BookID:             doc.Book.BookID,
 		RevisionID:         doc.Revision.RevisionID,
@@ -1048,21 +1053,7 @@ func (s *Service) pruneMapAfterBookRemoval(ctx context.Context) error {
 		}
 		return nil
 	}
-	var tree struct {
-		Topics []struct {
-			TopicID    string   `json:"topic_id"`
-			Title      string   `json:"title"`
-			Intro      string   `json:"intro"`
-			ConceptIDs []string `json:"concept_ids"`
-			Subtopics  []struct {
-				Title      string   `json:"title"`
-				ConceptIDs []string `json:"concept_ids"`
-			} `json:"subtopics"`
-		} `json:"topics"`
-		Concepts     []model.Concept     `json:"concepts"`
-		Edges        []model.Link        `json:"edges"`
-		CardConcepts map[string][]string `json:"card_concepts,omitempty"`
-	}
+	var tree model.MapTree
 	if err := json.Unmarshal(data, &tree); err != nil {
 		return fmt.Errorf("decode map.json: %w", err)
 	}
@@ -1138,6 +1129,21 @@ func (s *Service) pruneMapAfterBookRemoval(ctx context.Context) error {
 		}
 	}
 	tree.Concepts = keptConcepts
+	maps.DeleteFunc(tree.ConceptTagCounts, func(id string, _ map[string]int) bool { return !liveConceptIDs[id] })
+	liveNames := map[string]bool{}
+	for _, c := range keptConcepts {
+		liveNames[c.Canonical] = true
+	}
+	liveBooks := map[string]bool{}
+	for _, book := range remainingBooks {
+		liveBooks[book.BookID] = true
+	}
+	for id, splits := range tree.DomainSplits {
+		maps.DeleteFunc(splits, func(_, name string) bool { return !liveNames[name] })
+		if !liveBooks[id] || len(splits) == 0 {
+			delete(tree.DomainSplits, id)
+		}
+	}
 	keptTopics := tree.Topics[:0]
 	for _, t := range tree.Topics {
 		var keptIDs []string
@@ -1367,6 +1373,17 @@ func (s *Service) ResolveNeedsReviewAnchor(ctx context.Context, anchorID string,
 	if err := s.Meta.SaveAnchor(ctx, &updated); err != nil {
 		records[idx] = original
 		return nil, errors.Join(err, persistBookAnchors(s.Lib, book.BookID, records))
+	}
+	pages, err := wiki.ListWikiPages(s.Lib)
+	if err != nil {
+		return nil, err
+	}
+	for i := range pages {
+		if slices.Contains(pages[i].AnchorIDs, anchorID) {
+			if err := wiki.SyncWikiPage(ctx, s.Meta, &pages[i]); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return &updated, nil
 }
@@ -1881,31 +1898,7 @@ func (s *Service) reloadWikiLinks(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		links := make([]model.Link, 0, len(page.WikiLinks))
-		for _, slug := range page.WikiLinks {
-			links = append(links, model.Link{SourceSlug: page.Slug, TargetSlug: slug, Kind: "wikilink", Weight: 1})
-		}
-		backlinks := make([]model.Backlink, 0, len(page.AnchorIDs))
-		for _, id := range page.AnchorIDs {
-			a, err := s.Meta.GetAnchor(ctx, id)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			if err != nil {
-				return fmt.Errorf("lookup anchor %s: %w", id, err)
-			}
-			if a == nil || a.Status != model.AnchorActive {
-				continue
-			}
-			backlinks = append(backlinks, model.Backlink{
-				AnchorID:  id,
-				BlockID:   a.BlockID,
-				BookID:    a.BookID,
-				WikiSlug:  page.Slug,
-				WikiTitle: page.Frontmatter.Title,
-			})
-		}
-		return s.Meta.ReplaceWikiLinks(ctx, page.Slug, links, backlinks)
+		return wiki.SyncWikiPage(ctx, s.Meta, page)
 	})
 }
 

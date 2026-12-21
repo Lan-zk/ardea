@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -25,71 +24,14 @@ import (
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/wiki"
-	"gopkg.in/yaml.v3"
 )
 
 func readPage(lib *library.Library, rel string) (*model.WikiPage, error) {
-	data, err := os.ReadFile(filepath.Join(lib.WikiDir(), rel))
-	if err != nil {
-		return nil, err
-	}
-	return wiki.ParsePage(rel, string(data))
+	return wiki.ReadPageFile(lib, rel)
 }
-
-func ListWikiPages(lib *library.Library) ([]model.WikiPage, error) {
-	var pages []model.WikiPage
-	root := lib.WikiDir()
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if path != root && strings.HasPrefix(d.Name(), ".") {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if filepath.Ext(path) != ".md" {
-			return nil
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		p, err := readPage(lib, rel)
-		if err != nil {
-			return err
-		}
-		pages = append(pages, *p)
-		return nil
-	})
-	return pages, err
-}
-
+func ListWikiPages(lib *library.Library) ([]model.WikiPage, error) { return wiki.ListWikiPages(lib) }
 func ReadWikiPage(lib *library.Library, slug string) (*model.WikiPage, error) {
-	if slug != "" && filepath.IsLocal(slug+".md") && !strings.ContainsAny(slug, `/\`) {
-		candidates := []string{slug + ".md"}
-		for _, pt := range lib.PageTypes {
-			if pt.Directory != "" {
-				candidates = append(candidates, filepath.Join(pt.Directory, slug+".md"))
-			}
-		}
-		for _, rel := range candidates {
-			if p, err := readPage(lib, rel); err == nil && p.Slug == slug {
-				return p, nil
-			}
-		}
-	}
-	pages, err := ListWikiPages(lib)
-	if err != nil {
-		return nil, err
-	}
-	for i := range pages {
-		if pages[i].Slug == slug {
-			return &pages[i], nil
-		}
-	}
-	return nil, fmt.Errorf("wiki page %q: %w", slug, os.ErrNotExist)
+	return wiki.ReadWikiPage(lib, slug)
 }
 
 func (e *Engine) RebuildPage(ctx context.Context, slug string) error {
@@ -1087,6 +1029,7 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 			})
 		}
 	}
+	authors := map[string]string{}
 	bookSources := map[string]bookSource{}
 	domains := map[string]bool{}
 	{
@@ -1102,6 +1045,7 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 				continue
 			}
 			cls := b.effectiveBookClassification(bk)
+			authors[bk.BookID] = strings.TrimSpace(bk.Author)
 			bookSources[bk.BookID] = bookSource{
 				BookID: bk.BookID, Title: bk.Title, Tags: cls.Tags, Profile: cls.Profile,
 				Label: formatBookSourceLabel(bk.Title, cls),
@@ -1126,58 +1070,60 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	var omittedEvidence []map[string]string
 	seenCtxAnchors := map[string]bool{}
 	omittedContexts := 0
-	for _, card := range inputs {
-		for _, cl := range card.Claims {
-			if cl.AnchorID == "" || seenCtxAnchors[cl.AnchorID] {
-				continue
-			}
-			highRisk := cl.AuthorStance == model.StanceRefute ||
-				cl.AuthorStance == model.StanceIronic ||
-				cl.AuthorStance == model.StanceReport ||
-				(cl.Proposer != "" && cl.Proposer != "author" && cl.Proposer != "作者")
-			if !highRisk {
-				continue
-			}
-			seenCtxAnchors[cl.AnchorID] = true
-			if len(evidenceContexts) >= 32 {
+	// Prioritize stance-sensitive evidence before other third-party claims consume the cap.
+	for _, priority := range []bool{true, false} {
+		for _, card := range inputs {
+			for _, cl := range card.Claims {
+				if cl.AnchorID == "" || seenCtxAnchors[cl.AnchorID] {
+					continue
+				}
+				sensitive := cl.AuthorStance == model.StanceRefute || cl.AuthorStance == model.StanceIronic || cl.AuthorStance == model.StanceReport
+				proposer := strings.TrimSpace(cl.Proposer)
+				author := proposer == "" || strings.EqualFold(proposer, "author") || proposer == "作者" || proposer == "本书作者" || strings.EqualFold(proposer, authors[card.BookID])
+				if sensitive != priority || (!sensitive && author) {
+					continue
+				}
+				seenCtxAnchors[cl.AnchorID] = true
+				if len(evidenceContexts) >= 32 {
+					omittedContexts++
+					omittedEvidence = append(omittedEvidence, map[string]string{
+						"anchor_id":   cl.AnchorID,
+						"card_id":     card.CardID,
+						"proposition": cl.Proposition,
+						"reason":      "cap_exceeded",
+					})
+					continue
+				}
+				if a, aErr := b.Meta.GetAnchor(ctx, cl.AnchorID); aErr == nil && a != nil && a.Status == model.AnchorActive && a.BlockID != "" {
+					if win, wErr := b.Meta.GetAttributionWindow(ctx, a.BlockID, 2); wErr == nil && win != nil {
+						var before, after []string
+						for _, blk := range win.Before {
+							before = append(before, blk.RawText)
+						}
+						for _, blk := range win.After {
+							after = append(after, blk.RawText)
+						}
+						evidenceContexts = append(evidenceContexts, map[string]any{
+							"anchor_id":    cl.AnchorID,
+							"book_title":   win.Book.Title,
+							"source_label": sourceLabel(card.BookID, win.Book.Title),
+							"section_path": win.Section.HeadingPath,
+							"before":       before,
+							"exact":        a.Exact,
+							"target_block": win.Target.RawText,
+							"after":        after,
+						})
+						continue
+					}
+				}
 				omittedContexts++
 				omittedEvidence = append(omittedEvidence, map[string]string{
 					"anchor_id":   cl.AnchorID,
 					"card_id":     card.CardID,
 					"proposition": cl.Proposition,
-					"reason":      "cap_exceeded",
+					"reason":      "window_unavailable",
 				})
-				continue
 			}
-			if a, aErr := b.Meta.GetAnchor(ctx, cl.AnchorID); aErr == nil && a != nil && a.Status == model.AnchorActive && a.BlockID != "" {
-				if win, wErr := b.Meta.GetAttributionWindow(ctx, a.BlockID, 2); wErr == nil && win != nil {
-					var before, after []string
-					for _, blk := range win.Before {
-						before = append(before, blk.RawText)
-					}
-					for _, blk := range win.After {
-						after = append(after, blk.RawText)
-					}
-					evidenceContexts = append(evidenceContexts, map[string]any{
-						"anchor_id":    cl.AnchorID,
-						"book_title":   win.Book.Title,
-						"source_label": sourceLabel(card.BookID, win.Book.Title),
-						"section_path": win.Section.HeadingPath,
-						"before":       before,
-						"exact":        a.Exact,
-						"target_block": win.Target.RawText,
-						"after":        after,
-					})
-					continue
-				}
-			}
-			omittedContexts++
-			omittedEvidence = append(omittedEvidence, map[string]string{
-				"anchor_id":   cl.AnchorID,
-				"card_id":     card.CardID,
-				"proposition": cl.Proposition,
-				"reason":      "window_unavailable",
-			})
 		}
 	}
 	payloadMap := map[string]any{
@@ -1285,28 +1231,7 @@ func activeAnchorFromMeta(ctx context.Context, meta storage.MetaStore, id string
 
 // SyncWikiPage updates SQLite wikilinks and backlinks for a WikiPage.
 func SyncWikiPage(ctx context.Context, meta storage.MetaStore, page *model.WikiPage) error {
-	if meta == nil || page == nil {
-		return nil
-	}
-	var links []model.Link
-	for _, slug := range wiki.ExtractWikiLinks(page.Body) {
-		links = append(links, model.Link{SourceSlug: page.Slug, TargetSlug: slug, Kind: "wikilink", Weight: 1})
-	}
-	var backlinks []model.Backlink
-	for _, id := range wiki.ExtractAnchorIDsWithMap(page.Body, page.Frontmatter.Anchors) {
-		a, err := meta.GetAnchor(ctx, id)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("citation %s: %w", id, err)
-		}
-		if a == nil || a.Status != model.AnchorActive {
-			continue
-		}
-		backlinks = append(backlinks, model.Backlink{AnchorID: id, BlockID: a.BlockID, BookID: a.BookID, WikiSlug: page.Slug, WikiTitle: page.Frontmatter.Title})
-	}
-	return meta.ReplaceWikiLinks(ctx, page.Slug, links, backlinks)
+	return wiki.SyncWikiPage(ctx, meta, page)
 }
 
 func (e *Engine) syncPage(ctx context.Context, page *model.WikiPage) error {
@@ -1487,6 +1412,23 @@ func quarantineInvalidAnchors(body string, allowed map[string]bool) string {
 	return out.String()
 }
 
+// Machine-generated pages share the S4 baseline and retain human ownership after citation renumbering.
+func renderCompiledPage(rel string, fm model.WikiFrontmatter, body string, human []string) (*model.WikiPage, error) {
+	raw, err := wiki.RenderPage(fm, body)
+	if err != nil {
+		return nil, err
+	}
+	page, err := wiki.ParsePage(rel, raw)
+	if err != nil || len(human) == 0 {
+		return page, err
+	}
+	for _, key := range human {
+		page.Frontmatter.SectionHashes[key] = "human"
+	}
+	page.RawMarkdown, err = wiki.MarshalPage(page.Frontmatter, page.Body)
+	return page, err
+}
+
 func (b *build) savePage(ctx context.Context, rel string, old *model.WikiPage, fm model.WikiFrontmatter, body string, inputs []string) error {
 	return b.savePageScoped(ctx, rel, old, fm, body, inputs, nil)
 }
@@ -1536,27 +1478,14 @@ func (b *build) savePageScoped(ctx context.Context, rel string, old *model.WikiP
 	}
 	fm.Anchors = anchorMap
 	fm.UpdatedAt = time.Now().UTC()
-	raw, err := wiki.RenderPage(fm, filled)
+	fm.SourceCardHashes = inputs
+	page, err := renderCompiledPage(rel, fm, filled, human)
 	if err != nil {
 		return err
 	}
-	page, err := wiki.ParsePage(rel, raw)
-	if err != nil {
-		return err
-	}
-	// RenderPage recalculates all hashes. Retain human ownership across renumbering.
-	for _, h := range human {
-		page.Frontmatter.SectionHashes[h] = "human"
-	}
-	page.Frontmatter.SourceCardHashes = inputs
-	header, err := yaml.Marshal(page.Frontmatter)
-	if err != nil {
-		return err
-	}
-	raw = "---\n" + string(header) + "---\n\n" + page.Body
 	b.s4Mu.Lock()
 	defer b.s4Mu.Unlock()
-	if err = writeAtomic(filepath.Join(b.Lib.WikiDir(), rel), []byte(raw)); err != nil {
+	if err = writeAtomic(filepath.Join(b.Lib.WikiDir(), rel), []byte(page.RawMarkdown)); err != nil {
 		return err
 	}
 	b.result.PagesWritten++

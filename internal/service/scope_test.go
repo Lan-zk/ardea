@@ -161,6 +161,11 @@ func TestScopeFilteringAndHumanProtection(t *testing.T) {
 
 	// Non-human books accept AI suggestions and sync SQLite + Bleve.
 	scopeCheck(t, svc.ApplyAISuggestedTags(ctx, tech, []string{"技术/Go"}, "reference"))
+	ids, err = svc.ResolveScope(ctx, model.Scope{TagsAll: []string{"技术/go"}})
+	scopeCheck(t, err)
+	if !reflect.DeepEqual(ids, []string{tech}) {
+		t.Fatalf("case insensitive tag: %v", ids)
+	}
 	book, err = svc.Meta.GetBook(ctx, tech)
 	scopeCheck(t, err)
 	if book.TagSource != model.TagSourceAISuggested || book.Profile != "reference" ||

@@ -3,6 +3,7 @@ package views
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -86,11 +87,11 @@ type LibraryViewState struct {
 
 	// Dynamic import formats and shared low-text OCR continuation state.
 	SupportedFormats []string
-	OCRPluginID     string
-	OCRPluginName   string
-	OCRPluginHint   string
-	OCRNeedsConfig  bool
-	OCR             *BookOCRState
+	OCRPluginID      string
+	OCRPluginName    string
+	OCRPluginHint    string
+	OCRNeedsConfig   bool
+	OCR              *BookOCRState
 }
 
 // LibraryActions wires Library view interactions to the app controller.
@@ -233,7 +234,7 @@ func RenderLibrary(tok Tokens, st *LibraryViewState, act LibraryActions) {
 			if len(dragFormats) == 0 {
 				dragFormats = []string{"EPUB", "PDF", "Markdown", "TXT"}
 			}
-			v.Text("拖入 " + strings.Join(dragFormats, " / ")).FontSize(11.5).Color(tok.TextMuted)
+			v.Text("拖入 " + strings.Join(dragFormats, " / ")).FontSize(11.5).Color(tok.TextMuted).Shrink(1).Ellipsis()
 		})
 
 		ocrAct := BookOCRActions{
@@ -303,9 +304,12 @@ func RenderLibrary(tok Tokens, st *LibraryViewState, act LibraryActions) {
 							v.Row().Background(cs.Bg).Radius(5).PadX(8).PadY(5).Children(func() {
 								v.Text(strings.ToUpper(orDefault(book.Format, "MD"))).FontSize(10).Bold().Color(cs.LineColor)
 							})
-							v.Column().Gap(2).Grow(1).Children(func() {
+							v.Column().Gap(2).Grow(1).Shrink(1).Width(0).Children(func() {
 								v.Row().Gap(6).Items(v.Center).Children(func() {
-									v.Text(FormatBookTitle(TruncateLabel(book.Title, 42))).FontSize(13).Bold().Color(tok.Text)
+									v.Text(FormatBookTitle(TruncateLabel(book.Title, 42))).FontSize(13).Bold().Color(tok.Text).Shrink(1).Ellipsis()
+									if book.LowText {
+										Pill("文字过少", tok.WarnBg, tok.WarnFg)
+									}
 									if len(book.SuggestedTags) > 0 || strings.TrimSpace(book.SuggestedProfile) != "" {
 										Pill("有建议标签", tok.WarnBg, tok.WarnFg)
 									}
@@ -314,8 +318,21 @@ func RenderLibrary(tok Tokens, st *LibraryViewState, act LibraryActions) {
 								if !book.CreatedAt.IsZero() {
 									meta += " · 导入 " + book.CreatedAt.Format("2006-01-02")
 								}
-								v.Text(meta).FontSize(11).Color(tok.TextMuted)
+								v.Text(meta).FontSize(11).Color(tok.TextMuted).Ellipsis()
 							})
+							if book.LowText {
+								if st.OCRNeedsConfig {
+									if v.Button("待配置 · 前往配置").XSmall().Outline().Clicked() && act.OnOpenOCRPlugins != nil {
+										act.OnOpenOCRPlugins()
+									}
+								} else if strings.TrimSpace(st.OCRPluginName) != "" {
+									if v.Button("重新识别文字").XSmall().Outline().Clicked() && act.OnStartBookOCR != nil {
+										act.OnStartBookOCR(book.ID)
+									}
+								} else if v.Button("安装识别插件").XSmall().Outline().Clicked() && act.OnOpenOCRPlugins != nil {
+									act.OnOpenOCRPlugins()
+								}
+							}
 							if v.Button("精读").Small().Secondary().Clicked() && act.OnReadBook != nil {
 								act.OnReadBook(book.ID)
 							}
@@ -702,13 +719,13 @@ func renderLibraryFocusBar(tok Tokens, st *LibraryViewState, scoped []BookCard, 
 					tag := item
 					active := st.FocusActive && focusTagMatches(st.FocusScope, tag.Tag)
 					bg, fg, bd := tok.Bg, tok.TextMuted, tok.BorderSub
-					if active {
-						bg, fg, bd = tok.AccentSoft, tok.AccentText, tok.Accent
-					}
 					if tag.Depth > 0 {
 						bg = tok.Card
 					}
-					v.Key("focus-tag-" + fmtInt(ti))
+					if active {
+						bg, fg, bd = tok.AccentSoft, tok.AccentText, tok.Accent
+					}
+					v.Key("focus-tag-" + strconv.Itoa(ti))
 					chip := v.Row().Background(bg).Border(1, bd).Radius(6).PadX(7).PadY(3).Gap(4).Items(v.Center).Hit(v.ID(), tag.Tag).Children(func() {
 						t := v.Text(tag.Tag).FontSize(11.5).Color(fg)
 						if active {
@@ -732,7 +749,7 @@ func renderLibraryFocusBar(tok Tokens, st *LibraryViewState, scoped []BookCard, 
 				if active {
 					bg, fg, bd = tok.AccentSoft, tok.AccentText, tok.Accent
 				}
-				v.Key("focus-shelf-" + fmtInt(si))
+				v.Key("focus-shelf-" + strconv.Itoa(si))
 				chip := v.Row().Background(bg).Border(1, bd).Radius(6).PadX(8).PadY(3).Hit(v.ID(), sh.Name).Children(func() {
 					t := v.Text(orDefault(sh.Name, sh.ID)).FontSize(11.5).Color(fg)
 					if active {
@@ -815,7 +832,7 @@ func renderClassificationEditor(tok Tokens, st *LibraryViewState, book *BookCard
 			for ti, tag := range st.ClassTags {
 				idx := ti
 				tagText := tag
-				v.Key("class-tag:" + fmtInt(ti))
+				v.Key("class-tag:" + strconv.Itoa(ti))
 				v.Row().Background(tok.Card).Border(1, tok.Border).Radius(6).PadSides(4, 2, 4, 7).Gap(3).Items(v.Center).Children(func() {
 					v.Text(tagText).FontSize(11.5).Color(tok.Text)
 					if v.Button("×").XSmall().Ghost().Clicked() && idx >= 0 && idx < len(st.ClassTags) {

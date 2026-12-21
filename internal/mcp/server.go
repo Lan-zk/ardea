@@ -396,20 +396,8 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 			ExcludeTags: a.ExcludeTags,
 			Profiles:    a.Profiles,
 		})
-		var bookIDs []string
-		if !scope.IsEmpty() {
-			ids, err := s.svc.ResolveScope(ctx, scope)
-			if err != nil {
-				return err.Error(), true
-			}
-			if len(ids) == 0 {
-				return "no books match scope", true
-			}
-			bookIDs = ids
-		}
 		res, err := s.engine().Query(ctx, pipeline.QueryOptions{
-			Question: a.Question,
-			BookIDs:  bookIDs,
+			Question: a.Question, Scope: scope,
 			Save:     a.Save || slug != "",
 			SaveSlug: slug,
 		})

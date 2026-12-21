@@ -233,3 +233,13 @@ func TestMintAnchorAtRejectsInvalidInput(t *testing.T) {
 		}
 	})
 }
+
+func TestMintAnchorAtFootnoteBeyondBody(t *testing.T) {
+	doc := &model.CanonicalDocument{Blocks: []model.Block{mintAtTestBlock("body", "s", "body", "")}, Footnotes: []model.Block{
+		mintAtTestBlock("f1", "s", "first", ""), mintAtTestBlock("f2", "s", "second", ""), mintAtTestBlock("f3", "s", "third", ""),
+	}}
+	a, err := anchor.MintAnchorAt(doc, "f3", 0, 5)
+	if err != nil || a.BlockID != "f3" || a.Exact != "third" {
+		t.Fatalf("anchor=%+v err=%v", a, err)
+	}
+}

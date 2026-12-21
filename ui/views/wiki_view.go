@@ -1,9 +1,9 @@
 package views
 
 import (
+	"strconv"
 	"strings"
 
-	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
 
@@ -266,7 +266,7 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 							v.Flow().Gap(4).Grow(1).Children(func() {
 								for ti, tb := range wikiToolbarSnippets {
 									btnItem := tb
-									v.Key("mdtb:" + fmtInt(ti))
+									v.Key("mdtb:" + strconv.Itoa(ti))
 									if v.Button(btnItem.Label).XSmall().Ghost().Clicked() {
 										st.EditBody = appendMarkdownSnippet(st.EditBody, btnItem.Snippet)
 									}
@@ -340,7 +340,7 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 									seen[cid] = true
 									anchorID := cid
 									active := st.ActiveCite == anchorID
-									if CiteChip(tok, "cite:"+anchorID+fmtInt(ci), anchorID, active) {
+									if CiteChip(tok, "cite:"+anchorID+strconv.Itoa(ci), anchorID, active) {
 										st.ActiveCite = anchorID
 										if act.OnSelectCite != nil {
 											act.OnSelectCite(anchorID)
@@ -434,10 +434,3 @@ func filterWikiItems(items []WikiItem, q, typeFilter string) []WikiItem {
 	}
 	return out
 }
-
-func fmtInt(i int) string {
-	return string(rune('0' + i%10))
-}
-
-// Unused gfx import guard if needed.
-var _ = gfx.Color{}

@@ -516,3 +516,30 @@ func TestLibraryLockTombstonesReimportAndEmptyAnchorReindex(t *testing.T) {
 		t.Fatalf("expected restored .ardea/meta.sqlite: %v", err)
 	}
 }
+
+func TestRemoveBookPreservesMapClassification(t *testing.T) {
+	s := scopeOpen(t, scopeRoot(t))
+	live := addScopeBook(t, s, "live", "# Live\n\nLive concept.", "")
+	dead := addScopeBook(t, s, "dead", "# Dead\n\nDead concept.", "")
+	tree := model.MapTree{
+		Topics:           []model.TopicCluster{{TopicID: "t", ConceptIDs: []string{"a", "b"}, TagCounts: map[string]int{"history": 2}}},
+		Concepts:         []model.Concept{{ConceptID: "a", Canonical: "Live"}, {ConceptID: "b", Canonical: "Dead"}},
+		CardConcepts:     map[string][]string{"card": {"a"}, "removed": {"b"}},
+		ConceptTagCounts: map[string]map[string]int{"a": {"history": 1}, "b": {"history": 1}},
+		DomainSplits:     map[string]map[string]string{live: {"term": "Live", "obsolete": "Dead"}, dead: {"term": "Dead"}},
+	}
+	path := filepath.Join(s.Lib.Root, "build", "map.json")
+	data, err := json.Marshal(tree)
+	scopeCheck(t, err)
+	scopeCheck(t, os.WriteFile(path, data, 0600))
+	scopeCheck(t, os.WriteFile(s.Lib.CardsPath(live), []byte("{\"card_id\":\"card\"}\n"), 0600))
+	_, err = s.RemoveBook(t.Context(), dead)
+	scopeCheck(t, err)
+	data, err = os.ReadFile(path)
+	scopeCheck(t, err)
+	var got model.MapTree
+	scopeCheck(t, json.Unmarshal(data, &got))
+	if len(got.Topics) != 1 || got.Topics[0].TagCounts["history"] != 2 || len(got.ConceptTagCounts) != 1 || got.ConceptTagCounts["a"]["history"] != 1 || len(got.DomainSplits) != 1 || len(got.DomainSplits[live]) != 1 || got.DomainSplits[live]["term"] != "Live" {
+		t.Fatalf("pruned map: %+v", got)
+	}
+}

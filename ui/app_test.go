@@ -209,8 +209,8 @@ func TestDesktopAllViewsAndInteractions(t *testing.T) {
 
 	a.addMergeRule("concepts/provenance", "出处校验")
 	mergesRaw, err := os.ReadFile(filepath.Join(libDir, "curation", "merges.yaml"))
-	if err != nil || !strings.Contains(string(mergesRaw), "出处校验: concepts/provenance") {
-		t.Fatalf("expected merges.yaml to record alias, got err=%v raw=%q", err, string(mergesRaw))
+	if err != nil || !strings.Contains(string(mergesRaw), "force_merge:") || !strings.Contains(string(mergesRaw), "原典溯源") || !strings.Contains(string(mergesRaw), "出处校验") || strings.Contains(string(mergesRaw), "出处校验: concepts/provenance") {
+		t.Fatalf("expected merges.yaml to record canonical merge pair, got err=%v raw=%q", err, string(mergesRaw))
 	}
 	a.m.toasts = v.Toaster{}
 
@@ -3677,3 +3677,216 @@ func TestPhaseS2PerPluginSettingsAndScopedRemoteGrant(t *testing.T) {
 	}
 }
 
+func TestNeedsReviewInspectorDiffAndReject(t *testing.T) {
+	a, libDir := setupTestDesktopApp(t)
+	ctx := context.Background()
+	base, err := a.svc.Meta.GetAnchor(ctx, "anc-demo-1")
+	if err != nil || base == nil {
+		t.Fatalf("get seed anchor: %v", err)
+	}
+	anc := model.Anchor{
+		AnchorID:         "anc-reject-1",
+		BookID:           base.BookID,
+		RevisionID:       base.RevisionID,
+		SectionID:        "old-section",
+		BlockID:          "old-block",
+		Exact:            "原始旧摘录",
+		Status:           model.AnchorNeedsReview,
+		CandidateBlockID: "candidate-block",
+		CandidateExact:   "候选新版摘录",
+		MigrationNote:    "review",
+		CreatedAt:        time.Now().UTC(),
+	}
+	if err := a.svc.Meta.SaveAnchor(ctx, &anc); err != nil {
+		t.Fatalf("SaveAnchor: %v", err)
+	}
+	writeAnchorRecords(t, libDir, base.BookID, anc)
+
+	a.inspectAnchor(anc.AnchorID)
+	if a.m.inspector.OldExcerpt != anc.Exact || a.m.inspector.Excerpt != anc.CandidateExact {
+		t.Fatalf("diff order wrong: old=%q new=%q", a.m.inspector.OldExcerpt, a.m.inspector.Excerpt)
+	}
+
+	d, err := app.NewDriver(a.Config(), &gfx.Canvas{})
+	if err != nil {
+		t.Fatalf("app.NewDriver: %v", err)
+	}
+	defer d.Close()
+	a.activateTab("wiki")
+	a.inspectAnchor(anc.AnchorID)
+	repaint(t, a, d)
+	checkLayoutZero(t, d, "inspector-needs-review")
+	if !hasSnapshotText(d, "- 原始旧摘录") || !hasSnapshotText(d, "+ 候选新版摘录") {
+		t.Fatalf("expected red old / green new diff lines")
+	}
+	if !hasHitLabel(d, "确认迁移为 active") || !hasHitLabel(d, "标记失锚 (拒绝)") {
+		t.Fatalf("missing confirm/reject actions")
+	}
+
+	clickHitLabel(t, d, "标记失锚 (拒绝)")
+	repaint(t, a, d)
+	got, err := a.svc.Meta.GetAnchor(ctx, anc.AnchorID)
+	if err != nil {
+		t.Fatalf("GetAnchor after reject: %v", err)
+	}
+	if got.Status != model.AnchorOrphaned || got.CandidateExact != "" || got.CandidateBlockID != "" {
+		t.Fatalf("reject did not mark anchor orphaned: %+v", got)
+	}
+	if a.m.inspector.Status != string(model.AnchorOrphaned) || !strings.Contains(a.m.status, "失锚") {
+		t.Fatalf("reject did not refresh inspector/status: status=%q state=%q", a.m.status, a.m.inspector.Status)
+	}
+
+	a.m.inspector.Status = "future_state"
+	repaint(t, a, d)
+	if !hasSnapshotText(d, "未知状态 · future_state") {
+		t.Fatalf("unknown anchor status must not render as active green")
+	}
+}
+
+func TestWikiDirectorySkipsHiddenArchive(t *testing.T) {
+	a, _ := setupTestDesktopApp(t)
+	wikiDir := a.svc.Lib.WikiDir()
+	archiveDir := filepath.Join(wikiDir, ".archive", "concepts")
+	if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hiddenMD := "---\ntitle: 已归档页面\nslug: concepts/archived\npage_type: concept\n---\n\n## 归档\n\n不应出现在目录中。\n"
+	if err := os.WriteFile(filepath.Join(archiveDir, "archived.md"), []byte(hiddenMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a.loadWikiDirectory()
+	if _, ok := a.m.wikiPages["concepts/archived"]; ok {
+		t.Fatalf("hidden .archive page was loaded into wikiPages")
+	}
+	if _, ok := a.m.wikiPages["concepts/provenance"]; !ok {
+		t.Fatalf("normal wiki page missing after directory load")
+	}
+	for _, it := range a.m.wiki.Items {
+		if it.Slug == "concepts/archived" {
+			t.Fatalf("hidden .archive page leaked into wiki directory items")
+		}
+	}
+}
+
+func TestSaveWikiSchemaPreservesPinnedPages(t *testing.T) {
+	a, libDir := setupTestDesktopApp(t)
+	pinned := []string{"concepts/provenance", "index"}
+	if err := library.SaveSchemaWiki(libDir, model.SchemaWikiConfig{
+		Version:              1,
+		RequireAnchorInClaim: true,
+		MaxCardsPerPage:      24,
+		EpistemicLabels:      []string{"原文明示"},
+		StanceValues:         []string{"endorse"},
+		PinnedPages:          pinned,
+	}); err != nil {
+		t.Fatalf("seed SaveSchemaWiki: %v", err)
+	}
+	a.reloadSchemaFromDisk("seeded")
+	if len(a.m.settings.WikiPinnedPages) != len(pinned) {
+		t.Fatalf("settings did not load pinned pages: %+v", a.m.settings.WikiPinnedPages)
+	}
+
+	a.saveWikiSchemaRules(model.SchemaWikiConfig{
+		Version:              1,
+		RequireAnchorInClaim: true,
+		MaxCardsPerPage:      18,
+		EpistemicLabels:      []string{"原文明示", "跨书归纳"},
+		StanceValues:         []string{"endorse", "refute"},
+	})
+	saved, err := library.LoadSchemaWiki(filepath.Join(libDir, "schema", "wiki.toml"))
+	if err != nil {
+		t.Fatalf("LoadSchemaWiki: %v", err)
+	}
+	if saved.MaxCardsPerPage != 18 || len(saved.PinnedPages) != len(pinned) {
+		t.Fatalf("schema save lost fields: %+v", saved)
+	}
+	for i := range pinned {
+		if saved.PinnedPages[i] != pinned[i] {
+			t.Fatalf("pinned pages overwritten: got %+v want %+v", saved.PinnedPages, pinned)
+		}
+	}
+}
+
+func TestWikiWritesRouteThroughKernelAndPreserveHumanOwnership(t *testing.T) {
+	a, _ := setupTestDesktopApp(t)
+	a.loadWikiDirectory()
+	a.selectWikiPage("concepts/provenance")
+
+	a.m.wiki.EditBody = "## 共识\n\n人工修订后的原典溯源说明 [^anc-demo-1]。\n"
+	a.saveCurrentWikiEdit()
+	pg, ok := a.m.wikiPages["concepts/provenance"]
+	if !ok {
+		t.Fatalf("saved wiki page missing after reload")
+	}
+	if pg.Frontmatter.SectionHashes["共识"] != "human" {
+		t.Fatalf("saveCurrentWikiEdit did not mark section human: %+v", pg.Frontmatter.SectionHashes)
+	}
+	if !strings.Contains(pg.Body, "人工修订后的原典溯源说明") {
+		t.Fatalf("edited body not persisted: %q", pg.Body)
+	}
+	before := map[string]string{}
+	for k, v := range pg.Frontmatter.SectionHashes {
+		before[k] = v
+	}
+
+	a.toggleCurrentWikiLock()
+	pg, ok = a.m.wikiPages["concepts/provenance"]
+	if !ok || !pg.Frontmatter.Locked {
+		t.Fatalf("toggleCurrentWikiLock did not lock page: %+v", pg)
+	}
+	for k, v := range before {
+		if pg.Frontmatter.SectionHashes[k] != v {
+			t.Fatalf("lock toggle changed section ownership for %q: got %q want %q", k, pg.Frontmatter.SectionHashes[k], v)
+		}
+	}
+
+	a.m.thread.ThreadID = "th-1"
+	a.m.thread.Title = "原典溯源机制"
+	a.saveMessageToWiki(views.ThreadMessage{ID: "m2", Text: "## 沉淀笔记\n\n问答沉淀内容。"})
+	note, ok := a.m.wikiPages["thread-m2"]
+	if !ok {
+		t.Fatalf("thread note not added to wiki directory")
+	}
+	if !note.Frontmatter.Locked || note.Frontmatter.SectionHashes["沉淀笔记"] != "human" {
+		t.Fatalf("thread note did not use kernel human note semantics: %+v", note.Frontmatter)
+	}
+}
+
+func TestFocusTagKeysUniqueBeyondTenItems(t *testing.T) {
+	a, _ := setupTestDesktopApp(t)
+	tags := make([]string, 12)
+	for i := range tags {
+		tags[i] = fmt.Sprintf("主题%02d", i)
+	}
+	a.m.library.Books = []views.BookCard{{
+		ID:       "b-many-tags",
+		Title:    "多标签测试书",
+		Author:   "测试作者",
+		Format:   "MD",
+		Sections: 2,
+		Indexed:  true,
+		Tags:     tags,
+	}}
+	a.m.active = "library"
+	d, err := app.NewDriver(a.Config(), &gfx.Canvas{})
+	if err != nil {
+		t.Fatalf("app.NewDriver: %v", err)
+	}
+	defer d.Close()
+	repaint(t, a, d)
+
+	seen := map[gfx.ID]string{}
+	for _, hit := range d.Snapshot().Hits {
+		if !strings.HasPrefix(hit.Label, "主题") {
+			continue
+		}
+		if prev, ok := seen[hit.ID]; ok {
+			t.Fatalf("duplicate hit ID for tag chips %q and %q", prev, hit.Label)
+		}
+		seen[hit.ID] = hit.Label
+	}
+	if len(seen) != len(tags) {
+		t.Fatalf("expected %d unique tag chip hits, got %d (%v)", len(tags), len(seen), seen)
+	}
+}

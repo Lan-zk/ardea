@@ -199,6 +199,11 @@ func TestPhase0Review(t *testing.T) {
 				phaseCheck(t, err)
 			}
 			a := model.Anchor{AnchorID: tc.name, BookID: res.BookID, RevisionID: res.RevisionID, Exact: "original", BlockID: "old", Prefix: "before", Suffix: "after", SectionID: "old-section", PageLabel: "old-page", NormOffsetHint: 99, Status: model.AnchorNeedsReview, CandidateBlockID: loc.BlockID, CandidateExact: tc.quote, CandidatePrefix: loc.Prefix, CandidateSuffix: loc.Suffix, MigrationNote: "review", CreatedAt: loc.CreatedAt}
+			if tc.name == "accept" {
+				a.AnchorID = "a_12345678"
+				_, err := s.SaveThreadNoteToWiki(ctx, "thread", "review", "Review", "Reference [^"+a.AnchorID+"]")
+				phaseCheck(t, err)
+			}
 			phaseCheck(t, s.Meta.SaveAnchor(ctx, &a))
 			phaseCheck(t, persistBookAnchors(s.Lib, res.BookID, []model.Anchor{a}))
 			if tc.name == "save failure" {
@@ -222,6 +227,13 @@ func TestPhase0Review(t *testing.T) {
 				if tc.accept {
 					want = *loc
 					want.AnchorID = a.AnchorID
+				}
+				if tc.name == "accept" {
+					backlinks, err := s.Meta.ListBacklinksForAnchor(ctx, a.AnchorID)
+					phaseCheck(t, err)
+					if len(backlinks) != 1 || backlinks[0].BlockID != loc.BlockID || backlinks[0].WikiSlug != "thread-review" {
+						t.Fatal(backlinks)
+					}
 				}
 				if !reflect.DeepEqual(*got, want) {
 					t.Fatalf("got %+v want %+v", got, want)

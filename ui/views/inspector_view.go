@@ -50,6 +50,7 @@ type InspectorActions struct {
 	OnClose            func()
 	OnSelectTab        func(tab string)
 	OnConfirmAnchor    func(anchorID string)
+	OnRejectAnchor     func(anchorID string)
 	OnJumpReader       func(anchorID string)
 	OnOpenWiki         func(slug string)
 	OnAddAnnotation    func(note string)
@@ -238,6 +239,7 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 					}
 					statusLabel, sBg, sFg := "已验证 · active", tok.DirectBg, tok.DirectFg
 					switch st.Status {
+					case "", "active":
 					case "needs_review":
 						statusLabel, sBg, sFg = "待复核 · needs_review", tok.WarnBg, tok.WarnFg
 					case "orphaned":
@@ -246,6 +248,8 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 						statusLabel, sBg, sFg = "来源已移除 · source_removed", tok.DangerBg, tok.DangerFg
 					case "missing":
 						statusLabel, sBg, sFg = "原文缺失 · missing", tok.DangerBg, tok.DangerFg
+					default:
+						statusLabel, sBg, sFg = "未知状态 · "+st.Status, tok.WarnBg, tok.WarnFg
 					}
 					v.Scroll().Grow(1).Children(func() {
 						v.Column().Gap(10).Children(func() {
@@ -273,6 +277,9 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 								}
 								if v.Button("确认迁移为 active").Icon(IconCheck).Small().FillWidth().Clicked() && act.OnConfirmAnchor != nil {
 									act.OnConfirmAnchor(st.AnchorID)
+								}
+								if v.Button("标记失锚 (拒绝)").Small().DangerOutline().FillWidth().Clicked() && act.OnRejectAnchor != nil {
+									act.OnRejectAnchor(st.AnchorID)
 								}
 							}
 							if st.Status == "orphaned" {

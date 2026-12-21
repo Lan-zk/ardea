@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -428,5 +429,74 @@ func TestPreviewPinnedOnDemandFingerprintWikiUnitsAndLintReadErr(t *testing.T) {
 	}
 	if !sawCardErr {
 		t.Fatalf("expected card_read_error when build/cards is not a directory, got %+v", rep.Issues)
+	}
+}
+
+func TestQueryMatchesOnlyAndScopedSubpages(t *testing.T) {
+	cards := []model.SectionCard{{Summary: "apple"}, {Summary: "banana"}}
+	if got := selectQueryCards(cards, []string{"pear"}, 10); len(got) != 0 {
+		t.Fatal(got)
+	}
+	if got := selectQueryCards(cards, []string{"apple"}, 10); len(got) != 1 {
+		t.Fatal(got)
+	}
+	lib := &library.Library{Root: t.TempDir()}
+	check(t, os.MkdirAll(lib.WikiDir(), 0755))
+	for _, slug := range []string{"book_d1", "other_d1"} {
+		raw, err := wiki.RenderPage(model.WikiFrontmatter{Slug: slug, PageType: "source"}, "pear")
+		check(t, err)
+		check(t, os.WriteFile(filepath.Join(lib.WikiDir(), slug+".md"), []byte(raw), 0600))
+	}
+	e := &Engine{Lib: lib}
+	got, err := e.queryWikiPagesScoped([]string{"pear"}, []string{"book"}, true)
+	check(t, err)
+	if len(got) != 1 || !strings.Contains(got[0], "book_d1") {
+		t.Fatal(got)
+	}
+}
+
+func TestClearedHumanTagsOverrideStoredTags(t *testing.T) {
+	e := &Engine{Lib: &library.Library{Books: model.CurationBooks{Books: map[string]model.BookClassification{"b": {TagSource: model.TagSourceHuman}}}}}
+	doc := &model.CanonicalDocument{Book: model.Book{BookID: "b", Tags: []string{"old"}}}
+	e.overlayBookClassification(doc, doc.Book)
+	if len(doc.Book.Tags) != 0 || doc.Book.TagSource != model.TagSourceHuman {
+		t.Fatal(doc.Book)
+	}
+}
+
+func TestS4EvidencePriorityAtCap(t *testing.T) {
+	e, _, id := m5Setup(t)
+	ctx := t.Context()
+	original, err := e.Meta.GetAnchor(ctx, id)
+	check(t, err)
+	card := model.SectionCard{CardID: "priority", BookID: original.BookID}
+	for i := range 35 {
+		a := *original
+		a.AnchorID = fmt.Sprintf("a_%016x", i+1)
+		check(t, e.Meta.SaveAnchor(ctx, &a))
+		claim := model.Claim{Proposer: "third party", AuthorStance: model.StanceEndorse, AnchorID: a.AnchorID, Proposition: "claim"}
+		switch i {
+		case 0:
+			claim.Proposer = " 本书作者 "
+		case 1:
+			claim.Proposer = " AUTHOR "
+		case 34:
+			claim.AuthorStance = model.StanceRefute
+		}
+		card.Claims = append(card.Claims, claim)
+	}
+	provider := &capturePromptProvider{reply: "## Summary\n\nEvidence [^" + card.Claims[34].AnchorID + "]."}
+	e.Provider = provider
+	spec := pageSpec{fm: model.WikiFrontmatter{Slug: "priority", PageType: "concept", Title: "Priority"}, cards: []model.SectionCard{card}}
+	check(t, e.newBuild(BuildOptions{Mode: "full"}).compilePage(ctx, spec, e.Lib.PageTypes["concept"], nil, nil))
+	var prompt struct {
+		Contexts []struct {
+			ID string `json:"anchor_id"`
+		} `json:"evidence_contexts"`
+		Omitted int `json:"evidence_contexts_omitted"`
+	}
+	check(t, json.Unmarshal([]byte(provider.lastUserPrompt), &prompt))
+	if len(prompt.Contexts) != 32 || prompt.Contexts[0].ID != card.Claims[34].AnchorID || prompt.Omitted != 1 {
+		t.Fatalf("contexts: %+v", prompt)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Lan-zk/ardea/internal/anchor"
+	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage"
@@ -169,88 +170,7 @@ func SuggestBookClassification(doc *model.CanonicalDocument, cards []model.Secti
 			}
 		}
 	}
-	return model.NormalizeTags(tags), suggestBookProfile(doc)
-}
-
-func suggestBookProfile(doc *model.CanonicalDocument) string {
-	genre := strings.ToLower(strings.TrimSpace(doc.Book.Genre + " " + doc.Book.Profile))
-	scores := map[string]int{}
-	hasGenre := func(words ...string) bool {
-		for _, w := range words {
-			if strings.Contains(genre, w) {
-				return true
-			}
-		}
-		return false
-	}
-	var text strings.Builder
-	entryBlocks, totalBlocks := 0, 0
-	for _, blk := range doc.Blocks {
-		if blk.Kind == model.BlockHeading {
-			continue
-		}
-		totalBlocks++
-		if blk.Kind == model.BlockEntry {
-			entryBlocks++
-		}
-		if text.Len() < 200000 {
-			text.WriteString(blk.RawText)
-			text.WriteByte('\n')
-		}
-	}
-	lower := strings.ToLower(text.String())
-	countHits := func(keywords []string) int {
-		hits := 0
-		for _, kw := range keywords {
-			if strings.Contains(lower, kw) {
-				hits++
-			}
-		}
-		return hits
-	}
-	if hasGenre("fiction", "novel", "小说", "诗", "戏剧", "drama", "poetry", "童话", "故事", "narrative") {
-		scores[model.ProfileFiction] += 3
-	}
-	dialogue := strings.Count(text.String(), "“") + strings.Count(text.String(), "「") + strings.Count(text.String(), `"`)
-	sentences := strings.Count(text.String(), "。") + strings.Count(text.String(), ".") + 1
-	if dialogue >= 4 && dialogue*4 >= sentences {
-		scores[model.ProfileFiction] += 2
-	}
-	if countHits([]string{"他说", "她说", "说道", "心想", "仿佛", "忽然", "那一刻", "whispered", "said"}) >= 3 {
-		scores[model.ProfileFiction] += 2
-	}
-	if hasGenre("academic", "paper", "论文", "学术", "研究", "thesis", "journal") {
-		scores[model.ProfileAcademic] += 3
-	}
-	if hits := countHits([]string{"研究方法", "实证", "假设", "文献综述", "样本", "实验", "显著", "理论框架", "方法论", "methodology", "hypothesis", "empirical", "experiment", "dataset", "sample size", "literature review"}); hits >= 4 {
-		scores[model.ProfileAcademic] += 2
-	} else if hits >= 2 {
-		scores[model.ProfileAcademic]++
-	}
-	if len(doc.Footnotes) >= 3 && len(doc.Footnotes)*4 >= max(1, totalBlocks) {
-		scores[model.ProfileAcademic] += 2
-	}
-	if hasGenre("reference", "manual", "handbook", "工具书", "词典", "手册", "规范", "标准", "指南") {
-		scores[model.ProfileReference] += 3
-	}
-	if totalBlocks >= 4 && entryBlocks*4 >= totalBlocks {
-		scores[model.ProfileReference] += 2
-	}
-	if hits := countHits([]string{"定义", "术语", "参数", "约束", "接口", "返回值", "默认值", "配置项", "规范", "definition", "parameter", "constraint", "interface", "default", "usage"}); hits >= 4 {
-		scores[model.ProfileReference] += 2
-	} else if hits >= 2 {
-		scores[model.ProfileReference]++
-	}
-	if hasGenre("primary", "经典", "原典", "经卷", "古籍", "原始文献", "经文", "scripture", "classic") {
-		scores[model.ProfilePrimarySource] += 3
-	}
-	best, bestScore := model.ProfileNonfiction, 0
-	for _, p := range []string{model.ProfileFiction, model.ProfileAcademic, model.ProfileReference, model.ProfilePrimarySource} {
-		if scores[p] > bestScore {
-			best, bestScore = p, scores[p]
-		}
-	}
-	return best
+	return model.NormalizeTags(tags), library.SuggestBookProfile(doc)
 }
 
 func loadCards(path string) ([]model.SectionCard, error) {
@@ -336,10 +256,6 @@ func selected(sections []model.Section, mode string) []model.Section {
 }
 
 func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]sectionTask, error) {
-	done, err := b.Meta.ListDoneJobItems(ctx, "build_s1_"+b.opts.Mode)
-	if err != nil {
-		return nil, err
-	}
 	var tasks []sectionTask
 	for _, doc := range docs {
 		existing, err := loadCards(b.Lib.CardsPath(doc.Book.BookID))
@@ -350,6 +266,19 @@ func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]se
 		for _, c := range existing {
 			if c.RevisionID == doc.Revision.RevisionID {
 				cards[c.SectionID] = c
+			}
+		}
+		// Reindex rebuilds anchors but discards job history. Validate the persisted evidence directly.
+		active := map[string]bool{}
+		if len(cards) > 0 {
+			anchors, err := b.Meta.ListAnchorsByBook(ctx, doc.Book.BookID)
+			if err != nil {
+				return nil, err
+			}
+			for _, a := range anchors {
+				if a.Status == model.AnchorActive {
+					active[a.AnchorID] = true
+				}
 			}
 		}
 		texts := map[string][]string{}
@@ -368,7 +297,15 @@ func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]se
 			nonEmpty := existingCard.Summary != "" || len(existingCard.Claims) > 0
 			modelMatch := existingCard.Model == "" || fastModel == "" || existingCard.Model == fastModel
 			promptMatch := existingCard.PromptHash == "" || existingCard.PromptHash == promptHash
-			t.done = done[t.key()] && exists && nonEmpty && modelMatch && promptMatch
+			t.done = exists && nonEmpty && modelMatch && promptMatch
+			if t.done {
+				for _, cl := range existingCard.Claims {
+					if cl.AnchorID == "" || !active[cl.AnchorID] {
+						t.done = false
+						break
+					}
+				}
+			}
 			if t.done && b.Vector != nil && !b.Vector.Has(sec.SectionID) && !model.IsNonContentSection(sec.HeadingPath, sec.Title, len(existingCard.Claims)) {
 				t.done = false
 				t.embedOnly = true
@@ -616,7 +553,9 @@ func vectorSpaceFromProvider(p llm.ModelProvider) storage.VectorSpaceMeta {
 	if p == nil {
 		return storage.VectorSpaceMeta{}
 	}
-	if id, ok := p.(interface{ EmbedIdentity() (string, string, string) }); ok {
+	if id, ok := p.(interface {
+		EmbedIdentity() (string, string, string)
+	}); ok {
 		prov, baseURL, mdl := id.EmbedIdentity()
 		return storage.VectorSpaceMeta{
 			Provider:     prov,

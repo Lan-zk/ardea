@@ -257,7 +257,7 @@ func CiteChip(tok Tokens, key, anchorID string, active bool) bool {
 	}
 	v.Key(key)
 	chip := v.Row().Background(cBg).Border(1, cBd).Radius(5).PadX(7).PadY(2).Items(v.Center).Hit(v.ID(), anchorID).Children(func() {
-		v.Text("[^"+TruncateLabel(anchorID, 12)+"]").FontSize(11).Mono().Bold().Color(cFg)
+		v.Text("[^" + TruncateLabel(anchorID, 12) + "]").FontSize(11).Mono().Bold().Color(cFg)
 	})
 	return chip.Clicked()
 }

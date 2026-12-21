@@ -202,7 +202,7 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 								v.Flow().Gap(6).Children(func() {
 									for si, sp := range threadStarterPrompts {
 										promptText := sp
-										v.Key("starter:" + fmtInt(si))
+										v.Key("starter:" + strconv.Itoa(si))
 										chip := v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).PadX(10).PadY(6).Hit(v.ID(), promptText).Children(func() {
 											v.Text(promptText).FontSize(12).Color(tok.Text)
 										})

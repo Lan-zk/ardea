@@ -90,9 +90,11 @@ func MintAnchorAt(doc *model.CanonicalDocument, blockID string, rawStart, rawEnd
 	if targetIdx < 0 {
 		return nil, fmt.Errorf("block %q not found", blockID)
 	}
-	b := doc.Blocks[targetIdx]
+	var b model.Block
 	if inFootnotes {
 		b = doc.Footnotes[targetIdx]
+	} else {
+		b = doc.Blocks[targetIdx]
 	}
 	if rawStart < 0 || rawEnd > len(b.RawText) || rawStart >= rawEnd {
 		return nil, fmt.Errorf("invalid raw range [%d,%d) for block %q (len %d)", rawStart, rawEnd, blockID, len(b.RawText))
