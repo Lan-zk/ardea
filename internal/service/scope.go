@@ -273,14 +273,41 @@ func (s *Service) UpdateBookMetadata(ctx context.Context, bookID, title, author,
 	return s.syncBookClassification(ctx, bookID, rec)
 }
 
-// SaveShelves persists custom saved shelves in curation/taxonomy.yaml.
+// SaveShelves persists custom saved shelves in curation/taxonomy.yaml while preserving SKOS relations.
 func (s *Service) SaveShelves(ctx context.Context, shelves []model.ShelfDefinition) error {
 	unlock, err := library.AcquireLock(ctx, s.Lib.Root)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	ct := model.CurationTaxonomy{Shelves: shelves}
+	existing, err := library.LoadCurationTaxonomy(filepath.Join(s.Lib.Root, "curation"))
+	if err != nil {
+		return err
+	}
+	ct := model.CurationTaxonomy{Shelves: shelves, Relations: existing.Relations}
+	if err := library.SaveCurationTaxonomy(s.Lib.Root, ct); err != nil {
+		return err
+	}
+	loaded, err := library.LoadCurationTaxonomy(filepath.Join(s.Lib.Root, "curation"))
+	if err != nil {
+		return err
+	}
+	s.Lib.Taxonomy = loaded
+	return nil
+}
+
+// SaveConceptRelations persists SKOS concept relations in curation/taxonomy.yaml while preserving shelves.
+func (s *Service) SaveConceptRelations(ctx context.Context, relations []model.ConceptRelation) error {
+	unlock, err := library.AcquireLock(ctx, s.Lib.Root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	existing, err := library.LoadCurationTaxonomy(filepath.Join(s.Lib.Root, "curation"))
+	if err != nil {
+		return err
+	}
+	ct := model.CurationTaxonomy{Shelves: existing.Shelves, Relations: relations}
 	if err := library.SaveCurationTaxonomy(s.Lib.Root, ct); err != nil {
 		return err
 	}

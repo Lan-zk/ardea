@@ -20,6 +20,7 @@ type StructuredOutputOptions struct {
 	BookIDs                []string
 	Scope                  model.Scope
 	CitedAnchorIDs         []string
+	SelectedEvidence       []workspace.QueryRef
 	Model                  string
 }
 
@@ -47,6 +48,43 @@ func VerifyOutputCitations(ctx context.Context, meta storage.MetaStore, doc work
 	}
 	report := &OutputVerificationReport{OutputID: doc.ID, Valid: true}
 	seen := map[string]bool{}
+	for _, ref := range doc.QueryRefs {
+		if ref.QRefID == "" || seen[ref.QRefID] {
+			continue
+		}
+		seen[ref.QRefID] = true
+		if meta == nil {
+			return nil, errors.New("citation metadata unavailable")
+		}
+		item := CitationVerification{
+			AnchorID:  ref.QRefID,
+			Status:    "active",
+			BookID:    ref.BookID,
+			PageLabel: ref.PageLabel,
+			Exact:     ref.Exact,
+		}
+		bk, err := meta.GetBook(ctx, ref.BookID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if err != nil || bk == nil {
+			item.Status = "source_removed"
+		} else if ref.RevisionID != "" && bk.ActiveRevID != ref.RevisionID {
+			item.Status = "needs_review"
+		} else {
+			blk, bErr := meta.GetBlock(ctx, ref.BlockID)
+			if bErr != nil && !errors.Is(bErr, sql.ErrNoRows) {
+				return nil, bErr
+			}
+			if bErr != nil || blk == nil {
+				item.Status = "orphaned"
+			} else if ref.RawStart < 0 || ref.RawEnd > len(blk.RawText) || ref.RawStart >= ref.RawEnd || blk.RawText[ref.RawStart:ref.RawEnd] != ref.Exact {
+				item.Status = "needs_review"
+			}
+		}
+		report.Items = append(report.Items, item)
+		report.Valid = report.Valid && item.Status == "active"
+	}
 	for _, id := range ids {
 		if seen[id] {
 			continue
@@ -121,7 +159,7 @@ func (e *Engine) GenerateStructuredOutput(ctx context.Context, opts StructuredOu
 	if opts.Kind != "ppt" && opts.Kind != "md" && opts.Kind != "outline" {
 		return nil, fmt.Errorf("unknown output kind %q", opts.Kind)
 	}
-	if strings.TrimSpace(opts.Answer) == "" {
+	if strings.TrimSpace(opts.Answer) == "" && len(opts.SelectedEvidence) == 0 {
 		return nil, errors.New("empty answer")
 	}
 	doc := &workspace.OutputDoc{ID: workspace.NewID("out"), Kind: opts.Kind, Title: opts.Question}
@@ -136,6 +174,78 @@ func (e *Engine) GenerateStructuredOutput(ctx context.Context, opts StructuredOu
 		}
 	}
 	var evidence []CitationVerification
+	verifiedQRefs := map[string]workspace.QueryRef{}
+	if len(opts.SelectedEvidence) > 0 {
+		if e.Meta == nil {
+			return nil, errors.New("citation metadata unavailable")
+		}
+		var synthLines []string
+		for _, ref := range opts.SelectedEvidence {
+			if strings.TrimSpace(ref.BlockID) == "" {
+				continue
+			}
+			w, err := e.Meta.GetAttributionWindow(ctx, ref.BlockID, 1)
+			if err != nil || w == nil {
+				continue
+			}
+			if ref.BookID != "" && w.Book.BookID != ref.BookID {
+				continue
+			}
+			if ref.RevisionID != "" && w.Book.ActiveRevID != "" && w.Book.ActiveRevID != ref.RevisionID {
+				continue
+			}
+			if strings.TrimSpace(ref.Exact) != "" && !strings.Contains(w.Target.RawText, ref.Exact) {
+				continue
+			}
+			norm := ref
+			if norm.BookID == "" {
+				norm.BookID = w.Book.BookID
+			}
+			if norm.RevisionID == "" {
+				norm.RevisionID = w.Book.ActiveRevID
+			}
+			if strings.TrimSpace(norm.Exact) == "" {
+				norm.Exact = w.Target.RawText
+				norm.RawStart = 0
+				norm.RawEnd = len(w.Target.RawText)
+			}
+			if norm.RawEnd <= norm.RawStart {
+				if idx := strings.Index(w.Target.RawText, norm.Exact); idx >= 0 {
+					norm.RawStart = idx
+					norm.RawEnd = idx + len(norm.Exact)
+				}
+			}
+			if len(norm.SectionPath) == 0 {
+				norm.SectionPath = append([]string(nil), w.Section.HeadingPath...)
+			}
+			if norm.PageLabel == "" {
+				norm.PageLabel = w.Target.PageLabel
+			}
+			if strings.TrimSpace(norm.QRefID) == "" {
+				norm.QRefID = makeQRefID(norm.BookID, norm.BlockID, norm.RawStart, norm.RawEnd)
+			}
+			if _, exists := verifiedQRefs[norm.QRefID]; exists {
+				continue
+			}
+			verifiedQRefs[norm.QRefID] = norm
+			allowed[norm.QRefID] = true
+			doc.QueryRefs = append(doc.QueryRefs, norm)
+			evidence = append(evidence, CitationVerification{
+				AnchorID:  norm.QRefID,
+				Status:    "active",
+				BookID:    norm.BookID,
+				PageLabel: norm.PageLabel,
+				Exact:     norm.Exact,
+			})
+			synthLines = append(synthLines, fmt.Sprintf("- 《%s》：%s [^%s]", w.Book.Title, norm.Exact, norm.QRefID))
+		}
+		if len(verifiedQRefs) == 0 {
+			return nil, errors.New("no selected evidence passed verbatim verification")
+		}
+		if strings.TrimSpace(opts.Answer) == "" {
+			opts.Answer = "## 所选证据摘录\n\n" + strings.Join(synthLines, "\n")
+		}
+	}
 	restricted := len(opts.BookIDs) > 0 || !opts.Scope.IsEmpty()
 	if restricted && e.Meta == nil && len(doc.Cites) > 0 {
 		return nil, errors.New("citation scope requires metadata")
@@ -213,9 +323,21 @@ func (d outputDraft) apply(doc *workspace.OutputDoc, allowed map[string]bool) bo
 		return out
 	}
 	clean := func(text string) string {
-		return reAnyAnchorTag.ReplaceAllStringFunc(text, func(tag string) string {
+		text = reAnyAnchorTag.ReplaceAllStringFunc(text, func(tag string) string {
 			m := reAnyAnchorTag.FindStringSubmatch(tag)
 			id := m[1] + m[2]
+			if !allowed[id] {
+				return ""
+			}
+			used[id] = true
+			return tag
+		})
+		return reQRefTag.ReplaceAllStringFunc(text, func(tag string) string {
+			m := reQRefTag.FindStringSubmatch(tag)
+			id := ""
+			if len(m) > 1 {
+				id = m[1]
+			}
 			if !allowed[id] {
 				return ""
 			}
@@ -265,6 +387,9 @@ func (d outputDraft) apply(doc *workspace.OutputDoc, allowed map[string]bool) bo
 	}
 	doc.Summary = clean(d.Summary)
 	doc.Cites = slices.DeleteFunc(doc.Cites, func(id string) bool { return !used[id] })
+	if len(doc.QueryRefs) > 0 && len(used) > 0 {
+		doc.QueryRefs = slices.DeleteFunc(doc.QueryRefs, func(ref workspace.QueryRef) bool { return !used[ref.QRefID] })
+	}
 	return true
 }
 
@@ -274,7 +399,12 @@ func offlineOutput(doc *workspace.OutputDoc, answer string) {
 		return
 	}
 	title := doc.Title
-	hasRefs := reAnyAnchorTag.MatchString(answer)
+	hasRefs := reAnyAnchorTag.MatchString(answer) || reQRefTag.MatchString(answer)
+	var allCiteIDs []string
+	allCiteIDs = append(allCiteIDs, doc.Cites...)
+	for _, ref := range doc.QueryRefs {
+		allCiteIDs = append(allCiteIDs, ref.QRefID)
+	}
 	var lines []string
 	flush := func() {
 		if len(lines) == 0 {
@@ -283,13 +413,13 @@ func offlineOutput(doc *workspace.OutputDoc, answer string) {
 		body := strings.Join(lines, "\n")
 		var cites []string
 		refText := title + "\n" + body
-		for _, id := range doc.Cites {
+		for _, id := range allCiteIDs {
 			if strings.Contains(refText, "[^"+id+"]") || strings.Contains(refText, "{{quote:"+id+"}}") {
 				cites = append(cites, id)
 			}
 		}
 		if len(cites) == 0 && !hasRefs {
-			cites = slices.Clone(doc.Cites)
+			cites = slices.Clone(allCiteIDs)
 		}
 		if doc.Kind == "ppt" {
 			doc.Slides = append(doc.Slides, workspace.OutputSlide{Title: title, Bullets: lines, Cites: cites})

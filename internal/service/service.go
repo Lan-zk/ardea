@@ -654,12 +654,19 @@ func (s *Service) Search(ctx context.Context, q storage.SearchQuery) ([]storage.
 		q.BookIDs = filtered
 	}
 
+	lexQuery := q
+	if s.Lib != nil && len(s.Lib.Taxonomy.Relations) > 0 && strings.TrimSpace(q.Query) != "" {
+		if extra := model.ExpandNarrowerTerms(s.Lib.Taxonomy.Relations, q.Query, 8); len(extra) > 0 {
+			lexQuery.Query = q.Query + " " + strings.Join(extra, " ")
+		}
+	}
+
 	switch q.Mode {
 	case storage.SearchLexical:
 		if s.Lexical == nil {
 			return nil, errLexicalUnavailable
 		}
-		return s.Lexical.Search(ctx, q)
+		return s.Lexical.Search(ctx, lexQuery)
 	case storage.SearchSemantic:
 		return s.searchSemantic(ctx, q)
 	case storage.SearchHybrid:
@@ -667,7 +674,7 @@ func (s *Service) Search(ctx context.Context, q storage.SearchQuery) ([]storage.
 			return nil, errLexicalUnavailable
 		}
 		topK := max(q.Limit*2, 20)
-		lexQ := q
+		lexQ := lexQuery
 		lexQ.Limit = topK
 
 		var (

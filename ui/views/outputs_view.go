@@ -49,19 +49,21 @@ type OutputsViewState struct {
 	DocMD          MarkdownBlockState
 	Verify         *OutputVerifyState
 	ExportFeedback *OutputExportFeedback
+	PinboardCount  int
 }
 
 // OutputsActions wires Outputs Studio interactions to the app controller.
 type OutputsActions struct {
-	OnNewThread  func()
-	OnSelectDoc  func(id string)
-	OnSelectCite func(anchorID string)
-	OnSaveMD     func(id, markdown string)
-	OnExportDoc  func(doc OutputDoc)
-	OnExportPPTX func(doc OutputDoc)
-	OnExportMarp func(doc OutputDoc)
-	OnVerifyDoc  func(doc OutputDoc)
-	OnDeleteDoc  func(id string)
+	OnNewThread            func()
+	OnSelectDoc            func(id string)
+	OnSelectCite           func(anchorID string)
+	OnSaveMD               func(id, markdown string)
+	OnExportDoc            func(doc OutputDoc)
+	OnExportPPTX           func(doc OutputDoc)
+	OnExportMarp           func(doc OutputDoc)
+	OnVerifyDoc            func(doc OutputDoc)
+	OnDeleteDoc            func(id string)
+	OnGenerateFromPinboard func(kind string)
 }
 
 var outputKindFilters = []struct {
@@ -109,6 +111,18 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 					if chip.Clicked() {
 						st.FilterKind = item.Key
 					}
+				}
+			})
+			v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+
+			v.Column().Gap(4).Children(func() {
+				v.Text(fmt.Sprintf("证据板 (%d)", st.PinboardCount)).FontSize(11).Color(tok.TextMuted)
+				disabled := st.PinboardCount == 0
+				if v.Button("基于证据板生成综述").Small().Outline().FillWidth().Disabled(disabled).Clicked() && act.OnGenerateFromPinboard != nil {
+					act.OnGenerateFromPinboard("md")
+				}
+				if v.Button("基于证据板生成大纲").Small().Outline().FillWidth().Disabled(disabled).Clicked() && act.OnGenerateFromPinboard != nil {
+					act.OnGenerateFromPinboard("outline")
 				}
 			})
 			v.Row().Height(1).FillWidth().Background(tok.BorderSub)

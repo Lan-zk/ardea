@@ -40,6 +40,13 @@ type uiState struct {
 	importing      bool
 	importProgress int
 
+	// Per-instance document tab snapshots keyed by "reader:<bookID>",
+	// "wiki:<slug>", or "thread:<threadID>".
+	readerTabs map[string]views.ReaderViewState
+	wikiTabs   map[string]views.WikiViewState
+	threadTabs map[string]views.ThreadViewState
+	mapTopics  []model.TopicCluster
+
 	// FocusScope is the current single-library Focus Scope applied to the
 	// library shelf, knowledge map, Wiki list, and Q&A context.
 	FocusScope     model.Scope
@@ -132,6 +139,9 @@ func newUIState(lib *library.Library) uiState {
 		tok:         tok,
 		statePath:   sp,
 		wikiPages:   map[string]*model.WikiPage{},
+		readerTabs:  map[string]views.ReaderViewState{},
+		wikiTabs:    map[string]views.WikiViewState{},
+		threadTabs:  map[string]views.ThreadViewState{},
 		library: views.LibraryViewState{
 			ViewMode: viewMode,
 			SortBy:   sortBy,
@@ -143,12 +153,15 @@ func newUIState(lib *library.Library) uiState {
 			Filter: "all",
 		},
 		mapState: views.MapViewState{
-			Zoom:         1,
-			OnlyCompiled: true,
-			HideOrphans:  true,
-			HideIndex:    true,
-			LocalDepth:   1,
-			Physics:      views.DefaultMapPhysics(),
+			Mode:          "concept",
+			Zoom:          1,
+			OnlyCompiled:  true,
+			HideOrphans:   true,
+			HideIndex:     true,
+			LocalDepth:    1,
+			RelationKind:  "broader",
+			EdgeThreshold: 0,
+			Physics:       views.DefaultMapPhysics(),
 		},
 		outputs: views.OutputsViewState{
 			FilterKind: "all",
@@ -158,7 +171,8 @@ func newUIState(lib *library.Library) uiState {
 			VectorOK:  true,
 		},
 		reader: views.ReaderViewState{
-			Window: 2,
+			Window:      2,
+			CompareMode: "book",
 		},
 		thread: views.ThreadViewState{
 			Title:      "新对话",
@@ -505,6 +519,10 @@ func (a *App) refreshAll() {
 		a.m.thread.ThreadID = cur.ID
 		a.m.thread.Title = cur.Title
 		a.m.thread.Messages = cur.Messages
+		if a.m.thread.OutputMode == "" {
+			a.m.thread.OutputMode = "chat"
+		}
+		a.saveThreadSnapshot()
 	}
 
 	// Check VectorSpace health.
@@ -830,6 +848,9 @@ func (a *App) selectWikiPage(slug string) {
 	if !ok {
 		return
 	}
+	if strings.TrimSpace(a.m.wiki.Slug) != "" {
+		a.saveWikiSnapshot()
+	}
 	a.m.wiki.Slug = pg.Slug
 	a.m.wiki.Title = pg.Frontmatter.Title
 	a.m.wiki.PageType = pg.Frontmatter.PageType
@@ -881,6 +902,7 @@ func (a *App) selectWikiPage(slug string) {
 	}
 	a.m.wiki.Paragraphs = paras
 	a.loadConceptClaims(pg.Slug)
+	a.saveWikiSnapshot()
 }
 
 func (a *App) wikiIncomingBacklinks(slug string) []string {
@@ -951,8 +973,16 @@ func (a *App) loadMapTree(ctx context.Context) {
 		a.m.mapState.AllEdges = nil
 		a.m.mapState.Nodes = nil
 		a.m.mapState.Edges = nil
+		a.m.mapState.ConceptNodes = nil
+		a.m.mapState.ConceptEdges = nil
+		a.m.mapState.TaxonomyNodes = nil
+		a.m.mapState.TaxonomyEdges = nil
+		a.m.mapState.WorksNodes = nil
+		a.m.mapState.WorksEdges = nil
+		a.m.mapTopics = nil
 		return
 	}
+	a.m.mapTopics = append([]model.TopicCluster(nil), mt.Topics...)
 
 	aliasToSlug := map[string]string{}
 	nodeBySlug := map[string]*views.MapNode{}
@@ -1132,12 +1162,53 @@ func (a *App) loadMapTree(ctx context.Context) {
 		allEdges = filteredEdges
 	}
 
-	a.m.mapState.AllNodes = allNodes
-	a.m.mapState.AllEdges = allEdges
-	a.m.mapState.OnlyCompiled = len(a.m.wikiPages) >= 5 && len(allNodes) > 150
-	a.m.mapState.HideOrphans = true
-	a.m.mapState.HideIndex = true
-	a.m.mapState.RebuildVisibleAndLayout()
+	// Attach book tag distributions to concept nodes for tag filtering.
+	if len(mt.ConceptTagCounts) > 0 {
+		tagsBySlug := map[string]map[string]int{}
+		for cid, counts := range mt.ConceptTagCounts {
+			slug := aliasToSlug[cid]
+			if slug == "" {
+				slug = cid
+			}
+			if tagsBySlug[slug] == nil {
+				tagsBySlug[slug] = map[string]int{}
+			}
+			for tag, n := range counts {
+				tagsBySlug[slug][tag] += n
+			}
+		}
+		for i := range allNodes {
+			counts := tagsBySlug[allNodes[i].Slug]
+			if len(counts) == 0 {
+				continue
+			}
+			tags := make([]string, 0, len(counts))
+			for tag := range counts {
+				tags = append(tags, tag)
+			}
+			sort.Strings(tags)
+			allNodes[i].Tags = tags
+		}
+	}
+
+	st := &a.m.mapState
+	st.ConceptNodes = append([]views.MapNode(nil), allNodes...)
+	st.ConceptEdges = append([]views.MapEdge(nil), allEdges...)
+	if st.Mode == "" {
+		st.Mode = "concept"
+	}
+	st.OnlyCompiled = len(a.m.wikiPages) >= 5 && len(allNodes) > 150
+	st.HideOrphans = true
+	st.HideIndex = true
+	st.OnlyCompiled = st.OnlyCompiled && st.Mode == "concept"
+	a.rebuildTaxonomyDataset()
+	a.rebuildWorksDataset(ctx)
+	if st.Mode == "concept" {
+		st.AllNodes = append([]views.MapNode(nil), st.ConceptNodes...)
+		st.AllEdges = append([]views.MapEdge(nil), st.ConceptEdges...)
+		st.RebuildVisibleAndLayout()
+	}
+	a.refreshMapTagChoices()
 }
 
 func (a *App) loadReaderBook(bookID, sectionID, highlight string) {
@@ -1300,6 +1371,20 @@ func (a *App) loadReaderBookCore(bookID, sectionID, highlight, targetBlockID str
 		}
 	}
 
+	a.saveReaderSnapshot()
+	if prevBookID := strings.TrimSpace(a.m.reader.BookID); prevBookID != "" && prevBookID != bk.BookID {
+		a.m.reader.CompareBookID = ""
+		a.m.reader.CompareBookTitle = ""
+		a.m.reader.CompareRevisionID = ""
+		a.m.reader.CompareSectionID = ""
+		a.m.reader.CompareSectionTitle = ""
+		a.m.reader.CompareChapters = nil
+		a.m.reader.ComparePassages = nil
+		a.m.reader.ComparePassageBlocks = nil
+		a.m.reader.ComparePassageMDs = nil
+		a.m.reader.CompareBooks = nil
+		a.m.reader.CompareError = ""
+	}
 	a.m.reader.BookID = bk.BookID
 	a.m.reader.BookTitle = bk.Title
 	a.m.reader.RevisionID = bk.ActiveRevID
@@ -1377,6 +1462,10 @@ func (a *App) loadReaderBookCore(bookID, sectionID, highlight, targetBlockID str
 	if len(passages) > 0 {
 		a.persistReaderPosition(bk.BookID, sectionID, selected)
 	}
+	if a.m.reader.CompareOpen {
+		a.readerCompareChoices()
+	}
+	a.saveReaderSnapshot()
 }
 
 func footnoteLabelFromText(raw string, fallback int) string {
@@ -2548,6 +2637,7 @@ func (a *App) openThreadByID(threadID string, recordHistory bool) {
 		if recordHistory && !a.m.navRestoring {
 			a.pushNav(a.captureNav())
 		}
+		a.saveCurrentDocSnapshot()
 		a.m.thread.ThreadID = th.ID
 		a.m.thread.Title = th.Title
 		a.m.thread.Messages = th.Messages
@@ -2563,6 +2653,7 @@ func (a *App) openThreadByID(threadID string, recordHistory bool) {
 		if len(th.BookIDs) > 0 {
 			a.m.thread.SelectedBookID = th.BookIDs[0]
 		}
+		a.saveThreadSnapshot()
 		a.setActiveTab("thread")
 		return
 	}

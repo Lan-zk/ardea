@@ -132,7 +132,58 @@ type ShelfDefinition struct {
 	Profiles    []string `yaml:"profiles,omitempty" json:"profiles,omitempty"`
 }
 
+// ConceptRelation records a SKOS-style semantic relation anchored on a concept subject.
+type ConceptRelation struct {
+	Subject  string   `yaml:"subject" json:"subject"`
+	Broader  []string `yaml:"broader,omitempty" json:"broader,omitempty"`
+	Narrower []string `yaml:"narrower,omitempty" json:"narrower,omitempty"`
+	Related  []string `yaml:"related,omitempty" json:"related,omitempty"`
+	Source   string   `yaml:"source,omitempty" json:"source,omitempty"`
+}
+
 // CurationTaxonomy maps to curation/taxonomy.yaml.
 type CurationTaxonomy struct {
-	Shelves []ShelfDefinition `yaml:"shelves" json:"shelves"`
+	Shelves   []ShelfDefinition `yaml:"shelves" json:"shelves"`
+	Relations []ConceptRelation `yaml:"relations,omitempty" json:"relations,omitempty"`
+}
+
+// ExpandNarrowerTerms returns up to maxExtra 1-hop narrower terms from human-confirmed
+// SKOS relations whose subject appears in query. Non-human relations (e.g. ai_suggested)
+// and transitive (>1-hop) expansions are ignored.
+func ExpandNarrowerTerms(relations []ConceptRelation, query string, maxExtra int) []string {
+	if len(relations) == 0 || strings.TrimSpace(query) == "" {
+		return nil
+	}
+	if maxExtra <= 0 {
+		maxExtra = 8
+	}
+	lowerQ := strings.ToLower(query)
+	seen := map[string]bool{}
+	var out []string
+	for _, r := range relations {
+		src := strings.ToLower(strings.TrimSpace(r.Source))
+		if src != "" && src != TagSourceHuman {
+			continue
+		}
+		subj := strings.TrimSpace(r.Subject)
+		if subj == "" || !strings.Contains(lowerQ, strings.ToLower(subj)) {
+			continue
+		}
+		for _, n := range r.Narrower {
+			n = strings.TrimSpace(n)
+			if n == "" {
+				continue
+			}
+			ln := strings.ToLower(n)
+			if seen[ln] || strings.Contains(lowerQ, ln) {
+				continue
+			}
+			seen[ln] = true
+			out = append(out, n)
+			if len(out) >= maxExtra {
+				return out
+			}
+		}
+	}
+	return out
 }

@@ -94,6 +94,30 @@ type ReaderViewState struct {
 	OCRNeedsConfig bool
 	OCR            *BookOCRState
 
+	// Synoptic dual-pane comparison (second book/edition or Wiki page).
+	CompareOpen          bool
+	CompareSplit         v.SplitterState
+	CompareMode          string // "book" | "wiki"
+	CompareBookID        string
+	CompareBookTitle     string
+	CompareRevisionID    string
+	CompareSectionID     string
+	CompareSectionTitle  string
+	CompareChapters      []ReaderChapter
+	ComparePassages      []string
+	ComparePassageBlocks []ReaderPassage
+	ComparePassageMDs    []MarkdownBlockState
+	CompareList          v.ListState
+	CompareScrollTo      bool
+	CompareScrollPassage int
+	CompareWikiSlug      string
+	CompareWikiTitle     string
+	CompareWikiMarkdown  string
+	CompareWikiMD        MarkdownBlockState
+	CompareBooks         []BookChoice
+	CompareWikiPages     []BookChoice
+	CompareError         string
+
 	previewLayout pdfPreviewLayout
 }
 
@@ -179,6 +203,14 @@ type ReaderActions struct {
 	OnCancelBookOCR   func()
 	OnKeepBookOCR     func()
 	OnOpenOCRPlugins  func()
+
+	OnToggleCompare        func()
+	OnCompareMode          func(mode string)
+	OnCompareSelectBook    func(bookID string)
+	OnCompareSelectChapter func(sectionID string)
+	OnComparePrevChapter   func()
+	OnCompareNextChapter   func()
+	OnCompareSelectWiki    func(slug string)
 }
 
 // RenderReader renders the seamless chapter sidebar + passage stream.
@@ -228,266 +260,473 @@ func RenderReader(tok Tokens, st *ReaderViewState, act ReaderActions) {
 
 		v.Row().Width(1).FillHeight().Background(tok.Border)
 
-		v.Column().Background(tok.Bg).PadX(36).PadY(22).Gap(12).Grow(1).FillHeight().Children(func() {
-			v.Row().Gap(8).Items(v.Center).Children(func() {
-				v.Column().Gap(2).Grow(1).Shrink(1).Children(func() {
-					v.Text(TruncateLabel(orDefault(st.BookTitle, "原典精读器"), 36)).FontSize(19).Bold().Color(tok.Text).Ellipsis()
-					v.Text(TruncateLabel(orDefault(st.SectionTitle, st.SectionID), 48)).FontSize(12).Color(tok.TextMuted).Ellipsis()
+		if st.CompareOpen {
+			if st.CompareSplit.Ratio <= 0 && st.CompareSplit.Pos <= 0 {
+				st.CompareSplit = v.SplitterState{Pos: 380, Ratio: 0.56}
+			}
+			v.Row().Grow(1).FillHeight().Children(func() {
+				v.Column().Width(st.CompareSplit.Pos).Shrink(0).FillHeight().Children(func() {
+					renderReaderPrimary(tok, st, act, true)
 				})
-				if st.PDFCanPreview {
-					pageLabel := "查看原页对照"
-					if st.PagePreview.Loading {
-						pageLabel = "正在渲染原页..."
-					}
-					if v.Button(pageLabel).Small().Outline().Shrink(0).Clicked() && act.OnRenderPage != nil {
-						act.OnRenderPage(st.PDFPageIndex)
-					}
-				}
-				if v.Button("反链 / 批注").Small().Outline().Shrink(0).Clicked() && act.OnToggleInspector != nil {
-					act.OnToggleInspector()
-				}
+				v.Splitter(&st.CompareSplit).Mins(220, 220)
+				v.Column().Grow(1).FillHeight().Children(func() {
+					renderReaderComparePane(tok, st, act)
+				})
 			})
+		} else {
+			renderReaderPrimary(tok, st, act, false)
+		}
+	})
+}
 
-			v.Row().Height(1).FillWidth().Background(tok.BorderSub)
-
-			ocrAct := BookOCRActions{
-				OnStart:       act.OnStartBookOCR,
-				OnAdopt:       act.OnAdoptBookOCR,
-				OnCancel:      act.OnCancelBookOCR,
-				OnKeep:        act.OnKeepBookOCR,
-				OnOpenPlugins: act.OnOpenOCRPlugins,
+func renderReaderPrimary(tok Tokens, st *ReaderViewState, act ReaderActions, compact bool) {
+	padX := float32(36)
+	if compact {
+		padX = 18
+	}
+	v.Column().Background(tok.Bg).PadX(padX).PadY(22).Gap(12).Grow(1).FillHeight().Children(func() {
+		v.Row().Gap(8).Items(v.Center).Children(func() {
+			v.Column().Gap(2).Grow(1).Shrink(1).Children(func() {
+				v.Text(TruncateLabel(orDefault(st.BookTitle, "原典精读器"), 36)).FontSize(19).Bold().Color(tok.Text).Ellipsis()
+				v.Text(TruncateLabel(orDefault(st.SectionTitle, st.SectionID), 48)).FontSize(12).Color(tok.TextMuted).Ellipsis()
+			})
+			if st.PDFCanPreview {
+				pageLabel := "查看原页对照"
+				if st.PagePreview.Loading {
+					pageLabel = "正在渲染原页..."
+				}
+				if v.Button(pageLabel).Small().Outline().Shrink(0).Clicked() && act.OnRenderPage != nil {
+					act.OnRenderPage(st.PDFPageIndex)
+				}
 			}
-			if st.LowText && (st.OCR == nil || !st.OCR.Active() || (st.OCR.BookID != "" && st.OCR.BookID != st.BookID)) {
-				RenderLowTextGuideEx(tok, st.BookID, LowTextOCRGuide{PluginName: st.OCRPluginName, TargetHint: st.OCRPluginHint, NeedsConfig: st.OCRNeedsConfig}, ocrAct)
+			if v.Button("反链 / 批注").Small().Outline().Shrink(0).Clicked() && act.OnToggleInspector != nil {
+				act.OnToggleInspector()
 			}
-			if st.OCR != nil && st.OCR.Active() && (st.OCR.BookID == "" || st.OCR.BookID == st.BookID) {
-				RenderBookOCRPanel(tok, st.OCR, ocrAct)
+			compareBtn := v.Button("对照分栏").Small().Outline().Shrink(0)
+			if st.CompareOpen {
+				compareBtn = compareBtn.Secondary()
 			}
-
-			if len(st.Passages) == 0 {
-				EmptyState(tok, IconBook, "尚未打开原典章节",
-					"请从「书库」选择一本书，或从 Wiki 点击任意 [^n] 引文跳转至此精读原典上下文。", nil)
-				return
+			if compareBtn.Clicked() && act.OnToggleCompare != nil {
+				act.OnToggleCompare()
 			}
+		})
 
-			renderPagePreview(tok, st, act)
+		v.Row().Height(1).FillWidth().Background(tok.BorderSub)
 
-			chIdx := -1
-			for i, ch := range st.Chapters {
-				if ch.SectionID == st.SectionID {
-					chIdx = i
+		ocrAct := BookOCRActions{
+			OnStart:       act.OnStartBookOCR,
+			OnAdopt:       act.OnAdoptBookOCR,
+			OnCancel:      act.OnCancelBookOCR,
+			OnKeep:        act.OnKeepBookOCR,
+			OnOpenPlugins: act.OnOpenOCRPlugins,
+		}
+		if st.LowText && (st.OCR == nil || !st.OCR.Active() || (st.OCR.BookID != "" && st.OCR.BookID != st.BookID)) {
+			RenderLowTextGuideEx(tok, st.BookID, LowTextOCRGuide{PluginName: st.OCRPluginName, TargetHint: st.OCRPluginHint, NeedsConfig: st.OCRNeedsConfig}, ocrAct)
+		}
+		if st.OCR != nil && st.OCR.Active() && (st.OCR.BookID == "" || st.OCR.BookID == st.BookID) {
+			RenderBookOCRPanel(tok, st.OCR, ocrAct)
+		}
+
+		if len(st.Passages) == 0 {
+			EmptyState(tok, IconBook, "尚未打开原典章节",
+				"请从「书库」选择一本书，或从 Wiki 点击任意 [^n] 引文跳转至此精读原典上下文。", nil)
+			return
+		}
+
+		renderPagePreview(tok, st, act)
+
+		chIdx := -1
+		for i, ch := range st.Chapters {
+			if ch.SectionID == st.SectionID {
+				chIdx = i
+				break
+			}
+		}
+		hasPrev := chIdx > 0
+		hasNext := chIdx >= 0 && chIdx < len(st.Chapters)-1
+		renderFindControls := func(fill bool) {
+			v.Icon(IconSearch).Size(12, 12).Color(tok.TextFaint)
+			var findField v.Box
+			if fill {
+				findField = v.TextField(&st.FindQuery, "章节内查找", "章节内查找...").Grow(1)
+			} else {
+				findField = v.TextField(&st.FindQuery, "章节内查找", "章节内查找...").Width(160)
+			}
+			findChanged := findField.Changed()
+			findSubmitted := findField.Submitted()
+			findMatches := ReaderFindMatches(st.Passages, st.FindQuery)
+			if findChanged || findSubmitted {
+				st.FindMatch = 0
+			}
+			if strings.TrimSpace(st.FindQuery) != "" {
+				if len(findMatches) == 0 {
+					v.Text("无匹配").FontSize(11).Color(tok.TextFaint)
+				} else {
+					matchPos := st.FindMatch
+					if matchPos < 0 || matchPos >= len(findMatches) {
+						matchPos = 0
+					}
+					v.Text(fmt.Sprintf("%d / %d", matchPos+1, len(findMatches))).FontSize(11).Color(tok.TextMuted)
+					if findSubmitted && act.OnJumpPassage != nil {
+						act.OnJumpPassage(findMatches[matchPos])
+					}
+					if v.Button("上一处").XSmall().Outline().Clicked() {
+						n := (matchPos - 1 + len(findMatches)) % len(findMatches)
+						st.FindMatch = n
+						if act.OnJumpPassage != nil {
+							act.OnJumpPassage(findMatches[n])
+						} else {
+							st.SelectedPassage = findMatches[n]
+						}
+					}
+					if v.Button("下一处").XSmall().Outline().Clicked() {
+						n := (matchPos + 1) % len(findMatches)
+						st.FindMatch = n
+						if act.OnJumpPassage != nil {
+							act.OnJumpPassage(findMatches[n])
+						} else {
+							st.SelectedPassage = findMatches[n]
+						}
+					}
+				}
+			}
+		}
+		v.Row().Gap(6).Items(v.Center).Children(func() {
+			if v.Button("上一章").XSmall().Outline().Disabled(!hasPrev || act.OnPrevChapter == nil).Clicked() && hasPrev && act.OnPrevChapter != nil {
+				act.OnPrevChapter()
+			}
+			if v.Button("下一章").XSmall().Outline().Disabled(!hasNext || act.OnNextChapter == nil).Clicked() && hasNext && act.OnNextChapter != nil {
+				act.OnNextChapter()
+			}
+			if !compact {
+				v.Spacer()
+				renderFindControls(false)
+			}
+		})
+		if compact {
+			v.Row().Gap(6).Items(v.Center).Children(func() {
+				renderFindControls(true)
+			})
+		}
+
+		targetIdx := -1
+		if st.TargetBlockID != "" {
+			for i, meta := range st.PassageBlocks {
+				if meta.BlockID == st.TargetBlockID {
+					targetIdx = i
 					break
 				}
-			}
-			hasPrev := chIdx > 0
-			hasNext := chIdx >= 0 && chIdx < len(st.Chapters)-1
-			v.Row().Gap(6).Items(v.Center).Children(func() {
-				if v.Button("上一章").XSmall().Outline().Disabled(!hasPrev || act.OnPrevChapter == nil).Clicked() && hasPrev && act.OnPrevChapter != nil {
-					act.OnPrevChapter()
-				}
-				if v.Button("下一章").XSmall().Outline().Disabled(!hasNext || act.OnNextChapter == nil).Clicked() && hasNext && act.OnNextChapter != nil {
-					act.OnNextChapter()
-				}
-				v.Spacer()
-				v.Icon(IconSearch).Size(12, 12).Color(tok.TextFaint)
-				findField := v.TextField(&st.FindQuery, "章节内查找", "章节内查找...").Width(160)
-				findChanged := findField.Changed()
-				findSubmitted := findField.Submitted()
-				findMatches := ReaderFindMatches(st.Passages, st.FindQuery)
-				if findChanged || findSubmitted {
-					st.FindMatch = 0
-				}
-				if strings.TrimSpace(st.FindQuery) != "" {
-					if len(findMatches) == 0 {
-						v.Text("无匹配").FontSize(11).Color(tok.TextFaint)
-					} else {
-						matchPos := st.FindMatch
-						if matchPos < 0 || matchPos >= len(findMatches) {
-							matchPos = 0
-						}
-						v.Text(fmt.Sprintf("%d / %d", matchPos+1, len(findMatches))).FontSize(11).Color(tok.TextMuted)
-						if findSubmitted && act.OnJumpPassage != nil {
-							act.OnJumpPassage(findMatches[matchPos])
-						}
-						if v.Button("上一处").XSmall().Outline().Clicked() {
-							n := (matchPos - 1 + len(findMatches)) % len(findMatches)
-							st.FindMatch = n
-							if act.OnJumpPassage != nil {
-								act.OnJumpPassage(findMatches[n])
-							} else {
-								st.SelectedPassage = findMatches[n]
-							}
-						}
-						if v.Button("下一处").XSmall().Outline().Clicked() {
-							n := (matchPos + 1) % len(findMatches)
-							st.FindMatch = n
-							if act.OnJumpPassage != nil {
-								act.OnJumpPassage(findMatches[n])
-							} else {
-								st.SelectedPassage = findMatches[n]
-							}
-						}
-					}
-				}
-			})
-
-			targetIdx := -1
-			if st.TargetBlockID != "" {
-				for i, meta := range st.PassageBlocks {
-					if meta.BlockID == st.TargetBlockID {
+				for _, blk := range meta.Blocks {
+					if blk.BlockID == st.TargetBlockID {
 						targetIdx = i
 						break
 					}
-					for _, blk := range meta.Blocks {
-						if blk.BlockID == st.TargetBlockID {
-							targetIdx = i
-							break
-						}
-					}
-					if targetIdx >= 0 {
-						break
-					}
+				}
+				if targetIdx >= 0 {
+					break
 				}
 			}
-			fnTargetIdx := -1
-			if st.HighlightFootnoteID != "" {
-				for i, meta := range st.PassageBlocks {
-					if meta.BlockID == st.HighlightFootnoteID {
+		}
+		fnTargetIdx := -1
+		if st.HighlightFootnoteID != "" {
+			for i, meta := range st.PassageBlocks {
+				if meta.BlockID == st.HighlightFootnoteID {
+					fnTargetIdx = i
+					break
+				}
+				for _, blk := range meta.Blocks {
+					if blk.BlockID == st.HighlightFootnoteID {
 						fnTargetIdx = i
 						break
 					}
-					for _, blk := range meta.Blocks {
-						if blk.BlockID == st.HighlightFootnoteID {
-							fnTargetIdx = i
-							break
-						}
-					}
-					if fnTargetIdx >= 0 {
+				}
+				if fnTargetIdx >= 0 {
+					break
+				}
+			}
+		}
+		if st.TargetBlockID != "" && targetIdx < 0 && st.Highlight == "" {
+			for i, meta := range st.PassageBlocks {
+				for _, blk := range meta.Blocks {
+					if blk.BlockID == st.TargetBlockID {
+						targetIdx = i
 						break
 					}
 				}
 			}
-			if st.TargetBlockID != "" && targetIdx < 0 && st.Highlight == "" {
-				for i, meta := range st.PassageBlocks {
-					for _, blk := range meta.Blocks {
-						if blk.BlockID == st.TargetBlockID {
-							targetIdx = i
-							break
-						}
+		}
+
+		findMatches := ReaderFindMatches(st.Passages, st.FindQuery)
+		findSet := make(map[int]bool, len(findMatches))
+		for _, mi := range findMatches {
+			findSet[mi] = true
+		}
+
+		if len(st.PassageMDs) != len(st.Passages) {
+			st.PassageMDs = make([]MarkdownBlockState, len(st.Passages))
+		}
+		if st.ScrollToPassage {
+			idx := st.ScrollPassage
+			if idx < 0 {
+				idx = 0
+			}
+			if idx >= len(st.Passages) {
+				idx = len(st.Passages) - 1
+			}
+			if idx >= 0 {
+				st.ListState.ScrollTo(idx, v.ListCenter)
+			}
+			st.ScrollToPassage = false
+		}
+		v.List(&st.ListState, len(st.Passages), func(r v.ListRow) {
+			text := st.Passages[r.Index]
+			highlighted := (targetIdx >= 0 && r.Index == targetIdx) ||
+				(targetIdx < 0 && st.Highlight != "" && strings.Contains(text, st.Highlight)) ||
+				(fnTargetIdx >= 0 && r.Index == fnTargetIdx)
+			selected := r.Index == st.SelectedPassage && len(st.PassageBlocks) == len(st.Passages)
+			if highlighted {
+				r.Element.Background(tok.WarnBg).Border(1, tok.WarnFg).Radius(8).PadX(18).PadY(13).MarginBottom(10).MaxWidth(720)
+			} else if selected {
+				r.Element.Background(tok.CardAlt).Border(1, tok.Border).Radius(8).PadX(18).PadY(13).MarginBottom(10).MaxWidth(720)
+			} else if findSet[r.Index] {
+				r.Element.Background(tok.AccentSoft).Border(1, tok.Accent).Radius(8).PadX(18).PadY(13).MarginBottom(10).MaxWidth(720)
+			} else {
+				r.Element.Background(tok.Bg).PadX(4).PadY(8).MarginBottom(6).MaxWidth(720)
+			}
+			idx := r.Index
+			selectOpts := MarkdownBlockOpts{
+				Size:       tok.FontSize + 1.5,
+				LineHeight: (tok.FontSize + 1.5) * 1.75,
+				OnSelectText: func(sel string) {
+					st.SelectedPassage = idx
+					if act.OnSelectPassage != nil {
+						act.OnSelectPassage(idx, sel)
 					}
-				}
+				},
 			}
-
-			findMatches := ReaderFindMatches(st.Passages, st.FindQuery)
-			findSet := make(map[int]bool, len(findMatches))
-			for _, mi := range findMatches {
-				findSet[mi] = true
+			if r.Index >= len(st.PassageBlocks) {
+				RenderMarkdownBlock(tok, &st.PassageMDs[r.Index], fmt.Sprintf("原典段落 %d", r.Index+1), text, selectOpts)
+				return
 			}
-
-			if len(st.PassageMDs) != len(st.Passages) {
-				st.PassageMDs = make([]MarkdownBlockState, len(st.Passages))
+			meta := st.PassageBlocks[r.Index]
+			var fnRefs []model.FootnoteRef
+			for _, blk := range meta.Blocks {
+				fnRefs = append(fnRefs, blk.FootnoteRefs...)
 			}
-			if st.ScrollToPassage {
-				idx := st.ScrollPassage
-				if idx < 0 {
-					idx = 0
-				}
-				if idx >= len(st.Passages) {
-					idx = len(st.Passages) - 1
-				}
-				if idx >= 0 {
-					st.ListState.ScrollTo(idx, v.ListCenter)
-				}
-				st.ScrollToPassage = false
-			}
-			v.List(&st.ListState, len(st.Passages), func(r v.ListRow) {
-				text := st.Passages[r.Index]
-				highlighted := (targetIdx >= 0 && r.Index == targetIdx) ||
-					(targetIdx < 0 && st.Highlight != "" && strings.Contains(text, st.Highlight)) ||
-					(fnTargetIdx >= 0 && r.Index == fnTargetIdx)
-				selected := r.Index == st.SelectedPassage && len(st.PassageBlocks) == len(st.Passages)
-				if highlighted {
-					r.Element.Background(tok.WarnBg).Border(1, tok.WarnFg).Radius(8).PadX(18).PadY(13).MarginBottom(10).MaxWidth(720)
-				} else if selected {
-					r.Element.Background(tok.CardAlt).Border(1, tok.Border).Radius(8).PadX(18).PadY(13).MarginBottom(10).MaxWidth(720)
-				} else if findSet[r.Index] {
-					r.Element.Background(tok.AccentSoft).Border(1, tok.Accent).Radius(8).PadX(18).PadY(13).MarginBottom(10).MaxWidth(720)
-				} else {
-					r.Element.Background(tok.Bg).PadX(4).PadY(8).MarginBottom(6).MaxWidth(720)
-				}
-				idx := r.Index
-				selectOpts := MarkdownBlockOpts{
-					Size:       tok.FontSize + 1.5,
-					LineHeight: (tok.FontSize + 1.5) * 1.75,
-					OnSelectText: func(sel string) {
-						st.SelectedPassage = idx
-						if act.OnSelectPassage != nil {
-							act.OnSelectPassage(idx, sel)
-						}
-					},
-				}
-				if r.Index >= len(st.PassageBlocks) {
-					RenderMarkdownBlock(tok, &st.PassageMDs[r.Index], fmt.Sprintf("原典段落 %d", r.Index+1), text, selectOpts)
-					return
-				}
-				meta := st.PassageBlocks[r.Index]
-				var fnRefs []model.FootnoteRef
-				for _, blk := range meta.Blocks {
-					fnRefs = append(fnRefs, blk.FootnoteRefs...)
-				}
-				v.Column().Gap(4).FillWidth().Children(func() {
-					RenderMarkdownBlock(tok, &st.PassageMDs[r.Index], fmt.Sprintf("原典段落 %d", r.Index+1), text, selectOpts)
-					v.Row().Gap(6).Items(v.Center).Children(func() {
-						if meta.PageLabel != "" {
-							v.Text("页标 " + meta.PageLabel).FontSize(10.5).Color(tok.TextFaint)
-						}
-						for fi, ref := range fnRefs {
-							fnRef := ref
-							label := orDefault(strings.TrimSpace(fnRef.Label), "注")
-							v.Key("fnref:" + fmt.Sprintf("%d:%d", idx, fi))
-							if v.Button("[" + label + "]").XSmall().Ghost().Tooltip("查看脚注").Clicked() {
-								st.HighlightFootnoteID = fnRef.FootnoteID
-								st.FootnotesCollapsed = false
-								for fni, fn := range st.Footnotes {
-									if fn.BlockID == fnRef.FootnoteID {
-										st.FootnoteScroll = true
-										st.FootnoteScrollIndex = fni
-										break
-									}
+			v.Column().Gap(4).FillWidth().Children(func() {
+				RenderMarkdownBlock(tok, &st.PassageMDs[r.Index], fmt.Sprintf("原典段落 %d", r.Index+1), text, selectOpts)
+				v.Row().Gap(6).Items(v.Center).Children(func() {
+					if meta.PageLabel != "" {
+						v.Text("页标 " + meta.PageLabel).FontSize(10.5).Color(tok.TextFaint)
+					}
+					for fi, ref := range fnRefs {
+						fnRef := ref
+						label := orDefault(strings.TrimSpace(fnRef.Label), "注")
+						v.Key("fnref:" + fmt.Sprintf("%d:%d", idx, fi))
+						if v.Button("[" + label + "]").XSmall().Ghost().Tooltip("查看脚注").Clicked() {
+							st.HighlightFootnoteID = fnRef.FootnoteID
+							st.FootnotesCollapsed = false
+							for fni, fn := range st.Footnotes {
+								if fn.BlockID == fnRef.FootnoteID {
+									st.FootnoteScroll = true
+									st.FootnoteScrollIndex = fni
+									break
 								}
 							}
 						}
-						if st.SelectedPassage == r.Index {
-							v.Text(fmt.Sprintf("已选为批注段落 · 第 %d 段", r.Index+1)).FontSize(10.5).Bold().Color(tok.AccentText)
-						}
-						v.Spacer()
-						if v.Button("摘录此段").XSmall().Ghost().Clicked() {
-							st.SelectedPassage = idx
-							if act.OnQuotePassage != nil {
-								act.OnQuotePassage(idx)
-							}
-						}
-					})
+					}
 					if st.SelectedPassage == r.Index {
-						v.Row().Gap(6).Items(v.Center).Children(func() {
-							if v.Button("钉入证据板").XSmall().Outline().Clicked() && act.OnPinPassage != nil {
-								act.OnPinPassage(idx)
-							}
-							if v.Button("基于选中段落继续提问").XSmall().Secondary().Clicked() && act.OnAskPassage != nil {
-								act.OnAskPassage(idx)
-							}
-						})
+						v.Text(fmt.Sprintf("已选为批注段落 · 第 %d 段", r.Index+1)).FontSize(10.5).Bold().Color(tok.AccentText)
+					}
+					v.Spacer()
+					if v.Button("摘录此段").XSmall().Ghost().Clicked() {
+						st.SelectedPassage = idx
+						if act.OnQuotePassage != nil {
+							act.OnQuotePassage(idx)
+						}
 					}
 				})
-			}).Grow(1)
-			if len(st.Footnotes) > 0 {
-				renderReaderFootnotes(tok, st)
-			}
-			if st.BookIsPDF && len(st.PassageBlocks) > 0 && !st.PDFCanPreview {
-				v.Text("当前段落未包含 PDF 物理页码定位。").FontSize(11).Color(tok.TextFaint)
+				if st.SelectedPassage == r.Index {
+					v.Row().Gap(6).Items(v.Center).Children(func() {
+						if v.Button("钉入证据板").XSmall().Outline().Clicked() && act.OnPinPassage != nil {
+							act.OnPinPassage(idx)
+						}
+						if v.Button("基于选中段落继续提问").XSmall().Secondary().Clicked() && act.OnAskPassage != nil {
+							act.OnAskPassage(idx)
+						}
+					})
+				}
+			})
+		}).Grow(1)
+		if len(st.Footnotes) > 0 {
+			renderReaderFootnotes(tok, st)
+		}
+		if st.BookIsPDF && len(st.PassageBlocks) > 0 && !st.PDFCanPreview {
+			v.Text("当前段落未包含 PDF 物理页码定位。").FontSize(11).Color(tok.TextFaint)
+		}
+	})
+}
+
+func renderReaderComparePane(tok Tokens, st *ReaderViewState, act ReaderActions) {
+	if st.CompareMode == "" {
+		st.CompareMode = "book"
+	}
+	v.Column().FillHeight().Background(tok.CardAlt).PadX(14).PadY(14).Gap(8).Children(func() {
+		v.Row().Gap(6).Items(v.Center).Children(func() {
+			v.Text("对照分栏").FontSize(13).Bold().Color(tok.Text).Grow(1)
+			if v.Button("关闭对照").XSmall().Ghost().Clicked() && act.OnToggleCompare != nil {
+				act.OnToggleCompare()
 			}
 		})
+		v.Row().Background(tok.BorderSub).Radius(7).Pad(2).Gap(2).Shrink(0).Children(func() {
+			if segBtn(tok, "书籍对照", st.CompareMode != "wiki") {
+				if st.CompareMode != "book" && act.OnCompareMode != nil {
+					act.OnCompareMode("book")
+				}
+			}
+			if segBtn(tok, "Wiki 对照", st.CompareMode == "wiki") {
+				if st.CompareMode != "wiki" && act.OnCompareMode != nil {
+					act.OnCompareMode("wiki")
+				}
+			}
+		})
+		if st.CompareError != "" {
+			v.Wrap(st.CompareError).FontSize(11.5).Color(tok.TextMuted)
+			return
+		}
+		if st.CompareMode == "wiki" {
+			renderReaderCompareWiki(tok, st, act)
+			return
+		}
+		renderReaderCompareBook(tok, st, act)
 	})
+}
+
+func renderReaderCompareBook(tok Tokens, st *ReaderViewState, act ReaderActions) {
+	if len(st.CompareBooks) > 0 {
+		keys, labels := compareChoiceArgs(st.CompareBooks, st.CompareBookID)
+		next := st.CompareBookID
+		if v.Select(&next, keys, func(k string) string { return labels[k] }).FillWidth().Changed() && next != st.CompareBookID && act.OnCompareSelectBook != nil {
+			act.OnCompareSelectBook(next)
+		}
+	}
+	if st.CompareBookID == "" {
+		v.Wrap("暂无可对照的书籍，可切换到「Wiki 对照」。").FontSize(11.5).Color(tok.TextMuted)
+		return
+	}
+	v.Row().Gap(4).Items(v.Center).Children(func() {
+		v.Text(TruncateLabel(orDefault(st.CompareBookTitle, st.CompareBookID), 24)).FontSize(12).Bold().Color(tok.Text).Grow(1).Ellipsis()
+	})
+	chIdx := -1
+	for i, ch := range st.CompareChapters {
+		if ch.SectionID == st.CompareSectionID {
+			chIdx = i
+			break
+		}
+	}
+	hasPrev := chIdx > 0
+	hasNext := chIdx >= 0 && chIdx < len(st.CompareChapters)-1
+	v.Row().Gap(4).Items(v.Center).Children(func() {
+		if v.Button("对照上一章").XSmall().Outline().Disabled(!hasPrev || act.OnComparePrevChapter == nil).Clicked() && hasPrev && act.OnComparePrevChapter != nil {
+			act.OnComparePrevChapter()
+		}
+		if v.Button("对照下一章").XSmall().Outline().Disabled(!hasNext || act.OnCompareNextChapter == nil).Clicked() && hasNext && act.OnCompareNextChapter != nil {
+			act.OnCompareNextChapter()
+		}
+	})
+	if len(st.CompareChapters) > 0 {
+		keys := make([]string, 0, len(st.CompareChapters)+1)
+		labels := make(map[string]string, len(st.CompareChapters)+1)
+		for _, ch := range st.CompareChapters {
+			if _, ok := labels[ch.SectionID]; ok {
+				continue
+			}
+			keys = append(keys, ch.SectionID)
+			labels[ch.SectionID] = orDefault(ch.Title, ch.SectionID)
+		}
+		if _, ok := labels[st.CompareSectionID]; !ok && st.CompareSectionID != "" {
+			keys = append(keys, st.CompareSectionID)
+			labels[st.CompareSectionID] = st.CompareSectionID
+		}
+		next := st.CompareSectionID
+		if v.Select(&next, keys, func(k string) string { return labels[k] }).FillWidth().Changed() && next != st.CompareSectionID && act.OnCompareSelectChapter != nil {
+			act.OnCompareSelectChapter(next)
+		}
+	}
+	v.Text(TruncateLabel(orDefault(st.CompareSectionTitle, st.CompareSectionID), 40)).FontSize(11).Color(tok.TextMuted).Ellipsis()
+	if len(st.ComparePassages) == 0 {
+		v.Wrap("该章节暂无可显示段落。").FontSize(11.5).Color(tok.TextMuted)
+		return
+	}
+	if len(st.ComparePassageMDs) != len(st.ComparePassages) {
+		st.ComparePassageMDs = make([]MarkdownBlockState, len(st.ComparePassages))
+	}
+	if st.CompareScrollTo {
+		idx := st.CompareScrollPassage
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(st.ComparePassages) {
+			idx = len(st.ComparePassages) - 1
+		}
+		if idx >= 0 {
+			st.CompareList.ScrollTo(idx, v.ListCenter)
+		}
+		st.CompareScrollTo = false
+	}
+	v.List(&st.CompareList, len(st.ComparePassages), func(r v.ListRow) {
+		v.Column().Gap(4).MarginBottom(8).Children(func() {
+			RenderMarkdownBlock(tok, &st.ComparePassageMDs[r.Index], fmt.Sprintf("对照段落 %d", r.Index+1), st.ComparePassages[r.Index], MarkdownBlockOpts{
+				Size:       tok.FontSize + 0.5,
+				LineHeight: (tok.FontSize + 0.5) * 1.7,
+			})
+		})
+	}).Grow(1)
+}
+
+func renderReaderCompareWiki(tok Tokens, st *ReaderViewState, act ReaderActions) {
+	if len(st.CompareWikiPages) > 0 {
+		keys, labels := compareChoiceArgs(st.CompareWikiPages, st.CompareWikiSlug)
+		next := st.CompareWikiSlug
+		if v.Select(&next, keys, func(k string) string { return labels[k] }).FillWidth().Changed() && next != st.CompareWikiSlug && act.OnCompareSelectWiki != nil {
+			act.OnCompareSelectWiki(next)
+		}
+	}
+	if st.CompareWikiSlug == "" {
+		v.Wrap("暂无可对照的 Wiki 页面。").FontSize(11.5).Color(tok.TextMuted)
+		return
+	}
+	v.Text(TruncateLabel(orDefault(st.CompareWikiTitle, st.CompareWikiSlug), 30)).FontSize(12).Bold().Color(tok.Text).Ellipsis()
+	v.Scroll().Grow(1).Children(func() {
+		v.Column().Gap(8).PadX(4).PadY(2).Children(func() {
+			RenderMarkdownBlock(tok, &st.CompareWikiMD, "对照 Wiki 正文", orDefault(st.CompareWikiMarkdown, "（空页面）"), MarkdownBlockOpts{
+				Size:       tok.FontSize,
+				LineHeight: tok.FontSize * 1.75,
+			})
+		})
+	})
+}
+
+func compareChoiceArgs(opts []BookChoice, current string) ([]string, map[string]string) {
+	keys := make([]string, 0, len(opts)+1)
+	labels := make(map[string]string, len(opts)+1)
+	for _, o := range opts {
+		if _, ok := labels[o.ID]; ok {
+			continue
+		}
+		keys = append(keys, o.ID)
+		labels[o.ID] = orDefault(o.Title, o.ID)
+	}
+	if current != "" {
+		if _, ok := labels[current]; !ok {
+			keys = append(keys, current)
+			labels[current] = current
+		}
+	} else if len(keys) == 0 {
+		keys = append(keys, "")
+		labels[""] = "暂无可选项"
+	}
+	return keys, labels
 }
 
 // ReaderFindMatches returns passage indices whose text contains query (case-insensitive).

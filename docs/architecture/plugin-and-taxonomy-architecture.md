@@ -1,6 +1,6 @@
 # Ardea 单主书库分面分类、解析插件与导入事务架构规范（演进提案）
 
-> **文档定位**：本文档是对现行 [Ardea 架构设计规范（v1.1）](design.md) 与 [Ardea 工程契约规范](contracts.md) 的下一阶段架构演进规范，综合了两轮 Codex（`gpt-6.3-astra`，`effort=high`）独立源码评审与收敛讨论，**尚未进入代码实现**（实现并验收后再同步回写 `design.md` 与 `contracts.md`）。
+> **文档定位**：本文档定义 Ardea 的单主书库分面分类（`books.yaml` / `pins.yaml` / `taxonomy.yaml` 含 `shelves` 与人工确认 SKOS `relations`）、统一 `Scope` 过滤、单一 `parser` 插件协议、`workspace/` 用户资产隔离（含 `pinboard.json` 与 `SelectedEvidence` 结构化产出）与导入事务架构，核心能力已随 Waves S0–S4 落地实现并同步归档至 [工程契约规范](contracts.md)。
 >
 > **工程红线**：严格遵守项目 [AGENTS.md](../../AGENTS.md) —— **效果优先于技术指标**、核心纯 Go（禁止 Rust）、默认依赖宽松协议（MIT / BSD / Apache-2.0，严禁将 GPL / AGPL 或专有视觉依赖内置进主仓）、强制真实模型闸门、禁止静默降级与幻觉补白。
 

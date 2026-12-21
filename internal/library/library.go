@@ -321,6 +321,7 @@ func LoadCurationTaxonomy(dir string) (model.CurationTaxonomy, error) {
 	if ct.Shelves == nil {
 		ct.Shelves = []model.ShelfDefinition{}
 	}
+	ct.Relations = normalizeConceptRelations(ct.Relations)
 	return ct, nil
 }
 
@@ -361,11 +362,36 @@ func SaveCurationTaxonomy(root string, ct model.CurationTaxonomy) error {
 			ct.Shelves[i].Profiles[j] = model.NormalizeProfile(ct.Shelves[i].Profiles[j])
 		}
 	}
+	ct.Relations = normalizeConceptRelations(ct.Relations)
 	raw, err := yaml.Marshal(ct)
 	if err != nil {
 		return fmt.Errorf("marshal curation taxonomy: %w", err)
 	}
 	return writeFileAtomic(filepath.Join(root, "curation", "taxonomy.yaml"), raw, 0o644)
+}
+
+func normalizeConceptRelations(in []model.ConceptRelation) []model.ConceptRelation {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]model.ConceptRelation, 0, len(in))
+	for _, r := range in {
+		subj := strings.TrimSpace(r.Subject)
+		if subj == "" {
+			continue
+		}
+		out = append(out, model.ConceptRelation{
+			Subject:  subj,
+			Broader:  model.NormalizeTags(r.Broader),
+			Narrower: model.NormalizeTags(r.Narrower),
+			Related:  model.NormalizeTags(r.Related),
+			Source:   strings.TrimSpace(r.Source),
+		})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // Classification returns the effective classification for a book. A recorded

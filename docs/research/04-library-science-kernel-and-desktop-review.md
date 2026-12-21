@@ -227,3 +227,19 @@
 9. **John Unsworth (2000)** — *Scholarly Primitives: what methods do humanities researchers have in common, and how might our tools reflect this?*（学术工作流七大原语）。
 10. **Peter Pirolli & Stuart Card (2005)** — *The Sensemaking Process and Leverage Points for Analyst Technology as Identified Through Cognitive Task Analysis*（信息觅食与意义建构双循环）。
 11. **University of Washington Libraries** — *Source Types: Primary, Secondary, and Tertiary Sources*（文献证据层级对研究问题的依赖性）。
+
+---
+
+## 八、实施验收记录（Waves S0–S4）
+
+上述路线图已按 Wave S0 → S4 依次落地并通过全量构建与交叉编译门禁（`make check && make check-cross`）：
+
+1. **Wave S0（信任止血与安全）**：修复人工编辑保护、`Query` 引文白名单与范围外透明提示、`Lint` 孤立/待核实/未引断言检查及安全卫生基线。
+2. **Wave S1（知识质量与大库基线）**：落地 [quality_baseline_test.go](../../internal/eval/quality_baseline_test.go) 10 项确定性基线测试及大库规模基准。
+3. **Wave S2（单主书库与统一发现）**：完成单源策展自动迁移（`books.yaml` / `pins.yaml` / `taxonomy.yaml`）、`index_only`、`work_id` 采样平衡、统一加权 RRF 检索、`ListBookStats` / `ListSectionFootnotes`；桌面端上线分组全文检索页、Wiki 真入链与 H2 TOC、Reader 脚注/BlockID 精确定位/上下章/阅读位置与前进后退、Library 书籍档案/书架/删书与重解析、Health `needs_review` 核验队列。
+4. **Wave S3（归属精度、派生索引与证据板）**：
+   - 内核：实现 EPUB 多创作者/贡献者与 `ClassifySectionZone` 副文本归属、`work` 页型、同义词多数投票与短 ID 消歧、S3 按作品饱和去重与 `TopicID` Jaccard 稳定性、SQLite 可重建 `cards`/`claims`/`card_mentions`/`card_concepts` 索引、`PreflightQuery` / `VerifyQueryRef` / `PromoteQueryRefsAndSaveNote` 与 `SelectedEvidence` 严格证据问答。
+   - 桌面：上线 Inspector `观点`（区分直接命题与折叠同节非直接命题）与 `证据板`（钉入/排序备注/实时核验/仅基于证据板提问）、Thread 多选范围芯片/前置探测/`qref_*` 引用芯片与保存笔记晋升、Reader 段落直达提问与 Health 未收著作候选列表。
+5. **Wave S4（研究综合、双栏对照与 SKOS BT/NT）**：
+   - 内核：支持证据板驱动 `md`/`outline` 产出与 `QueryRef` 核验、`topic.toml` 馆藏接地阅读路径、人工确认 1-hop SKOS `relations` 持久化与 `Search`/`Query` 窄扩展。
+   - 桌面：上线 Outputs 证据板生成综述/大纲与核验状态（按用户优先级延后繁重 PPT 编辑/翻页功能）、多实例文档标签页与 Reader `v.Splitter` 双栏对照精读、三视图知识地图（共现网 / 层级主题 BT/NT / 著作与提及对话网）及 SKOS 人工关系编辑；同步更新 [AGENTS.md](../../AGENTS.md) 与架构文档。

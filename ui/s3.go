@@ -360,6 +360,7 @@ func (a *App) queryRefFromSearchHit(hit views.SearchHitItem) (workspace.QueryRef
 
 func (a *App) syncPinboardView() {
 	a.m.inspector.Pinboard = a.m.pinboard.Items
+	a.m.outputs.PinboardCount = len(a.m.pinboard.Items)
 	if a.m.inspector.PinboardStatus == nil {
 		a.m.inspector.PinboardStatus = map[string]string{}
 	}

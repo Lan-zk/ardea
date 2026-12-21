@@ -398,7 +398,8 @@ func (a *App) draw() {
 }
 
 func (a *App) activateTab(key string) {
-	if key == "" || key == a.m.active {
+	target := a.normalizeTabKey(key)
+	if target == "" || target == a.currentTabKey() {
 		a.setActiveTab(key)
 		return
 	}
@@ -410,19 +411,27 @@ func (a *App) activateTab(key string) {
 
 // setActiveTab switches the active tab without touching back/forward history.
 func (a *App) setActiveTab(key string) {
-	a.m.active = key
-	if !viewSupportsInspector(key) {
-		a.m.inspector.Open = false
-	}
-	if key == "health" {
-		a.refreshHealthQueues()
-	}
-	for _, t := range a.m.openTabs {
-		if t == key {
-			return
+	target := a.normalizeTabKey(key)
+	cur := a.currentTabKey()
+	if target != "" && target != cur {
+		a.saveCurrentDocSnapshot()
+		if strings.Contains(target, ":") && isDocTabKind(docTabKind(target)) {
+			a.restoreDocTabKey(target)
 		}
 	}
-	a.m.openTabs = append(a.m.openTabs, key)
+	kind := docTabKind(target)
+	if isDocTabKind(kind) {
+		a.m.active = kind
+	} else {
+		a.m.active = target
+	}
+	if !viewSupportsInspector(target) {
+		a.m.inspector.Open = false
+	}
+	if kind == "health" || target == "health" {
+		a.refreshHealthQueues()
+	}
+	a.ensureOpenTab(target)
 }
 
 func (a *App) refreshHealthQueues() {
@@ -438,7 +447,7 @@ func (a *App) refreshHealthQueues() {
 }
 
 func viewSupportsInspector(key string) bool {
-	switch key {
+	switch docTabKind(key) {
 	case "wiki", "reader", "thread", "outputs":
 		return true
 	default:
@@ -447,32 +456,21 @@ func viewSupportsInspector(key string) bool {
 }
 
 func (a *App) closeTab(tabKey string) {
-	if len(a.m.openTabs) <= 1 {
-		return
-	}
-	var next []string
-	for _, t := range a.m.openTabs {
-		if t != tabKey {
-			next = append(next, t)
-		}
-	}
-	a.m.openTabs = next
-	if a.m.active == tabKey && len(next) > 0 {
-		a.activateTab(next[len(next)-1])
-	}
+	a.closeTabKey(tabKey)
 }
 
 func (a *App) closeActiveTab() {
-	a.closeTab(a.m.active)
+	a.closeTabKey(a.currentTabKey())
 }
 
 func (a *App) cycleTab(delta int) {
 	if len(a.m.openTabs) <= 1 {
 		return
 	}
+	cur := a.currentTabKey()
 	idx := 0
 	for i, t := range a.m.openTabs {
-		if t == a.m.active {
+		if t == cur || (!strings.Contains(t, ":") && docTabKind(cur) == t) {
 			idx = i
 			break
 		}
@@ -483,7 +481,7 @@ func (a *App) cycleTab(delta int) {
 }
 
 func tabIcon(key string) gfx.Icon {
-	switch key {
+	switch docTabKind(key) {
 	case "library":
 		return views.IconLibrary
 	case "wiki":
@@ -529,10 +527,27 @@ func visibleTabSlice(tabs []string, active string, maxVisible int) []string {
 }
 
 func (a *App) tabDisplayTitle(key string) string {
-	switch key {
+	kind := docTabKind(key)
+	id := ""
+	if strings.Contains(key, ":") {
+		id = strings.TrimPrefix(key, kind+":")
+	}
+	switch kind {
 	case "library":
 		return "书库"
 	case "wiki":
+		if id != "" {
+			if pg := a.m.wikiPages[id]; pg != nil && strings.TrimSpace(pg.Frontmatter.Title) != "" {
+				return views.TruncateLabel(pg.Frontmatter.Title, 14)
+			}
+			if a.m.wiki.Slug == id && strings.TrimSpace(a.m.wiki.Title) != "" {
+				return views.TruncateLabel(a.m.wiki.Title, 14)
+			}
+			if st, ok := a.m.wikiTabs[key]; ok && strings.TrimSpace(st.Title) != "" {
+				return views.TruncateLabel(st.Title, 14)
+			}
+			return views.TruncateLabel(id, 14)
+		}
 		return "Wiki"
 	case "map":
 		return "知识地图"
@@ -541,8 +556,36 @@ func (a *App) tabDisplayTitle(key string) string {
 	case "health":
 		return "体检"
 	case "reader":
+		if id != "" {
+			if a.m.reader.BookID == id && strings.TrimSpace(a.m.reader.BookTitle) != "" {
+				return views.TruncateLabel(a.m.reader.BookTitle, 14)
+			}
+			if st, ok := a.m.readerTabs[key]; ok && strings.TrimSpace(st.BookTitle) != "" {
+				return views.TruncateLabel(st.BookTitle, 14)
+			}
+			for _, b := range a.m.library.Books {
+				if b.ID == id && strings.TrimSpace(b.Title) != "" {
+					return views.TruncateLabel(b.Title, 14)
+				}
+			}
+			return "精读器"
+		}
 		return "精读器"
 	case "thread":
+		if id != "" {
+			if a.m.thread.ThreadID == id && strings.TrimSpace(a.m.thread.Title) != "" {
+				return views.TruncateLabel(a.m.thread.Title, 12)
+			}
+			if st, ok := a.m.threadTabs[key]; ok && strings.TrimSpace(st.Title) != "" {
+				return views.TruncateLabel(st.Title, 12)
+			}
+			for _, th := range a.m.workspace.Threads {
+				if th.ID == id && strings.TrimSpace(th.Title) != "" {
+					return views.TruncateLabel(th.Title, 12)
+				}
+			}
+			return "对话"
+		}
 		return views.TruncateLabel(a.m.thread.Title, 12)
 	case "onboarding":
 		return "初始化向导"
@@ -582,12 +625,13 @@ func (a *App) drawTopTabsBar(tok views.Tokens) {
 		if fwdBtn.Clicked() && len(a.m.navForward) > 0 {
 			a.goForward()
 		}
-		visibleTabs := visibleTabSlice(a.m.openTabs, a.m.active, 5)
+		activeKey := a.currentTabKey()
+		visibleTabs := visibleTabSlice(a.m.openTabs, activeKey, 5)
 		hiddenTabs := len(a.m.openTabs) - len(visibleTabs)
 		v.Row().Gap(4).Grow(1).Shrink(1).Items(v.Center).Children(func() {
 			for i, key := range visibleTabs {
 				tabKey := key
-				active := a.m.active == tabKey
+				active := activeKey == tabKey || (!strings.Contains(tabKey, ":") && docTabKind(activeKey) == tabKey)
 				bg := tok.Rail
 				fg := tok.TextMuted
 				bd := tok.Rail
@@ -606,7 +650,7 @@ func (a *App) drawTopTabsBar(tok views.Tokens) {
 					}
 					if len(a.m.openTabs) > 1 {
 						v.KeyInt(i)
-						if v.Button("").Icon(views.IconClose).IconOnly().XSmall().Ghost().Clicked() {
+						if v.Button("").Icon(views.IconClose).IconOnly().XSmall().Ghost().Tooltip("关闭 " + tabTitle).Clicked() {
 							a.closeTab(tabKey)
 						}
 					}
@@ -617,8 +661,8 @@ func (a *App) drawTopTabsBar(tok views.Tokens) {
 			}
 			if hiddenTabs > 0 {
 				v.Key("tab-more")
-				moreBtn := v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(6).PadX(7).PadY(4).Items(v.Center).Hit(v.ID(), "更多标签页").Children(func() {
-					v.Text(fmt.Sprintf("+%d", hiddenTabs)).FontSize(11).Bold().Color(tok.TextMuted)
+				moreBtn := v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(6).PadX(7).PadY(4).Items(v.Center).Shrink(0).Hit(v.ID(), "更多标签页").Children(func() {
+					v.Text(fmt.Sprintf("+%d", hiddenTabs)).FontSize(11).Bold().Color(tok.TextMuted).Shrink(0)
 				})
 				if moreBtn.Clicked() {
 					a.cycleTab(1)
@@ -926,6 +970,9 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnOpenWiki: func(slug string) {
 				a.openWikiPage(slug, true)
 			},
+			OnOpenBook: func(bookID string) {
+				a.openReaderAt(bookID, "", "", "", true)
+			},
 			OnAskNode: func(slug, title string) {
 				a.startNewThread()
 				a.m.thread.Input = fmt.Sprintf("结合当前书库，深入解析概念「%s」的定义、演进与不同作者的立场分歧：", title)
@@ -936,12 +983,24 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnAddMerge: func(canonicalSlug, alias string) {
 				a.addMergeRule(canonicalSlug, alias)
 			},
+			OnSetMode: func(mode string) {
+				a.setMapMode(mode)
+			},
+			OnAddRelation: func(subject, target, kind string) {
+				a.addConceptRelation(subject, target, kind)
+			},
+			OnRemoveRelation: func(subject, target, kind string) {
+				a.removeConceptRelation(subject, target, kind)
+			},
 		})
 
 	case "outputs":
 		views.RenderOutputs(tok, &a.m.outputs, views.OutputsActions{
 			OnNewThread: func() {
 				a.startNewThread()
+			},
+			OnGenerateFromPinboard: func(kind string) {
+				a.generateOutputFromPinboard(kind)
 			},
 			OnSelectDoc: func(id string) {
 				a.m.outputs.SelectedID = id
@@ -1057,6 +1116,27 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 			OnOpenOCRPlugins: func() {
 				a.openOCRPlugins()
+			},
+			OnToggleCompare: func() {
+				a.toggleReaderCompare()
+			},
+			OnCompareMode: func(mode string) {
+				a.setReaderCompareMode(mode)
+			},
+			OnCompareSelectBook: func(bookID string) {
+				a.selectReaderCompareBook(bookID)
+			},
+			OnCompareSelectChapter: func(sectionID string) {
+				a.selectReaderCompareChapter(sectionID)
+			},
+			OnComparePrevChapter: func() {
+				a.moveReaderCompareChapter(-1)
+			},
+			OnCompareNextChapter: func() {
+				a.moveReaderCompareChapter(1)
+			},
+			OnCompareSelectWiki: func(slug string) {
+				a.selectReaderCompareWiki(slug)
 			},
 		})
 
@@ -3330,12 +3410,21 @@ func (a *App) switchLibrary(dir string) {
 	a.m.pinboard = views.Pinboard{}
 	a.m.wiki = views.WikiViewState{TypeFilter: "all"}
 	a.m.wikiPages = map[string]*model.WikiPage{}
-	a.m.mapState.AllNodes = nil
-	a.m.mapState.AllEdges = nil
-	a.m.mapState.Nodes = nil
-	a.m.mapState.Edges = nil
-	a.m.mapState.SelectedSlug = ""
-	a.m.reader = views.ReaderViewState{Window: 2}
+	a.m.readerTabs = map[string]views.ReaderViewState{}
+	a.m.wikiTabs = map[string]views.WikiViewState{}
+	a.m.threadTabs = map[string]views.ThreadViewState{}
+	a.m.mapTopics = nil
+	a.m.mapState = views.MapViewState{
+		Mode:         "concept",
+		Zoom:         1,
+		OnlyCompiled: true,
+		HideOrphans:  true,
+		HideIndex:    true,
+		LocalDepth:   1,
+		RelationKind: "broader",
+		Physics:      views.DefaultMapPhysics(),
+	}
+	a.m.reader = views.ReaderViewState{Window: 2, CompareMode: "book"}
 	a.m.outputs = views.OutputsViewState{FilterKind: "all"}
 	a.m.thread.ThreadID = ""
 	a.m.thread.Title = "新对话"
@@ -3584,6 +3673,7 @@ func (a *App) appendThreadMessage(root, threadID string, msg views.ThreadMessage
 }
 
 func (a *App) startNewThread() bool {
+	a.saveCurrentDocSnapshot()
 	root := ""
 	if a.svc != nil && a.svc.Lib != nil {
 		root = a.svc.Lib.Root
@@ -3616,6 +3706,8 @@ func (a *App) startNewThread() bool {
 	a.m.thread.ScopeOpen = false
 	a.m.thread.Preflight = nil
 	a.m.thread.QueryRefStatus = map[string]string{}
+	a.m.thread.OutputMode = "chat"
+	a.saveThreadSnapshot()
 	a.activateTab("thread")
 	return true
 }
@@ -3653,6 +3745,7 @@ func (a *App) startNewThreadForBook(bookID string) {
 		}
 		break
 	}
+	a.saveThreadSnapshot()
 }
 
 func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string) {
@@ -3716,6 +3809,7 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 	a.m.thread.Input = ""
 	a.m.thread.Busy = true
 	a.m.thread.BusyNote = "正在检索原典并生成回答..."
+	a.saveThreadSnapshot()
 
 	ctx, _, gen, done := a.beginBackground()
 	go func() {
@@ -3809,8 +3903,19 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 			if aErr != nil {
 				a.m.status = "保存对话失败：" + aErr.Error()
 				a.m.toasts.Show("保存对话失败", aErr.Error(), v.ToastError)
-			} else if a.m.thread.ThreadID == targetThreadID {
-				a.m.thread.Messages = msgs
+			}
+			if a.m.thread.ThreadID == targetThreadID {
+				a.m.thread.Busy = false
+				if aErr == nil {
+					a.m.thread.Messages = msgs
+				}
+				a.saveThreadSnapshot()
+			} else if st, ok := a.m.threadTabs["thread:"+targetThreadID]; ok {
+				st.Busy = false
+				if aErr == nil {
+					st.Messages = append([]views.ThreadMessage(nil), msgs...)
+				}
+				a.m.threadTabs["thread:"+targetThreadID] = st
 			}
 			a.rebuildPaletteResults()
 		})

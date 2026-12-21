@@ -80,4 +80,22 @@
 ## 7. 评测契约（Evaluation Contract）
 
 - `internal/eval/eval_test.go` 为确定性离线 mock 管线连线与回归测试，**不代表真实模型知识质量**。
+- `internal/eval/quality_baseline_test.go` 为 Waves S1–S3 知识质量基线与大库规模基准测试，覆盖译者序归属、跨译本同作品聚合、同名异义、多书抽样、立场倒置、`preview` 覆盖透明与无关问题拒答。
 - 真实模型端到端质量对比评测（Ardea Wiki+Query 对比原生混合检索基线）位于 `internal/eval/live_eval_test.go`，通过 `ARDEA_REAL_EVAL=1` 显式触发。
+
+---
+
+## 8. 图书管理与知识编研演进契约（Waves S2–S4）
+
+1. **单源策展与 SKOS 关系隔离**：
+   - `curation/books.yaml` 为书目覆盖字段（`title`、`author`、`work_id`、`index_only`、`tags`、`profile`、`parser_hint`、`tag_source`）唯一事实源；`curation/pins.yaml` 仅保留 `pinned_pages` 与 `hidden_nodes`。
+   - `curation/taxonomy.yaml` 同时承载组合书架 `shelves` 与概念语义关系 `relations`（`subject` / `broader` / `narrower` / `related` / `source`）；`SaveShelves` 与 `SaveConceptRelations` 在库锁下相互保留对方数据。
+   - `Search` 与 `Query` 仅对人工确认（`source == ""` 或 `source == "human"`）的 SKOS 关系执行 **1-hop narrower** 词表扩展（上限 8 个额外词），严禁将 `ai_suggested` 或 2-hop 传递闭包静默注入召回。
+2. **副文本归属、`work` 页型与 LibGuide 边界**：
+   - 解析器提取 `Book.Contributors` 与节级 `Section.Zone` / `Contributor` / `ContributorRole`；`S1` 跳过 `bibliography` / `index` / TOC 噪音节并注入贡献者上下文；`S3` 按作品（`work_id` 回退 `book_id`）饱和聚合共现权重、对互近邻语义边去重，并在 `Jaccard >= 0.6` 唯一最优时复用 `TopicID`。
+   - `S4` 支持 `work` 页型与 `topic.toml` 的 `推荐阅读路径（入门→进阶）`，所有阅读路径推荐必须严格落地于输入 `book_sources` / `book_coverage` 的馆藏已有书目，严禁编造外部书目。
+3. **可重建 SQLite 派生卡片索引**：
+   - `cards`、`card_mentions`、`claims`、`card_concepts` 属于可从 `build/cards/*.jsonl` 与 `build/map.json` 100% 无损重建的派生表（`Service.Reindex` 恢复，重解析与删书清理），`ListClaimsByConcept` 按命题/引文是否直接出现概念名或别名区分 `DirectMatch` 与同节非直接命题。
+4. **工作区私有 `QueryRef`、证据板与按需晋升**：
+   - 普通 `Query` 对无现成 `S1` 锚点的召回块在内存中签发临时 `qref_*`（`workspace.QueryRef`），`SelectedEvidence` 模式与普通 `Query` 均**不得写入**共享 `build/anchors/` 或 SQLite `anchors`；仅在显式保存至 Wiki（`saveQueryPage` / `PromoteQueryRefsAndSaveNote`）时在库锁下逐字核验并晋升为永久 `a_*`。
+   - 证据板持久化于 `workspace/pinboard.json`，`StructuredOutputOptions.SelectedEvidence` 与 `VerifyOutputCitations` 支持基于证据板的 `md` / `outline` 定向产出及 `QueryRef` 逐字核验。

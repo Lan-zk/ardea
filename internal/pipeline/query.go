@@ -146,6 +146,16 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 			}
 		}
 	}
+	if e.Lib != nil && len(e.Lib.Taxonomy.Relations) > 0 {
+		if skosExtra := model.ExpandNarrowerTerms(e.Lib.Taxonomy.Relations, question, 8); len(skosExtra) > 0 {
+			for _, term := range skosExtra {
+				if f := fold(term); f != "" && !containsString(terms, f) {
+					terms = append(terms, f)
+				}
+			}
+			lexicalQuery += " " + strings.Join(skosExtra, " ")
+		}
+	}
 	var wikiSections []string
 	var cards []model.SectionCard
 	relevantCards := 0

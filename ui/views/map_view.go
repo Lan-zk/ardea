@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
@@ -32,15 +33,28 @@ type MapNode struct {
 	IsIndex     bool
 	Pinned      bool
 	AnchorRatio float64
+	Tags        []string
+	BookID      string
+	WorkID      string
 }
 
 // MapEdge connects two related MapNodes.
 type MapEdge struct {
 	From          string
 	To            string
-	Kind          string // "wikilink" | "cooccur" | "concept" | "semantic"
+	Kind          string // "wikilink" | "cooccur" | "concept" | "semantic" | "hierarchy" | "skos_broader" | "skos_narrower" | "skos_related" | "edition" | "cross_book" | "mention"
+	Label         string
 	Weight        float32
 	Bidirectional bool
+}
+
+// MapRelation mirrors a human-confirmed SKOS concept relation in curation/taxonomy.yaml.
+type MapRelation struct {
+	Subject  string
+	Broader  []string
+	Narrower []string
+	Related  []string
+	Source   string
 }
 
 // MapViewState holds the full graph, visible filtered graph, camera, physics, and interaction state.
@@ -48,6 +62,27 @@ type MapViewState struct {
 	// Full dataset loaded from backend
 	AllNodes []MapNode
 	AllEdges []MapEdge
+
+	// Multi-view datasets (concept co-occurrence, taxonomy hierarchy, works/mentions).
+	Mode                string // "concept" | "taxonomy" | "works"
+	ConceptNodes        []MapNode
+	ConceptEdges        []MapEdge
+	TaxonomyNodes       []MapNode
+	TaxonomyEdges       []MapEdge
+	WorksNodes          []MapNode
+	WorksEdges          []MapEdge
+	TagFilter           string
+	TagChoices          []string
+	EdgeThreshold       float32
+	EdgeThresholdSlider v.SliderState
+
+	// SKOS relation drawer state.
+	Relations       []MapRelation
+	ShowRelations   bool
+	RelationSubject string
+	RelationTarget  string
+	RelationKind    string
+	RelationMessage string
 
 	// Filtered & laid-out visible subgraph
 	Nodes []MapNode
@@ -99,16 +134,29 @@ type MapViewState struct {
 
 // MapActions wires Knowledge Map interactions to the app controller.
 type MapActions struct {
-	OnSelectNode  func(slug string)
-	OnOpenWiki    func(slug string)
-	OnAskNode     func(slug, title string)
-	OnCompileNode func(slug string)
-	OnAddMerge    func(canonicalSlug, alias string)
-	OnResetView   func()
+	OnSelectNode     func(slug string)
+	OnOpenWiki       func(slug string)
+	OnOpenBook       func(bookID string)
+	OnAskNode        func(slug, title string)
+	OnCompileNode    func(slug string)
+	OnAddMerge       func(canonicalSlug, alias string)
+	OnSetMode        func(mode string)
+	OnAddRelation    func(subject, target, kind string)
+	OnRemoveRelation func(subject, target, kind string)
+	OnResetView      func()
 }
 
 // EnsureDefaults initializes sliders, physics, and filter defaults if zero.
 func (st *MapViewState) EnsureDefaults() {
+	if st.Mode == "" {
+		st.Mode = "concept"
+	}
+	if st.RelationKind == "" {
+		st.RelationKind = "broader"
+	}
+	if st.EdgeThresholdSlider.Value <= 0 && st.EdgeThreshold > 0 {
+		st.EdgeThresholdSlider.Value = st.EdgeThreshold
+	}
 	if st.Zoom <= 0 {
 		st.Zoom = 1.0
 	}
@@ -161,6 +209,9 @@ func (st *MapViewState) RebuildVisibleAndLayout() {
 		if st.OnlyCompiled && !n.Active && n.Slug != st.SelectedSlug {
 			continue
 		}
+		if st.TagFilter != "" && !mapNodeHasTag(n, st.TagFilter) {
+			continue
+		}
 		keepNode[n.Slug] = true
 	}
 
@@ -169,6 +220,9 @@ func (st *MapViewState) RebuildVisibleAndLayout() {
 	cooccurByNode := make(map[string][]MapEdge)
 	for _, e := range srcEdges {
 		if !keepNode[e.From] || !keepNode[e.To] || e.From == e.To {
+			continue
+		}
+		if st.EdgeThreshold > 0 && e.Weight < st.EdgeThreshold {
 			continue
 		}
 		switch e.Kind {
@@ -259,7 +313,8 @@ func (st *MapViewState) RebuildVisibleAndLayout() {
 			continue
 		}
 		deg := inDeg[n.Slug] + outDeg[n.Slug]
-		if st.HideOrphans && !st.LocalMode && deg == 0 && n.Slug != st.SelectedSlug {
+		hideOrphans := st.HideOrphans && (st.Mode == "" || st.Mode == "concept")
+		if hideOrphans && !st.LocalMode && deg == 0 && n.Slug != st.SelectedSlug {
 			continue
 		}
 		n.InDegree = inDeg[n.Slug]
@@ -287,6 +342,61 @@ func (st *MapViewState) RebuildVisibleAndLayout() {
 		RunInitialLayout(st.Nodes, st.Edges, st.Physics, steps)
 	}
 	st.needFit = true
+}
+
+func mapNodeHasTag(n MapNode, tag string) bool {
+	for _, t := range n.Tags {
+		if strings.EqualFold(strings.TrimSpace(t), strings.TrimSpace(tag)) {
+			return true
+		}
+	}
+	return false
+}
+
+// SwitchMode swaps between the concept, taxonomy, and works datasets while
+// preserving the active search query, tag filter, and edge threshold.
+func (st *MapViewState) SwitchMode(mode string) {
+	if mode == "" {
+		mode = "concept"
+	}
+	if st.Mode == "" {
+		st.Mode = "concept"
+	}
+	if mode == st.Mode {
+		return
+	}
+	switch st.Mode {
+	case "concept":
+		st.ConceptNodes = append([]MapNode(nil), st.AllNodes...)
+		st.ConceptEdges = append([]MapEdge(nil), st.AllEdges...)
+	case "taxonomy":
+		st.TaxonomyNodes = append([]MapNode(nil), st.AllNodes...)
+		st.TaxonomyEdges = append([]MapEdge(nil), st.AllEdges...)
+	case "works":
+		st.WorksNodes = append([]MapNode(nil), st.AllNodes...)
+		st.WorksEdges = append([]MapEdge(nil), st.AllEdges...)
+	}
+	st.Mode = mode
+	switch mode {
+	case "concept":
+		st.AllNodes = append([]MapNode(nil), st.ConceptNodes...)
+		st.AllEdges = append([]MapEdge(nil), st.ConceptEdges...)
+	case "taxonomy":
+		st.AllNodes = append([]MapNode(nil), st.TaxonomyNodes...)
+		st.AllEdges = append([]MapEdge(nil), st.TaxonomyEdges...)
+	case "works":
+		st.AllNodes = append([]MapNode(nil), st.WorksNodes...)
+		st.AllEdges = append([]MapEdge(nil), st.WorksEdges...)
+	}
+	st.SelectedSlug = ""
+	st.LocalMode = false
+	if mode == "taxonomy" {
+		st.ShowRelations = true
+		st.ShowSettings = false
+	} else {
+		st.ShowRelations = false
+	}
+	st.RebuildVisibleAndLayout()
 }
 
 // FitToCanvas adjusts Zoom and PanX/PanY so all visible nodes fit comfortably in canvasRect.
@@ -510,37 +620,28 @@ func RenderMap(tok Tokens, st *MapViewState, act MapActions) {
 	}
 
 	v.Column().Gap(10).PadX(20).PadY(14).Grow(1).FillHeight().Children(func() {
-		// Top Obsidian toolbar.
+		// Row 1: title + multi-view segmented mode switcher + canvas controls.
 		v.Row().Gap(6).Items(v.Center).Children(func() {
 			v.Text("知识地图").FontSize(15).Bold().Color(tok.Text).Shrink(0)
-			v.TextField(&st.Query, "", "搜索节点...").Width(148)
 
-			// Scope toggle: 已编译 Wiki | 全部概念
 			v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(7).Pad(2).Gap(2).Shrink(0).Children(func() {
-				if segBtn(tok, "已编译 Wiki", st.OnlyCompiled) {
-					if !st.OnlyCompiled {
-						st.OnlyCompiled = true
-						st.RebuildVisibleAndLayout()
-					}
-				}
-				if segBtn(tok, "全部概念", !st.OnlyCompiled) {
-					if st.OnlyCompiled {
-						st.OnlyCompiled = false
-						st.RebuildVisibleAndLayout()
+				for _, m := range []struct{ mode, label string }{
+					{"concept", "概念共现网"},
+					{"taxonomy", "层级主题网 BT/NT"},
+					{"works", "著作与提及对话网"},
+				} {
+					m := m
+					if segBtn(tok, m.label, st.Mode == m.mode) {
+						if st.Mode != m.mode {
+							if act.OnSetMode != nil {
+								act.OnSetMode(m.mode)
+							} else {
+								st.SwitchMode(m.mode)
+							}
+						}
 					}
 				}
 			})
-
-			localBtn := v.Button("局部图谱").Small().Disabled(st.SelectedSlug == "")
-			if st.LocalMode {
-				localBtn = localBtn.Secondary()
-			} else {
-				localBtn = localBtn.Ghost()
-			}
-			if localBtn.Clicked() && st.SelectedSlug != "" {
-				st.LocalMode = !st.LocalMode
-				st.RebuildVisibleAndLayout()
-			}
 
 			v.Spacer()
 
@@ -569,10 +670,92 @@ func RenderMap(tok Tokens, st *MapViewState, act MapActions) {
 			}
 			if gearBtn.Clicked() {
 				st.ShowSettings = !st.ShowSettings
+				if st.ShowSettings {
+					st.ShowRelations = false
+				}
 			}
 		})
 
-		// Main Canvas + Optional Obsidian Display/Physics Side Drawer.
+		// Row 2: filters (query, scope, tag, edge threshold) + SKOS relation toggle.
+		v.Row().Gap(6).Items(v.Center).Children(func() {
+			v.TextField(&st.Query, "", "搜索节点...").Width(132)
+
+			// Scope toggle: 已编译 Wiki | 全部概念
+			v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(7).Pad(2).Gap(2).Shrink(0).Children(func() {
+				if segBtn(tok, "已编译 Wiki", st.OnlyCompiled) {
+					if !st.OnlyCompiled {
+						st.OnlyCompiled = true
+						st.RebuildVisibleAndLayout()
+					}
+				}
+				if segBtn(tok, "全部概念", !st.OnlyCompiled) {
+					if st.OnlyCompiled {
+						st.OnlyCompiled = false
+						st.RebuildVisibleAndLayout()
+					}
+				}
+			})
+
+			localBtn := v.Button("局部图谱").Small().Disabled(st.SelectedSlug == "")
+			if st.LocalMode {
+				localBtn = localBtn.Secondary()
+			} else {
+				localBtn = localBtn.Ghost()
+			}
+			if localBtn.Clicked() && st.SelectedSlug != "" {
+				st.LocalMode = !st.LocalMode
+				st.RebuildVisibleAndLayout()
+			}
+
+			tagKeys := make([]string, 0, len(st.TagChoices)+2)
+			tagLabels := map[string]string{"": "全部标签"}
+			if st.TagFilter != "" {
+				tagKeys = append(tagKeys, st.TagFilter)
+				tagLabels[st.TagFilter] = st.TagFilter
+			}
+			tagKeys = append(tagKeys, "")
+			for _, tag := range st.TagChoices {
+				if _, ok := tagLabels[tag]; ok {
+					continue
+				}
+				tagKeys = append(tagKeys, tag)
+				tagLabels[tag] = tag
+			}
+			nextTag := st.TagFilter
+			if v.Select(&nextTag, tagKeys, func(k string) string { return tagLabels[k] }).Width(112).Changed() && nextTag != st.TagFilter {
+				st.TagFilter = nextTag
+				st.RebuildVisibleAndLayout()
+			}
+
+			v.Text(fmt.Sprintf("边阈值 %.2f", st.EdgeThreshold)).FontSize(11).Color(tok.TextMuted).Shrink(0)
+			if v.Slider(&st.EdgeThresholdSlider).Range(0, 1).Step(0.05).Width(72).Changed() {
+				val := st.EdgeThresholdSlider.Value
+				if val < 0.001 {
+					val = 0
+				}
+				if val != st.EdgeThreshold {
+					st.EdgeThreshold = val
+					st.RebuildVisibleAndLayout()
+				}
+			}
+
+			if st.Mode == "taxonomy" {
+				relBtn := v.Button("SKOS 关系").Small()
+				if st.ShowRelations {
+					relBtn = relBtn.Secondary()
+				} else {
+					relBtn = relBtn.Outline()
+				}
+				if relBtn.Clicked() {
+					st.ShowRelations = !st.ShowRelations
+					if st.ShowRelations {
+						st.ShowSettings = false
+					}
+				}
+			}
+		})
+
+		// Main Canvas + Optional Side Drawer (display/physics or SKOS relations).
 		v.Row().Gap(10).Grow(1).Height(0).Children(func() {
 			canvasBg := tok.Bg
 			if !tok.Dark {
@@ -590,7 +773,9 @@ func RenderMap(tok Tokens, st *MapViewState, act MapActions) {
 				})
 			renderMapContextMenu(canvasBox, st, act)
 
-			if st.ShowSettings {
+			if st.Mode == "taxonomy" && st.ShowRelations {
+				renderMapRelationsDrawer(tok, st, act)
+			} else if st.ShowSettings {
 				renderMapSettingsDrawer(tok, st)
 			}
 		})
@@ -608,21 +793,37 @@ func RenderMap(tok Tokens, st *MapViewState, act MapActions) {
 				v.Text(TruncateLabel(orDefault(sel.Title, sel.Slug), 24)).FontSize(13).Bold().Color(tok.Text)
 				v.Text(fmt.Sprintf("入链 %d · 出链 %d", sel.InDegree, sel.OutDegree)).FontSize(11).Color(tok.TextFaint)
 				v.Spacer()
-				v.TextField(&st.MergeAlias, "", "别名并入 merges.yaml...").Width(176)
-				if v.Button("合并").Small().Outline().Clicked() && act.OnAddMerge != nil && strings.TrimSpace(st.MergeAlias) != "" {
-					act.OnAddMerge(sel.Slug, st.MergeAlias)
-				}
-				if !sel.Active {
-					if v.Button("按需编译").Icon(IconSparkles).Small().Secondary().Clicked() && act.OnCompileNode != nil {
-						act.OnCompileNode(sel.Slug)
+				if sel.BookID != "" {
+					if v.Button("打开书籍").Small().Clicked() && act.OnOpenBook != nil {
+						act.OnOpenBook(sel.BookID)
 					}
-				}
-				if v.Button("打开 Wiki").Small().Clicked() && act.OnOpenWiki != nil {
-					act.OnOpenWiki(sel.Slug)
+					if v.Button("提问").Small().Outline().Clicked() && act.OnAskNode != nil {
+						act.OnAskNode(sel.Slug, orDefault(sel.Title, sel.Slug))
+					}
+				} else {
+					v.TextField(&st.MergeAlias, "", "别名并入 merges.yaml...").Width(176)
+					if v.Button("合并").Small().Outline().Clicked() && act.OnAddMerge != nil && strings.TrimSpace(st.MergeAlias) != "" {
+						act.OnAddMerge(sel.Slug, st.MergeAlias)
+					}
+					if !sel.Active {
+						if v.Button("按需编译").Icon(IconSparkles).Small().Secondary().Clicked() && act.OnCompileNode != nil {
+							act.OnCompileNode(sel.Slug)
+						}
+					}
+					if v.Button("打开 Wiki").Small().Clicked() && act.OnOpenWiki != nil {
+						act.OnOpenWiki(sel.WikiSlugOrSlug())
+					}
 				}
 			})
 		}
 	})
+}
+
+func (n MapNode) WikiSlugOrSlug() string {
+	if strings.TrimSpace(n.WikiSlug) != "" {
+		return n.WikiSlug
+	}
+	return n.Slug
 }
 
 func renderMapSettingsDrawer(tok Tokens, st *MapViewState) {
@@ -688,6 +889,94 @@ func renderMapSettingsDrawer(tok Tokens, st *MapViewState) {
 			})
 		})
 	})
+}
+
+func renderMapRelationsDrawer(tok Tokens, st *MapViewState, act MapActions) {
+	v.Column().Width(276).Shrink(0).Background(tok.Rail).Border(1, tok.Border).Radius(10).Pad(12).Gap(10).FillHeight().Children(func() {
+		v.Row().Items(v.Center).Children(func() {
+			v.Text("SKOS 关系 (BT/NT)").FontSize(12.5).Bold().Color(tok.Text).Grow(1)
+			if v.Button("关闭关系面板").Icon(IconClose).IconOnly().XSmall().Ghost().Clicked() {
+				st.ShowRelations = false
+			}
+		})
+		v.Wrap("仅人工确认关系 (source=human) 会参与检索上位/下位词扩展。").FontSize(11).Color(tok.TextMuted)
+		v.Divider()
+
+		v.Scroll().Grow(1).Children(func() {
+			v.Column().Gap(10).Children(func() {
+				v.Text(fmt.Sprintf("已确认关系 (%d)", countMapRelationEdges(st.Relations))).FontSize(11).Bold().Color(tok.TextMuted)
+				if len(st.Relations) == 0 || countMapRelationEdges(st.Relations) == 0 {
+					v.Text("暂无人工确认的 SKOS 关系。").FontSize(11.5).Color(tok.TextMuted)
+				}
+				for _, rel := range st.Relations {
+					if len(rel.Broader) == 0 && len(rel.Narrower) == 0 && len(rel.Related) == 0 {
+						continue
+					}
+					rel := rel
+					v.Column().Background(tok.Card).Border(1, tok.BorderSub).Radius(7).Pad(8).Gap(4).Children(func() {
+						v.Row().Items(v.Center).Gap(5).Children(func() {
+							v.Text(TruncateLabel(orDefault(rel.Subject, "（未命名）"), 20)).FontSize(12).Bold().Color(tok.Text).Grow(1)
+							if strings.EqualFold(strings.TrimSpace(rel.Source), model.TagSourceHuman) {
+								Pill("人工确认", tok.GreenSoft, tok.Green)
+							}
+						})
+						renderRelationRows := func(kindKey, kindShort, kindLabel string, targets []string) {
+							for _, target := range targets {
+								t := target
+								v.Row().Items(v.Center).Gap(4).Children(func() {
+									v.Text(fmt.Sprintf("%s %s → %s", kindShort, kindLabel, t)).FontSize(11).Color(tok.TextMuted).Grow(1).Ellipsis()
+									if v.Button("删除关系").XSmall().Ghost().Clicked() && act.OnRemoveRelation != nil {
+										act.OnRemoveRelation(rel.Subject, t, kindKey)
+									}
+								})
+							}
+						}
+						if strings.TrimSpace(rel.Source) != "" && !strings.EqualFold(strings.TrimSpace(rel.Source), model.TagSourceHuman) {
+							v.Text("来源：" + rel.Source).FontSize(10.5).Color(tok.TextFaint)
+						}
+						renderRelationRows("broader", "BT", "上位", rel.Broader)
+						renderRelationRows("narrower", "NT", "下位", rel.Narrower)
+						renderRelationRows("related", "RT", "关联", rel.Related)
+					})
+				}
+
+				v.Divider()
+				v.Text("添加人工关系").FontSize(11).Bold().Color(tok.TextMuted)
+				v.TextField(&st.RelationSubject, "", "主体概念...").FillWidth()
+				v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(7).Pad(2).Gap(2).Children(func() {
+					for _, opt := range []struct{ key, label string }{
+						{"broader", "BT 上位"},
+						{"narrower", "NT 下位"},
+						{"related", "RT 关联"},
+					} {
+						opt := opt
+						if segBtn(tok, opt.label, st.RelationKind == opt.key) {
+							st.RelationKind = opt.key
+						}
+					}
+				})
+				v.TextField(&st.RelationTarget, "", "目标概念...").FillWidth()
+				if v.Button("添加关系").Small().Secondary().FillWidth().Clicked() && act.OnAddRelation != nil {
+					kind := st.RelationKind
+					if kind == "" {
+						kind = "broader"
+					}
+					act.OnAddRelation(st.RelationSubject, st.RelationTarget, kind)
+				}
+				if strings.TrimSpace(st.RelationMessage) != "" {
+					v.Wrap(st.RelationMessage).FontSize(11).Color(tok.TextMuted)
+				}
+			})
+		})
+	})
+}
+
+func countMapRelationEdges(rels []MapRelation) int {
+	n := 0
+	for _, r := range rels {
+		n += len(r.Broader) + len(r.Narrower) + len(r.Related)
+	}
+	return n
 }
 
 func drawObsidianGraph(dc *v.DrawContext, tok Tokens, st *MapViewState) {
@@ -763,6 +1052,8 @@ func drawObsidianGraph(dc *v.DrawContext, tok Tokens, st *MapViewState) {
 
 	// Batched Pass 1: Background edges.
 	var bgPath, hiPath, semanticPath, semanticHiPath, arrowPath gfx.PathBuilder
+	var hierarchyPath, skosBroaderPath, skosNarrowerPath, skosRelatedPath gfx.PathBuilder
+	var editionPath, crossBookPath, mentionPath gfx.PathBuilder
 	for _, e := range st.Edges {
 		u, okU := idxBySlug[e.From]
 		vIdx, okV := idxBySlug[e.To]
@@ -791,6 +1082,33 @@ func drawObsidianGraph(dc *v.DrawContext, tok Tokens, st *MapViewState) {
 				semanticPath.MoveTo(lx1, ly1)
 				semanticPath.LineTo(lx2, ly2)
 			}
+			continue
+		}
+		drawSpecial := func(pb *gfx.PathBuilder) {
+			pb.MoveTo(lx1, ly1)
+			pb.LineTo(lx2, ly2)
+		}
+		switch e.Kind {
+		case "hierarchy":
+			drawSpecial(&hierarchyPath)
+			continue
+		case "skos_broader":
+			drawSpecial(&skosBroaderPath)
+			continue
+		case "skos_narrower":
+			drawSpecial(&skosNarrowerPath)
+			continue
+		case "skos_related":
+			drawSpecial(&skosRelatedPath)
+			continue
+		case "edition":
+			drawSpecial(&editionPath)
+			continue
+		case "cross_book":
+			drawSpecial(&crossBookPath)
+			continue
+		case "mention":
+			drawSpecial(&mentionPath)
 			continue
 		}
 		if isHighlighted {
@@ -853,6 +1171,23 @@ func drawObsidianGraph(dc *v.DrawContext, tok Tokens, st *MapViewState) {
 			Dashed:      true,
 		})
 	}
+	drawSpecialPath := func(pb gfx.PathBuilder, col gfx.Color, width float32, dashed bool) {
+		if pb.Len() == 0 {
+			return
+		}
+		dc.Canvas.DrawPath(pb.Path(w, h), dc.Rect, gfx.PathStyle{
+			Stroke:      col,
+			StrokeWidth: width,
+			Dashed:      dashed,
+		})
+	}
+	drawSpecialPath(hierarchyPath, tok.TextMuted.WithAlpha(0.65), 1.1, false)
+	drawSpecialPath(skosBroaderPath, tok.Blue.WithAlpha(0.9), 1.6, false)
+	drawSpecialPath(skosNarrowerPath, tok.Green.WithAlpha(0.9), 1.6, false)
+	drawSpecialPath(skosRelatedPath, tok.Amber.WithAlpha(0.9), 1.3, true)
+	drawSpecialPath(editionPath, tok.Purple.WithAlpha(0.85), 1.3, true)
+	drawSpecialPath(crossBookPath, tok.Amber.WithAlpha(0.7), 1.1, false)
+	drawSpecialPath(mentionPath, tok.Green.WithAlpha(0.8), 1.2, true)
 	if arrowPath.Len() > 0 {
 		arrowCol := tok.Accent.WithAlpha(0.85)
 		if focusIdx < 0 {
@@ -1009,20 +1344,39 @@ func drawMapEdgeLegend(dc *v.DrawContext, tok Tokens, st *MapViewState, w, h flo
 	if w < 190 || h < 100 {
 		return
 	}
-	linkLabel := "引用链接"
-	if st.ShowCooccur {
-		linkLabel = "引用 / 共现"
-	}
-	rows := []struct {
+	type legendRow struct {
 		label  string
+		color  gfx.Color
 		dashed bool
-	}{
-		{linkLabel, false},
-		{"语义关联", true},
+	}
+	var rows []legendRow
+	switch st.Mode {
+	case "taxonomy":
+		rows = []legendRow{
+			{"主题层级", tok.TextMuted.WithAlpha(0.75), false},
+			{"上位关系 (BT)", tok.Blue.WithAlpha(0.9), false},
+			{"下位关系 (NT)", tok.Green.WithAlpha(0.9), false},
+			{"相关关系 (RT)", tok.Amber.WithAlpha(0.9), true},
+		}
+	case "works":
+		rows = []legendRow{
+			{"同一作品版本", tok.Purple.WithAlpha(0.85), true},
+			{"跨书共同标签/提及", tok.Amber.WithAlpha(0.8), false},
+			{"外部著作提及", tok.Green.WithAlpha(0.85), true},
+		}
+	default:
+		linkLabel := "引用链接"
+		if st.ShowCooccur {
+			linkLabel = "引用 / 共现"
+		}
+		rows = []legendRow{
+			{linkLabel, tok.TextMuted.WithAlpha(0.7), false},
+			{"语义关联", tok.SynthFg.WithAlpha(0.85), true},
+		}
 	}
 	const (
 		rowH   = float32(17)
-		boxW   = float32(132)
+		boxW   = float32(150)
 		margin = float32(10)
 	)
 	boxH := float32(len(rows))*rowH + 10
@@ -1034,37 +1388,24 @@ func drawMapEdgeLegend(dc *v.DrawContext, tok Tokens, st *MapViewState, w, h flo
 	}
 	dc.Canvas.Rounded(box, 6, tok.Card.WithAlpha(0.9))
 	dc.Canvas.RoundedOutline(box, 6, 1, tok.BorderSub)
-	var lines, dashed gfx.PathBuilder
 	for i, row := range rows {
 		y := box.Y + 5 + float32(i)*rowH + rowH*0.5
 		x0 := box.X + 9
 		x1 := box.X + 29
-		if row.dashed {
-			dashed.MoveTo(x0-dc.Rect.X, y-dc.Rect.Y)
-			dashed.LineTo(x1-dc.Rect.X, y-dc.Rect.Y)
-		} else {
-			lines.MoveTo(x0-dc.Rect.X, y-dc.Rect.Y)
-			lines.LineTo(x1-dc.Rect.X, y-dc.Rect.Y)
-		}
+		var pb gfx.PathBuilder
+		pb.MoveTo(x0-dc.Rect.X, y-dc.Rect.Y)
+		pb.LineTo(x1-dc.Rect.X, y-dc.Rect.Y)
+		dc.Canvas.DrawPath(pb.Path(w, h), dc.Rect, gfx.PathStyle{
+			Stroke:      row.color,
+			StrokeWidth: 1.3,
+			Dashed:      row.dashed,
+		})
 		dc.Canvas.Label(row.label, gfx.Rect{
 			X:      x1 + 6,
 			Y:      y - rowH*0.5,
 			Width:  boxW - 42,
 			Height: rowH,
 		}, gfx.TextStyle{Size: 10.5, Color: tok.TextMuted})
-	}
-	if lines.Len() > 0 {
-		dc.Canvas.DrawPath(lines.Path(w, h), dc.Rect, gfx.PathStyle{
-			Stroke:      tok.TextMuted.WithAlpha(0.65),
-			StrokeWidth: 1.1,
-		})
-	}
-	if dashed.Len() > 0 {
-		dc.Canvas.DrawPath(dashed.Path(w, h), dc.Rect, gfx.PathStyle{
-			Stroke:      tok.SynthFg.WithAlpha(0.8),
-			StrokeWidth: 1.1,
-			Dashed:      true,
-		})
 	}
 }
 
@@ -1175,9 +1516,13 @@ func renderMapContextMenu(target v.Box, st *MapViewState, act MapActions) {
 		if node != nil {
 			n := *node
 			menu.Label(TruncateLabel(orDefault(n.Title, n.Slug), 24))
-			if n.Active {
+			if n.BookID != "" {
+				if menu.Item("打开书籍").Clicked() && act.OnOpenBook != nil {
+					act.OnOpenBook(n.BookID)
+				}
+			} else if n.Active {
 				if menu.Item("打开 Wiki 条目").Clicked() && act.OnOpenWiki != nil {
-					act.OnOpenWiki(n.Slug)
+					act.OnOpenWiki(n.WikiSlugOrSlug())
 				}
 			} else {
 				if menu.Item("按需编译此概念").Clicked() && act.OnCompileNode != nil {

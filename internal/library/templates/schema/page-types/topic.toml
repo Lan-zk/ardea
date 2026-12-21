@@ -2,5 +2,5 @@ type = "topic"
 directory = "topics"
 title_prefix = ""
 description = "由主题聚类自动生成的宏观/中观专题知识总览"
-sections = ["专题导语", "核心概念与脉络（跨书归纳）", "代表性原典证据（原文明示）", "当前藏书空白（库中空白）"]
+sections = ["专题导语", "核心概念与脉络（跨书归纳）", "代表性原典证据（原文明示）", "推荐阅读路径（入门→进阶）", "当前藏书空白（库中空白）"]
 prompt_file = "s4_compile.md"
