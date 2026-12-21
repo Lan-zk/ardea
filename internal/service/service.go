@@ -26,6 +26,7 @@ import (
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/parser"
+	"github.com/Lan-zk/ardea/internal/retrieval"
 	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/storage/bleve"
 	"github.com/Lan-zk/ardea/internal/storage/hnsw"
@@ -1288,34 +1289,18 @@ func (s *Service) pruneMapAfterBookRemoval(ctx context.Context) error {
 }
 
 func (s *Service) searchSemantic(ctx context.Context, q storage.SearchQuery) ([]storage.SearchHit, error) {
-	if s.Provider == nil {
-		return nil, fmt.Errorf("no embedding provider configured")
-	}
-	if cp, ok := s.Provider.(*llm.CompositeProvider); ok {
-		if cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
-			return nil, errors.New("semantic search requires a configured real embedding model (local/none is disabled; configure [embedding] in ardea.toml)")
-		}
-		if !cp.UseLocal {
-			if _, _, mdl := cp.EmbedIdentity(); strings.TrimSpace(mdl) == "" {
-				return nil, errors.New("semantic search requires a configured embedding model in [embedding]")
-			}
-		}
-		if os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
-			if cp.Chat == nil || strings.EqualFold(strings.TrimSpace(s.Lib.Config.LLM.Provider), "none") ||
-				(strings.TrimSpace(s.Lib.Config.LLM.FastModel) == "" && strings.TrimSpace(s.Lib.Config.LLM.StrongModel) == "" && strings.TrimSpace(cp.ChatModel) == "") {
-				return nil, errors.New("semantic search requires a configured chat/reasoning model in [llm]")
-			}
-		}
+	if err := retrieval.CheckSemanticGate(ctx, s.Lib, s.Vector, s.Provider); err != nil {
+		return nil, err
 	}
 	if s.Vector == nil || s.Vector.Len() == 0 {
 		return nil, nil
 	}
-	preMeta, idErr := s.resolveExpectedVectorSpace(ctx)
-	if idErr != nil {
-		return nil, idErr
-	}
-	if err := storage.VerifyVectorSpace(s.Vector, preMeta); err != nil {
+	eligible, idxOnlyCount, err := retrieval.FilterSemanticEligibleBooks(ctx, s.Meta, q.BookIDs, len(q.BookIDs) > 0)
+	if err != nil {
 		return nil, err
+	}
+	if idxOnlyCount > 0 && len(eligible) == 0 {
+		return nil, nil
 	}
 	vecs, err := s.Provider.Embed(ctx, []string{q.Query})
 	if err != nil {
@@ -1324,15 +1309,14 @@ func (s *Service) searchSemantic(ctx context.Context, q storage.SearchQuery) ([]
 	if len(vecs) == 0 {
 		return nil, nil
 	}
-	postMeta, postErr := s.resolveExpectedVectorSpace(ctx)
-	if postErr != nil {
-		return nil, postErr
-	}
-	postMeta.Dim = len(vecs[0])
-	if err := storage.VerifyVectorSpace(s.Vector, postMeta); err != nil {
+	if err := retrieval.VerifyEmbeddedSpace(ctx, s.Vector, s.Provider, len(vecs[0])); err != nil {
 		return nil, err
 	}
-	hits, err := s.Vector.Search(vecs[0], q.Limit, q.BookIDs)
+	filterIDs := q.BookIDs
+	if eligible != nil {
+		filterIDs = eligible
+	}
+	hits, err := s.Vector.Search(vecs[0], q.Limit, filterIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -2134,6 +2118,9 @@ func (s *Service) rebuildVectors(ctx context.Context, docs map[string]*model.Can
 		for _, card := range cards {
 			doc := docs[card.BookID]
 			if doc == nil || (card.RevisionID != "" && card.RevisionID != doc.Revision.RevisionID) {
+				continue
+			}
+			if doc.Book.IndexOnly || s.Lib.Classification(doc.Book.BookID, doc.Book.Genre).IndexOnly {
 				continue
 			}
 			sec, ok := findSection(doc, card.SectionID)

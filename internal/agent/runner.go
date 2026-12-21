@@ -7,6 +7,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/library"
@@ -139,6 +140,14 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	if maxSteps <= 0 {
 		maxSteps = 6
 	}
+	maxToolCalls := req.MaxToolCalls
+	if maxToolCalls <= 0 {
+		maxToolCalls = 12
+	}
+	maxEvidenceRunes := req.MaxEvidenceRunes
+	if maxEvidenceRunes <= 0 {
+		maxEvidenceRunes = 24000
+	}
 
 	ledger := newTurnLedger(r.Lib, r.Meta, r.Lexical, r.Vector, r.Provider, bookIDs, restricted, maxWindow)
 	sysPrompt := r.systemPrompt(restricted, len(bookIDs))
@@ -152,6 +161,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	var spentUSD float64
 	var rawAnswer string
 	var streamedRaw strings.Builder
+	remindedNoTools := false
+	toolCallsUsed := 0
+	evidenceRunesUsed := 0
+	budgetExhausted := false
 
 	for step := 0; step < maxSteps; step++ {
 		if err := ctx.Err(); err != nil {
@@ -164,7 +177,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			MaxTokens:   4096,
 			BypassCache: step > 0 || len(req.History) > 0,
 		}
-		if step < maxSteps-1 {
+		if step < maxSteps-1 && !budgetExhausted && toolCallsUsed < maxToolCalls && evidenceRunesUsed < maxEvidenceRunes {
 			chatReq.Tools = tools
 		}
 
@@ -183,6 +196,18 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			modelName = resp.Model
 		}
 		if len(resp.ToolCalls) == 0 {
+			if len(trace) == 0 && len(req.History) == 0 && !remindedNoTools && step < maxSteps-1 {
+				remindedNoTools = true
+				if streamedRaw.Len() > 0 {
+					emit(Event{Kind: EventTextReset, Text: ""})
+					streamedRaw.Reset()
+				}
+				messages = append(messages,
+					llm.Message{Role: "assistant", Content: resp.Content},
+					llm.Message{Role: "user", Content: "请先调用检索或精读工具查证原典后再作答；若库中确无相关书籍或证据不足，请先通过工具确认后再明确说明缺口。"},
+				)
+				continue
+			}
 			rawAnswer = resp.Content
 			break
 		}
@@ -193,12 +218,28 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			ToolCalls: resp.ToolCalls,
 		})
 		for _, tc := range resp.ToolCalls {
+			if toolCallsUsed >= maxToolCalls || evidenceRunesUsed >= maxEvidenceRunes {
+				budgetExhausted = true
+				out := "工具调用或证据上下文预算已达上限，请基于已读原典证据作答并明确说明未核实缺口。"
+				messages = append(messages, llm.Message{
+					Role:       "tool",
+					ToolCallID: tc.ID,
+					Name:       tc.Name,
+					Content:    out,
+				})
+				continue
+			}
+			toolCallsUsed++
 			emit(Event{Kind: EventToolStart, Tool: tc.Name})
 			out, summary, tErr := ledger.executeTool(ctx, tc)
 			stepRec := workspace.AgentTraceStep{Tool: tc.Name, Summary: summary}
 			if tErr != nil {
 				stepRec.Error = tErr.Error()
 				out = "工具执行失败：" + tErr.Error()
+			}
+			evidenceRunesUsed += utf8.RuneCountInString(out)
+			if toolCallsUsed >= maxToolCalls || evidenceRunesUsed >= maxEvidenceRunes {
+				budgetExhausted = true
 			}
 			trace = append(trace, stepRec)
 			emit(Event{Kind: EventToolEnd, Tool: tc.Name, Summary: summary, Error: stepRec.Error})
@@ -220,6 +261,21 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 
 	filled, citedQRefs, outHints := r.finalizeAnswer(ctx, rawAnswer, question, ledger, bookIDs, restricted)
+	var partialReasons []string
+	if len(trace) == 0 && ledger.evidenceCount == 0 && len(req.History) == 0 {
+		partialReasons = append(partialReasons, "未调用检索工具核验原典（零原典依据）")
+	}
+	if budgetExhausted {
+		partialReasons = append(partialReasons, "检索预算达到上限，部分线索未继续展开")
+	}
+	if len(req.BookIDs) >= 2 {
+		missingBooks := ledger.missingReadBooks(req.BookIDs)
+		if len(missingBooks) > 0 {
+			partialReasons = append(partialReasons, fmt.Sprintf("显式对照书目中仍有 %d 本未取得已读原典证据（%s）", len(missingBooks), strings.Join(missingBooks, ", ")))
+			filled = strings.TrimRight(filled, "\n") + fmt.Sprintf("\n\n> **对照覆盖提示**：本次显式指定的对照书目中，以下书目未读取到有效原典证据，暂不对其立场作推断：%s。\n", strings.Join(missingBooks, ", "))
+		}
+	}
+	partialReason := strings.Join(partialReasons, "；")
 	if filled != streamedRaw.String() {
 		emit(Event{Kind: EventTextReset, Text: filled})
 	}
@@ -232,6 +288,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		Trace:           trace,
 		SpentUSD:        spentUSD,
 		Model:           modelName,
+		PartialReason:   partialReason,
 	}
 	emit(Event{Kind: EventTurnEnd, Result: res})
 	return res, nil
@@ -256,10 +313,12 @@ func (r *Runner) systemPrompt(restricted bool, bookCount int) string {
 	b.WriteString("你是 Ardea 原典编研助手，通过工具自主检索、精读并核验个人书库原典后作答。\n")
 	b.WriteString("核心规则：\n")
 	b.WriteString("1. 先使用工具查证（list_books / search_passages / read_section / get_attribution_window / read_wiki / list_claims），严禁凭记忆编造书名、观点或引文。\n")
-	b.WriteString("2. 每条关键事实陈述必须附带工具返回的真实引用标记 `[^a_xxxx]` 或 `[^qref_xxxx]`；不要编造未在工具输出中出现过的引用 ID，也不要自己伪造文末脚注定义。\n")
-	b.WriteString("3. 显式区分原典正文（body）与副文本/译者序（front_paratext / contributor）、跨书归纳与当前藏书空白；若首次检索词未命中，应换用同义词或先浏览目录与 Wiki 再下结论。\n")
+	b.WriteString("2. 缺口追踪与证据重估：每轮检索前后在心中显式盘点「待核关系 / 已读依据 / 反证或限定 / 仍缺书目与线索」；若后读到的段落（如反驳或转折段）推翻或限定了先前的理解，必须重新修正早期段落的论证角色，并保留原始出处与修正依据。\n")
+	b.WriteString("3. 多词交错与短语检索：当需要追查多个专名、术语、著作名或原语词形时，可在 search_passages 中使用 `terms`（逐词独立检索并轮询交错，配合 `exclude_read=true` 避免重复）或 `exact_phrase=true`。\n")
+	b.WriteString("4. 每条关键事实陈述必须附带工具返回的真实引用标记 `[^a_xxxx]` 或 `[^qref_xxxx]`；不要编造未在工具输出中出现过的引用 ID，也不要自己伪造文末脚注定义。\n")
+	b.WriteString("5. 显式区分原典正文（body）与副文本/译者序（front_paratext / contributor）、同源多译本（work_id）与独立著作、跨书归纳与当前藏书空白；若工具返回了只读线索提示，需自行判断是否值得主动检索核实。\n")
 	if restricted {
-		fmt.Fprintf(&b, "4. 当前已限定检索范围（%d 本书）；若范围内证据不足，请明确区分“当前筛选范围内未见充分依据”与“全库空白”。\n", bookCount)
+		fmt.Fprintf(&b, "6. 当前已限定检索范围（%d 本书）；若范围内证据不足，请明确区分“当前筛选范围内未见充分依据”与“全库空白”。\n", bookCount)
 	}
 	return b.String()
 }
@@ -320,12 +379,29 @@ func (r *Runner) finalizeAnswer(ctx context.Context, rawAnswer, question string,
 	evCount := ledger.evidenceCount
 	ledger.mu.Unlock()
 
+	liveAllowed := make(map[string]bool, len(allowed))
+	if r.Meta != nil {
+		for id, ok := range allowed {
+			if !ok {
+				continue
+			}
+			a, err := r.Meta.GetAnchor(ctx, id)
+			if err != nil || a == nil || a.Status != model.AnchorActive {
+				continue
+			}
+			if restricted && !ledger.inScopeBook(a.BookID) {
+				continue
+			}
+			liveAllowed[id] = true
+		}
+	}
+
 	normalized := anchor.NormalizeCitationTags(rawAnswer)
-	content := pipeline.QuarantineInvalidAnchors(normalized, allowed)
+	content := pipeline.QuarantineInvalidAnchors(normalized, liveAllowed)
 	content = pipeline.QuarantineInvalidQRefs(content, qrefs)
 
 	filled, _, err := anchor.BackfillMarkdown(content, func(id string) (*model.Anchor, *model.Book, error) {
-		if !allowed[id] || r.Meta == nil {
+		if !liveAllowed[id] || r.Meta == nil {
 			return nil, nil, fmt.Errorf("unauthorized citation %s", id)
 		}
 		a, err := r.Meta.GetAnchor(ctx, id)
@@ -339,9 +415,9 @@ func (r *Runner) finalizeAnswer(ctx context.Context, rawAnswer, question string,
 		return a, bk, err
 	})
 	if err != nil {
-		filled = content
+		filled = pipeline.QuarantineInvalidAnchors(content, map[string]bool{})
 	}
-	filled, citedQRefs := pipeline.FinalizeQRefs(filled, qrefs, titles)
+	filled, citedQRefs := pipeline.FinalizeQRefsVerified(ctx, r.Meta, filled, qrefs, titles)
 
 	var outHints []string
 	if restricted && evCount == 0 && r.Meta != nil && r.Lexical != nil {
@@ -414,17 +490,31 @@ func (r *Runner) runSelectedEvidence(ctx context.Context, question string, req R
 		titles[norm.QRefID] = w.Book.Title
 		verifiedCount++
 
-		fmt.Fprintf(&ctxBuf, "\n### 证据 [^%s] | 《%s》 — %s\n", norm.QRefID, w.Book.Title, strings.Join(norm.SectionPath, " / "))
+		fmt.Fprintf(&ctxBuf, "\n### 证据 [^%s] | 《%s》 — %s（%s）\n", norm.QRefID, w.Book.Title, strings.Join(norm.SectionPath, " / "), pipeline.FormatSectionAttribution(w.Section))
 		if norm.PageLabel != "" {
 			fmt.Fprintf(&ctxBuf, "页码：%s\n", norm.PageLabel)
 		}
 		fmt.Fprintf(&ctxBuf, "引用原文：%q\n", norm.Exact)
 		for _, blk := range w.Before {
-			fmt.Fprintf(&ctxBuf, "前文：%s\n", blk.RawText)
+			blkSec := w.SectionFor(blk)
+			if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
+				fmt.Fprintf(&ctxBuf, "前文[跨节归属 %s]：%s\n", pipeline.FormatSectionAttribution(blkSec), blk.RawText)
+			} else {
+				fmt.Fprintf(&ctxBuf, "前文：%s\n", blk.RawText)
+			}
 		}
 		fmt.Fprintf(&ctxBuf, "所在段：%s\n", w.Target.RawText)
 		for _, blk := range w.After {
-			fmt.Fprintf(&ctxBuf, "后文：%s\n", blk.RawText)
+			blkSec := w.SectionFor(blk)
+			if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
+				fmt.Fprintf(&ctxBuf, "后文[跨节归属 %s]：%s\n", pipeline.FormatSectionAttribution(blkSec), blk.RawText)
+			} else {
+				fmt.Fprintf(&ctxBuf, "后文：%s\n", blk.RawText)
+			}
+		}
+		for _, blk := range w.Footnotes {
+			fnSec := w.SectionFor(blk)
+			fmt.Fprintf(&ctxBuf, "脚注（独立作者未确认，关联节 %s）：%s\n", pipeline.FormatSectionAttribution(fnSec), blk.RawText)
 		}
 	}
 	if verifiedCount == 0 {
@@ -466,7 +556,7 @@ func (r *Runner) runSelectedEvidence(ctx context.Context, question string, req R
 	normalized := anchor.NormalizeCitationTags(resp.Content)
 	content := pipeline.QuarantineInvalidAnchors(normalized, map[string]bool{})
 	content = pipeline.QuarantineInvalidQRefs(content, verified)
-	filled, citedQRefs := pipeline.FinalizeQRefs(content, verified, titles)
+	filled, citedQRefs := pipeline.FinalizeQRefsVerified(ctx, r.Meta, content, verified, titles)
 	if filled != streamed.String() {
 		emit(Event{Kind: EventTextReset, Text: filled})
 	}

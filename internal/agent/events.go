@@ -43,6 +43,8 @@ type RunRequest struct {
 	SelectedEvidence []workspace.QueryRef
 	Model            string
 	MaxSteps         int
+	MaxToolCalls     int
+	MaxEvidenceRunes int
 	MaxWindow        int
 	OnEvent          func(Event)
 }
@@ -57,4 +59,5 @@ type RunResult struct {
 	Trace           []workspace.AgentTraceStep `json:"trace,omitempty"`
 	SpentUSD        float64                    `json:"spent_usd"`
 	Model           string                     `json:"model,omitempty"`
+	PartialReason   string                     `json:"partial_reason,omitempty"`
 }

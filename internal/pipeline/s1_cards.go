@@ -618,7 +618,7 @@ func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCar
 		var rejected []model.Claim
 		allowedStances := b.Lib.WikiRules.StanceValues
 		for _, claim := range response.Claims {
-			a, err := anchor.MintAnchor(t.doc, t.sec.SectionID, claim.EvidenceQuote)
+			a, matchCount, err := anchor.MintAnchorChecked(t.doc, t.sec.SectionID, claim.EvidenceQuote)
 			stanceOK := model.ValidAuthorStance(claim.AuthorStance)
 			if stanceOK && len(allowedStances) > 0 {
 				stanceOK = slices.Contains(allowedStances, string(claim.AuthorStance))
@@ -628,7 +628,13 @@ func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCar
 				continue
 			}
 			claim.AnchorID = a.AnchorID
-			claim.VerificationStatus = model.ClaimVerified
+			if matchCount > 1 {
+				claim.VerificationStatus = model.ClaimNeedsHumanReview
+				a.Status = model.AnchorNeedsReview
+				a.MigrationNote = fmt.Sprintf("ambiguous verbatim quote: %d occurrences in section %s", matchCount, t.sec.SectionID)
+			} else {
+				claim.VerificationStatus = model.ClaimVerified
+			}
 			if !slices.Contains(c.Claims, claim) {
 				c.Claims = append(c.Claims, claim)
 				anchors = append(anchors, *a)

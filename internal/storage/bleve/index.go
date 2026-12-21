@@ -802,31 +802,46 @@ func (ix *Index) Search(ctx context.Context, q storage.SearchQuery) ([]storage.S
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	clean := sanitizeQuery(q.Query)
-	conceptIDs := ix.resolveQueryConceptIDs(clean, q.ConceptIDs)
-
+	var clean string
 	var disjuncts []bq.Query
-	if clean != "" {
-		match := bq.NewMatchQuery(clean)
-		match.SetField(fieldTextSeg)
-		match.SetBoost(1.5)
-		disjuncts = append(disjuncts, match)
+	if q.ExactPhrase {
+		clean = strings.Join(strings.Fields(strings.TrimSpace(q.Query)), " ")
+		if clean != "" {
+			phrase := bq.NewMatchPhraseQuery(clean)
+			phrase.SetField(fieldTextSeg)
+			phrase.SetBoost(3.0)
+			disjuncts = append(disjuncts, phrase)
 
-		phrase := bq.NewMatchPhraseQuery(clean)
-		phrase.SetField(fieldTextSeg)
-		phrase.SetBoost(3.0)
-		disjuncts = append(disjuncts, phrase)
+			bigramPhrase := bq.NewMatchPhraseQuery(clean)
+			bigramPhrase.SetField(fieldTextBi)
+			bigramPhrase.SetBoost(1.5)
+			disjuncts = append(disjuncts, bigramPhrase)
+		}
+	} else {
+		clean = sanitizeQuery(q.Query)
+		conceptIDs := ix.resolveQueryConceptIDs(clean, q.ConceptIDs)
+		if clean != "" {
+			match := bq.NewMatchQuery(clean)
+			match.SetField(fieldTextSeg)
+			match.SetBoost(1.5)
+			disjuncts = append(disjuncts, match)
 
-		bigram := bq.NewMatchQuery(clean)
-		bigram.SetField(fieldTextBi)
-		bigram.SetBoost(1.0)
-		disjuncts = append(disjuncts, bigram)
-	}
-	for _, id := range conceptIDs {
-		term := bq.NewTermQuery(id)
-		term.SetField(fieldConceptIDs)
-		term.SetBoost(2.0)
-		disjuncts = append(disjuncts, term)
+			phrase := bq.NewMatchPhraseQuery(clean)
+			phrase.SetField(fieldTextSeg)
+			phrase.SetBoost(3.0)
+			disjuncts = append(disjuncts, phrase)
+
+			bigram := bq.NewMatchQuery(clean)
+			bigram.SetField(fieldTextBi)
+			bigram.SetBoost(1.0)
+			disjuncts = append(disjuncts, bigram)
+		}
+		for _, id := range conceptIDs {
+			term := bq.NewTermQuery(id)
+			term.SetField(fieldConceptIDs)
+			term.SetBoost(2.0)
+			disjuncts = append(disjuncts, term)
+		}
 	}
 	if len(disjuncts) == 0 {
 		return []storage.SearchHit{}, nil

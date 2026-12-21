@@ -12,6 +12,7 @@
 | **开发指南** | [guides/plugin-development.md](guides/plugin-development.md) | **Ardea 插件开发与打包指南（面向开发者）** | 面向插件作者的规范：职责边界、`file-batch` v1 + `ARDEA_PLUGIN_DATA_DIR`、`ExtractedDocument` 校验红线、跨语言 `.ardea-plugin` 打包清单 `plugin.toml`、按能力分项 Doctor 与 CLI 退出码。 |
 | **使用指南** | [guides/plugin-user-guide.md](guides/plugin-user-guide.md) | **Ardea 插件使用指南（面向普通读者）** | 零技术术语的桌面端操作指南：安装 `.ardea-plugin` 插件包、首次测试与平台安全提示、启停/卸载、分书库扫描文档策略与导入后继续识别。 |
 | **任务规划** | [plan/implementation-plan.md](plan/implementation-plan.md) | **Ardea 任务规划与实施路线图** | 按纵向可验收切片拆解 Phase 1 MVP（M0–M6 共 20 个子任务与验收标准），并规划 Phase 2（Viva 桌面端与复杂 PDF 插件）与 Phase 3（MCP / 导出生态）里程碑。 |
+| **任务规划** | [plan/book-retrieval-and-grounding-plan.md](plan/book-retrieval-and-grounding-plan.md) | **面向书籍本身的检索与引证强化方案** | 基于 SAG2 调研与 Codex（`gpt-6.3-astra`）独立复核收敛的 Wave 0–3 实施方案：归属与引证信任止血、统一原典召回底座、书籍化吸收逐词交错与缺口闭环、四层诊断与 30 题试金石评测。 |
 | 技术调研 | [research/00-architecture-overview.md](research/00-architecture-overview.md) | Ardea：个人智能图书馆架构设计汇总 | 早期项目构想汇总、6 大工程痛点分析与深度调研 Prompt（背景参考）。 |
 | 技术调研 | [research/01-local-first-architecture-survey.md](research/01-local-first-architecture-survey.md) | 个人单机、本地优先“Agent + 按需 LLM-Wiki”图书馆架构调研 | 前期调研参考一：双库隔离（`core/derived`）、Docling、FTS5、USearch 与版本化 Schema 分析。 |
 | 技术调研 | [research/02-microkernel-oss-and-tradeoffs.md](research/02-microkernel-oss-and-tradeoffs.md) | 个人单机“Agent+按需LLM-Wiki”图书馆架构深度调研：微内核设计、开源选型与工程权衡 | 前期调研参考二：三库挂载、MinerU 路由、双列 FTS5、抗漂移锚点与归因防幻觉文献综述。 |

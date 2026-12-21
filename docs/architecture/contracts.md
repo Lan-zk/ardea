@@ -99,3 +99,21 @@
 4. **工作区私有 `QueryRef`、证据板与按需晋升**：
    - 普通 `Query` 对无现成 `S1` 锚点的召回块在内存中签发临时 `qref_*`（`workspace.QueryRef`），`SelectedEvidence` 模式与普通 `Query` 均**不得写入**共享 `build/anchors/` 或 SQLite `anchors`；仅在显式保存至 Wiki（`saveQueryPage` / `PromoteQueryRefsAndSaveNote`）时在库锁下逐字核验并晋升为永久 `a_*`。
    - 证据板持久化于 `workspace/pinboard.json`，`StructuredOutputOptions.SelectedEvidence` 与 `VerifyOutputCitations` 支持基于证据板的 `md` / `outline` 定向产出及 `QueryRef` 逐字核验。
+
+---
+
+## 9. 书籍导向检索、归属隔离与可见白名单契约
+
+1. **可见即白名单与同段多锚点配对**：
+   - `Query` 与 `Agent` 仅允许将**实际落入模型可见预算且逐字展示给模型的 `anchor_id`** 纳入本轮白名单；截断或超预算丢弃的窗口/Wiki 段落不得提前登记锚点或 `qref_*`。
+   - 对送入模型的原典块始终保留块级 `qref_*` 临时引用能力；同一段落存在多个局部活跃锚点时，按展示文本一一配对，显式指定 `anchor_id` 精读时优先保留该锚点而不被块首锚点覆盖。
+   - `Agent` 回填失败时禁止放行原始 `[^a_*]` 标签；普通 `Query` 与 `Agent` 在落盘/输出前统一通过 `VerifyQueryRefSpan` 实时复验 `qref_*` 当前修订与逐字区间。
+2. **副文本子标题继承与跨节归属隔离**：
+   - `ClassifySectionZone` 沿 `HeadingPath` 向上继承外层 `front_paratext` / `back_matter` / `bibliography` / `index` 分区，避免译者序/编者导言下的子标题丢失贡献者归属。
+   - `AttributionWindow` 通过 `NeighborSections` 与 `SectionFor(blk)` 保留跨节邻段元数据；`Query`、`Agent` 及 `SelectedEvidence` 模式按段显式标明跨节归属变化与脚注独立作者未确认状态。
+3. **S1 重复引文歧义降级**：
+   - `anchor.MintAnchorChecked` 统计同一节正文与脚注内的非重叠匹配次数；`matchCount > 1` 且无法唯一确定位置时，S1 必须将声明标为 `needs_human_review` 并将锚点置为 `needs_review`，禁止静默标为 `verified` + `active`。
+4. **词法/语义分流、节落段与 `index_only` 退出语义召回**：
+   - 别名与 1-hop SKOS 扩展仅用于词法检索，原始问题单独送入 `Embed()` 与节内落段；HNSW 节向量携带的 `firstBodyBlockID` 仅作导航线索，`Query` 与 `Agent` 必须走通用 Unicode 节内落段解析（无字面重合时显式标明章节级语义命中）。
+   - `index_only: true` 书籍退出 `Search` / `Query` / `Agent` 自动语义召回与 `Reindex` 向量重建，保留历史锚点与人工笔记并在 Coverage 中如实标明仅词法渠道。
+

@@ -6,15 +6,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/pipeline"
+	"github.com/Lan-zk/ardea/internal/retrieval"
 	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/wiki"
 	"github.com/Lan-zk/ardea/internal/workspace"
@@ -36,6 +39,10 @@ type turnLedger struct {
 	allowedAnchors map[string]bool
 	ephemeralQRefs map[string]workspace.QueryRef
 	qrefTitles     map[string]string
+	searchedBlocks map[string]bool
+	readBlocks     map[string]bool
+	readBlockIDs   map[string]bool
+	readBooks      map[string]bool
 	docCache       map[string]*model.CanonicalDocument
 	evidenceCount  int
 }
@@ -61,8 +68,52 @@ func newTurnLedger(lib *library.Library, meta storage.MetaStore, lex storage.Lex
 		allowedAnchors: map[string]bool{},
 		ephemeralQRefs: map[string]workspace.QueryRef{},
 		qrefTitles:     map[string]string{},
+		searchedBlocks: map[string]bool{},
+		readBlocks:     map[string]bool{},
+		readBlockIDs:   map[string]bool{},
+		readBooks:      map[string]bool{},
 		docCache:       map[string]*model.CanonicalDocument{},
 	}
+}
+
+func (l *turnLedger) markRead(bookID, revID, blockID string) {
+	if bookID == "" && blockID == "" {
+		return
+	}
+	l.mu.Lock()
+	if bookID != "" {
+		l.readBooks[bookID] = true
+	}
+	if blockID != "" {
+		l.readBlockIDs[blockID] = true
+		l.readBlocks[bookID+"@"+revID+"#"+blockID] = true
+	}
+	l.mu.Unlock()
+}
+
+func (l *turnLedger) snapshotReadBlockIDs() map[string]bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.readBlockIDs) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(l.readBlockIDs))
+	for k, v := range l.readBlockIDs {
+		out[k] = v
+	}
+	return out
+}
+
+func (l *turnLedger) missingReadBooks(requested []string) []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var missing []string
+	for _, id := range requested {
+		if id = strings.TrimSpace(id); id != "" && !l.readBooks[id] {
+			missing = append(missing, id)
+		}
+	}
+	return missing
 }
 
 func (l *turnLedger) inScopeBook(bookID string) bool {
@@ -121,21 +172,12 @@ func (l *turnLedger) loadDocIR(bookID, revID string) *model.CanonicalDocument {
 	return &doc
 }
 
-// formatBlockCitation returns a verified [^a_...] or ephemeral [^qref_...] tag for a block
-// and records it into the turn ledger without mutating shared build/anchors/.
-func (l *turnLedger) registerBlockRef(ctx context.Context, book model.Book, sec model.Section, blk model.Block) string {
+// registerBlockEvidence mints a block-level ephemeral [^qref_...] tag for blk and
+// formats up to 4 active anchors with their exact text, whitelisting ONLY the anchors
+// actually rendered to the model.
+func (l *turnLedger) registerBlockEvidence(ctx context.Context, book model.Book, sec model.Section, blk model.Block, focusAnchorID string) (string, string) {
 	if strings.TrimSpace(blk.RawText) == "" {
-		return ""
-	}
-	anchors := l.activeAnchorsForBlock(ctx, book.BookID, blk.BlockID)
-	if len(anchors) > 0 {
-		l.mu.Lock()
-		for _, a := range anchors {
-			l.allowedAnchors[a.AnchorID] = true
-		}
-		l.evidenceCount++
-		l.mu.Unlock()
-		return "[^" + anchors[0].AnchorID + "]"
+		return "", ""
 	}
 	var qref workspace.QueryRef
 	if doc := l.loadDocIR(book.BookID, book.ActiveRevID); doc != nil {
@@ -168,12 +210,39 @@ func (l *turnLedger) registerBlockRef(ctx context.Context, book model.Book, sec 
 			PageLabel:   blk.PageLabel,
 		}
 	}
+	anchors := l.activeAnchorsForBlock(ctx, book.BookID, blk.BlockID)
+	if focusAnchorID != "" && len(anchors) > 1 {
+		for i, a := range anchors {
+			if a.AnchorID == focusAnchorID && i > 0 {
+				anchors[0], anchors[i] = anchors[i], anchors[0]
+				break
+			}
+		}
+	}
+	var anchorBuf strings.Builder
+	const maxBlockAnchors = 4
+	shown := 0
 	l.mu.Lock()
 	l.ephemeralQRefs[qref.QRefID] = qref
 	l.qrefTitles[qref.QRefID] = book.Title
+	if book.BookID != "" {
+		l.readBooks[book.BookID] = true
+	}
+	if blk.BlockID != "" {
+		l.readBlockIDs[blk.BlockID] = true
+		l.readBlocks[book.BookID+"@"+book.ActiveRevID+"#"+blk.BlockID] = true
+	}
+	for _, a := range anchors {
+		if shown >= maxBlockAnchors {
+			break
+		}
+		l.allowedAnchors[a.AnchorID] = true
+		fmt.Fprintf(&anchorBuf, "   - 已建锚点 [^%s] 原文：%q\n", a.AnchorID, a.Exact)
+		shown++
+	}
 	l.evidenceCount++
 	l.mu.Unlock()
-	return "[^" + qref.QRefID + "]"
+	return "[^" + qref.QRefID + "]", anchorBuf.String()
 }
 
 func (l *turnLedger) registerAnchorID(ctx context.Context, anchorID string) bool {
@@ -216,12 +285,15 @@ func researchTools() []llm.ToolDefinition {
 		},
 		{
 			Name:        "search_passages",
-			Description: "在当前范围内的原典段落中执行关键词/语义检索，返回命中块ID、所在章节、正文摘要及可引用标记（[^a_...] 或 [^qref_...]）。",
+			Description: "在当前范围内的原典段落中执行关键词/语义检索，支持多词独立检索轮询交错（terms）与严格短语匹配（exact_phrase），返回命中块ID、所在章节、正文摘要及可引用标记。",
 			Parameters: obj(map[string]any{
-				"query":   str("检索关键词或短语"),
-				"book_id": str("可选，进一步限定到单本书的 book_id"),
-				"limit":   integer("返回条数上限，默认 8，最大 16"),
-			}, "query"),
+				"query":        str("检索关键词或短语"),
+				"terms":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选，多个待追查的专名/著作名/术语/原语词形；逐词独立检索并轮询交错合并"},
+				"exact_phrase": map[string]any{"type": "boolean", "description": "可选，是否对 query 或 terms 执行严格原样短语匹配"},
+				"exclude_read": map[string]any{"type": "boolean", "description": "可选，是否跳过本轮已读过的段落"},
+				"book_id":      str("可选，进一步限定到单本书的 book_id"),
+				"limit":        integer("返回条数上限，默认 8，最大 16"),
+			}),
 		},
 		{
 			Name:        "read_section",
@@ -267,14 +339,17 @@ func (l *turnLedger) executeTool(ctx context.Context, tc llm.ToolCall) (output s
 		return l.toolListBooks(ctx)
 	case "search_passages":
 		var args struct {
-			Query  string `json:"query"`
-			BookID string `json:"book_id"`
-			Limit  int    `json:"limit"`
+			Query       string   `json:"query"`
+			Terms       []string `json:"terms"`
+			ExactPhrase bool     `json:"exact_phrase"`
+			ExcludeRead bool     `json:"exclude_read"`
+			BookID      string   `json:"book_id"`
+			Limit       int      `json:"limit"`
 		}
 		if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil {
 			return "", "参数解析失败", fmt.Errorf("invalid search_passages args: %w", err)
 		}
-		return l.toolSearchPassages(ctx, args.Query, args.BookID, args.Limit)
+		return l.toolSearchPassages(ctx, args.Query, args.Terms, args.ExactPhrase, args.ExcludeRead, args.BookID, args.Limit)
 	case "read_section":
 		var args struct {
 			BookID    string `json:"book_id"`
@@ -351,10 +426,10 @@ func (l *turnLedger) toolListBooks(ctx context.Context) (string, string, error) 
 	return header + b.String(), fmt.Sprintf("列出 %d 本书", inScope), nil
 }
 
-func (l *turnLedger) toolSearchPassages(ctx context.Context, query, bookID string, limit int) (string, string, error) {
+func (l *turnLedger) toolSearchPassages(ctx context.Context, query string, terms []string, exactPhrase, excludeRead bool, bookID string, limit int) (string, string, error) {
 	query = strings.TrimSpace(query)
-	if query == "" {
-		return "请提供检索关键词。", "空检索词", nil
+	if query == "" && len(terms) == 0 {
+		return "请提供检索关键词或 terms 词项列表。", "空检索词", nil
 	}
 	if limit <= 0 || limit > 16 {
 		limit = 8
@@ -370,8 +445,61 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query, bookID strin
 		return "当前筛选范围内没有书目。", "空范围", nil
 	}
 
+	var excludeSet map[string]bool
+	if excludeRead {
+		excludeSet = l.snapshotReadBlockIDs()
+	}
+
+	if len(terms) > 0 {
+		if l.lex == nil {
+			return "词法索引不可用。", "无词法索引", nil
+		}
+		hits, err := retrieval.InterleavedMultiTermSearch(ctx, l.lex, storage.SearchQuery{
+			BookIDs:     targetBooks,
+			ExactPhrase: exactPhrase,
+		}, terms, excludeSet, limit)
+		if err != nil {
+			return "", "多词交错检索失败", err
+		}
+		if len(hits) == 0 {
+			return "多词交错检索未命中新段落。", "命中 0 条", nil
+		}
+		var b strings.Builder
+		count := 0
+		for _, h := range hits {
+			if l.meta == nil || !l.inScopeBook(h.BookID) {
+				continue
+			}
+			id := h.BlockID
+			if (id == "" || h.Kind == "section") && h.SectionID != "" {
+				if resolved, _ := retrieval.ResolveSectionBlocks(ctx, l.meta, h.SectionID, h.MatchedTerm, 1); len(resolved) > 0 {
+					id = resolved[0].BlockID
+				}
+			}
+			if id == "" || (excludeSet != nil && excludeSet[id]) {
+				continue
+			}
+			w, wErr := l.meta.GetAttributionWindow(ctx, id, 0)
+			if wErr != nil || w == nil || !l.inScopeBook(w.Book.BookID) {
+				continue
+			}
+			l.mu.Lock()
+			l.searchedBlocks[w.Target.BlockID] = true
+			l.mu.Unlock()
+			cite, anchorLines := l.registerBlockEvidence(ctx, w.Book, w.Section, w.Target, "")
+			count++
+			fmt.Fprintf(&b, "%d. 《%s》 — %s (block=%s, section=%s, 命中词=%q)\n   整段引用：%s\n%s   原文：%s\n",
+				count, w.Book.Title, strings.Join(w.Section.HeadingPath, " / "),
+				w.Target.BlockID, w.Section.SectionID, h.MatchedTerm, cite, anchorLines, w.Target.RawText)
+		}
+		if count == 0 {
+			return "多词交错检索未命中可用新段落。", "命中 0 条", nil
+		}
+		return b.String(), fmt.Sprintf("多词交错检索命中 %d 条", count), nil
+	}
+
 	lexQuery := query
-	if l.lib != nil {
+	if !exactPhrase && l.lib != nil {
 		if rels := l.lib.GetTaxonomy().Relations; len(rels) > 0 {
 			if extra := model.ExpandNarrowerTerms(rels, query, 8); len(extra) > 0 {
 				lexQuery += " " + strings.Join(extra, " ")
@@ -381,23 +509,40 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query, bookID strin
 
 	var lexHits, semHits []storage.SearchHit
 	if l.lex != nil {
-		hits, err := l.lex.Search(ctx, storage.SearchQuery{Query: lexQuery, BookIDs: targetBooks, Limit: limit * 2})
+		hits, err := l.lex.Search(ctx, storage.SearchQuery{Query: lexQuery, BookIDs: targetBooks, Limit: limit * 2, ExactPhrase: exactPhrase})
 		if err != nil {
 			return "", "词法检索失败", err
 		}
 		lexHits = hits
 	}
 	var semNote string
-	if l.vec != nil && l.vec.Len() > 0 && l.provider != nil {
-		if vecs, err := l.provider.Embed(ctx, []string{query}); err == nil && len(vecs) > 0 {
-			if hits, sErr := l.vec.Search(vecs[0], limit*2, targetBooks); sErr == nil {
-				semHits = hits
+	if !exactPhrase && l.vec != nil && l.vec.Len() > 0 && l.provider != nil {
+		if gateErr := retrieval.CheckSemanticGate(ctx, l.lib, l.vec, l.provider); gateErr != nil {
+			semNote = fmt.Sprintf("（注：本次语义向量检索未启用：%v；仅使用词法检索）\n", gateErr)
+		} else if eligible, idxOnlyCount, fErr := retrieval.FilterSemanticEligibleBooks(ctx, l.meta, targetBooks, l.restricted || len(targetBooks) > 0); fErr != nil {
+			semNote = fmt.Sprintf("（注：语义检索范围过滤失败：%v；仅使用词法检索）\n", fErr)
+		} else if idxOnlyCount > 0 && len(eligible) == 0 {
+			semNote = "（注：当前检索范围内的书目均为 index_only，仅使用词法检索）\n"
+		} else if vecs, err := l.provider.Embed(ctx, []string{query}); err == nil && len(vecs) > 0 {
+			if vErr := retrieval.VerifyEmbeddedSpace(ctx, l.vec, l.provider, len(vecs[0])); vErr != nil {
+				semNote = fmt.Sprintf("（注：本次语义向量空间校验未通过：%v；仅使用词法检索）\n", vErr)
+			} else {
+				filterIDs := targetBooks
+				if eligible != nil {
+					filterIDs = eligible
+				}
+				if hits, sErr := l.vec.Search(vecs[0], limit*2, filterIDs); sErr == nil {
+					semHits = hits
+				} else {
+					semNote = fmt.Sprintf("（注：语义向量检索失败：%v；仅使用词法检索）\n", sErr)
+				}
 			}
 		} else if err != nil {
-			semNote = "（注：本次语义向量检索不可用，仅使用词法检索）\n"
+			semNote = fmt.Sprintf("（注：本次语义向量检索不可用：%v；仅使用词法检索）\n", err)
 		}
 	}
 
+	unmatchedSections := map[string]bool{}
 	resolveHits := func(hits []storage.SearchHit) []storage.SearchHit {
 		out := make([]storage.SearchHit, 0, len(hits))
 		for _, h := range hits {
@@ -405,13 +550,11 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query, bookID strin
 				continue
 			}
 			id := h.BlockID
-			if id == "" && h.SectionID != "" && l.meta != nil {
-				if blks, bErr := l.meta.ListSectionBlocks(ctx, h.SectionID); bErr == nil {
-					for _, blk := range blks {
-						if blk.Kind != model.BlockHeading && strings.TrimSpace(blk.RawText) != "" {
-							id = blk.BlockID
-							break
-						}
+			if (id == "" || h.Kind == "section") && h.SectionID != "" && l.meta != nil {
+				if resolved, matched := retrieval.ResolveSectionBlocks(ctx, l.meta, h.SectionID, query, 1); len(resolved) > 0 {
+					id = resolved[0].BlockID
+					if !matched {
+						unmatchedSections[id] = true
 					}
 				}
 			}
@@ -436,10 +579,14 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query, bookID strin
 			k = l.lib.Config.Search.RRFK
 		}
 	}
+	maxPerBook := 0
+	if len(targetBooks) != 1 {
+		maxPerBook = max(2, (limit+1)/2)
+	}
 	fused := storage.RRFMergeWeighted(
 		[][]storage.SearchHit{resolveHits(lexHits), resolveHits(semHits)},
 		[]float64{1.0, semW},
-		k, 4, limit,
+		k, limit, maxPerBook,
 	)
 	if len(fused) == 0 {
 		return semNote + "当前范围内未检索到匹配段落。可尝试换用同义词、概念名或使用 list_books / read_wiki 浏览。", "命中 0 条", nil
@@ -452,15 +599,25 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query, bookID strin
 		if l.meta == nil {
 			continue
 		}
+		if excludeSet != nil && excludeSet[h.BlockID] {
+			continue
+		}
 		w, err := l.meta.GetAttributionWindow(ctx, h.BlockID, 0)
 		if err != nil || w == nil || !l.inScopeBook(w.Book.BookID) {
 			continue
 		}
-		cite := l.registerBlockRef(ctx, w.Book, w.Section, w.Target)
+		l.mu.Lock()
+		l.searchedBlocks[w.Target.BlockID] = true
+		l.mu.Unlock()
+		cite, anchorLines := l.registerBlockEvidence(ctx, w.Book, w.Section, w.Target, "")
 		count++
-		fmt.Fprintf(&b, "%d. 《%s》 — %s (block=%s, section=%s)\n   引用标记：%s\n   原文：%s\n",
+		note := ""
+		if unmatchedSections[w.Target.BlockID] {
+			note = " [章节语义命中，首段仅作导航，建议 read_section 精读全节]"
+		}
+		fmt.Fprintf(&b, "%d. 《%s》 — %s (block=%s, section=%s)%s\n   整段引用：%s\n%s   原文：%s\n",
 			count, w.Book.Title, strings.Join(w.Section.HeadingPath, " / "),
-			w.Target.BlockID, w.Section.SectionID, cite, w.Target.RawText)
+			w.Target.BlockID, w.Section.SectionID, note, cite, anchorLines, w.Target.RawText)
 	}
 	if count == 0 {
 		return semNote + "当前范围内未检索到可用原典段落。", "命中 0 条", nil
@@ -521,6 +678,7 @@ func (l *turnLedger) toolReadSection(ctx context.Context, bookID, sectionID stri
 	}
 	fmt.Fprintf(&b, ", 共 %d 段，当前 offset=%d)：\n\n", len(blocks), offset)
 	shown := 0
+	var readContent []model.Block
 	for i := offset; i < len(blocks) && shown < limit; i++ {
 		blk := blocks[i]
 		if strings.TrimSpace(blk.RawText) == "" {
@@ -529,19 +687,36 @@ func (l *turnLedger) toolReadSection(ctx context.Context, bookID, sectionID stri
 		if blk.Kind == model.BlockHeading {
 			fmt.Fprintf(&b, "### %s\n", blk.RawText)
 		} else {
-			cite := l.registerBlockRef(ctx, *bk, *sec, blk)
-			fmt.Fprintf(&b, "[%s] %s %s\n", blk.BlockID, blk.RawText, cite)
+			cite, anchorLines := l.registerBlockEvidence(ctx, *bk, *sec, blk, "")
+			fmt.Fprintf(&b, "[%s] %s %s\n%s", blk.BlockID, blk.RawText, cite, anchorLines)
+			readContent = append(readContent, blk)
 		}
 		shown++
-		if len([]rune(b.String())) > 4000 {
+		if utf8.RuneCountInString(b.String()) > 4000 {
 			break
 		}
 	}
-	if fns, fErr := l.meta.ListSectionFootnotes(ctx, sectionID); fErr == nil && len(fns) > 0 {
-		b.WriteString("\n脚注：\n")
-		for _, fn := range fns {
-			cite := l.registerBlockRef(ctx, *bk, *sec, fn)
-			fmt.Fprintf(&b, "- %s %s\n", fn.RawText, cite)
+	var readNotes []model.Block
+	if fns, fErr := l.meta.ListSectionFootnotes(ctx, sectionID); fErr == nil && len(fns) > 0 && utf8.RuneCountInString(b.String()) <= 4000 {
+		b.WriteString("\n脚注（独立作者未确认）：\n")
+		omittedNotes := 0
+		for idx, fn := range fns {
+			if utf8.RuneCountInString(b.String()) > 4000 {
+				omittedNotes = len(fns) - idx
+				break
+			}
+			cite, anchorLines := l.registerBlockEvidence(ctx, *bk, *sec, fn, "")
+			fmt.Fprintf(&b, "- %s %s\n%s", fn.RawText, cite, anchorLines)
+			readNotes = append(readNotes, fn)
+		}
+		if omittedNotes > 0 {
+			fmt.Fprintf(&b, "（另有 %d 条脚注因单次预算未展开）\n", omittedNotes)
+		}
+	}
+	if clues := extractReadOnlyClues(readContent, readNotes, 4); len(clues) > 0 {
+		b.WriteString("\n【只读线索提示（未自动加入证据池，如需追查请主动检索）】\n")
+		for _, cl := range clues {
+			fmt.Fprintf(&b, "- %s\n", cl)
 		}
 	}
 	return b.String(), fmt.Sprintf("精读 %s (%d 段)", sec.Title, shown), nil
@@ -554,8 +729,9 @@ func (l *turnLedger) toolGetWindow(ctx context.Context, blockID, anchorID string
 	if window <= 0 || window > 4 {
 		window = l.maxWindow
 	}
-	if strings.TrimSpace(blockID) == "" && strings.TrimSpace(anchorID) != "" {
-		a, err := l.meta.GetAnchor(ctx, strings.TrimSpace(anchorID))
+	focusAnchorID := strings.TrimSpace(anchorID)
+	if strings.TrimSpace(blockID) == "" && focusAnchorID != "" {
+		a, err := l.meta.GetAnchor(ctx, focusAnchorID)
 		if err != nil || a == nil {
 			return fmt.Sprintf("未找到锚点 %q。", anchorID), "锚点不存在", nil
 		}
@@ -571,23 +747,36 @@ func (l *turnLedger) toolGetWindow(ctx context.Context, blockID, anchorID string
 	if !l.inScopeBook(w.Book.BookID) {
 		return "该段落不在当前检索范围内。", "超出范围", nil
 	}
-	cite := l.registerBlockRef(ctx, w.Book, w.Section, w.Target)
+	cite, anchorLines := l.registerBlockEvidence(ctx, w.Book, w.Section, w.Target, focusAnchorID)
 	var b strings.Builder
-	fmt.Fprintf(&b, "《%s》 — %s (zone=%s", w.Book.Title, strings.Join(w.Section.HeadingPath, " / "), w.Section.Zone)
-	if w.Section.Contributor != "" {
-		fmt.Fprintf(&b, ", contributor=%s", w.Section.Contributor)
-	}
-	b.WriteString(")\n")
+	fmt.Fprintf(&b, "《%s》 — %s（%s）\n", w.Book.Title, strings.Join(w.Section.HeadingPath, " / "), pipeline.FormatSectionAttribution(w.Section))
 	for _, blk := range w.Before {
-		fmt.Fprintf(&b, "前文：%s\n", blk.RawText)
+		blkSec := w.SectionFor(blk)
+		if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
+			fmt.Fprintf(&b, "前文[跨节归属 %s]：%s\n", pipeline.FormatSectionAttribution(blkSec), blk.RawText)
+		} else {
+			fmt.Fprintf(&b, "前文：%s\n", blk.RawText)
+		}
 	}
-	fmt.Fprintf(&b, "目标段 (%s)：%s\n", cite, w.Target.RawText)
+	fmt.Fprintf(&b, "目标段 (%s)：%s\n%s", cite, w.Target.RawText, anchorLines)
 	for _, blk := range w.After {
-		fmt.Fprintf(&b, "后文：%s\n", blk.RawText)
+		blkSec := w.SectionFor(blk)
+		if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
+			fmt.Fprintf(&b, "后文[跨节归属 %s]：%s\n", pipeline.FormatSectionAttribution(blkSec), blk.RawText)
+		} else {
+			fmt.Fprintf(&b, "后文：%s\n", blk.RawText)
+		}
 	}
 	for _, fn := range w.Footnotes {
-		fnCite := l.registerBlockRef(ctx, w.Book, w.Section, fn)
-		fmt.Fprintf(&b, "脚注 (%s)：%s\n", fnCite, fn.RawText)
+		fnSec := w.SectionFor(fn)
+		fnCite, fnAnchorLines := l.registerBlockEvidence(ctx, w.Book, fnSec, fn, focusAnchorID)
+		fmt.Fprintf(&b, "脚注（独立作者未确认，关联节 %s，%s）：%s\n%s", pipeline.FormatSectionAttribution(fnSec), fnCite, fn.RawText, fnAnchorLines)
+	}
+	if clues := extractReadOnlyClues([]model.Block{w.Target}, w.Footnotes, 3); len(clues) > 0 {
+		b.WriteString("\n【只读线索提示（未自动加入证据池，如需追查请主动检索）】\n")
+		for _, cl := range clues {
+			fmt.Fprintf(&b, "- %s\n", cl)
+		}
 	}
 	return b.String(), fmt.Sprintf("查看上下文《%s》", w.Book.Title), nil
 }
@@ -636,14 +825,14 @@ func (l *turnLedger) toolReadWiki(ctx context.Context, slug, query string) (stri
 			return fmt.Sprintf("Wiki 页面 %q 包含当前范围外书目，已按范围隔离。", slug), "Wiki 超出范围", nil
 		}
 		expanded := anchor.ExpandNumberedCitations(p.Body, p.Frontmatter.Anchors)
-		for _, id := range wiki.ExtractAnchorIDs(expanded) {
-			l.registerAnchorID(ctx, id)
-		}
 		runes := []rune(expanded)
 		if len(runes) > 4500 {
 			expanded = string(runes[:4500]) + "\n...(已截断)"
 		}
-		return fmt.Sprintf("# %s (%s)\n\n%s", p.Frontmatter.Title, p.Slug, expanded), fmt.Sprintf("阅读 Wiki [[%s]]", p.Slug), nil
+		for _, id := range wiki.ExtractAnchorIDs(expanded) {
+			l.registerAnchorID(ctx, id)
+		}
+		return fmt.Sprintf("# %s (%s)\n（注：Wiki 锚点仅为已编研摘录，如需核对原典上下文与归属请调用 get_attribution_window。）\n\n%s", p.Frontmatter.Title, p.Slug, expanded), fmt.Sprintf("阅读 Wiki [[%s]]", p.Slug), nil
 	}
 	return fmt.Sprintf("未找到 Wiki 页面 %q。", slug), "Wiki 不存在", nil
 }
@@ -654,6 +843,7 @@ func (l *turnLedger) toolListClaims(ctx context.Context, concept, sectionID stri
 	}
 	var claims []storage.ClaimRecord
 	var label string
+	byConcept := false
 	if secID := strings.TrimSpace(sectionID); secID != "" {
 		sec, err := l.meta.GetSection(ctx, secID)
 		if err != nil || sec == nil || !l.inScopeBook(sec.BookID) {
@@ -666,6 +856,7 @@ func (l *turnLedger) toolListClaims(ctx context.Context, concept, sectionID stri
 		}
 		label = sec.Title
 	} else if cName := strings.TrimSpace(concept); cName != "" {
+		byConcept = true
 		concepts, err := l.meta.ListConcepts(ctx)
 		if err != nil {
 			return "", "查询概念失败", err
@@ -691,14 +882,24 @@ func (l *turnLedger) toolListClaims(ctx context.Context, concept, sectionID stri
 		return "请提供 concept 或 section_id。", "缺少参数", nil
 	}
 
+	if byConcept && len(claims) > 1 {
+		claims = balanceClaimsByWorkAndStance(ctx, l.meta, claims)
+	}
+
 	var b strings.Builder
 	count := 0
 	for _, cl := range claims {
 		if !l.inScopeBook(cl.BookID) {
 			continue
 		}
-		if cl.AnchorID != "" && !l.registerAnchorID(ctx, cl.AnchorID) {
-			continue
+		quote := cl.EvidenceQuote
+		if cl.AnchorID != "" {
+			if !l.registerAnchorID(ctx, cl.AnchorID) {
+				continue
+			}
+			if a, aErr := l.meta.GetAnchor(ctx, cl.AnchorID); aErr == nil && a != nil && a.Exact != "" {
+				quote = a.Exact
+			}
 		}
 		count++
 		fmt.Fprintf(&b, "%d. 《%s》 | proposer=%s", count, cl.BookTitle, cl.Proposer)
@@ -706,7 +907,7 @@ func (l *turnLedger) toolListClaims(ctx context.Context, concept, sectionID stri
 			fmt.Fprintf(&b, " | contributor=%s", cl.Contributor)
 		}
 		fmt.Fprintf(&b, " | stance=%s | direct=%v | [^%s]\n   命题：%s\n   原文：%q\n",
-			cl.AuthorStance, cl.DirectMatch, cl.AnchorID, cl.Proposition, cl.EvidenceQuote)
+			cl.AuthorStance, cl.DirectMatch, cl.AnchorID, cl.Proposition, quote)
 		if count >= 15 {
 			break
 		}
@@ -715,4 +916,105 @@ func (l *turnLedger) toolListClaims(ctx context.Context, concept, sectionID stri
 		return fmt.Sprintf("%q 在当前范围内暂无已抽取命题。", label), "0 条命题", nil
 	}
 	return b.String(), fmt.Sprintf("查询 %s 命题 (%d 条)", label, count), nil
+}
+
+func balanceClaimsByWorkAndStance(ctx context.Context, meta storage.MetaStore, claims []storage.ClaimRecord) []storage.ClaimRecord {
+	workByBook := map[string]string{}
+	if meta != nil {
+		if books, err := meta.ListBooks(ctx); err == nil {
+			for _, bk := range books {
+				if bk.WorkID != "" {
+					workByBook[bk.BookID] = "work:" + bk.WorkID
+				} else {
+					workByBook[bk.BookID] = "book:" + bk.BookID
+				}
+			}
+		}
+	}
+	type groupKey struct {
+		work   string
+		stance string
+	}
+	var order []groupKey
+	buckets := map[groupKey][]storage.ClaimRecord{}
+	for _, cl := range claims {
+		wk := workByBook[cl.BookID]
+		if wk == "" {
+			wk = "book:" + cl.BookID
+		}
+		k := groupKey{work: wk, stance: cl.AuthorStance}
+		if _, exists := buckets[k]; !exists {
+			order = append(order, k)
+		}
+		buckets[k] = append(buckets[k], cl)
+	}
+	out := make([]storage.ClaimRecord, 0, len(claims))
+	for idx := 0; len(out) < len(claims); idx++ {
+		progressed := false
+		for _, k := range order {
+			list := buckets[k]
+			if idx < len(list) {
+				out = append(out, list[idx])
+				progressed = true
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	return out
+}
+
+var (
+	reClueBookTitle = regexp.MustCompile(`《([^《》\n]{2,32})》`)
+	reClueOrigTerm  = regexp.MustCompile(`(?:[（(]\s*([A-Za-z\p{Greek}\p{Hebrew}][\p{L}\p{N}\s\-’']{1,30})\s*[)）]|\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b)`)
+)
+
+func extractReadOnlyClues(blocks []model.Block, footnotes []model.Block, limit int) []string {
+	if limit <= 0 {
+		limit = 4
+	}
+	seen := map[string]bool{}
+	var clues []string
+	scan := func(srcLabel string, list []model.Block) {
+		for _, blk := range list {
+			if len(clues) >= limit {
+				return
+			}
+			txt := strings.TrimSpace(blk.RawText)
+			if txt == "" {
+				continue
+			}
+			snippet := txt
+			if rs := []rune(snippet); len(rs) > 48 {
+				snippet = string(rs[:48]) + "…"
+			}
+			for _, m := range reClueBookTitle.FindAllStringSubmatch(txt, -1) {
+				term := strings.TrimSpace(m[1])
+				if term != "" && !seen[term] {
+					seen[term] = true
+					clues = append(clues, fmt.Sprintf("《%s》（%s：%q）", term, srcLabel, snippet))
+					if len(clues) >= limit {
+						return
+					}
+				}
+			}
+			for _, m := range reClueOrigTerm.FindAllStringSubmatch(txt, -1) {
+				term := strings.TrimSpace(m[1])
+				if term == "" {
+					term = strings.TrimSpace(m[2])
+				}
+				if term != "" && !seen[strings.ToLower(term)] {
+					seen[strings.ToLower(term)] = true
+					clues = append(clues, fmt.Sprintf("%s（%s：%q）", term, srcLabel, snippet))
+					if len(clues) >= limit {
+						return
+					}
+				}
+			}
+		}
+	}
+	scan("正文", blocks)
+	scan("脚注", footnotes)
+	return clues
 }

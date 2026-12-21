@@ -17,12 +17,12 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/retrieval"
 	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/wiki"
 	"github.com/Lan-zk/ardea/internal/workspace"
@@ -166,6 +166,7 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	var selectedCards []model.SectionCard
 	var blockIDs []string
 	var windows []*storage.AttributionWindow
+	var hasUnresolvedAnaphor bool
 	searchable := !restricted || len(bookIDs) > 0
 	if searchable {
 		wikiSections, err = e.queryWikiPagesScoped(terms, bookIDs, restricted)
@@ -192,12 +193,15 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 			}
 		}
 		selectedCards = selectQueryCards(cards, terms, 5)
-		blockIDs, err = e.queryBlockIDsScoped(ctx, lexicalQuery, bookIDs, restricted)
+		blockIDs, err = e.queryBlockIDsScoped(ctx, question, lexicalQuery, bookIDs, restricted)
 		if err != nil {
 			return nil, err
 		}
 		if len(blockIDs) == 0 {
 			blockIDs = e.blockIDsFromCards(ctx, selectedCards)
+		}
+		if len(blockIDs) > 0 && e.Meta != nil {
+			blockIDs, hasUnresolvedAnaphor = e.expandContiguousArgumentBlocks(ctx, blockIDs, question)
 		}
 		for _, blockID := range blockIDs {
 			if err := ctx.Err(); err != nil {
@@ -227,6 +231,9 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	ephemeralQRefs := map[string]workspace.QueryRef{}
 	qrefTitles := map[string]string{}
 	evidenceContext := e.queryPromptContextScopedWithQRefs(ctx, bookIDs, restricted, cards, wikiSections, selectedCards, windows, ephemeralQRefs, qrefTitles)
+	if hasUnresolvedAnaphor {
+		evidenceContext += "\n（提示：同标题章节内存在远距离指代的反驳或限定表述，若证据未完全闭合请如实说明需要整节精读。）\n"
+	}
 	if len(outOfScopeHints) > 0 {
 		evidenceContext += "\n## 范围外提示（Out-of-Scope）\n" + strings.Join(outOfScopeHints, "\n") + "\n"
 	}
@@ -294,7 +301,7 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	if err != nil {
 		return nil, err
 	}
-	filled, citedQRefs := finalizeQRefs(filled, ephemeralQRefs, qrefTitles)
+	filled, citedQRefs := finalizeQRefsVerified(ctx, e.Meta, filled, ephemeralQRefs, qrefTitles)
 	result := &QueryResult{
 		Question:        question,
 		Answer:          filled,
@@ -316,49 +323,17 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 }
 
 func queryTerms(q string) []string {
+	raw := retrieval.ExtractUnicodeTerms(q)
+	out := make([]string, 0, len(raw))
 	seen := map[string]bool{}
-	var terms []string
-	add := func(s string) {
-		s = fold(s)
-		if s == "" || seen[s] {
-			return
-		}
-		seen[s] = true
-		terms = append(terms, s)
-	}
-	var han, word []rune
-	flushWord := func() {
-		if len(word) >= 2 || (len(word) == 1 && unicode.IsDigit(word[0])) {
-			add(string(word))
-		}
-		word = word[:0]
-	}
-	flushHan := func() {
-		if len(han) == 1 {
-			add(string(han))
-		} else {
-			for i := 0; i+1 < len(han); i++ {
-				add(string(han[i : i+2]))
-			}
-		}
-		han = han[:0]
-	}
-	for _, r := range q {
-		switch {
-		case unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) || unicode.Is(unicode.Katakana, r) || unicode.Is(unicode.Hangul, r):
-			flushWord()
-			han = append(han, r)
-		case unicode.IsLetter(r) || unicode.IsDigit(r):
-			flushHan()
-			word = append(word, r)
-		default:
-			flushHan()
-			flushWord()
+	for _, t := range raw {
+		f := fold(t)
+		if f != "" && !seen[f] {
+			seen[f] = true
+			out = append(out, f)
 		}
 	}
-	flushHan()
-	flushWord()
-	return terms
+	return out
 }
 
 func queryScore(text string, terms []string) int {
@@ -486,51 +461,90 @@ func selectQueryCards(cards []model.SectionCard, terms []string, limit int) []mo
 	return out
 }
 
-func (e *Engine) queryBlockIDs(ctx context.Context, question string, bookIDs []string) ([]string, error) {
-	return e.queryBlockIDsScoped(ctx, question, bookIDs, len(bookIDs) > 0)
+func (e *Engine) expandContiguousArgumentBlocks(ctx context.Context, blockIDs []string, question string) ([]string, bool) {
+	seen := make(map[string]bool, len(blockIDs)*2)
+	out := make([]string, 0, len(blockIDs)*2)
+	appendID := func(id string) {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	for _, id := range blockIDs {
+		appendID(id)
+	}
+	checkedSections := map[string]bool{}
+	unresolved := false
+	for i := 0; i < len(blockIDs) && i < 3; i++ {
+		blk, err := e.Meta.GetBlock(ctx, blockIDs[i])
+		if err != nil || blk == nil || blk.SectionID == "" || checkedSections[blk.SectionID] {
+			continue
+		}
+		checkedSections[blk.SectionID] = true
+		secs, err := retrieval.ContiguousHeadingSections(ctx, e.Meta, blk.BookID, blk.RevisionID, blk.SectionID)
+		if err != nil || len(secs) == 0 {
+			continue
+		}
+		for _, s := range secs {
+			checkedSections[s.SectionID] = true
+		}
+		picked, anaphor := retrieval.SelectArgumentBlocks(ctx, e.Meta, secs, question, 2)
+		if anaphor {
+			unresolved = true
+		}
+		for _, pb := range picked {
+			appendID(pb.BlockID)
+		}
+	}
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out, unresolved
 }
 
-func (e *Engine) queryBlockIDsScoped(ctx context.Context, question string, bookIDs []string, restricted bool) ([]string, error) {
+func (e *Engine) queryBlockIDs(ctx context.Context, question string, bookIDs []string) ([]string, error) {
+	return e.queryBlockIDsScoped(ctx, question, question, bookIDs, len(bookIDs) > 0)
+}
+
+func (e *Engine) queryBlockIDsScoped(ctx context.Context, rawQuestion, lexicalQuery string, bookIDs []string, restricted bool) ([]string, error) {
 	if restricted && len(bookIDs) == 0 {
 		return nil, nil
 	}
 	var lexHits, semHits []storage.SearchHit
 	if e.Lexical != nil {
-		hits, err := e.Lexical.Search(ctx, storage.SearchQuery{Query: question, BookIDs: bookIDs, Limit: 10})
+		hits, err := e.Lexical.Search(ctx, storage.SearchQuery{Query: lexicalQuery, BookIDs: bookIDs, Limit: 10})
 		if err != nil {
 			return nil, err
 		}
 		lexHits = hits
 	}
 	if e.Vector != nil && e.Vector.Len() > 0 && e.Provider != nil {
-		if cp, ok := e.Provider.(*llm.CompositeProvider); ok && cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
-			return nil, errors.New("query semantic recall requires a configured real embedding model (local/none is disabled; configure [embedding] in ardea.toml)")
-		}
-		preMeta, idErr := resolveVectorSpaceFromProvider(ctx, e.Provider)
-		if idErr != nil {
-			return nil, idErr
-		}
-		if err := storage.VerifyVectorSpace(e.Vector, preMeta); err != nil {
+		if err := retrieval.CheckSemanticGate(ctx, e.Lib, e.Vector, e.Provider); err != nil {
 			return nil, err
 		}
-		vecs, err := e.Provider.Embed(ctx, []string{question})
+		eligible, idxOnlyCount, err := retrieval.FilterSemanticEligibleBooks(ctx, e.Meta, bookIDs, restricted)
 		if err != nil {
 			return nil, err
 		}
-		if len(vecs) > 0 {
-			postMeta, postErr := resolveVectorSpaceFromProvider(ctx, e.Provider)
-			if postErr != nil {
-				return nil, postErr
-			}
-			postMeta.Dim = len(vecs[0])
-			if err := storage.VerifyVectorSpace(e.Vector, postMeta); err != nil {
-				return nil, err
-			}
-			hits, err := e.Vector.Search(vecs[0], 10, bookIDs)
+		if idxOnlyCount == 0 || len(eligible) > 0 {
+			vecs, err := e.Provider.Embed(ctx, []string{rawQuestion})
 			if err != nil {
 				return nil, err
 			}
-			semHits = hits
+			if len(vecs) > 0 {
+				if err := retrieval.VerifyEmbeddedSpace(ctx, e.Vector, e.Provider, len(vecs[0])); err != nil {
+					return nil, err
+				}
+				filterIDs := bookIDs
+				if eligible != nil {
+					filterIDs = eligible
+				}
+				hits, err := e.Vector.Search(vecs[0], 10, filterIDs)
+				if err != nil {
+					return nil, err
+				}
+				semHits = hits
+			}
 		}
 	}
 	// Resolve section hits to their best matching block while preserving block-level diversity
@@ -540,7 +554,9 @@ func (e *Engine) queryBlockIDsScoped(ctx context.Context, question string, bookI
 		for _, h := range hits {
 			id := h.BlockID
 			if (id == "" || h.Kind == "section") && h.SectionID != "" {
-				id = e.bestBlockID(ctx, h.SectionID, question)
+				if resolved, _ := retrieval.ResolveSectionBlocks(ctx, e.Meta, h.SectionID, rawQuestion, 1); len(resolved) > 0 {
+					id = resolved[0].BlockID
+				}
 			}
 			if id == "" {
 				continue
@@ -577,83 +593,11 @@ func (e *Engine) queryBlockIDsScoped(ctx context.Context, question string, bookI
 }
 
 func (e *Engine) bestBlockID(ctx context.Context, sectionID, question string) string {
-	if e.Meta == nil {
-		return ""
-	}
-	blocks, err := e.Meta.ListSectionBlocks(ctx, sectionID)
-	if err != nil || len(blocks) == 0 {
-		return e.firstBlockID(ctx, sectionID)
-	}
-	terms := queryMatchTerms(question)
-	bestID := ""
-	bestScore := 0
-	for _, b := range blocks {
-		if b.Kind == model.BlockHeading {
-			continue
-		}
-		if bestID == "" {
-			bestID = b.BlockID
-		}
-		if len(terms) == 0 {
-			return bestID
-		}
-		lower := strings.ToLower(b.RawText)
-		score := 0
-		for _, term := range terms {
-			if strings.Contains(lower, term) {
-				score++
-			}
-		}
-		if score > bestScore {
-			bestScore = score
-			bestID = b.BlockID
-		}
-	}
-	if bestID != "" {
-		return bestID
+	resolved, _ := retrieval.ResolveSectionBlocks(ctx, e.Meta, sectionID, question, 1)
+	if len(resolved) > 0 {
+		return resolved[0].BlockID
 	}
 	return e.firstBlockID(ctx, sectionID)
-}
-
-func queryMatchTerms(q string) []string {
-	var terms []string
-	seen := map[string]bool{}
-	add := func(s string) {
-		if s != "" && !seen[s] {
-			seen[s] = true
-			terms = append(terms, s)
-		}
-	}
-	var ascii []rune
-	var han []rune
-	flushASCII := func() {
-		if len(ascii) >= 2 {
-			add(strings.ToLower(string(ascii)))
-		}
-		ascii = ascii[:0]
-	}
-	flushHan := func() {
-		for i := 0; i+1 < len(han); i++ {
-			add(string(han[i : i+2]))
-		}
-		han = han[:0]
-	}
-	for _, r := range q {
-		switch {
-		case r <= 127 && ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')):
-			flushHan()
-			ascii = append(ascii, r)
-		case r >= 0x4E00 && r <= 0x9FFF:
-			flushASCII()
-			han = append(han, r)
-		default:
-			flushASCII()
-			flushHan()
-		}
-	}
-	flushASCII()
-	flushHan()
-	return terms
 }
 
 func (e *Engine) firstBlockID(ctx context.Context, sectionID string) string {
@@ -742,40 +686,9 @@ func (e *Engine) queryPromptContextScoped(ctx context.Context, bookIDs []string,
 func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs []string, restricted bool, allCards []model.SectionCard, wikiSections []string, cards []model.SectionCard, windows []*storage.AttributionWindow, ephemeralQRefs map[string]workspace.QueryRef, qrefTitles map[string]string) string {
 	var b strings.Builder
 	if e.Meta != nil {
-		if books, err := e.Meta.ListBooks(ctx); err == nil && len(books) > 0 {
-			extractedSecs := map[string]map[string]bool{}
-			for _, c := range allCards {
-				if c.SectionID == "" {
-					continue
-				}
-				if extractedSecs[c.BookID] == nil {
-					extractedSecs[c.BookID] = map[string]bool{}
-				}
-				extractedSecs[c.BookID][c.SectionID] = true
-			}
-			wanted := map[string]bool{}
-			for _, id := range bookIDs {
-				if id = strings.TrimSpace(id); id != "" {
-					wanted[id] = true
-				}
-			}
-			b.WriteString("\n## 检索覆盖范围（Coverage）\n")
-			written := 0
-			for _, bk := range books {
-				if restricted && !wanted[bk.BookID] {
-					continue
-				}
-				written++
-				secs, secErr := e.Meta.ListSections(ctx, bk.BookID, bk.ActiveRevID)
-				if secErr != nil {
-					fmt.Fprintf(&b, "- 《%s》(%s): 已抽取 %d/未知 节\n", bk.Title, bk.BookID, len(extractedSecs[bk.BookID]))
-					continue
-				}
-				fmt.Fprintf(&b, "- 《%s》(%s): 已抽取 %d/%d 节\n", bk.Title, bk.BookID, len(extractedSecs[bk.BookID]), len(secs))
-			}
-			if restricted && written == 0 {
-				b.WriteString("- 当前筛选范围内没有匹配的书目；不能据此推断全库空白。\n")
-			}
+		items := retrieval.BuildBookChannelCoverage(ctx, e.Meta, allCards, bookIDs, restricted)
+		if len(items) > 0 || restricted {
+			b.WriteString(retrieval.FormatCoverageSummary(items, restricted))
 		}
 	}
 	if len(wikiSections) > 0 {
@@ -810,14 +723,20 @@ func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs 
 				}
 				fmt.Fprintf(&entry, "提及：%s\n", strings.Join(names, "、"))
 			}
+			var quoteExact string
 			for _, cl := range c.Claims {
+				quoteExact = cl.EvidenceQuote
 				if e.Meta != nil && cl.AnchorID != "" {
-					if a, aErr := e.activeAnchor(ctx, cl.AnchorID); aErr != nil || a == nil {
+					a, aErr := e.activeAnchor(ctx, cl.AnchorID)
+					if aErr != nil || a == nil {
 						continue
+					}
+					if a.Exact != "" {
+						quoteExact = a.Exact
 					}
 				}
 				fmt.Fprintf(&entry, "- 命题：%s（proposer=%s, author_stance=%s）锚点：[^%s] 原文证据：%q\n",
-					cl.Proposition, cl.Proposer, cl.AuthorStance, cl.AnchorID, cl.EvidenceQuote)
+					cl.Proposition, cl.Proposer, cl.AuthorStance, cl.AnchorID, quoteExact)
 			}
 			if cb.Len() > 0 && len([]rune(cb.String()+entry.String())) > 4500 {
 				break
@@ -831,9 +750,11 @@ func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs 
 		docCache := map[string]*model.CanonicalDocument{}
 		var wb strings.Builder
 		wb.WriteString("\n## 原典归因窗口（Attribution Windows）\n")
+		includedWindows := 0
 		for _, w := range windows {
 			var entry strings.Builder
-			fmt.Fprintf(&entry, "\n### 《%s》 — %s\n", w.Book.Title, strings.Join(w.Section.HeadingPath, " / "))
+			fmt.Fprintf(&entry, "\n### 《%s》 — %s（%s）\n",
+				w.Book.Title, strings.Join(w.Section.HeadingPath, " / "), FormatSectionAttribution(w.Section))
 			if w.Target.PageLabel != "" {
 				fmt.Fprintf(&entry, "页码：%s\n", w.Target.PageLabel)
 			}
@@ -849,29 +770,50 @@ func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs 
 				seenAnchors[a.AnchorID] = true
 				fmt.Fprintf(&entry, "可用锚点：[^%s] 原文：%q\n", a.AnchorID, a.Exact)
 			}
-			if len(seenAnchors) == 0 && ephemeralQRefs != nil {
+			var pendingQRef workspace.QueryRef
+			var hasPendingQRef bool
+			if ephemeralQRefs != nil {
 				if qref, ok := e.mintEphemeralQRef(w, docCache); ok {
-					ephemeralQRefs[qref.QRefID] = qref
-					if qrefTitles != nil {
-						qrefTitles[qref.QRefID] = w.Book.Title
-					}
-					fmt.Fprintf(&entry, "可用临时引用：[^%s] 原文：%q\n", qref.QRefID, qref.Exact)
+					pendingQRef = qref
+					hasPendingQRef = true
 				}
 			}
 			for _, blk := range w.Before {
-				fmt.Fprintf(&entry, "前文：%s\n", blk.RawText)
+				blkSec := w.SectionFor(blk)
+				if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
+					fmt.Fprintf(&entry, "前文[跨节归属 %s]：%s\n", FormatSectionAttribution(blkSec), blk.RawText)
+				} else {
+					fmt.Fprintf(&entry, "前文：%s\n", blk.RawText)
+				}
 			}
-			fmt.Fprintf(&entry, "命中段（block=%s）：%s\n", w.Target.BlockID, w.Target.RawText)
+			if hasPendingQRef {
+				fmt.Fprintf(&entry, "命中段（block=%s, 整段引用=[^%s]）：%s\n", w.Target.BlockID, pendingQRef.QRefID, w.Target.RawText)
+			} else {
+				fmt.Fprintf(&entry, "命中段（block=%s）：%s\n", w.Target.BlockID, w.Target.RawText)
+			}
 			for _, blk := range w.After {
-				fmt.Fprintf(&entry, "后文：%s\n", blk.RawText)
+				blkSec := w.SectionFor(blk)
+				if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
+					fmt.Fprintf(&entry, "后文[跨节归属 %s]：%s\n", FormatSectionAttribution(blkSec), blk.RawText)
+				} else {
+					fmt.Fprintf(&entry, "后文：%s\n", blk.RawText)
+				}
 			}
 			for _, blk := range w.Footnotes {
-				fmt.Fprintf(&entry, "脚注：%s\n", blk.RawText)
+				fnSec := w.SectionFor(blk)
+				fmt.Fprintf(&entry, "脚注（独立作者未确认，关联节 %s）：%s\n", FormatSectionAttribution(fnSec), blk.RawText)
 			}
-			if wb.Len() > 0 && len([]rune(wb.String()+entry.String())) > 6000 {
+			if includedWindows > 0 && len([]rune(wb.String()+entry.String())) > 6000 {
 				break
 			}
 			wb.WriteString(entry.String())
+			includedWindows++
+			if hasPendingQRef {
+				ephemeralQRefs[pendingQRef.QRefID] = pendingQRef
+				if qrefTitles != nil {
+					qrefTitles[pendingQRef.QRefID] = w.Book.Title
+				}
+			}
 		}
 		b.WriteString(wb.String())
 	}
@@ -1225,8 +1167,43 @@ func QuarantineInvalidQRefs(body string, allowed map[string]workspace.QueryRef) 
 	return quarantineInvalidQRefs(body, allowed)
 }
 
+// FormatSectionAttribution returns a concise attribution label for a section's zone and contributor.
+func FormatSectionAttribution(sec model.Section) string {
+	zone := strings.TrimSpace(sec.Zone)
+	if zone == "" {
+		zone = "unknown"
+	}
+	if c := strings.TrimSpace(sec.Contributor); c != "" {
+		if r := strings.TrimSpace(sec.ContributorRole); r != "" {
+			return fmt.Sprintf("zone=%s, contributor=%s(%s)", zone, c, r)
+		}
+		return fmt.Sprintf("zone=%s, contributor=%s", zone, c)
+	}
+	return "zone=" + zone
+}
+
 func FinalizeQRefs(md string, allowed map[string]workspace.QueryRef, titles map[string]string) (string, []workspace.QueryRef) {
 	return finalizeQRefs(md, allowed, titles)
+}
+
+// FinalizeQRefsVerified re-verifies each cited QueryRef against MetaStore before emitting footnote definitions.
+func FinalizeQRefsVerified(ctx context.Context, meta storage.MetaStore, md string, allowed map[string]workspace.QueryRef, titles map[string]string) (string, []workspace.QueryRef) {
+	return finalizeQRefsVerified(ctx, meta, md, allowed, titles)
+}
+
+func finalizeQRefsVerified(ctx context.Context, meta storage.MetaStore, md string, allowed map[string]workspace.QueryRef, titles map[string]string) (string, []workspace.QueryRef) {
+	if meta == nil || len(allowed) == 0 {
+		return finalizeQRefs(md, allowed, titles)
+	}
+	verified := make(map[string]workspace.QueryRef, len(allowed))
+	for id, ref := range allowed {
+		st, _, err := storage.VerifyQueryRefSpan(ctx, meta, ref.BookID, ref.RevisionID, ref.BlockID, ref.Exact, ref.RawStart, ref.RawEnd)
+		if err == nil && st == "active" {
+			verified[id] = ref
+		}
+	}
+	cleaned := quarantineInvalidQRefs(md, verified)
+	return finalizeQRefs(cleaned, verified, titles)
 }
 
 func makeQRefID(bookID, blockID string, rawStart, rawEnd int) string {
@@ -1453,18 +1430,32 @@ func (e *Engine) querySelectedEvidence(ctx context.Context, question string, opt
 		titles[normalized.QRefID] = w.Book.Title
 		verifiedCount++
 
-		fmt.Fprintf(&ctxBuf, "\n### 证据 [^%s] | 《%s》 — %s\n",
-			normalized.QRefID, w.Book.Title, strings.Join(normalized.SectionPath, " / "))
+		fmt.Fprintf(&ctxBuf, "\n### 证据 [^%s] | 《%s》 — %s（%s）\n",
+			normalized.QRefID, w.Book.Title, strings.Join(normalized.SectionPath, " / "), FormatSectionAttribution(w.Section))
 		if normalized.PageLabel != "" {
 			fmt.Fprintf(&ctxBuf, "页码：%s\n", normalized.PageLabel)
 		}
 		fmt.Fprintf(&ctxBuf, "引用原文：%q\n", normalized.Exact)
 		for _, blk := range w.Before {
-			fmt.Fprintf(&ctxBuf, "前文：%s\n", blk.RawText)
+			blkSec := w.SectionFor(blk)
+			if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
+				fmt.Fprintf(&ctxBuf, "前文[跨节归属 %s]：%s\n", FormatSectionAttribution(blkSec), blk.RawText)
+			} else {
+				fmt.Fprintf(&ctxBuf, "前文：%s\n", blk.RawText)
+			}
 		}
 		fmt.Fprintf(&ctxBuf, "所在段：%s\n", w.Target.RawText)
 		for _, blk := range w.After {
-			fmt.Fprintf(&ctxBuf, "后文：%s\n", blk.RawText)
+			blkSec := w.SectionFor(blk)
+			if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
+				fmt.Fprintf(&ctxBuf, "后文[跨节归属 %s]：%s\n", FormatSectionAttribution(blkSec), blk.RawText)
+			} else {
+				fmt.Fprintf(&ctxBuf, "后文：%s\n", blk.RawText)
+			}
+		}
+		for _, blk := range w.Footnotes {
+			fnSec := w.SectionFor(blk)
+			fmt.Fprintf(&ctxBuf, "脚注（独立作者未确认，关联节 %s）：%s\n", FormatSectionAttribution(fnSec), blk.RawText)
 		}
 	}
 	if verifiedCount == 0 {
@@ -1500,7 +1491,7 @@ func (e *Engine) querySelectedEvidence(ctx context.Context, question string, opt
 	normalized := anchor.NormalizeCitationTags(resp.Content)
 	content := quarantineInvalidAnchors(normalized, map[string]bool{})
 	content = quarantineInvalidQRefs(content, verified)
-	filled, citedQRefs := finalizeQRefs(content, verified, titles)
+	filled, citedQRefs := finalizeQRefsVerified(ctx, e.Meta, content, verified, titles)
 	result := &QueryResult{
 		Question:  question,
 		Answer:    filled,

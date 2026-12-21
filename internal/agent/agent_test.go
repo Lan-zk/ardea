@@ -130,9 +130,15 @@ func TestAgentMultiStepToolCallsStreamingAndZeroAnchorMutation(t *testing.T) {
 					ToolCalls: []llm.ToolCall{{
 						ID:        "call_2",
 						Name:      "read_section",
-						Arguments: fmt.Sprintf(`{"book_id":%q,"sec_id":%q}`, bookID, secs[0].SectionID),
+						Arguments: fmt.Sprintf(`{"book_id":%q,"section_id":%q}`, bookID, secs[0].SectionID),
 					}},
 				}, nil
+			case 2:
+				lastMsg := req.Messages[len(req.Messages)-1]
+				if lastMsg.Role != "tool" || strings.Contains(lastMsg.Content, "章节目录") {
+					return nil, fmt.Errorf("expected section body (not TOC) from read_section, got: %s", lastMsg.Content)
+				}
+				fallthrough
 			default:
 				answer := fmt.Sprintf("礼物具有无偿性[^%s]，并非幻觉[^qref_forged123][^a_forged999]。", mintedQRef)
 				if cb.OnTextDelta != nil {
@@ -428,5 +434,165 @@ func TestAgentContextCancellationStopsCleanly(t *testing.T) {
 	_, err := runner.Run(ctx, RunRequest{Question: "礼物是什么？"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestAgentDualAnchorSameBlockAndFocusAnchor(t *testing.T) {
+	ctx := context.Background()
+	svc, bookID := setupTestLibrary(t)
+
+	secs, err := svc.Meta.ListSections(ctx, bookID, "")
+	if err != nil || len(secs) == 0 {
+		t.Fatalf("ListSections: %v", err)
+	}
+	blocks, err := svc.Meta.ListSectionBlocks(ctx, secs[0].SectionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var targetBlk model.Block
+	for _, b := range blocks {
+		if b.Kind != model.BlockHeading {
+			targetBlk = b
+			break
+		}
+	}
+	if targetBlk.BlockID == "" {
+		t.Fatal("missing body block")
+	}
+	a1 := model.Anchor{
+		AnchorID:   "a_first",
+		BookID:     bookID,
+		RevisionID: targetBlk.RevisionID,
+		SectionID:  secs[0].SectionID,
+		BlockID:    targetBlk.BlockID,
+		Exact:      "有人主张礼物是交易。",
+		Status:     model.AnchorActive,
+	}
+	a2 := model.Anchor{
+		AnchorID:   "a_second",
+		BookID:     bookID,
+		RevisionID: targetBlk.RevisionID,
+		SectionID:  secs[0].SectionID,
+		BlockID:    targetBlk.BlockID,
+		Exact:      "礼物不是单向施舍",
+		Status:     model.AnchorActive,
+	}
+	if err := svc.Meta.SaveAnchors(ctx, []model.Anchor{a1, a2}); err != nil {
+		t.Fatal(err)
+	}
+
+	ledger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, nil, false, 1)
+	out, _, err := ledger.toolGetWindow(ctx, "", "a_second", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxFirst := strings.Index(out, "[^a_first]")
+	idxSecond := strings.Index(out, "[^a_second]")
+	if idxSecond < 0 || (idxFirst >= 0 && idxSecond > idxFirst) {
+		t.Fatalf("expected requested focus anchor a_second prioritized first, got:\n%s", out)
+	}
+	if !strings.Contains(out, "qref_") {
+		t.Fatalf("expected block-level qref_ available alongside existing anchors, got:\n%s", out)
+	}
+}
+
+func TestAgentZeroToolCallGuard(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := setupTestLibrary(t)
+
+	prov := &scriptStreamProvider{
+		step: func(callIdx int, req llm.ChatRequest, cb llm.StreamCallbacks) (*llm.ChatResponse, error) {
+			return &llm.ChatResponse{
+				Content:      "未查证直接回答。",
+				Model:        "gpt-test",
+				FinishReason: "stop",
+			}, nil
+		},
+	}
+	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
+	res, err := runner.Run(ctx, RunRequest{Question: "礼物是什么？", MaxSteps: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prov.calls) < 2 {
+		t.Fatalf("expected zero-tool guard to prompt at least once, got %d calls", len(prov.calls))
+	}
+	if res.PartialReason == "" {
+		t.Fatal("expected PartialReason set when finishing with 0 tool calls and 0 evidence")
+	}
+}
+
+func TestAgentInterleavedMultiTermAndDoubleBudgetAndExplicitBookCoverage(t *testing.T) {
+	ctx := context.Background()
+	svc, book1 := setupTestLibrary(t)
+
+	md2 := filepath.Join(t.TempDir(), "book2.md")
+	if err := os.WriteFile(md2, []byte("# 第一章\n\n此处讨论社会契约与法治。\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := svc.AddBook(ctx, md2, service.AddOptions{Title: "契约论"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	book2 := res2.BookID
+
+	ledger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, []string{book1, book2}, true, 1)
+	out, _, err := ledger.toolSearchPassages(ctx, "", []string{"礼物", "契约"}, false, false, "", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "命中词=\"礼物\"") || !strings.Contains(out, "命中词=\"契约\"") {
+		t.Fatalf("expected interleaved multi-term results with MatchedTerm, got:\n%s", out)
+	}
+
+	// Exclude read should filter out already-read blocks.
+	outExcl, _, err := ledger.toolSearchPassages(ctx, "", []string{"礼物", "契约"}, false, true, "", 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(outExcl, "未命中") {
+		t.Fatalf("expected already-read blocks excluded when exclude_read=true, got:\n%s", outExcl)
+	}
+
+	// Double budget + explicit two-book comparison missing-book notice.
+	prov := &scriptStreamProvider{
+		step: func(callIdx int, req llm.ChatRequest, cb llm.StreamCallbacks) (*llm.ChatResponse, error) {
+			switch callIdx {
+			case 0:
+				return &llm.ChatResponse{
+					Model:        "gpt-test",
+					FinishReason: "tool_calls",
+					ToolCalls: []llm.ToolCall{
+						{ID: "c1", Name: "search_passages", Arguments: fmt.Sprintf(`{"query":"礼物","book_id":%q}`, book1)},
+						{ID: "c2", Name: "search_passages", Arguments: fmt.Sprintf(`{"query":"礼物","book_id":%q}`, book1)},
+					},
+				}, nil
+			default:
+				return &llm.ChatResponse{
+					Content:      "仅查到第一本书的证据。",
+					Model:        "gpt-test",
+					FinishReason: "stop",
+				}, nil
+			}
+		},
+	}
+	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
+	res, err := runner.Run(ctx, RunRequest{
+		Question:     "比较两本书对礼物的看法",
+		BookIDs:      []string{book1, book2},
+		MaxSteps:     4,
+		MaxToolCalls: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Trace) != 1 {
+		t.Fatalf("expected MaxToolCalls=1 to stop after 1 tool call, got %d", len(res.Trace))
+	}
+	if !strings.Contains(res.PartialReason, "预算") || !strings.Contains(res.PartialReason, book2) {
+		t.Fatalf("expected PartialReason to report budget and missing comparison book %s, got %q", book2, res.PartialReason)
+	}
+	if !strings.Contains(res.Answer, "对照覆盖提示") {
+		t.Fatalf("expected explicit comparison coverage notice in answer, got:\n%s", res.Answer)
 	}
 }

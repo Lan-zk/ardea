@@ -172,7 +172,24 @@ func ClassifySectionZone(headingPath []string, title string, contributors []mode
 	if cand == "" && len(headingPath) > 0 {
 		cand = strings.TrimSpace(headingPath[len(headingPath)-1])
 	}
-	norm := strings.ToLower(strings.TrimSpace(cand))
+	zone, contributor, role = classifySingleHeading(cand, contributors)
+	if zone != "body" && zone != "unknown" {
+		return zone, contributor, role
+	}
+	// Subheadings inside front_paratext / back_matter / bibliography / index inherit
+	// the enclosing section's structural zone and contributor unless explicitly reclassified.
+	for i := len(headingPath) - 2; i >= 0; i-- {
+		ancZone, ancContrib, ancRole := classifySingleHeading(headingPath[i], contributors)
+		switch ancZone {
+		case "front_paratext", "back_matter", "bibliography", "index":
+			return ancZone, ancContrib, ancRole
+		}
+	}
+	return zone, contributor, role
+}
+
+func classifySingleHeading(raw string, contributors []model.Contributor) (zone, contributor, role string) {
+	norm := strings.ToLower(strings.TrimSpace(raw))
 	if norm == "" {
 		return "unknown", "", ""
 	}

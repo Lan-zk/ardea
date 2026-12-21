@@ -19,15 +19,16 @@ const (
 
 // SearchQuery captures unified retrieval parameters.
 type SearchQuery struct {
-	Query      string
-	Mode       SearchMode
-	BookIDs    []string
-	Genres     []string
-	Scope      model.Scope
-	ConceptIDs []string
-	Limit      int
-	MaxPerBook int
-	RRFK       int
+	Query       string
+	Mode        SearchMode
+	BookIDs     []string
+	Genres      []string
+	Scope       model.Scope
+	ConceptIDs  []string
+	Limit       int
+	MaxPerBook  int
+	RRFK        int
+	ExactPhrase bool
 }
 
 // SearchHit is a ranked hit from lexical, semantic, or hybrid search.
@@ -44,6 +45,7 @@ type SearchHit struct {
 	Snippet     string   `json:"snippet"`
 	Score       float64  `json:"score"`
 	Source      string   `json:"source"` // lexical | semantic | hybrid
+	MatchedTerm string   `json:"matched_term,omitempty"`
 }
 
 // BookStats holds aggregated per-book counts computed in bulk SQL.
@@ -85,14 +87,29 @@ type WorkMentionCandidate struct {
 
 // AttributionWindow returns a target passage with surrounding context, footnotes, and backlinks.
 type AttributionWindow struct {
-	Book      model.Book       `json:"book"`
-	Section   model.Section    `json:"section"`
-	Target    model.Block      `json:"target"`
-	Anchor    *model.Anchor    `json:"anchor,omitempty"`
-	Before    []model.Block    `json:"before,omitempty"`
-	After     []model.Block    `json:"after,omitempty"`
-	Footnotes []model.Block    `json:"footnotes,omitempty"`
-	Backlinks []model.Backlink `json:"backlinks,omitempty"`
+	Book             model.Book               `json:"book"`
+	Section          model.Section            `json:"section"`
+	Target           model.Block              `json:"target"`
+	Anchor           *model.Anchor            `json:"anchor,omitempty"`
+	Before           []model.Block            `json:"before,omitempty"`
+	After            []model.Block            `json:"after,omitempty"`
+	Footnotes        []model.Block            `json:"footnotes,omitempty"`
+	Backlinks        []model.Backlink         `json:"backlinks,omitempty"`
+	NeighborSections map[string]model.Section `json:"neighbor_sections,omitempty"`
+}
+
+// SectionFor returns the Section metadata for blk when available (supporting cross-section
+// neighbors in Before/After/Footnotes), falling back to w.Section.
+func (w *AttributionWindow) SectionFor(blk model.Block) model.Section {
+	if w == nil {
+		return model.Section{}
+	}
+	if blk.SectionID != "" && w.NeighborSections != nil {
+		if sec, ok := w.NeighborSections[blk.SectionID]; ok {
+			return sec
+		}
+	}
+	return w.Section
 }
 
 // MetaStore persists relational metadata, anchors, concepts, links, and resumable job state.
@@ -247,6 +264,15 @@ func RRFMergeWeighted(lists [][]SearchHit, weights []float64, k, limit, maxPerBo
 					if h.Kind == "block" && h.BlockID != "" && existing.hit.Kind != "block" {
 						existing.hit.BlockID = h.BlockID
 						existing.hit.Kind = h.Kind
+						if h.DocID != "" {
+							existing.hit.DocID = h.DocID
+						}
+						if h.PageLabel != "" {
+							existing.hit.PageLabel = h.PageLabel
+						}
+						if h.Snippet != "" {
+							existing.hit.Snippet = h.Snippet
+						}
 					}
 				}
 				continue
@@ -261,6 +287,15 @@ func RRFMergeWeighted(lists [][]SearchHit, weights []float64, k, limit, maxPerBo
 				if h.Kind == "block" && h.BlockID != "" && existing.hit.Kind != "block" {
 					existing.hit.BlockID = h.BlockID
 					existing.hit.Kind = h.Kind
+					if h.DocID != "" {
+						existing.hit.DocID = h.DocID
+					}
+					if h.PageLabel != "" {
+						existing.hit.PageLabel = h.PageLabel
+					}
+					if h.Snippet != "" {
+						existing.hit.Snippet = h.Snippet
+					}
 				} else if existing.hit.BlockID == "" && h.BlockID != "" {
 					existing.hit.BlockID = h.BlockID
 				}

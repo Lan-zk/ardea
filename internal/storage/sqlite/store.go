@@ -763,6 +763,25 @@ func (s *Store) GetAttributionWindow(ctx context.Context, id string, window int)
 		if err != nil && err != sql.ErrNoRows {
 			return err
 		}
+		for _, group := range [][]model.Block{w.Before, w.After, w.Footnotes} {
+			for _, blk := range group {
+				if blk.SectionID == "" || blk.SectionID == w.Section.SectionID {
+					continue
+				}
+				if w.NeighborSections != nil {
+					if _, ok := w.NeighborSections[blk.SectionID]; ok {
+						continue
+					}
+				}
+				sec, sErr := scanSection(tx.QueryRowContext(ctx, sectionByID, blk.SectionID))
+				if sErr == nil && sec != nil {
+					if w.NeighborSections == nil {
+						w.NeighborSections = map[string]model.Section{}
+					}
+					w.NeighborSections[blk.SectionID] = *sec
+				}
+			}
+		}
 		w.Backlinks, err = list(ctx, tx, scanBacklink, backlinksByBlock, id)
 		return err
 	})

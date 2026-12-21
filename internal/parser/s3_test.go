@@ -93,4 +93,15 @@ func TestClassifySectionZone(t *testing.T) {
 	if _, who, _ := ClassifySectionZone([]string{"译者序"}, "译者序", twoTrans); who != "" {
 		t.Fatalf("expected empty contributor when 2 translators exist, got %q", who)
 	}
+
+	// Subheading under translator's preface inherits front_paratext + translator.
+	subZone, subWho, subRole := ClassifySectionZone([]string{"译者序", "一、本书背景"}, "一、本书背景", contribs)
+	if subZone != "front_paratext" || subWho != "张译者" || subRole != "translator" {
+		t.Fatalf("expected inherited front_paratext/张译者/translator, got (%q, %q, %q)", subZone, subWho, subRole)
+	}
+	// Top-level body chapter resets to body.
+	bodyZone, bodyWho, _ := ClassifySectionZone([]string{"第一章 论礼物"}, "第一章 论礼物", contribs)
+	if bodyZone != "body" || bodyWho != "" {
+		t.Fatalf("expected body with empty contributor, got (%q, %q)", bodyZone, bodyWho)
+	}
 }

@@ -12,9 +12,17 @@ import (
 )
 
 func MintAnchor(doc *model.CanonicalDocument, sectionID, evidenceQuote string) (*model.Anchor, error) {
+	a, _, err := MintAnchorChecked(doc, sectionID, evidenceQuote)
+	return a, err
+}
+
+// MintAnchorChecked mints an anchor for the first verbatim match of evidenceQuote
+// inside sectionID and returns the total number of non-overlapping matches across
+// body blocks and footnotes of that section.
+func MintAnchorChecked(doc *model.CanonicalDocument, sectionID, evidenceQuote string) (*model.Anchor, int, error) {
 	q, _ := Normalize(evidenceQuote)
 	if doc == nil || q == "" {
-		return nil, fmt.Errorf("missing document or empty quote")
+		return nil, 0, fmt.Errorf("missing document or empty quote")
 	}
 	var path []string
 	var text strings.Builder
@@ -35,6 +43,8 @@ func MintAnchor(doc *model.CanonicalDocument, sectionID, evidenceQuote string) (
 		}
 	}
 	offset := 0
+	matchCount := 0
+	var firstAnchor *model.Anchor
 	for _, list := range [][]model.Block{doc.Blocks, doc.Footnotes} {
 		for _, b := range list {
 			if b.SectionID != sectionID {
@@ -42,23 +52,29 @@ func MintAnchor(doc *model.CanonicalDocument, sectionID, evidenceQuote string) (
 			}
 			base := offset
 			offset += len(b.NormText)
-			pos, exact := projectQuote(b, q)
-			if pos < 0 {
+			pos, exact, cnt := projectQuoteAndCount(b, q)
+			if pos < 0 || cnt == 0 {
 				continue
 			}
-			at := base + pos
-			before := []rune(text.String()[:at])
-			after := []rune(text.String()[at+len(q):])
-			hash := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d|%s", doc.Book.BookID, doc.Revision.RevisionID, sectionID, at, exact)))
-			return &model.Anchor{
-				AnchorID: fmt.Sprintf("a_%x", hash[:16]), BookID: doc.Book.BookID, RevisionID: doc.Revision.RevisionID,
-				SectionID: sectionID, BlockID: b.BlockID, SectionPath: slices.Clone(path), PageLabel: b.PageLabel,
-				Exact: exact, Prefix: string(before[max(0, len(before)-40):]), Suffix: string(after[:min(40, len(after))]),
-				NormOffsetHint: at, Status: model.AnchorActive, CreatedAt: time.Now().UTC(),
-			}, nil
+			matchCount += cnt
+			if firstAnchor == nil {
+				at := base + pos
+				before := []rune(text.String()[:at])
+				after := []rune(text.String()[at+len(q):])
+				hash := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d|%s", doc.Book.BookID, doc.Revision.RevisionID, sectionID, at, exact)))
+				firstAnchor = &model.Anchor{
+					AnchorID: fmt.Sprintf("a_%x", hash[:16]), BookID: doc.Book.BookID, RevisionID: doc.Revision.RevisionID,
+					SectionID: sectionID, BlockID: b.BlockID, SectionPath: slices.Clone(path), PageLabel: b.PageLabel,
+					Exact: exact, Prefix: string(before[max(0, len(before)-40):]), Suffix: string(after[:min(40, len(after))]),
+					NormOffsetHint: at, Status: model.AnchorActive, CreatedAt: time.Now().UTC(),
+				}
+			}
 		}
 	}
-	return nil, fmt.Errorf("quote not found in section %q", sectionID)
+	if firstAnchor == nil {
+		return nil, 0, fmt.Errorf("quote not found in section %q", sectionID)
+	}
+	return firstAnchor, matchCount, nil
 }
 
 // MintAnchorAt mints an anchor for an exact raw byte range inside a specific block.
@@ -184,17 +200,24 @@ func blockNormText(b model.Block) string {
 // A compatibility expansion such as ﬃ may contain a partial match that
 // cannot be quoted verbatim. Continue to the next occurrence in that case.
 func projectQuote(b model.Block, q string) (int, string) {
+	pos, raw, _ := projectQuoteAndCount(b, q)
+	return pos, raw
+}
+
+func projectQuoteAndCount(b model.Block, q string) (int, string, int) {
 	spans := b.NormToRaw
 	if len(spans) == 0 {
 		_, spans = Normalize(b.RawText)
 	}
+	firstPos := -1
+	firstRaw := ""
+	count := 0
 	for from := 0; from < len(b.NormText); {
 		i := strings.Index(b.NormText[from:], q)
 		if i < 0 {
 			break
 		}
 		pos := from + i
-		from = pos + 1
 		start, end := -1, -1
 		for len(spans) > 0 && spans[0].NormStart < pos {
 			spans = spans[1:]
@@ -209,14 +232,22 @@ func projectQuote(b model.Block, q string) (int, string) {
 			}
 		}
 		if start < 0 || end <= start || end > len(b.RawText) {
+			from = pos + 1
 			continue
 		}
 		raw := b.RawText[start:end]
 		if check, _ := Normalize(raw); check == q {
-			return pos, raw
+			if firstPos < 0 {
+				firstPos = pos
+				firstRaw = raw
+			}
+			count++
+			from = pos + len(q)
+			continue
 		}
+		from = pos + 1
 	}
-	return -1, ""
+	return firstPos, firstRaw, count
 }
 
 func VerifyAnchor(doc *model.CanonicalDocument, a model.Anchor) bool {

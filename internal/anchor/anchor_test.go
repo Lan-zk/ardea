@@ -143,3 +143,32 @@ func TestVerifyAnchorAfterMigrationAndBookTitle(t *testing.T) {
 		t.Fatalf("FormatBookTitle missing marks: %q", got)
 	}
 }
+
+func TestMintAnchorCheckedDetectsDuplicates(t *testing.T) {
+	q := "知识来自经验。"
+	b1Raw := "有人声称“知识来自经验。”"
+	b2Raw := "然而我们反驳“知识来自经验。”这一说法。"
+	fnRaw := "译注：此处“知识来自经验。”沿用旧译。"
+	n1, s1 := Normalize(b1Raw)
+	n2, s2 := Normalize(b2Raw)
+	nf, sf := Normalize(fnRaw)
+	doc := &model.CanonicalDocument{
+		Book:     model.Book{BookID: "b1", Title: "认识论"},
+		Revision: model.Revision{RevisionID: "r1"},
+		Sections: []model.Section{{SectionID: "sec1", HeadingPath: []string{"第一章"}}},
+		Blocks: []model.Block{
+			{BlockID: "blk1", SectionID: "sec1", RawText: b1Raw, NormText: n1, NormToRaw: s1},
+			{BlockID: "blk2", SectionID: "sec1", RawText: b2Raw, NormText: n2, NormToRaw: s2},
+		},
+		Footnotes: []model.Block{
+			{BlockID: "fn1", SectionID: "sec1", Kind: model.BlockFootnote, RawText: fnRaw, NormText: nf, NormToRaw: sf},
+		},
+	}
+	a, cnt, err := MintAnchorChecked(doc, "sec1", q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == nil || cnt != 3 {
+		t.Fatalf("expected matchCount=3 across body+footnote, got cnt=%d", cnt)
+	}
+}
