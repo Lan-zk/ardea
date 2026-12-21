@@ -72,6 +72,20 @@ func (p *CompositeProvider) ChatText(ctx context.Context, req ChatRequest) (*Cha
 	return p.Chat.ChatText(ctx, req)
 }
 
+func (p *CompositeProvider) ChatStream(ctx context.Context, req ChatRequest, cb StreamCallbacks) (*ChatResponse, error) {
+	if sp, ok := p.Chat.(StreamProvider); ok {
+		return sp.ChatStream(ctx, req, cb)
+	}
+	resp, err := p.Chat.ChatText(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil && resp.Content != "" && cb.OnTextDelta != nil {
+		cb.OnTextDelta(resp.Content)
+	}
+	return resp, nil
+}
+
 func (p *CompositeProvider) ChatJSON(ctx context.Context, req ChatRequest, target any) (*ChatResponse, error) {
 	return p.Chat.ChatJSON(ctx, req, target)
 }

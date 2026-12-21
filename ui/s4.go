@@ -228,7 +228,15 @@ func cloneThreadViewState(in views.ThreadViewState) views.ThreadViewState {
 		cp.Cites = append([]string(nil), msg.Cites...)
 		cp.QueryRefs = append([]views.QueryRef(nil), msg.QueryRefs...)
 		cp.ScopeBookIDs = append([]string(nil), msg.ScopeBookIDs...)
+		cp.Trace = append([]views.AgentTraceStep(nil), msg.Trace...)
 		out.Messages[i] = cp
+	}
+	out.StreamingTrace = append([]views.AgentTraceStep(nil), in.StreamingTrace...)
+	if in.TraceExpanded != nil {
+		out.TraceExpanded = make(map[string]bool, len(in.TraceExpanded))
+		for k, v := range in.TraceExpanded {
+			out.TraceExpanded[k] = v
+		}
 	}
 	if in.QueryRefStatus != nil {
 		out.QueryRefStatus = make(map[string]string, len(in.QueryRefStatus))

@@ -188,14 +188,44 @@ type streamOptions struct {
 	IncludeUsage bool `json:"include_usage"`
 }
 
+type openAIFunctionDef struct {
+	Name        string         `json:"name"`
+	Description string         `json:"description,omitempty"`
+	Parameters  map[string]any `json:"parameters,omitempty"`
+}
+
+type openAITool struct {
+	Type     string            `json:"type"`
+	Function openAIFunctionDef `json:"function"`
+}
+
+type openAIToolCall struct {
+	ID       string `json:"id,omitempty"`
+	Type     string `json:"type,omitempty"`
+	Function struct {
+		Name      string `json:"name,omitempty"`
+		Arguments string `json:"arguments,omitempty"`
+	} `json:"function"`
+}
+
+type openAIMessage struct {
+	Role       string           `json:"role"`
+	Content    string           `json:"content"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+	Name       string           `json:"name,omitempty"`
+	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
+}
+
 type chatCompletionRequest struct {
-	Model          string         `json:"model"`
-	Messages       []Message      `json:"messages"`
-	Temperature    float64        `json:"temperature"`
-	MaxTokens      int            `json:"max_tokens,omitempty"`
-	ResponseFormat any            `json:"response_format,omitempty"`
-	Stream         bool           `json:"stream,omitempty"`
-	StreamOptions  *streamOptions `json:"stream_options,omitempty"`
+	Model          string          `json:"model"`
+	Messages       []openAIMessage `json:"messages"`
+	Temperature    float64         `json:"temperature"`
+	MaxTokens      int             `json:"max_tokens,omitempty"`
+	ResponseFormat any             `json:"response_format,omitempty"`
+	Tools          []openAITool    `json:"tools,omitempty"`
+	ToolChoice     any             `json:"tool_choice,omitempty"`
+	Stream         bool            `json:"stream,omitempty"`
+	StreamOptions  *streamOptions  `json:"stream_options,omitempty"`
 }
 
 type chatCompletionResponse struct {
@@ -203,8 +233,9 @@ type chatCompletionResponse struct {
 	Model   string `json:"model"`
 	Choices []struct {
 		Message struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
+			Role      string           `json:"role"`
+			Content   string           `json:"content"`
+			ToolCalls []openAIToolCall `json:"tool_calls,omitempty"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -213,6 +244,47 @@ type chatCompletionResponse struct {
 		CompletionTokens int `json:"completion_tokens"`
 		TotalTokens      int `json:"total_tokens"`
 	} `json:"usage"`
+}
+
+func toOpenAIMessages(msgs []Message) []openAIMessage {
+	out := make([]openAIMessage, len(msgs))
+	for i, m := range msgs {
+		om := openAIMessage{
+			Role:       m.Role,
+			Content:    m.Content,
+			ToolCallID: m.ToolCallID,
+			Name:       m.Name,
+		}
+		if len(m.ToolCalls) > 0 {
+			om.ToolCalls = make([]openAIToolCall, len(m.ToolCalls))
+			for j, tc := range m.ToolCalls {
+				ot := openAIToolCall{ID: tc.ID, Type: "function"}
+				ot.Function.Name = tc.Name
+				ot.Function.Arguments = tc.Arguments
+				om.ToolCalls[j] = ot
+			}
+		}
+		out[i] = om
+	}
+	return out
+}
+
+func toOpenAITools(tools []ToolDefinition) []openAITool {
+	if len(tools) == 0 {
+		return nil
+	}
+	out := make([]openAITool, len(tools))
+	for i, t := range tools {
+		out[i] = openAITool{
+			Type: "function",
+			Function: openAIFunctionDef{
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  t.Parameters,
+			},
+		}
+	}
+	return out
 }
 
 type embeddingRequest struct {
@@ -374,7 +446,19 @@ func stripCodeFences(s string) string {
 	return strings.TrimSpace(s)
 }
 
+// ChatStream streams incremental text deltas and supports tool-calling turns.
+func (p *OpenAIProvider) ChatStream(ctx context.Context, req ChatRequest, cb StreamCallbacks) (*ChatResponse, error) {
+	if len(req.Tools) > 0 {
+		req.BypassCache = true
+	}
+	return p.chatWithStream(ctx, req, false, len(req.Tools) > 0, cb)
+}
+
 func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode, deferCache bool) (*ChatResponse, error) {
+	return p.chatWithStream(ctx, req, jsonMode, deferCache, StreamCallbacks{})
+}
+
+func (p *OpenAIProvider) chatWithStream(ctx context.Context, req ChatRequest, jsonMode, deferCache bool, cb StreamCallbacks) (*ChatResponse, error) {
 	if req.Model == "" {
 		req.Model = p.chatModel
 	}
@@ -386,8 +470,11 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode, de
 	}
 	fingerprint := chatFingerprintWithEnv(req, p.baseURL, jsonMode, req.Temperature)
 
-	if !req.BypassCache && p.cache != nil {
+	if !req.BypassCache && len(req.Tools) == 0 && p.cache != nil {
 		if entry, ok := p.cache.Get(fingerprint); ok && entry.Kind == "chat" {
+			if entry.Content != "" && cb.OnTextDelta != nil {
+				cb.OnTextDelta(entry.Content)
+			}
 			return &ChatResponse{
 				Content:          entry.Content,
 				Model:            firstNonEmpty(entry.Model, req.Model),
@@ -406,21 +493,21 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode, de
 		}
 	}
 
-	result, err := p.sendChat(ctx, req, jsonMode, promptEst)
+	result, err := p.sendChat(ctx, req, jsonMode, promptEst, cb)
 	if err != nil {
 		return nil, err
 	}
 	totalPromptTokens := result.promptTokens
 	totalCompletionTokens := result.completionTokens
 	totalCost := result.cost
-	if result.finishReason == "length" {
+	if result.finishReason == "length" && len(result.toolCalls) == 0 {
 		if req.MaxTokens >= 32768 {
 			return nil, ErrOutputTruncated
 		}
 		retryReq := req
 		retryReq.BypassCache = true
 		retryReq.MaxTokens = 32768
-		result, err = p.sendChat(ctx, retryReq, jsonMode, promptEst)
+		result, err = p.sendChat(ctx, retryReq, jsonMode, promptEst, cb)
 		if err != nil {
 			return nil, err
 		}
@@ -431,20 +518,22 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode, de
 			return nil, ErrOutputTruncated
 		}
 	}
-	if strings.TrimSpace(result.content) == "" {
+	if strings.TrimSpace(result.content) == "" && len(result.toolCalls) == 0 {
 		return nil, errors.New("llm: empty completion")
 	}
 	modelUsed := result.model
 
 	resp := &ChatResponse{
 		Content:          result.content,
+		ToolCalls:        result.toolCalls,
+		FinishReason:     result.finishReason,
 		Model:            modelUsed,
 		PromptTokens:     totalPromptTokens,
 		CompletionTokens: totalCompletionTokens,
 		CostUSD:          totalCost,
 	}
 
-	if !deferCache && !req.BypassCache && p.cache != nil && strings.TrimSpace(result.content) != "" {
+	if !deferCache && !req.BypassCache && len(req.Tools) == 0 && p.cache != nil && strings.TrimSpace(result.content) != "" {
 		if err := p.cache.Put(fingerprint, &CacheEntry{
 			Fingerprint:      fingerprint,
 			Kind:             "chat",
@@ -461,6 +550,7 @@ func (p *OpenAIProvider) chat(ctx context.Context, req ChatRequest, jsonMode, de
 
 type chatAttempt struct {
 	content          string
+	toolCalls        []ToolCall
 	model            string
 	promptTokens     int
 	completionTokens int
@@ -468,7 +558,7 @@ type chatAttempt struct {
 	finishReason     string
 }
 
-func (p *OpenAIProvider) sendChat(ctx context.Context, req ChatRequest, jsonMode bool, promptEst int) (*chatAttempt, error) {
+func (p *OpenAIProvider) sendChat(ctx context.Context, req ChatRequest, jsonMode bool, promptEst int, cb StreamCallbacks) (*chatAttempt, error) {
 	completionEst := req.MaxTokens
 	if completionEst <= 0 {
 		completionEst = 512
@@ -492,15 +582,17 @@ func (p *OpenAIProvider) sendChat(ctx context.Context, req ChatRequest, jsonMode
 
 	payload := chatCompletionRequest{
 		Model:       req.Model,
-		Messages:    req.Messages,
+		Messages:    toOpenAIMessages(req.Messages),
 		Temperature: req.Temperature,
 		MaxTokens:   req.MaxTokens,
+		Tools:       toOpenAITools(req.Tools),
+		ToolChoice:  req.ToolChoice,
 	}
 	if jsonMode {
 		payload.ResponseFormat = responseFormatFor(req)
 	}
 
-	out, err := p.postChat(ctx, payload)
+	out, streamed, err := p.postChatWithStream(ctx, payload, cb)
 	if err != nil {
 		return nil, err
 	}
@@ -508,6 +600,17 @@ func (p *OpenAIProvider) sendChat(ctx context.Context, req ChatRequest, jsonMode
 		return nil, errors.New("llm: chat response contained no choices")
 	}
 	content := out.Choices[0].Message.Content
+	if !streamed && content != "" && cb.OnTextDelta != nil {
+		cb.OnTextDelta(content)
+	}
+	var toolCalls []ToolCall
+	for _, tc := range out.Choices[0].Message.ToolCalls {
+		toolCalls = append(toolCalls, ToolCall{
+			ID:        tc.ID,
+			Name:      tc.Function.Name,
+			Arguments: tc.Function.Arguments,
+		})
+	}
 	modelUsed := firstNonEmpty(out.Model, req.Model)
 
 	promptTokens := out.Usage.PromptTokens
@@ -527,6 +630,7 @@ func (p *OpenAIProvider) sendChat(ctx context.Context, req ChatRequest, jsonMode
 
 	return &chatAttempt{
 		content:          content,
+		toolCalls:        toolCalls,
 		model:            modelUsed,
 		promptTokens:     promptTokens,
 		completionTokens: completionTokens,
@@ -985,6 +1089,11 @@ func (p *OpenAIProvider) postJSON(ctx context.Context, path string, payload any,
 }
 
 func (p *OpenAIProvider) postChat(ctx context.Context, payload chatCompletionRequest) (*chatCompletionResponse, error) {
+	out, _, err := p.postChatWithStream(ctx, payload, StreamCallbacks{})
+	return out, err
+}
+
+func (p *OpenAIProvider) postChatWithStream(ctx context.Context, payload chatCompletionRequest, cb StreamCallbacks) (*chatCompletionResponse, bool, error) {
 	payload.Stream = true
 	payload.StreamOptions = &streamOptions{IncludeUsage: true}
 
@@ -1000,18 +1109,18 @@ func (p *OpenAIProvider) postChat(ctx context.Context, payload chatCompletionReq
 	for attempt := 0; attempt < attempts; {
 		base, err := p.resolveEndpoint(ctx)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		endpoint := base + "/chat/completions"
 		body, err := json.Marshal(payload)
 		if err != nil {
-			return nil, fmt.Errorf("llm: marshal request: %w", err)
+			return nil, false, fmt.Errorf("llm: marshal request: %w", err)
 		}
 		attemptCtx, cancelAttempt := context.WithTimeout(ctx, attemptCeiling)
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 		if err != nil {
 			cancelAttempt()
-			return nil, fmt.Errorf("llm: build request: %w", err)
+			return nil, false, fmt.Errorf("llm: build request: %w", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "text/event-stream, application/json")
@@ -1029,29 +1138,28 @@ func (p *OpenAIProvider) postChat(ctx context.Context, payload chatCompletionReq
 				p.resolveMu.Unlock()
 			}
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, false, ctx.Err()
 			}
 			attempt++
 			if attempt < attempts {
 				if err := sleepCtx(ctx, backoff); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				backoff = min(backoff*2, maxBackoff)
-				continue
 			}
-			return nil, lastErr
+			continue
 		}
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			ct := strings.ToLower(resp.Header.Get("Content-Type"))
 			if strings.Contains(ct, "text/event-stream") {
-				out, sseErr := readSSEChatResponse(resp.Body, sseIdleTimeout)
+				out, sseErr := readSSEChatResponse(resp.Body, sseIdleTimeout, cb)
 				cancelAttempt()
 				if sseErr == nil {
-					return out, nil
+					return out, true, nil
 				}
 				if ctx.Err() != nil {
-					return nil, ctx.Err()
+					return nil, false, ctx.Err()
 				}
 				lastErr = sseErr
 				if errors.Is(sseErr, errEmptyStreamContent) && payload.Stream && attempt >= 1 {
@@ -1061,12 +1169,12 @@ func (p *OpenAIProvider) postChat(ctx context.Context, payload chatCompletionReq
 				attempt++
 				if attempt < attempts {
 					if err := sleepCtx(ctx, backoff); err != nil {
-						return nil, err
+						return nil, false, err
 					}
 					backoff = min(backoff*2, maxBackoff)
 					continue
 				}
-				return nil, lastErr
+				return nil, false, lastErr
 			}
 
 			respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
@@ -1074,36 +1182,36 @@ func (p *OpenAIProvider) postChat(ctx context.Context, payload chatCompletionReq
 			cancelAttempt()
 			if readErr != nil {
 				if ctx.Err() != nil {
-					return nil, ctx.Err()
+					return nil, false, ctx.Err()
 				}
 				lastErr = fmt.Errorf("llm: read response: %w", readErr)
 				attempt++
 				if attempt < attempts {
 					if err := sleepCtx(ctx, backoff); err != nil {
-						return nil, err
+						return nil, false, err
 					}
 					backoff = min(backoff*2, maxBackoff)
 					continue
 				}
-				return nil, lastErr
+				return nil, false, lastErr
 			}
 			var out chatCompletionResponse
 			if err := json.Unmarshal(respBody, &out); err != nil {
-				return nil, fmt.Errorf("llm: decode response: %w", err)
+				return nil, false, fmt.Errorf("llm: decode response: %w", err)
 			}
-			if len(out.Choices) > 0 && strings.TrimSpace(out.Choices[0].Message.Content) == "" && out.Choices[0].FinishReason != "length" {
+			if len(out.Choices) > 0 && strings.TrimSpace(out.Choices[0].Message.Content) == "" && len(out.Choices[0].Message.ToolCalls) == 0 && out.Choices[0].FinishReason != "length" {
 				lastErr = errors.New("llm: empty chat completion")
 				attempt++
 				if attempt < attempts {
 					if err := sleepCtx(ctx, backoff); err != nil {
-						return nil, err
+						return nil, false, err
 					}
 					backoff = min(backoff*2, maxBackoff)
 					continue
 				}
-				return nil, lastErr
+				return nil, false, lastErr
 			}
-			return &out, nil
+			return &out, false, nil
 		}
 
 		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -1134,18 +1242,28 @@ func (p *OpenAIProvider) postChat(ctx context.Context, payload chatCompletionReq
 		retryable := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 		attempt++
 		if !retryable || attempt >= attempts {
-			return nil, lastErr
+			return nil, false, lastErr
 		}
 		wait := backoff
 		if retryAfter > wait {
 			wait = retryAfter
 		}
 		if err := sleepCtx(ctx, wait); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		backoff = min(backoff*2, maxBackoff)
 	}
-	return nil, lastErr
+	return nil, false, lastErr
+}
+
+type sseToolCallDelta struct {
+	Index    int    `json:"index"`
+	ID       string `json:"id,omitempty"`
+	Type     string `json:"type,omitempty"`
+	Function struct {
+		Name      string `json:"name,omitempty"`
+		Arguments string `json:"arguments,omitempty"`
+	} `json:"function"`
 }
 
 type sseChatChunk struct {
@@ -1153,8 +1271,9 @@ type sseChatChunk struct {
 	Error   any    `json:"error,omitempty"`
 	Choices []struct {
 		Delta struct {
-			Content          string `json:"content"`
-			ReasoningContent string `json:"reasoning_content"`
+			Content          string             `json:"content"`
+			ReasoningContent string             `json:"reasoning_content"`
+			ToolCalls        []sseToolCallDelta `json:"tool_calls,omitempty"`
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -1165,7 +1284,7 @@ type sseChatChunk struct {
 	} `json:"usage"`
 }
 
-func readSSEChatResponse(body io.ReadCloser, idleTimeout time.Duration) (*chatCompletionResponse, error) {
+func readSSEChatResponse(body io.ReadCloser, idleTimeout time.Duration, cb StreamCallbacks) (*chatCompletionResponse, error) {
 	defer body.Close()
 
 	var timedOut sync.Mutex
@@ -1185,6 +1304,12 @@ func readSSEChatResponse(body io.ReadCloser, idleTimeout time.Duration) (*chatCo
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
 	var content strings.Builder
+	type toolAcc struct {
+		id   string
+		name string
+		args strings.Builder
+	}
+	toolCallsMap := map[int]*toolAcc{}
 	var modelUsed string
 	var finishReason string
 	var promptTokens, completionTokens, totalTokens int
@@ -1237,6 +1362,25 @@ func readSSEChatResponse(body io.ReadCloser, idleTimeout time.Duration) (*chatCo
 			ch := chunk.Choices[0]
 			if ch.Delta.Content != "" {
 				content.WriteString(ch.Delta.Content)
+				if cb.OnTextDelta != nil {
+					cb.OnTextDelta(ch.Delta.Content)
+				}
+			}
+			for _, tc := range ch.Delta.ToolCalls {
+				acc := toolCallsMap[tc.Index]
+				if acc == nil {
+					acc = &toolAcc{}
+					toolCallsMap[tc.Index] = acc
+				}
+				if tc.ID != "" {
+					acc.id = tc.ID
+				}
+				if tc.Function.Name != "" {
+					acc.name += tc.Function.Name
+				}
+				if tc.Function.Arguments != "" {
+					acc.args.WriteString(tc.Function.Arguments)
+				}
 			}
 			if ch.FinishReason != "" {
 				finishReason = ch.FinishReason
@@ -1256,7 +1400,22 @@ func readSSEChatResponse(body io.ReadCloser, idleTimeout time.Duration) (*chatCo
 	if !sawDone && finishReason == "" {
 		return nil, errors.New("llm: stream truncated before completion")
 	}
-	if strings.TrimSpace(content.String()) == "" && finishReason != "length" {
+	var assembledTools []openAIToolCall
+	if len(toolCallsMap) > 0 {
+		indices := make([]int, 0, len(toolCallsMap))
+		for idx := range toolCallsMap {
+			indices = append(indices, idx)
+		}
+		slices.Sort(indices)
+		for _, idx := range indices {
+			acc := toolCallsMap[idx]
+			ot := openAIToolCall{ID: acc.id, Type: "function"}
+			ot.Function.Name = acc.name
+			ot.Function.Arguments = acc.args.String()
+			assembledTools = append(assembledTools, ot)
+		}
+	}
+	if strings.TrimSpace(content.String()) == "" && len(assembledTools) == 0 && finishReason != "length" {
 		return nil, errEmptyStreamContent
 	}
 
@@ -1267,8 +1426,9 @@ func readSSEChatResponse(body io.ReadCloser, idleTimeout time.Duration) (*chatCo
 	out.Usage.TotalTokens = totalTokens
 	out.Choices = append(out.Choices, struct {
 		Message struct {
-			Role    string `json:"role"`
-			Content string `json:"content"`
+			Role      string           `json:"role"`
+			Content   string           `json:"content"`
+			ToolCalls []openAIToolCall `json:"tool_calls,omitempty"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	}{
@@ -1276,6 +1436,7 @@ func readSSEChatResponse(body io.ReadCloser, idleTimeout time.Duration) (*chatCo
 	})
 	out.Choices[0].Message.Role = "assistant"
 	out.Choices[0].Message.Content = content.String()
+	out.Choices[0].Message.ToolCalls = assembledTools
 	return &out, nil
 }
 
@@ -1306,4 +1467,7 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-var _ ModelProvider = (*OpenAIProvider)(nil)
+var (
+	_ ModelProvider  = (*OpenAIProvider)(nil)
+	_ StreamProvider = (*OpenAIProvider)(nil)
+)

@@ -13,16 +13,17 @@ import (
 // Workspace persistence types are aliases of internal/workspace so the UI and
 // the kernel share one on-disk schema (per-object JSON files under workspace/).
 type (
-	ThreadMessage = workspace.ThreadMessage
-	Thread        = workspace.Thread
-	OutputSlide   = workspace.OutputSlide
-	OutlineRow    = workspace.OutlineRow
-	OutputDoc     = workspace.OutputDoc
-	Annotation    = workspace.Annotation
-	WorkspaceData = workspace.WorkspaceData
-	QueryRef      = workspace.QueryRef
-	PinboardItem  = workspace.PinboardItem
-	Pinboard      = workspace.Pinboard
+	AgentTraceStep = workspace.AgentTraceStep
+	ThreadMessage  = workspace.ThreadMessage
+	Thread         = workspace.Thread
+	OutputSlide    = workspace.OutputSlide
+	OutlineRow     = workspace.OutlineRow
+	OutputDoc      = workspace.OutputDoc
+	Annotation     = workspace.Annotation
+	WorkspaceData  = workspace.WorkspaceData
+	QueryRef       = workspace.QueryRef
+	PinboardItem   = workspace.PinboardItem
+	Pinboard       = workspace.Pinboard
 )
 
 // LoadWorkspaceData migrates any legacy .ardea/workspace.json payload and loads

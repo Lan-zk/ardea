@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -270,5 +271,73 @@ func TestOpenAIProviderSSEPartialTruncationAndCorruptChunkRetry(t *testing.T) {
 	}
 	if resp.Content != "complete" || attempts.Load() != 3 {
 		t.Fatalf("content=%q attempts=%d", resp.Content, attempts.Load())
+	}
+}
+
+func TestOpenAIStreamTextAndToolCalls(t *testing.T) {
+	var call atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		n := call.Add(1)
+		switch n {
+		case 1:
+			// SSE text + multi-chunk tool_calls assembly.
+			if _, ok := body["tools"]; !ok {
+				t.Errorf("expected tools in first request")
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"先查一下\"}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"search_\",\"arguments\":\"{\\\"q\\\":\"}}]}}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"passages\",\"arguments\":\"\\\"恩典\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		case 2:
+			// Non-streaming JSON tool_calls fallback.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"model":"m1","choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_2","type":"function","function":{"name":"list_books","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`)
+		default:
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"回答\"}},{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"完成\"},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		}
+	}))
+	defer srv.Close()
+
+	p := NewOpenAIProvider(OpenAIConfig{BaseURL: srv.URL + "/v1", ChatModel: "m1"})
+	tools := []ToolDefinition{{Name: "search_passages", Parameters: map[string]any{"type": "object"}}}
+
+	var deltas []string
+	r1, err := p.ChatStream(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+		Tools:    tools,
+	}, StreamCallbacks{OnTextDelta: func(d string) { deltas = append(deltas, d) }})
+	if err != nil {
+		t.Fatalf("ChatStream 1: %v", err)
+	}
+	if strings.Join(deltas, "") != "先查一下" || len(r1.ToolCalls) != 1 || r1.ToolCalls[0].ID != "call_1" || r1.ToolCalls[0].Name != "search_passages" || r1.ToolCalls[0].Arguments != `{"q":"恩典"}` {
+		t.Fatalf("unexpected r1=%+v deltas=%v", r1, deltas)
+	}
+
+	r2, err := p.ChatStream(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+		Tools:    tools,
+	}, StreamCallbacks{})
+	if err != nil {
+		t.Fatalf("ChatStream 2: %v", err)
+	}
+	if len(r2.ToolCalls) != 1 || r2.ToolCalls[0].Name != "list_books" {
+		t.Fatalf("unexpected r2=%+v", r2)
+	}
+
+	var deltas3 []string
+	r3, err := p.ChatStream(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	}, StreamCallbacks{OnTextDelta: func(d string) { deltas3 = append(deltas3, d) }})
+	if err != nil {
+		t.Fatalf("ChatStream 3: %v", err)
+	}
+	if r3.Content != "回答完成" || strings.Join(deltas3, "") != "回答完成" {
+		t.Fatalf("unexpected r3=%+v deltas3=%v", r3, deltas3)
 	}
 }

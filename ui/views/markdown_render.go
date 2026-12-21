@@ -58,18 +58,31 @@ func PreprocessArdeaMarkdownWithMap(src string, anchorMap map[string]string) (st
 	index := map[string]int{}
 	lines := strings.Split(src, "\n")
 	inFence := false
+	inFootnoteDef := false
 	for i, line := range lines {
 		if reFenceStart.MatchString(line) {
 			inFence = !inFence
+			inFootnoteDef = false
 			continue
 		}
 		if inFence {
 			continue
 		}
-		// footnote definitions are bookkeeping, not prose
+		// footnote definitions and their indented continuation lines are bookkeeping, not prose
 		if strings.HasPrefix(line, "[^") && strings.Contains(line, "]:") {
 			lines[i] = ""
+			inFootnoteDef = true
 			continue
+		}
+		if inFootnoteDef {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			if strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") {
+				lines[i] = ""
+				continue
+			}
+			inFootnoteDef = false
 		}
 		if m := reCallout.FindStringSubmatch(line); m != nil {
 			kind := strings.ToLower(m[1])

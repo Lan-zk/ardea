@@ -64,11 +64,18 @@ type ThreadViewState struct {
 	hasPendingScroll  bool
 	turnY             []float32
 	mdBlocks          map[string]*MarkdownBlockState
+
+	StreamingText       string
+	StreamingModel      string
+	StreamingTrace      []AgentTraceStep
+	StreamingActiveTool string
+	TraceExpanded       map[string]bool
 }
 
 // ThreadActions wires Q&A Thread interactions to the app controller.
 type ThreadActions struct {
 	OnSend           func(prompt, outputMode, model, bookID string)
+	OnStop           func()
 	OnNewThread      func()
 	OnSelectCite     func(anchorID string)
 	OnOpenWikiLink   func(slug string)
@@ -271,6 +278,44 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 										}
 									})
 
+									if len(msg.Trace) > 0 {
+										msgKey := orDefault(msg.ID, strconv.Itoa(i))
+										expanded := st.TraceExpanded[msgKey]
+										arrow := "▸"
+										if expanded {
+											arrow = "▾"
+										}
+										v.Key("trace-toggle:" + msgKey)
+										if v.Button(fmt.Sprintf("已查阅 %d 步 %s", len(msg.Trace), arrow)).XSmall().Ghost().Clicked() {
+											if st.TraceExpanded == nil {
+												st.TraceExpanded = map[string]bool{}
+											}
+											st.TraceExpanded[msgKey] = !expanded
+										}
+										if expanded {
+											v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).PadX(10).PadY(8).Gap(4).FillWidth().Children(func() {
+												for ti, step := range msg.Trace {
+													v.KeyInt(ti)
+													mark := "✓"
+													markColor := tok.Green
+													detail := step.Summary
+													if step.Error != "" {
+														mark = "✗"
+														markColor = tok.DangerFg
+														detail = step.Error
+													}
+													v.Row().Gap(6).Items(v.Center).FillWidth().Children(func() {
+														v.Text(mark).FontSize(11).Bold().Color(markColor)
+														v.Text(agentToolLabel(step.Tool)).FontSize(11.5).Bold().Color(tok.TextMuted)
+														if detail != "" {
+															v.Text("· " + detail).FontSize(11).Color(tok.TextFaint).Shrink(1).Ellipsis()
+														}
+													})
+												}
+											})
+										}
+									}
+
 									RenderMarkdownBlock(tok, st.mdState(orDefault(msg.ID, strconv.Itoa(i))), "回答正文 "+strconv.Itoa(i), msg.Text, MarkdownBlockOpts{
 										OnClickCite: func(anchorID string) {
 											if ref, ok := findMessageQueryRef(msg, anchorID); ok {
@@ -347,8 +392,58 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 							})
 						}
 						if st.Busy {
-							v.Row().Background(tok.AccentSoft).Border(1, tok.Border).Radius(10).PadX(14).PadY(10).Children(func() {
-								v.Text(orDefault(st.BusyNote, "正在检索原典并综合研判...")).FontSize(12.5).Color(tok.AccentText)
+							v.Key("thread-streaming-turn")
+							v.Column().Gap(10).FillWidth().Children(func() {
+								v.Row().Gap(6).Items(v.Center).Children(func() {
+									v.Image(BrandBitmap()).Size(16, 16).Radius(4)
+									v.Text("Ardea").FontSize(12).Bold().Color(tok.TextMuted)
+									if st.StreamingModel != "" {
+										Pill(TruncateLabel(st.StreamingModel, 22), tok.CardAlt, tok.TextFaint)
+									}
+									statusText := "· 正在生成"
+									if st.StreamingActiveTool != "" {
+										statusText = "· 正在查证原典"
+									}
+									v.Text(statusText).FontSize(11).Color(tok.AccentText)
+								})
+								if len(st.StreamingTrace) > 0 || st.StreamingActiveTool != "" {
+									v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).PadX(10).PadY(8).Gap(4).FillWidth().Children(func() {
+										for ti, step := range st.StreamingTrace {
+											v.KeyInt(ti)
+											mark := "✓"
+											markColor := tok.Green
+											detail := step.Summary
+											if step.Error != "" {
+												mark = "✗"
+												markColor = tok.DangerFg
+												detail = step.Error
+											}
+											v.Row().Gap(6).Items(v.Center).FillWidth().Children(func() {
+												v.Text(mark).FontSize(11).Bold().Color(markColor)
+												v.Text(agentToolLabel(step.Tool)).FontSize(11.5).Bold().Color(tok.TextMuted)
+												if detail != "" {
+													v.Text("· " + detail).FontSize(11).Color(tok.TextFaint).Shrink(1).Ellipsis()
+												}
+											})
+										}
+										if st.StreamingActiveTool != "" {
+											v.Key("active-tool")
+											v.Row().Gap(6).Items(v.Center).FillWidth().Children(func() {
+												v.Text("⏳").FontSize(11).Color(tok.AccentText)
+												v.Text("正在" + agentToolLabel(st.StreamingActiveTool) + "...").FontSize(11.5).Color(tok.AccentText).Shrink(1).Ellipsis()
+											})
+										}
+									})
+								}
+								if strings.TrimSpace(st.StreamingText) != "" {
+									RenderMarkdownBlock(tok, st.mdState("__streaming__"), "流式回答", st.StreamingText, MarkdownBlockOpts{
+										OnClickWiki: act.OnOpenWikiLink,
+									})
+								} else {
+									v.Row().Background(tok.AccentSoft).Border(1, tok.Border).Radius(10).PadX(14).PadY(10).Children(func() {
+										v.Text(orDefault(st.BusyNote, "正在检索原典并综合研判...")).FontSize(12.5).Color(tok.AccentText)
+									})
+								}
 							})
 						}
 					})
@@ -371,12 +466,14 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 			v.Column().FillWidth().Items(v.Center).PadX(28).PadY(12).Children(func() {
 				v.Column().MaxWidth(760).FillWidth().Gap(8).Children(func() {
 					if strings.TrimSpace(st.ScopeLabel) != "" {
+						v.Key("thread-scope-banner")
 						v.Row().Gap(6).Items(v.Center).Children(func() {
 							Pill("专注范围："+st.ScopeLabel, tok.AccentSoft, tok.AccentText)
 							v.Text("问答复用书库专注范围，命中不足时提示范围外结果").FontSize(11).Color(tok.TextFaint).Grow(1).Ellipsis()
 						})
 					}
 					if len(st.SelectedEvidence) > 0 {
+						v.Key("thread-evidence-banner")
 						v.Row().Gap(6).Items(v.Center).Children(func() {
 							Pill(fmt.Sprintf("仅基于证据板提问 (%d 条)", len(st.SelectedEvidence)), tok.AccentSoft, tok.AccentText)
 							v.Text("已限定证据片段，回答仅依据所选证据").FontSize(11).Color(tok.TextMuted).Grow(1).Ellipsis()
@@ -391,6 +488,7 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 					if st.ScopeOpen {
 						renderThreadScopePicker(tok, st)
 					}
+					v.Key("thread-output-modes")
 					v.Row().Gap(6).Children(func() {
 						for _, om := range threadOutputModes {
 							mode := om
@@ -412,11 +510,10 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 						}
 					})
 
+					v.Key("thread-composer-box")
 					v.Column().Background(tok.Card).Border(1, tok.Border).Radius(16).PadX(14).PadY(10).Gap(8).Children(func() {
-						ta := v.TextArea(&st.Input, "对话输入框", fmt.Sprintf("向当前书库提问，或生成结构化产出（%s）...", outputModeLabel(st.OutputMode))).Height(58).FillWidth()
-						if ta.Changed() && act.OnPreflight != nil && strings.TrimSpace(st.Input) != "" {
-							act.OnPreflight()
-						}
+						v.Key("thread-composer-input")
+						v.TextArea(&st.Input, "对话输入框", fmt.Sprintf("向当前书库提问，或生成结构化产出（%s）...", outputModeLabel(st.OutputMode))).Height(58).FillWidth()
 						scopeLbl := "多选范围"
 						if n := threadScopeCount(st); n > 0 {
 							scopeLbl = fmt.Sprintf("多选范围 (%d)", n)
@@ -434,7 +531,12 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 							v.Select(&st.SelectedModel, modelIDs, modelLabelFn).Width(172)
 							v.Select(&st.SelectedBookID, bookIDs, bookLabelFn).Width(156)
 							v.Spacer()
-							sendClick := v.Button("发送").Icon(IconSend).Small().Disabled(st.Busy).Clicked()
+							if st.Busy && act.OnStop != nil {
+								if v.Button("停止").Small().Outline().Clicked() {
+									act.OnStop()
+								}
+							}
+							sendClick := v.Button("发送").Icon(IconSend).Small().Tooltip("发送 (⌘↵ / Ctrl+Enter)").Disabled(st.Busy).Clicked()
 							sendKey := v.Shortcut(v.Primary, "enter")
 							if (sendClick || sendKey) && act.OnSend != nil && strings.TrimSpace(st.Input) != "" && !st.Busy {
 								act.OnSend(st.Input, st.OutputMode, st.SelectedModel, st.SelectedBookID)
@@ -687,4 +789,23 @@ func outputModeLabel(mode string) string {
 		}
 	}
 	return "原典问答"
+}
+
+func agentToolLabel(tool string) string {
+	switch tool {
+	case "list_books":
+		return "浏览书库目录"
+	case "search_passages":
+		return "检索原典段落"
+	case "read_section":
+		return "精读章节正文"
+	case "get_attribution_window":
+		return "核验引文上下文"
+	case "read_wiki":
+		return "查阅知识笔记"
+	case "list_claims":
+		return "查阅结构化命题"
+	default:
+		return tool
+	}
 }

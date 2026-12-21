@@ -3,15 +3,18 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/Lan-zk/ardea/internal/agent"
 	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/buildinfo"
 	"github.com/Lan-zk/ardea/internal/configimport"
@@ -48,12 +51,13 @@ type App struct {
 
 	// libGen increments on every library switch; background callbacks capture the
 	// generation they started under and drop themselves when it no longer matches.
-	libGen       uint64
-	bgSeq        uint64
-	bgCancels    map[uint64]context.CancelFunc
-	bgWG         sync.WaitGroup
-	importToken  uint64
-	importCancel context.CancelFunc
+	libGen        uint64
+	bgSeq         uint64
+	bgCancels     map[uint64]context.CancelFunc
+	threadCancels map[string]context.CancelFunc
+	bgWG          sync.WaitGroup
+	importToken   uint64
+	importCancel  context.CancelFunc
 
 	pluginTests       map[string]pluginTestResult
 	pluginTesting     map[string]bool
@@ -202,15 +206,44 @@ func (a *App) beginBackground() (context.Context, context.CancelFunc, uint64, fu
 
 func (a *App) cancelBackground() {
 	a.mu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(a.bgCancels))
+	cancels := make([]context.CancelFunc, 0, len(a.bgCancels)+len(a.threadCancels))
 	for id, cancel := range a.bgCancels {
 		cancels = append(cancels, cancel)
 		delete(a.bgCancels, id)
+	}
+	for tid, cancel := range a.threadCancels {
+		cancels = append(cancels, cancel)
+		delete(a.threadCancels, tid)
 	}
 	a.importCancel = nil
 	a.mu.Unlock()
 	for _, cancel := range cancels {
 		cancel()
+	}
+}
+
+func (a *App) stopThreadQuery(threadID string) {
+	if threadID == "" {
+		return
+	}
+	a.mu.Lock()
+	cancel := a.threadCancels[threadID]
+	delete(a.threadCancels, threadID)
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (a *App) applyThreadState(targetThreadID string, fn func(*views.ThreadViewState)) {
+	if a.m.thread.ThreadID == targetThreadID {
+		fn(&a.m.thread)
+		a.saveThreadSnapshot()
+		return
+	}
+	if st, ok := a.m.threadTabs["thread:"+targetThreadID]; ok {
+		fn(&st)
+		a.m.threadTabs["thread:"+targetThreadID] = st
 	}
 }
 
@@ -1150,6 +1183,9 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 		views.RenderThread(tok, &a.m.thread, views.ThreadActions{
 			OnSend: func(prompt, outputMode, model, bookID string) {
 				a.sendThreadQueryAsync(prompt, outputMode, model, bookID)
+			},
+			OnStop: func() {
+				a.stopThreadQuery(a.m.thread.ThreadID)
 			},
 			OnNewThread: func() {
 				a.startNewThread()
@@ -2875,6 +2911,7 @@ func (a *App) writeParsersConfig(cfg model.ParsersConfig) error {
 	if err := a.svc.ReloadConfig(); err != nil {
 		return fmt.Errorf("已写入配置但重载失败：%w", err)
 	}
+	a.rebuildEngine()
 	if a.svc.Lib != nil {
 		a.m.applyLibraryConfig(a.svc.Lib)
 	}
@@ -3089,6 +3126,7 @@ func (a *App) saveParserPolicy(cfg model.ParsersConfig) {
 		a.m.toasts.Show("重载配置失败", err.Error(), v.ToastError)
 		return
 	}
+	a.rebuildEngine()
 	if a.svc.Lib != nil {
 		a.m.applyLibraryConfig(a.svc.Lib)
 	}
@@ -3443,6 +3481,11 @@ func (a *App) switchLibrary(dir string) {
 	a.m.thread.SelectedBookID = ""
 	a.m.thread.Busy = false
 	a.m.thread.BusyNote = ""
+	a.m.thread.StreamingText = ""
+	a.m.thread.StreamingModel = ""
+	a.m.thread.StreamingTrace = nil
+	a.m.thread.StreamingActiveTool = ""
+	a.m.thread.TraceExpanded = map[string]bool{}
 	a.m.thread.OutOfScopeHints = nil
 	a.m.thread.ScopeLabel = ""
 	a.m.thread.SelectedEvidence = nil
@@ -3709,6 +3752,11 @@ func (a *App) startNewThread() bool {
 	a.m.thread.Messages = nil
 	a.m.thread.Busy = false
 	a.m.thread.BusyNote = ""
+	a.m.thread.StreamingText = ""
+	a.m.thread.StreamingModel = ""
+	a.m.thread.StreamingTrace = nil
+	a.m.thread.StreamingActiveTool = ""
+	a.m.thread.TraceExpanded = map[string]bool{}
 	a.m.thread.OutOfScopeHints = nil
 	a.m.thread.SelectedEvidence = nil
 	a.m.thread.Scope = model.Scope{}
@@ -3760,7 +3808,7 @@ func (a *App) startNewThreadForBook(bookID string) {
 
 func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string) {
 	prompt = strings.TrimSpace(prompt)
-	if prompt == "" {
+	if prompt == "" || a.m.thread.Busy {
 		return
 	}
 	if a.m.thread.ThreadID == "" {
@@ -3802,6 +3850,12 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 		CreatedAt:    views.NowStamp(),
 	}
 	prevMessages := a.m.thread.Messages
+	history := make([]agent.HistoryTurn, 0, len(prevMessages))
+	for _, m := range prevMessages {
+		if m.Role == "user" || m.Role == "assistant" {
+			history = append(history, agent.HistoryTurn{Role: m.Role, Content: m.Text})
+		}
+	}
 	title := a.m.thread.Title
 	if title == "新对话" {
 		title = views.TruncateLabel(prompt, 22)
@@ -3817,27 +3871,168 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 	a.m.thread.OutOfScopeHints = nil
 	a.m.thread.RequestTurnJump(countUserTurns(newMessages) - 1)
 	a.m.thread.Input = ""
+	a.m.thread.StreamingText = ""
+	a.m.thread.StreamingModel = usedModel
+	a.m.thread.StreamingTrace = nil
+	a.m.thread.StreamingActiveTool = ""
 	a.m.thread.Busy = true
-	a.m.thread.BusyNote = "正在检索原典并生成回答..."
+	a.m.thread.BusyNote = "正在启动原典研判..."
 	a.saveThreadSnapshot()
 
 	ctx, _, gen, done := a.beginBackground()
 	go func() {
 		defer done()
-		res, err := targetEngine.Query(ctx, pipeline.QueryOptions{
+		turnCtx, turnCancel := context.WithCancel(ctx)
+		a.mu.Lock()
+		if a.threadCancels == nil {
+			a.threadCancels = map[string]context.CancelFunc{}
+		}
+		a.threadCancels[targetThreadID] = turnCancel
+		a.mu.Unlock()
+		defer func() {
+			turnCancel()
+			a.mu.Lock()
+			delete(a.threadCancels, targetThreadID)
+			a.mu.Unlock()
+		}()
+
+		var streamMu sync.Mutex
+		var streamBuf strings.Builder
+		var traceBuf []views.AgentTraceStep
+		var lastFlush time.Time
+		var flushTimer *time.Timer
+		var flushScheduled bool
+
+		flushDelta := func() {
+			streamMu.Lock()
+			txt := streamBuf.String()
+			lastFlush = time.Now()
+			flushScheduled = false
+			streamMu.Unlock()
+			a.post(func() {
+				if a.libGenNow() != gen {
+					return
+				}
+				a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
+					if st.Busy {
+						st.StreamingText = txt
+					}
+				})
+			})
+		}
+
+		runner := agent.NewRunner(targetSvc.Lib, targetSvc.Meta, targetEngine.Lexical, targetEngine.Vector, targetEngine.Provider, targetEngine)
+		res, err := runner.Run(turnCtx, agent.RunRequest{
 			Question:         prompt,
+			History:          history,
 			BookIDs:          bookIDs,
 			Scope:            scope,
 			SelectedEvidence: selectedEvidence,
 			Model:            modelName,
+			OnEvent: func(ev agent.Event) {
+				switch ev.Kind {
+				case agent.EventToolStart:
+					toolName := ev.Tool
+					a.post(func() {
+						if a.libGenNow() != gen {
+							return
+						}
+						a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
+							if st.Busy {
+								st.StreamingActiveTool = toolName
+								st.BusyNote = "正在" + toolName + "..."
+							}
+						})
+					})
+				case agent.EventToolEnd:
+					streamMu.Lock()
+					traceBuf = append(traceBuf, views.AgentTraceStep{
+						Tool:    ev.Tool,
+						Summary: ev.Summary,
+						Error:   ev.Error,
+					})
+					snap := append([]views.AgentTraceStep(nil), traceBuf...)
+					streamMu.Unlock()
+					a.post(func() {
+						if a.libGenNow() != gen {
+							return
+						}
+						a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
+							if st.Busy {
+								st.StreamingActiveTool = ""
+								st.StreamingTrace = snap
+							}
+						})
+					})
+				case agent.EventTextDelta:
+					streamMu.Lock()
+					streamBuf.WriteString(ev.Delta)
+					if time.Since(lastFlush) >= 40*time.Millisecond {
+						if flushTimer != nil {
+							flushTimer.Stop()
+							flushScheduled = false
+						}
+						txt := streamBuf.String()
+						lastFlush = time.Now()
+						streamMu.Unlock()
+						a.post(func() {
+							if a.libGenNow() != gen {
+								return
+							}
+							a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
+								if st.Busy {
+									st.StreamingText = txt
+								}
+							})
+						})
+					} else if !flushScheduled {
+						flushScheduled = true
+						flushTimer = time.AfterFunc(40*time.Millisecond, flushDelta)
+						streamMu.Unlock()
+					} else {
+						streamMu.Unlock()
+					}
+				case agent.EventTextReset:
+					streamMu.Lock()
+					if flushTimer != nil {
+						flushTimer.Stop()
+						flushScheduled = false
+					}
+					streamBuf.Reset()
+					streamBuf.WriteString(ev.Text)
+					txt := ev.Text
+					lastFlush = time.Now()
+					streamMu.Unlock()
+					a.post(func() {
+						if a.libGenNow() != gen {
+							return
+						}
+						a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
+							if st.Busy {
+								st.StreamingText = txt
+							}
+						})
+					})
+				}
+			},
 		})
+
+		streamMu.Lock()
+		if flushTimer != nil {
+			flushTimer.Stop()
+			flushScheduled = false
+		}
+		partialText := strings.TrimSpace(streamBuf.String())
+		traceSnap := append([]views.AgentTraceStep(nil), traceBuf...)
+		streamMu.Unlock()
+
 		var generated *workspace.OutputDoc
 		var genErr error
 		if err == nil && res != nil && hasOutput {
-			if ctx.Err() != nil {
-				genErr = ctx.Err()
+			if turnCtx.Err() != nil {
+				genErr = turnCtx.Err()
 			} else {
-				generated, genErr = targetEngine.GenerateStructuredOutput(ctx, pipeline.StructuredOutputOptions{
+				generated, genErr = targetEngine.GenerateStructuredOutput(turnCtx, pipeline.StructuredOutputOptions{
 					Question:         prompt,
 					Answer:           res.Answer,
 					Kind:             outputMode,
@@ -3853,9 +4048,37 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 			if a.libGenNow() != gen {
 				return
 			}
-			if a.m.thread.ThreadID == targetThreadID {
-				a.m.thread.Busy = false
+			a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
+				st.Busy = false
+				st.BusyNote = ""
+				st.StreamingText = ""
+				st.StreamingModel = ""
+				st.StreamingTrace = nil
+				st.StreamingActiveTool = ""
+			})
+
+			if errors.Is(err, context.Canceled) {
+				a.m.status = "已停止生成"
+				if partialText != "" {
+					assistant := views.ThreadMessage{
+						ID:           workspace.NewID("msg"),
+						Role:         "assistant",
+						Text:         partialText + "\n\n（已停止生成）",
+						Model:        usedModel,
+						ScopeSummary: scopeSummary,
+						ScopeBookIDs: append([]string(nil), scopeBookIDs...),
+						Trace:        traceSnap,
+						CreatedAt:    views.NowStamp(),
+					}
+					if msgs, aErr := a.appendThreadMessage(targetRoot, targetThreadID, assistant); aErr == nil {
+						a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
+							st.Messages = append([]views.ThreadMessage(nil), msgs...)
+						})
+					}
+				}
+				return
 			}
+
 			assistant := views.ThreadMessage{
 				ID:           workspace.NewID("msg"),
 				Role:         "assistant",
@@ -3877,9 +4100,13 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 						cites = append(cites, cid)
 					}
 				}
+				if strings.TrimSpace(res.Model) != "" {
+					assistant.Model = res.Model
+				}
 				assistant.Text = res.Answer
 				assistant.Cites = cites
 				assistant.QueryRefs = append([]views.QueryRef(nil), res.QueryRefs...)
+				assistant.Trace = append([]views.AgentTraceStep(nil), res.Trace...)
 				if a.m.thread.ThreadID == targetThreadID {
 					a.m.thread.OutOfScopeHints = append([]string(nil), res.OutOfScopeHints...)
 				}
@@ -3914,19 +4141,10 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 			if aErr != nil {
 				a.m.status = "保存对话失败：" + aErr.Error()
 				a.m.toasts.Show("保存对话失败", aErr.Error(), v.ToastError)
-			}
-			if a.m.thread.ThreadID == targetThreadID {
-				a.m.thread.Busy = false
-				if aErr == nil {
-					a.m.thread.Messages = msgs
-				}
-				a.saveThreadSnapshot()
-			} else if st, ok := a.m.threadTabs["thread:"+targetThreadID]; ok {
-				st.Busy = false
-				if aErr == nil {
+			} else {
+				a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
 					st.Messages = append([]views.ThreadMessage(nil), msgs...)
-				}
-				a.m.threadTabs["thread:"+targetThreadID] = st
+				})
 			}
 			a.rebuildPaletteResults()
 		})
@@ -4346,8 +4564,20 @@ func (a *App) saveSettingsConfig() {
 		a.m.toasts.Show("重载配置失败", err.Error(), v.ToastError)
 		return
 	}
+	a.rebuildEngine()
+	if a.svc.Lib != nil {
+		a.m.applyLibraryConfig(a.svc.Lib)
+	}
 	a.m.settings.SaveStatus = "已安全保存至 ardea.toml 与 .ardea.credentials.toml (0600)"
 	a.m.toasts.Show("配置已保存", "密钥已隔离写入 .ardea.credentials.toml", v.ToastSuccess)
+}
+
+func (a *App) rebuildEngine() {
+	if a.svc == nil || a.svc.Lib == nil {
+		a.engine = nil
+		return
+	}
+	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Vector, a.svc.Provider, a.svc.Budget)
 }
 
 func (a *App) reloadSchemaFromDisk(msg string) {
@@ -4357,6 +4587,7 @@ func (a *App) reloadSchemaFromDisk(msg string) {
 			a.m.toasts.Show("重载配置失败", err.Error(), v.ToastError)
 			return
 		}
+		a.rebuildEngine()
 		if a.svc.Lib != nil {
 			a.m.applyLibraryConfig(a.svc.Lib)
 		}

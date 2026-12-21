@@ -121,18 +121,26 @@ type OutputDoc struct {
 	UpdatedAt string        `json:"updated_at"`
 }
 
+// AgentTraceStep records one tool-execution step performed by the research agent.
+type AgentTraceStep struct {
+	Tool    string `json:"tool"`
+	Summary string `json:"summary,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
 // ThreadMessage represents one turn in a library Q&A conversation.
 type ThreadMessage struct {
-	ID           string     `json:"id"`
-	Role         string     `json:"role"` // "user" | "assistant"
-	Text         string     `json:"text"`
-	Model        string     `json:"model,omitempty"`
-	Cites        []string   `json:"cites,omitempty"`
-	QueryRefs    []QueryRef `json:"query_refs,omitempty"`
-	ScopeSummary string     `json:"scope_summary,omitempty"`
-	ScopeBookIDs []string   `json:"scope_book_ids,omitempty"`
-	OutputID     string     `json:"output_id,omitempty"`
-	CreatedAt    string     `json:"created_at"`
+	ID           string           `json:"id"`
+	Role         string           `json:"role"` // "user" | "assistant"
+	Text         string           `json:"text"`
+	Model        string           `json:"model,omitempty"`
+	Cites        []string         `json:"cites,omitempty"`
+	QueryRefs    []QueryRef       `json:"query_refs,omitempty"`
+	Trace        []AgentTraceStep `json:"trace,omitempty"`
+	ScopeSummary string           `json:"scope_summary,omitempty"`
+	ScopeBookIDs []string         `json:"scope_book_ids,omitempty"`
+	OutputID     string           `json:"output_id,omitempty"`
+	CreatedAt    string           `json:"created_at"`
 }
 
 // Thread represents a multi-turn Q&A session scoped to a library (and optional book subset).

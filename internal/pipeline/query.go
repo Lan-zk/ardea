@@ -1213,6 +1213,22 @@ func queryScopeKey(scope model.Scope, bookIDs []string) string {
 
 var reQRefTag = regexp.MustCompile(`\[\^(qref_[\w-]+)\]`)
 
+func MakeQRefID(bookID, blockID string, rawStart, rawEnd int) string {
+	return makeQRefID(bookID, blockID, rawStart, rawEnd)
+}
+
+func QuarantineInvalidAnchors(body string, allowed map[string]bool) string {
+	return quarantineInvalidAnchors(body, allowed)
+}
+
+func QuarantineInvalidQRefs(body string, allowed map[string]workspace.QueryRef) string {
+	return quarantineInvalidQRefs(body, allowed)
+}
+
+func FinalizeQRefs(md string, allowed map[string]workspace.QueryRef, titles map[string]string) (string, []workspace.QueryRef) {
+	return finalizeQRefs(md, allowed, titles)
+}
+
 func makeQRefID(bookID, blockID string, rawStart, rawEnd int) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%d", bookID, blockID, rawStart, rawEnd)))
 	return "qref_" + hex.EncodeToString(sum[:])[:12]
