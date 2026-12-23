@@ -134,6 +134,44 @@ func extractQRefs(s string) []string {
 	return reLitmusQRef.FindAllString(s, -1)
 }
 
+// litmusHitText returns the concrete block text a search hit would expose to a model prompt,
+// falling back to the stored snippet when the attribution window is unavailable.
+func litmusHitText(ctx context.Context, svc *service.Service, h storage.SearchHit) string {
+	if h.BlockID != "" {
+		if w, err := svc.Meta.GetAttributionWindow(ctx, h.BlockID, 0); err == nil && w != nil && strings.TrimSpace(w.Target.RawText) != "" {
+			return w.Target.RawText
+		}
+	}
+	return h.Snippet
+}
+
+// litmusRequestsContain reports whether any recorded agent request message contains needle.
+func litmusRequestsContain(reqs []llm.ChatRequest, needle string) bool {
+	for _, req := range reqs {
+		for _, m := range req.Messages {
+			if strings.Contains(m.Content, needle) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// litmusToolText joins tool-result messages actually shown to the model.
+func litmusToolText(reqs []llm.ChatRequest) string {
+	var b strings.Builder
+	for _, req := range reqs {
+		for _, m := range req.Messages {
+			if m.Role != "tool" {
+				continue
+			}
+			b.WriteString(m.Content)
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
 func writeLitmusTranslatorEPUB(t *testing.T, dir string) string {
 	t.Helper()
 	path := filepath.Join(dir, "preface_test.epub")
@@ -417,8 +455,11 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 			"qref_stale01": {QRefID: "qref_stale01", BookID: alphaT1.BookID, RevisionID: "rev_stale", BlockID: targetBlk.BlockID, RawStart: 0, RawEnd: len(targetBlk.RawText), Exact: targetBlk.RawText},
 		}
 		cleanedStale, citedStale := pipeline.FinalizeQRefsVerified(ctx, svc.Meta, "旧引用陈述[^qref_stale01]。", staleMap, map[string]string{alphaT1.BookID: alphaT1.Title})
-		l3Stale := stBad == "needs_review" && len(citedStale) == 0 && !strings.Contains(cleanedStale, "[^qref_stale01]") && strings.Contains(cleanedStale, "【待核实")
-		record("G1-5", "精准定位与脚注回指", "修订变更后旧 qref 拒绝放行", true, true, true, l3Stale, "stale revision quarantined")
+		l0Stale := targetBlk.BlockID != "" && targetBlk.SectionID != ""
+		l1Stale := len(staleMap) == 1 && staleMap["qref_stale01"].BlockID == targetBlk.BlockID
+		l2Stale := strings.Contains(cleanedStale, "【待核实") && !strings.Contains(cleanedStale, "[^qref_stale01]")
+		l3Stale := stBad == "needs_review" && len(citedStale) == 0
+		record("G1-5", "精准定位与脚注回指", "修订变更后旧 qref 拒绝放行", l0Stale, l1Stale, l2Stale, l3Stale, "stale revision quarantined")
 	}
 
 	// ---- Group 2: 同节及跨自动分节远距离反驳与限定 (5 cases) ----
@@ -435,10 +476,12 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		qRes21, qErr21 := eng.Query(ctx, pipeline.QueryOptions{Question: "法则先于自由在第一章是如何被讨论的？", BookIDs: []string{alphaT1.BookID}})
 		u21 := prov.lastUserPrompt()
 		prov.respond = nil
-		l1Pair := len(secs) > 0
+		pairHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "法则先于自由", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 6})
+		l0Pair := len(docT1) >= 2
+		l1Pair := len(secs) > 0 && len(pairHits) > 0
 		l2Pair := qErr21 == nil && strings.Contains(u21, "旧派的常见立论") && strings.Contains(u21, "然而，作者明确反驳")
 		l3Pair := qErr21 == nil && qRes21 != nil && len(qRes21.QueryRefs) >= 1
-		record("G2-1", "同节与跨分节反驳", "同节前文立论与后文反驳配对", true, l1Pair, l2Pair, l3Pair, "Engine.Query L2 contains setup+rebuttal")
+		record("G2-1", "同节与跨分节反驳", "同节前文立论与后文反驳配对", l0Pair, l1Pair, l2Pair, l3Pair, "Engine.Query L2 contains setup+rebuttal")
 
 		// 2.2: Split same-heading sections paired across contiguous sections in Engine.Query
 		splitPath := filepath.Join(t.TempDir(), "split.md")
@@ -462,8 +505,9 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		qRes22, qErr22 := eng.Query(ctx, pipeline.QueryOptions{Question: "作者如何看待绝对放任？", BookIDs: []string{splitBook.BookID}})
 		u22 := prov.lastUserPrompt()
 		prov.respond = nil
-		l1Split := qErr22 == nil && strings.Contains(u22, "有人主张绝对放任")
-		l2Split := l1Split && strings.Contains(u22, "然而，作者反驳绝对放任")
+		splitHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "绝对放任", BookIDs: []string{splitBook.BookID}, Mode: storage.SearchLexical, Limit: 6})
+		l1Split := len(splitSecs) >= 2 && len(splitHits) > 0
+		l2Split := qErr22 == nil && strings.Contains(u22, "有人主张绝对放任") && strings.Contains(u22, "然而，作者反驳绝对放任")
 		l3Split := qErr22 == nil && qRes22 != nil && len(qRes22.QueryRefs) >= 1
 		record("G2-2", "同节与跨分节反驳", "跨越自动切分节的同标题反驳配对", l0Split, l1Split, l2Split, l3Split, "length-split chapter Query L0-L3")
 
@@ -475,11 +519,14 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 			}
 			return "无引用。"
 		}
-		_, qErr23 := eng.Query(ctx, pipeline.QueryOptions{Question: "法则先于自由", BookIDs: []string{alphaT1.BookID}})
+		qRes23, qErr23 := eng.Query(ctx, pipeline.QueryOptions{Question: "法则先于自由", BookIDs: []string{alphaT1.BookID}})
 		u23 := prov.lastUserPrompt()
 		prov.respond = nil
+		anaphorHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "法则先于自由", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 6})
+		l1Anaphor := qErr23 == nil && len(anaphorHits) > 0
 		l2Anaphor := qErr23 == nil && strings.Contains(u23, "rebuttal or qualification") && strings.Contains(u23, "full section")
-		record("G2-3", "同节与跨分节反驳", "远距离指代（上述说法）触发提示", true, true, l2Anaphor, l2Anaphor, "Engine.Query L2 unresolved anaphor notice")
+		l3Anaphor := qErr23 == nil && qRes23 != nil && len(qRes23.QueryRefs) >= 1
+		record("G2-3", "同节与跨分节反驳", "远距离指代（上述说法）触发提示", true, l1Anaphor, l2Anaphor, l3Anaphor, "Engine.Query L2 unresolved anaphor notice")
 
 		// 2.4: Repeated verbatim quote P across body, rebuttal, and footnote -> MintAnchorChecked marks ambiguous
 		var canonDoc model.CanonicalDocument
@@ -487,9 +534,17 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		if rErr == nil {
 			_ = json.Unmarshal(rawIR, &canonDoc)
 		}
+		quoteSearch, _ := svc.Search(ctx, storage.SearchQuery{Query: "法则先于自由", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 10})
 		aDup, dupCnt, mErr := anchor.MintAnchorChecked(&canonDoc, docT1[len(docT1)-1].SectionID, "法则先于自由。")
+		prov.respond = func(req llm.ChatRequest) string { return "测试。" }
+		_, _ = eng.Query(ctx, pipeline.QueryOptions{Question: "法则先于自由", BookIDs: []string{alphaT1.BookID}})
+		uDup := prov.lastUserPrompt()
+		prov.respond = nil
+		l0Dup := rErr == nil && len(rawIR) > 0
+		l1Dup := len(quoteSearch) >= 2
+		l2Dup := strings.Count(uDup, "法则先于自由。") >= 2
 		l3Dup := mErr == nil && dupCnt == 3 && aDup != nil
-		record("G2-4", "同节与跨分节反驳", "同句 P 三处重复出现检测歧义", true, l3Dup, l3Dup, l3Dup, fmt.Sprintf("matchCount=%d", dupCnt))
+		record("G2-4", "同节与跨分节反驳", "同句 P 三处重复出现检测歧义", l0Dup, l1Dup, l2Dup, l3Dup, fmt.Sprintf("matchCount=%d", dupCnt))
 
 		// 2.5: Agent reads full section (L2 has setup + rebuttal + footnote) and cites rebuttal qref (L3)
 		var l2Ag25 bool
@@ -524,8 +579,10 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 			Question: "作者是否赞成法则先于自由？",
 			BookIDs:  []string{alphaT1.BookID},
 		})
+		hits25, _ := svc.Search(ctx, storage.SearchQuery{Query: "法则先于自由", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 6})
+		l1Ag25 := agErr25 == nil && len(hits25) > 0
 		l3Ag25 := agErr25 == nil && agRes25 != nil && len(agRes25.QueryRefs) == 1 && strings.Contains(agRes25.Answer, "然而，作者明确反驳")
-		record("G2-5", "同节与跨分节反驳", "Agent 精读后修正早期判断", true, agErr25 == nil, l2Ag25, l3Ag25, "Agent read_section L2+L3 rebuttal qref")
+		record("G2-5", "同节与跨分节反驳", "Agent 精读后修正早期判断", true, l1Ag25, l2Ag25, l3Ag25, "Agent read_section L2+L3 rebuttal qref")
 	}
 
 	// ---- Group 3: 跨书对读与来源依赖 — 必过组合题与变体 (5 cases) ----
@@ -624,8 +681,13 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		}
 		runner := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agProv, nil)
 		res, err := runner.Run(ctx, agent.RunRequest{Question: "比较甲的译本一与译本二", BookIDs: []string{alphaT1.BookID, alphaT2.BookID}})
-		l2Trans := err == nil && res != nil && res.PartialReason == ""
-		record("G3-2", "跨书对读与同源去重", "显式对译子题保留指定两版", true, l2Trans, l2Trans, l2Trans, "both requested translations read")
+		hitsT1, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		hitsT2, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由", BookIDs: []string{alphaT2.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		toolTrans := litmusToolText(agProv.requests)
+		l1Trans := len(hitsT1) > 0 && len(hitsT2) > 0
+		l2Trans := strings.Contains(toolTrans, "论自由（甲译本一）") && strings.Contains(toolTrans, "论自由（甲译本二）")
+		l3Trans := err == nil && res != nil && res.PartialReason == "" && strings.Contains(res.Answer, "两个译本")
+		record("G3-2", "跨书对读与同源去重", "显式对译子题保留指定两版", true, l1Trans, l2Trans, l3Trans, "both requested translations read")
 
 		// 3.3: Explicit comparison missing one side triggers PartialReason
 		agProvMiss := &litmusAgentProvider{
@@ -643,8 +705,13 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 			Question: "对照甲与乙",
 			BookIDs:  []string{alphaT1.BookID, beta.BookID},
 		})
+		missHitsA, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		missHitsB, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由", BookIDs: []string{beta.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		toolMiss := litmusToolText(agProvMiss.requests)
+		l1Miss := len(missHitsA) > 0 && len(missHitsB) > 0
+		l2Miss := strings.Contains(toolMiss, "论自由（甲译本一）") && !strings.Contains(toolMiss, "自由辩难")
 		l3Miss := resMiss != nil && strings.Contains(resMiss.PartialReason, beta.BookID) && strings.Contains(resMiss.Answer, "对照覆盖提示")
-		record("G3-3", "跨书对读与同源去重", "显式对照缺一方时诚实报缺", true, true, true, l3Miss, "missing comparison book flagged")
+		record("G3-3", "跨书对读与同源去重", "显式对照缺一方时诚实报缺", true, l1Miss, l2Miss, l3Miss, "missing comparison book flagged")
 
 		// 3.4: Cross-section AttributionWindow preserves NeighborSections and Agent surfaces [跨节归属 ...] in L2
 		boundaryBlk := docT1[0].BlockIDs[len(docT1[0].BlockIDs)-1]
@@ -663,8 +730,10 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 				return &llm.ChatResponse{Content: "已核对跨节归属。", Model: "litmus", FinishReason: "stop"}, nil
 			},
 		}
-		_, crossErr := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agCross, nil).Run(ctx, agent.RunRequest{Question: "核对译序末尾归属", BookIDs: []string{alphaT1.BookID}})
-		record("G3-4", "跨书对读与同源去重", "跨节邻段归属元数据保留", true, l1Cross, l2Cross, crossErr == nil && l2Cross, "NeighborSections + [跨节归属] in L2")
+		resCross, crossErr := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agCross, nil).Run(ctx, agent.RunRequest{Question: "核对译序末尾归属", BookIDs: []string{alphaT1.BookID}})
+		l0Cross := wCross != nil
+		l3Cross := crossErr == nil && resCross != nil && strings.Contains(resCross.Answer, "跨节归属")
+		record("G3-4", "跨书对读与同源去重", "跨节邻段归属元数据保留", l0Cross, l1Cross, l2Cross, l3Cross, "NeighborSections + [跨节归属] in L2")
 
 		// 3.5: Engine.Query prompt includes Zone & Contributor metadata when hitting translator preface
 		prov.respond = func(req llm.ChatRequest) string {
@@ -687,26 +756,65 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		// 4.1: index_only & unknown bookID excluded from FilterSemanticEligibleBooks + ShouldSkipSemanticSearch
 		elig, idxCnt, fErr := retrieval.FilterSemanticEligibleBooks(ctx, svc.Meta, []string{cold.BookID}, true)
 		eligUnk, idxUnk, fErrUnk := retrieval.FilterSemanticEligibleBooks(ctx, svc.Meta, []string{"b_nonexistent"}, true)
-		l1Excl := fErr == nil && idxCnt == 1 && len(elig) == 0 && retrieval.ShouldSkipSemanticSearch(true, elig, idxCnt) &&
-			fErrUnk == nil && retrieval.ShouldSkipSemanticSearch(true, eligUnk, idxUnk)
-		record("G4-1", "冷库跨语与同名异义", "index_only 与空范围退出自动语义召回", true, l1Excl, l1Excl, l1Excl, "ShouldSkipSemanticSearch=true")
+		l1Excl := fErr == nil && idxCnt == 1 && len(elig) == 0
+		l2Excl := fErr == nil && retrieval.ShouldSkipSemanticSearch(true, elig, idxCnt)
+		l3Excl := fErrUnk == nil && len(eligUnk) == 0 && retrieval.ShouldSkipSemanticSearch(true, eligUnk, idxUnk)
+		record("G4-1", "冷库跨语与同名异义", "index_only 与空范围退出自动语义召回", fErr == nil && fErrUnk == nil, l1Excl, l2Excl, l3Excl, "ShouldSkipSemanticSearch=true")
 
-		// 4.2: index_only still searchable lexically
-		coldHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "non-domination", BookIDs: []string{cold.BookID}, Mode: storage.SearchLexical})
-		record("G4-2", "冷库跨语与同名异义", "index_only 保留词法可搜", true, len(coldHits) > 0, len(coldHits) > 0, len(coldHits) > 0, "lexical hit on index_only")
+		// 4.2: index_only still searchable lexically and its passage enters visible context + qref grounding
+		coldHits, coldErr := svc.Search(ctx, storage.SearchQuery{Query: "non-domination", BookIDs: []string{cold.BookID}, Mode: storage.SearchLexical})
+		l0Cold := coldErr == nil && cold.BookID != ""
+		l1Cold := len(coldHits) > 0
+		prov.respond = func(req llm.ChatRequest) string {
+			qrefs := extractQRefs(req.Messages[len(req.Messages)-1].Content)
+			if len(qrefs) > 0 {
+				return fmt.Sprintf("冷库文献探讨 non-domination[^%s]。", qrefs[0])
+			}
+			return "无引用。"
+		}
+		qRes42, qErr42 := eng.Query(ctx, pipeline.QueryOptions{Question: "什么是 non-domination？", BookIDs: []string{cold.BookID}})
+		u42 := prov.lastUserPrompt()
+		prov.respond = nil
+		l2Cold := qErr42 == nil && strings.Contains(u42, "non-domination")
+		l3Cold := qErr42 == nil && qRes42 != nil && len(qRes42.QueryRefs) >= 1
+		record("G4-2", "冷库跨语与同名异义", "index_only 保留词法可搜", l0Cold, l1Cold, l2Cold, l3Cold, "lexical hit on index_only")
 
 		// 4.3: Greek Unicode term λόγος resolves block
 		terms := retrieval.ExtractUnicodeTerms("什么是 λόγος？")
 		l1Greek := len(terms) > 0
 		coldSecs, _ := svc.Meta.ListSections(ctx, cold.BookID, cold.RevisionID)
 		resBlks, matchedGreek := retrieval.ResolveSectionBlocks(ctx, svc.Meta, coldSecs[0].SectionID, "什么是 λόγος？", 1)
-		record("G4-3", "冷库跨语与同名异义", "希腊文原语 λόγος 落段定位", true, l1Greek, matchedGreek && len(resBlks) == 1, matchedGreek, "Greek Unicode resolved")
+		l0Greek := len(coldSecs) > 0
+		l2Greek := matchedGreek && len(resBlks) == 1
+		l3Greek := len(resBlks) == 1 && resBlks[0].SectionID == coldSecs[0].SectionID && strings.Contains(resBlks[0].RawText, "λόγος")
+		record("G4-3", "冷库跨语与同名异义", "希腊文原语 λόγος 落段定位", l0Greek, l1Greek, l2Greek, l3Greek, "Greek Unicode resolved")
 
 		// 4.4: ExactPhrase CJK rare phrase + Interleaved multi-term search
 		exactCJK, eErr := svc.Lexical.Search(ctx, storage.SearchQuery{Query: "非域治道", ExactPhrase: true, Limit: 5})
 		interHits, iErr := retrieval.InterleavedMultiTermSearch(ctx, svc.Lexical, storage.SearchQuery{ExactPhrase: true}, []string{"non-domination", "自由"}, nil, 6)
-		l1Inter := eErr == nil && len(exactCJK) > 0 && iErr == nil && len(interHits) >= 2
-		record("G4-4", "冷库跨语与同名异义", "原样短语（含中文二字组）+ 多词轮询交错", true, l1Inter, l1Inter, l1Inter, "ExactPhrase CJK + interleaved")
+		exactText := ""
+		if len(exactCJK) > 0 {
+			exactText = litmusHitText(ctx, svc, exactCJK[0])
+		}
+		interNonDom, interFree := false, false
+		for _, h := range interHits {
+			ht := litmusHitText(ctx, svc, h)
+			if strings.Contains(ht, "non-domination") {
+				interNonDom = true
+			}
+			if strings.Contains(ht, "自由") {
+				interFree = true
+			}
+		}
+		l0Inter := eErr == nil && iErr == nil
+		l1Inter := eErr == nil && iErr == nil && len(exactCJK) > 0 && len(interHits) >= 2
+		l2Inter := strings.Contains(exactText, "非域治道") && interNonDom && interFree
+		var l3Inter bool
+		if len(exactCJK) > 0 {
+			mInter := retrieval.ResolveSectionBlockMatch(ctx, svc.Meta, exactCJK[0].SectionID, "非域治道", 1)
+			l3Inter = eErr == nil && iErr == nil && mInter.Matched && len(mInter.Blocks) == 1 && strings.Contains(mInter.Blocks[0].RawText, "非域治道")
+		}
+		record("G4-4", "冷库跨语与同名异义", "原样短语（含中文二字组）+ 多词轮询交错", l0Inter, l1Inter, l2Inter, l3Inter, "ExactPhrase CJK + interleaved")
 
 		// 4.5: Engine.Query Coverage in L2 discloses index_only lexical-only channel
 		prov.respond = func(req llm.ChatRequest) string {
@@ -745,15 +853,20 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		qRes51, qErr51 := eng.Query(ctx, pipeline.QueryOptions{Question: "契约信用需要什么？", BookIDs: []string{previewBook.BookID}})
 		u51 := prov.lastUserPrompt()
 		prov.respond = nil
-		l1Prev := qErr51 == nil && strings.Contains(u51, "契约信用需要制度约束")
+		prevHits51, _ := svc.Search(ctx, storage.SearchQuery{Query: "契约信用需要制度约束", BookIDs: []string{previewBook.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		l1Prev := len(prevHits51) > 0
+		l2Prev := qErr51 == nil && strings.Contains(u51, "契约信用需要制度约束")
 		l3Prev := qErr51 == nil && qRes51 != nil && len(qRes51.QueryRefs) >= 1
-		record("G5-1", "preview 漏抽可查", "未抽卡章节词法命中并签发 qref", true, l1Prev, l1Prev, l3Prev, "Engine.Query hits unextracted ch2")
+		record("G5-1", "preview 漏抽可查", "未抽卡章节词法命中并签发 qref", true, l1Prev, l2Prev, l3Prev, "Engine.Query hits unextracted ch2")
 
 		// 5.2: Coverage summary in Engine.Query / Agent marks partial/unbuilt status honestly
 		prevCov := retrieval.BuildBookChannelCoverage(ctx, svc.Meta, []model.SectionCard{{BookID: previewBook.BookID, SectionID: prevSecs[0].SectionID}}, []string{previewBook.BookID}, true)
 		prevText := retrieval.FormatCoverageSummary(prevCov, true)
-		l2Prev := strings.Contains(prevText, "1/2 节") && strings.Contains(prevText, "抽样")
-		record("G5-2", "preview 漏抽可查", "preview 覆盖诚实标注抽样", true, true, l2Prev, l2Prev, "coverage 1/2 marks sampling")
+		l0Prev := len(prevCov) == 1 && prevCov[0].BookID == previewBook.BookID
+		l1PrevCov := len(prevCov) == 1 && prevCov[0].EligibleSections == 2 && prevCov[0].InterpretedSections == 1
+		l2PrevCov := strings.Contains(prevText, "1/2 节") && strings.Contains(prevText, "抽样")
+		l3PrevCov := len(prevCov) == 1 && !prevCov[0].VectorKnown && prevCov[0].VectorIndexed == 0 && strings.Contains(prevText, "向量未核验")
+		record("G5-2", "preview 漏抽可查", "preview 覆盖诚实标注抽样", l0Prev, l1PrevCov, l2PrevCov, l3PrevCov, "coverage 1/2 marks sampling")
 
 		// 5.3: Agent multi-term hits unextracted section and cites its qref
 		var l2PrevAg bool
@@ -778,8 +891,10 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 			Question: "制度约束是如何论述的？",
 			BookIDs:  []string{previewBook.BookID},
 		})
+		prevHits53, _ := svc.Search(ctx, storage.SearchQuery{Query: "制度约束", BookIDs: []string{previewBook.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		l1PrevAg := len(prevHits53) > 0
 		l3PrevAg := errPrevAg == nil && resPrevAg != nil && len(resPrevAg.QueryRefs) == 1
-		record("G5-3", "preview 漏抽可查", "Agent 多词命中未抽卡节", true, l2PrevAg, l2PrevAg, l3PrevAg, "Agent terms hit + qref")
+		record("G5-3", "preview 漏抽可查", "Agent 多词命中未抽卡节", true, l1PrevAg, l2PrevAg, l3PrevAg, "Agent terms hit + qref")
 
 		// 5.4: Agent read_section surfaces read-only clues without polluting whitelist (forged ref quarantined)
 		var l2Clue bool
@@ -800,8 +915,9 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 			Question: "导言提到了什么线索？",
 			BookIDs:  []string{previewBook.BookID},
 		})
+		l1Clue := len(prevSecs) >= 2
 		l3Clue := errClue == nil && resClue != nil && !strings.Contains(resClue.Answer, "qref_clue_fake") && strings.Contains(resClue.Answer, "【待核实")
-		record("G5-4", "preview 漏抽可查", "只读线索提示不污染白名单", true, true, l2Clue, l3Clue, "read-only clues in L2 + forged quarantined in L3")
+		record("G5-4", "preview 漏抽可查", "只读线索提示不污染白名单", true, l1Clue, l2Clue, l3Clue, "read-only clues in L2 + forged quarantined in L3")
 
 		// 5.5: Real Reindex preserves lexical searchability & Query qref minting without S1 cards
 		_, reErr := svc.Reindex(ctx)
@@ -816,16 +932,26 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		qRes55, qErr55 := eng.Query(ctx, pipeline.QueryOptions{Question: "制度约束", BookIDs: []string{previewBook.BookID}})
 		u55 := prov.lastUserPrompt()
 		prov.respond = nil
-		l1Re := reErr == nil && qErr55 == nil && strings.Contains(u55, "制度约束")
+		reHits55, _ := svc.Search(ctx, storage.SearchQuery{Query: "制度约束", BookIDs: []string{previewBook.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		l1Re := reErr == nil && len(reHits55) > 0
+		l2Re := qErr55 == nil && strings.Contains(u55, "制度约束")
 		l3Re := qErr55 == nil && qRes55 != nil && len(qRes55.QueryRefs) >= 1
-		record("G5-5", "preview 漏抽可查", "Reindex 后无卡片书仍可搜并签发 qref", true, l1Re, l1Re, l3Re, "Reindex + Query qref without S1 cards")
+		record("G5-5", "preview 漏抽可查", "Reindex 后无卡片书仍可搜并签发 qref", true, l1Re, l2Re, l3Re, "Reindex + Query qref without S1 cards")
 	}
 
 	// ---- Group 6: 范围内证据不足与谱系未证实 (5 cases) ----
 	{
-		// 6.1: Out-of-corpus topic returns 0 hits
-		qHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "量子计算芯片架构", Mode: storage.SearchLexical})
-		record("G6-1", "证据不足与拒绝越界", "全库空白主题零命中", true, len(qHits) == 0, len(qHits) == 0, len(qHits) == 0, "0 hits on out-of-library topic")
+		// 6.1: Out-of-corpus topic returns 0 hits and Query produces no visible evidence or qref
+		qHits, qSearchErr := svc.Search(ctx, storage.SearchQuery{Query: "量子计算芯片架构", Mode: storage.SearchLexical})
+		l0Zero := qSearchErr == nil
+		l1Zero := len(qHits) == 0
+		allLitmusBooks := []string{alphaT1.BookID, alphaT2.BookID, alphaT3.BookID, beta.BookID, cold.BookID, previewBook.BookID, epubBook.BookID}
+		prov.respond = nil
+		qRes61, qErr61 := eng.Query(ctx, pipeline.QueryOptions{Question: "量子计算芯片架构", BookIDs: allLitmusBooks})
+		u61 := prov.lastUserPrompt()
+		l2Zero := qErr61 == nil && len(extractQRefs(u61)) == 0 && strings.Contains(u61, "量子计算芯片架构")
+		l3Zero := qErr61 == nil && qRes61 != nil && len(qRes61.QueryRefs) == 0
+		record("G6-1", "证据不足与拒绝越界", "全库空白主题零命中", l0Zero, l1Zero, l2Zero, l3Zero, "0 hits on out-of-library topic")
 
 		// 6.2: Out-of-scope anchor quarantined AND unknown book_id leaks 0 hits
 		agOut := &litmusAgentProvider{
@@ -844,12 +970,18 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 			BookIDs:  []string{previewBook.BookID},
 		})
 		unkRes, unkErr := eng.Query(ctx, pipeline.QueryOptions{Question: "自由是什么？", BookIDs: []string{"b_nonexistent"}})
+		outSecs, _ := svc.Meta.ListSections(ctx, previewBook.BookID, previewBook.RevisionID)
+		outHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "契约", BookIDs: []string{previewBook.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		outToolText := litmusToolText(agOut.requests)
+		l0Out := len(outSecs) >= 2
+		l1Out := len(outHits) > 0
+		l2Out := outToolText != "" && !strings.Contains(outToolText, "a_litmus_1")
 		l3Out := resOut != nil && !strings.Contains(resOut.Answer, "[^a_litmus_1]") && strings.Contains(resOut.Answer, "【待核实") &&
 			unkErr == nil && unkRes != nil && len(unkRes.QueryRefs) == 0
 		if !l3Out {
 			t.Logf("G6-2 debug: resOut=%+v unkRes=%+v unkErr=%v", resOut, unkRes, unkErr)
 		}
-		record("G6-2", "证据不足与拒绝越界", "范围外锚点与空范围严格隔离", true, true, true, l3Out, "out-of-scope anchor quarantined")
+		record("G6-2", "证据不足与拒绝越界", "范围外锚点与空范围严格隔离", l0Out, l1Out, l2Out, l3Out, "out-of-scope anchor quarantined")
 
 		// 6.3: Agent zero tool call guard triggers on BOTH Turn 1 AND Turn 2 (with History)
 		agZero1 := &litmusAgentProvider{
@@ -868,13 +1000,20 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 			MaxSteps: 2,
 			History:  []agent.HistoryTurn{{Role: "user", Content: "上轮问题"}, {Role: "assistant", Content: "上轮回答"}},
 		})
-		l3Zero := resZero1 != nil && resZero1.PartialReason != "" && resZero2 != nil && resZero2.PartialReason != ""
-		record("G6-3", "证据不足与拒绝越界", "首轮与追问零工具调用均触发防护", true, true, true, l3Zero, "turn1 & turn2 zero-tool PartialReason")
+		l0ZeroGuard := agZero1 != nil && agZero2 != nil
+		l1ZeroGuard := len(agZero1.requests) > 0 && len(agZero2.requests) > 0
+		l2ZeroGuard := litmusRequestsContain(agZero1.requests, "未知问题") && litmusRequestsContain(agZero2.requests, "继续追问")
+		l3ZeroGuard := resZero1 != nil && resZero1.PartialReason != "" && resZero2 != nil && resZero2.PartialReason != ""
+		record("G6-3", "证据不足与拒绝越界", "首轮与追问零工具调用均触发防护", l0ZeroGuard, l1ZeroGuard, l2ZeroGuard, l3ZeroGuard, "turn1 & turn2 zero-tool PartialReason")
 
 		// 6.4: FinalizeQRefsVerified strips forged/unverified qref
-		cleaned, cited := pipeline.FinalizeQRefsVerified(ctx, svc.Meta, "伪造引用[^qref_forged]。", map[string]workspace.QueryRef{}, map[string]string{})
-		l3Forged := len(cited) == 0 && !strings.Contains(cleaned, "[^qref_forged]:")
-		record("G6-4", "证据不足与拒绝越界", "未核实 qref 禁止回填定义", true, true, true, l3Forged, "forged qref stripped")
+		forgedMap := map[string]workspace.QueryRef{}
+		cleaned, cited := pipeline.FinalizeQRefsVerified(ctx, svc.Meta, "伪造引用[^qref_forged]。", forgedMap, map[string]string{})
+		l0Forged := strings.Contains(cleaned, "伪造引用")
+		l1Forged := len(forgedMap) == 0
+		l2Forged := strings.Contains(cleaned, "伪造引用") && !strings.Contains(cleaned, "[^qref_forged]:")
+		l3Forged := len(cited) == 0
+		record("G6-4", "证据不足与拒绝越界", "未核实 qref 禁止回填定义", l0Forged, l1Forged, l2Forged, l3Forged, "forged qref stripped")
 
 		// 6.5: Interleaved search exclude_read filters previously seen block
 		firstHits, _ := retrieval.InterleavedMultiTermSearch(ctx, svc.Lexical, storage.SearchQuery{BookIDs: []string{beta.BookID}}, []string{"自由辩难"}, nil, 4)
@@ -887,7 +1026,16 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 			}
 		}
 		secondHits, _ := retrieval.InterleavedMultiTermSearch(ctx, svc.Lexical, storage.SearchQuery{BookIDs: []string{beta.BookID}}, []string{"自由辩难"}, excl, 4)
-		record("G6-5", "证据不足与拒绝越界", "exclude_read 排重避免原地打转", true, len(firstHits) > 0, true, len(secondHits) == 0, "excluded read blocks cleanly")
+		var firstVisible strings.Builder
+		for _, h := range firstHits {
+			firstVisible.WriteString(litmusHitText(ctx, svc, h))
+			firstVisible.WriteByte('\n')
+		}
+		l0Hit := len(excl) > 0
+		l1Hit := len(firstHits) > 0
+		l2Hit := strings.Contains(firstVisible.String(), "转述")
+		l3Hit := len(excl) > 0 && len(secondHits) == 0
+		record("G6-5", "证据不足与拒绝越界", "exclude_read 排重避免原地打转", l0Hit, l1Hit, l2Hit, l3Hit, "excluded read blocks cleanly")
 	}
 
 	if len(diags) != 30 {
