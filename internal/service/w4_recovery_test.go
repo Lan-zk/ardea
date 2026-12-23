@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/wiki"
@@ -141,6 +142,121 @@ func TestW4NoSwapOnFault(t *testing.T) {
 		t.Fatal(p, err)
 	}
 	verify()
+}
+
+func TestW4OfflineReindexReplaysReadingGraph(t *testing.T) {
+	p := &offlineProbe{}
+	s := phaseOpen(t, phaseRoot(t), WithProvider(p))
+	path := filepath.Join(t.TempDir(), "Grace.md")
+	phaseCheck(t, os.WriteFile(path, []byte("# Chapter 1\n\nGrace is a gift. Hope is a gift.\n\nMercy is a gift.\n"), 0600))
+	b, err := s.AddBook(t.Context(), path, AddOptions{})
+	phaseCheck(t, err)
+	doc, err := readDocument(s.Lib.DocIRPath(b.BookID, b.RevisionID))
+	phaseCheck(t, err)
+	sec := doc.Sections[0]
+	card := model.SectionCard{CardID: "c_" + b.BookID, BookID: b.BookID, RevisionID: b.RevisionID, SectionID: sec.SectionID, Summary: "Grace"}
+	phaseCheck(t, writeJSONAtomic(s.Lib.CardsPath(b.BookID), card))
+	_, err = s.ReindexWithOptions(t.Context(), ReindexOptions{Reembed: true})
+	phaseCheck(t, err)
+
+	a1, _, err := anchor.MintAnchorChecked(doc, sec.SectionID, "Grace is a gift.")
+	phaseCheck(t, err)
+	a2, _, err := anchor.MintAnchorChecked(doc, sec.SectionID, "Mercy is a gift.")
+	phaseCheck(t, err)
+	a3, _, err := anchor.MintAnchorChecked(doc, sec.SectionID, "Hope is a gift.")
+	phaseCheck(t, err)
+	const u1ID, u2ID, e1ID = "u_replay_1", "u_replay_2", "e_replay_1"
+	unit1 := model.EvidenceUnit{
+		ID: u1ID, BookID: b.BookID, RevisionID: b.RevisionID, SectionID: sec.SectionID,
+		Kind: "claim", Scope: "grace", Statement: "Grace is a gift.",
+		Qualifiers: []model.QualifierRef{
+			{Text: "kept qualifier", UnitID: u2ID},
+			{Text: "unknown qualifier", UnitID: "u_missing"},
+		},
+		Evidence:     []model.EvidenceBind{{AnchorID: a1.AnchorID, BlockID: a1.BlockID, Role: "primary", Required: true}},
+		SupportLogic: "all", EpistemicStatus: "fact_grounded",
+	}
+	unit2 := model.EvidenceUnit{
+		ID: u2ID, BookID: b.BookID, RevisionID: b.RevisionID, SectionID: sec.SectionID,
+		Kind: "qualification", Scope: "mercy", Statement: "Mercy is a gift.",
+		Evidence:     []model.EvidenceBind{{AnchorID: a2.AnchorID, BlockID: a2.BlockID, Role: "primary", Required: true}},
+		SupportLogic: "all", EpistemicStatus: "fact_grounded",
+	}
+	edge := model.EvidenceEdge{
+		ID: e1ID, BookID: b.BookID, RevisionID: b.RevisionID, FromID: u2ID, Relation: "qualifies", ToID: u1ID,
+		Evidence: []model.EvidenceBind{{AnchorID: a1.AnchorID, BlockID: a1.BlockID, Role: "primary", Required: true}},
+		Status:   "active",
+	}
+	dir := filepath.Join(s.Lib.Root, "build", "reading", b.BookID, b.RevisionID)
+	phaseCheck(t, os.MkdirAll(filepath.Join(dir, "pass2a"), 0755))
+	phaseCheck(t, os.MkdirAll(filepath.Join(dir, "pass2b"), 0755))
+	phaseCheck(t, writeJSONAtomic(filepath.Join(dir, "pass2a", "s1.json"), readingReplayPass2A{
+		BookID: b.BookID, RevisionID: b.RevisionID, SectionID: sec.SectionID,
+		Units: []readingReplayUnit{{Unit: unit1, Quote: "Grace is a gift."}},
+	}))
+	phaseCheck(t, writeJSONAtomic(filepath.Join(dir, "pass2b", "s1.json"), readingReplayPass2B{
+		BookID: b.BookID, RevisionID: b.RevisionID, SectionID: sec.SectionID,
+		Units: []readingReplayUnit{{Unit: unit2, Quote: "Mercy is a gift."}},
+		Edges: []model.EvidenceEdge{edge},
+		EdgeEvidence: []readingReplayEdgeEvidence{{
+			EdgeID: e1ID, Quote: "Hope is a gift.", BlockID: a3.BlockID,
+		}},
+	}))
+	dupPair := edge
+	dupPair.ID = "e_replay_dup_pair"
+	phaseCheck(t, writeJSONAtomic(filepath.Join(dir, "pass3.json"), readingReplayPass3{
+		BookID: b.BookID, RevisionID: b.RevisionID,
+		Edges: []model.EvidenceEdge{edge, dupPair},
+		EdgeEvidence: []readingReplayEdgeEvidence{{
+			EdgeID: e1ID, Quote: "Hope is a gift.", BlockID: a3.BlockID,
+		}},
+	}))
+
+	root := s.Lib.Root
+	phaseCheck(t, s.Close())
+	phaseCheck(t, os.RemoveAll(filepath.Join(root, ".ardea")))
+	p.embeds, p.resolves, p.fail = 0, 0, true
+	cli := phaseOpen(t, root, WithSkipAllIndexes(), WithProvider(p))
+	_, err = cli.Reindex(t.Context())
+	phaseCheck(t, err)
+	if p.embeds != 0 || p.resolves != 0 {
+		t.Fatalf("offline replay made model/network calls: embeds=%d resolves=%d", p.embeds, p.resolves)
+	}
+	replayed := phaseOpen(t, root, WithProvider(p))
+	ctx := t.Context()
+	units, err := replayed.Meta.ListUnitsByBook(ctx, b.BookID)
+	phaseCheck(t, err)
+	if len(units) != 2 {
+		t.Fatalf("expected 2 replayed units, got %+v", units)
+	}
+	byID := map[string]model.EvidenceUnit{}
+	for _, u := range units {
+		byID[u.ID] = u
+	}
+	u1, ok := byID[u1ID]
+	if !ok || len(u1.Qualifiers) != 2 || u1.Qualifiers[0].UnitID != u2ID || u1.Qualifiers[1].UnitID != "" {
+		t.Fatalf("qualifier sanitization not replayed: %+v", u1)
+	}
+	if _, ok := byID[u2ID]; !ok {
+		t.Fatalf("missing replayed 2B unit: %+v", units)
+	}
+	edges, err := replayed.Meta.ListEdgesByBook(ctx, b.BookID)
+	phaseCheck(t, err)
+	if len(edges) != 1 || edges[0].ID != e1ID || edges[0].FromID != u2ID || edges[0].Relation != "qualifies" || edges[0].ToID != u1ID {
+		t.Fatalf("expected deduplicated replayed edge, got %+v", edges)
+	}
+	anchors, err := replayed.Meta.ListAnchorsByBook(ctx, b.BookID)
+	phaseCheck(t, err)
+	anchorIDs := map[string]bool{}
+	for _, a := range anchors {
+		anchorIDs[a.AnchorID] = true
+	}
+	for _, want := range []string{a1.AnchorID, a2.AnchorID, a3.AnchorID} {
+		if !anchorIDs[want] {
+			t.Fatalf("missing replayed anchor %s in %+v", want, anchors)
+		}
+	}
+	phaseCheck(t, replayed.Close())
 }
 
 func mustSectionID(t *testing.T, s *Service, b *AddResult) string {

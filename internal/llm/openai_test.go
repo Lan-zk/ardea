@@ -439,3 +439,62 @@ func TestOpenAIProviderCrossOriginFallback401Hint(t *testing.T) {
 		t.Fatalf("expected cross-origin hint in error, got: %v", err)
 	}
 }
+
+func TestOpenAIProviderSSEChunkErrorTransientRetriesAndFatalFailsFast(t *testing.T) {
+	t.Run("transient_empty_reply_retries", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := attempts.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if n == 1 {
+				_, _ = fmt.Fprint(w, "data: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Empty reply from server\"}}\n\n")
+				return
+			}
+			_, _ = fmt.Fprint(w, "data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n")
+			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+		}))
+		defer srv.Close()
+
+		p := NewOpenAIProvider(OpenAIConfig{
+			BaseURL:        srv.URL + "/v1",
+			ChatModel:      "m1",
+			MaxRetries:     2,
+			RetryBaseDelay: 5 * time.Millisecond,
+		})
+		resp, err := p.ChatText(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "hi"}},
+		})
+		if err != nil {
+			t.Fatalf("ChatText failed: %v", err)
+		}
+		if resp.Content != "recovered" || attempts.Load() != 2 {
+			t.Fatalf("content=%q attempts=%d, want recovered on attempt 2", resp.Content, attempts.Load())
+		}
+	})
+
+	t.Run("fatal_invalid_api_key_fails_immediately", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			attempts.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, "data: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"code\":\"invalid_api_key\",\"message\":\"Incorrect API key provided\"}}\n\n")
+		}))
+		defer srv.Close()
+
+		p := NewOpenAIProvider(OpenAIConfig{
+			BaseURL:        srv.URL + "/v1",
+			ChatModel:      "m1",
+			MaxRetries:     3,
+			RetryBaseDelay: 5 * time.Millisecond,
+		})
+		_, err := p.ChatText(context.Background(), ChatRequest{
+			Messages: []Message{{Role: "user", Content: "hi"}},
+		})
+		if err == nil || !strings.Contains(err.Error(), "invalid_api_key") {
+			t.Fatalf("expected fatal invalid_api_key error, got %v", err)
+		}
+		if attempts.Load() != 1 {
+			t.Fatalf("fatal error must not retry: attempts=%d", attempts.Load())
+		}
+	})
+}

@@ -931,9 +931,9 @@ func TestReadingReferenceVersionedExceptionsManual(t *testing.T) {
 	})
 	const bookID, revID = "book-reference", "rev-1"
 	doc := synthReadingDoc(bookID, "Versioned Manual", revID,
-		synthSection{id: "a", title: "Entry A", paragraphs: []string{"如果请求超时，请参阅 Timeout 设置。"}},
-		synthSection{id: "b", title: "Entry B", paragraphs: []string{"Timeout 默认值为 30 秒。", "在 1.0 的旧模式下默认值为 60 秒。"}},
-		synthSection{id: "c", title: "Entry C", paragraphs: []string{"Retry 控制重试次数。"}},
+		synthSection{id: "a", title: "Entry A", paragraphs: []string{"如果请求超时，请参阅 Timeout 设置。本节说明该参数在不同版本中的默认值以及适用条件，便于快速排查问题。"}},
+		synthSection{id: "b", title: "Entry B", paragraphs: []string{"Timeout 默认值为 30 秒。这是标准模式下等待响应的推荐配置，适用于大多数常见请求场景。", "在 1.0 的旧模式下默认值为 60 秒。旧版本在慢速网络环境下会延长等待窗口，升级后需注意差异。"}},
+		synthSection{id: "c", title: "Entry C", paragraphs: []string{"Retry 控制重试次数。该参数决定失败后最多重新发送多少次请求，过高会增加服务端压力。"}},
 	)
 	setReadingBookLens(t, lib, bookID, model.BookClassification{PrimaryLens: string(model.LensReference)})
 	if err := eng.RunDeepReading(context.Background(), []*model.CanonicalDocument{doc}, 0); err != nil {
@@ -1018,7 +1018,7 @@ func TestReadingOtherLensesCoverExpositoryPracticalHistory(t *testing.T) {
 		{
 			lens: model.LensExpository, columns: []string{"claim", "condition", "counterargument"},
 			bookTitle: "Expository Book",
-			paras1:    "The claim is clear and central.",
+			paras1:    "The claim is clear and central. This opening statement anchors the main argument of the entire book.",
 			unit1: map[string]any{
 				"kind": "claim", "scope": "thesis", "statement": "这是全书的中心主张",
 				"quote": "The claim is clear and central.", "block_id": "e1-b1",
@@ -1033,12 +1033,12 @@ func TestReadingOtherLensesCoverExpositoryPracticalHistory(t *testing.T) {
 		{
 			lens: model.LensPractical, columns: []string{"prerequisite", "steps", "pitfall"},
 			bookTitle: "Practical Handbook",
-			paras1:    "You must first prepare the tools.",
+			paras1:    "You must first prepare the tools. Gather every item before starting the procedure so nothing blocks later steps.",
 			unit1: map[string]any{
 				"kind": "premise", "scope": "setup", "statement": "必须先准备工具",
 				"quote": "You must first prepare the tools.", "block_id": "p1-b1",
 			},
-			paras2: "Then follow the steps in order.",
+			paras2: "Then follow the steps in order and verify each result before moving on to the next one.",
 			unit2: map[string]any{
 				"kind": "evidence", "scope": "steps", "statement": "然后按顺序执行步骤",
 				"quote": "Then follow the steps in order.", "block_id": "p2-b1",
@@ -1048,7 +1048,7 @@ func TestReadingOtherLensesCoverExpositoryPracticalHistory(t *testing.T) {
 		{
 			lens: model.LensHistory, columns: []string{"source", "time", "interpretation"},
 			bookTitle: "History Book",
-			paras1:    "The treaty was signed in 1919.",
+			paras1:    "The treaty was signed in 1919. It formally ended the war and redrew borders across the region.",
 			unit1: map[string]any{
 				"kind": "event", "scope": "treaty", "statement": "条约于 1919 年签署",
 				"quote": "The treaty was signed in 1919.", "block_id": "h1-b1", "story_time_order": 1919,
@@ -1812,5 +1812,462 @@ func TestReadingPass2ASplitsBlocksOnOutputTruncated(t *testing.T) {
 	}
 	if len(prov.calls) < 3 {
 		t.Fatalf("expected 1 truncated call + 2 half calls (>=3), got %d", len(prov.calls))
+	}
+}
+
+func TestReadingPass3BoundedEdgesNoCartesianExplosion(t *testing.T) {
+	run := func(units []readingUnit, secs []synthSection) []model.EvidenceEdge {
+		t.Helper()
+		doc := synthReadingDoc("b-pass3-bound", "Pass3 Bounded", "rev-1", secs...)
+		eng := &Engine{}
+		out, err := eng.runPass3Reconcile(context.Background(), nil, doc, units, nil, map[string]model.ReadingLens{}, model.LensExpository)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.Edges
+	}
+	makeUnit := func(idx int, secID, scope, statement string, lookupKeys []string) readingUnit {
+		quote := fmt.Sprintf("第%d节给出可核验的陈述。", idx)
+		return readingUnit{
+			Unit: model.EvidenceUnit{
+				ID: fmt.Sprintf("u_p3_%02d", idx), BookID: "b-pass3-bound", RevisionID: "rev-1",
+				SectionID: secID, Kind: "claim", Scope: scope, Statement: statement,
+				Evidence:        []model.EvidenceBind{{BlockID: fmt.Sprintf("%s-b1", secID), Role: "context", Required: false}},
+				EpistemicStatus: "fact_grounded",
+			},
+			Quote: quote, Aliases: []string{"shared-alias"}, LookupKeys: lookupKeys,
+		}
+	}
+
+	// 25 units share only a broad lookup key; lookup keys must not drive
+	// deterministic Pass 3 relations and no Cartesian edge set may appear.
+	var broadSecs []synthSection
+	var broadUnits []readingUnit
+	for i := 1; i <= 25; i++ {
+		secID := fmt.Sprintf("sec-%d", i)
+		broadSecs = append(broadSecs, synthSection{id: secID, title: fmt.Sprintf("Broad %d", i), paragraphs: []string{fmt.Sprintf("第%d节给出可核验的陈述。", i)}})
+		broadUnits = append(broadUnits, makeUnit(i, secID, fmt.Sprintf("topic-%d", i), fmt.Sprintf("并非共同主题的结论 %d", i), []string{"broad-lookup-key"}))
+	}
+	if edges := run(broadUnits, broadSecs); len(edges) != 0 {
+		t.Fatalf("broad lookup key must not create deterministic edges, got %d: %+v", len(edges), edges)
+	}
+
+	// 25 units sharing one generic scope (>12) must not explode refutes/qualifies.
+	var genericSecs []synthSection
+	var genericUnits []readingUnit
+	for i := 1; i <= 25; i++ {
+		secID := fmt.Sprintf("sec-%d", i)
+		genericSecs = append(genericSecs, synthSection{id: secID, title: fmt.Sprintf("Generic %d", i), paragraphs: []string{fmt.Sprintf("第%d节给出可核验的陈述。", i)}})
+		genericUnits = append(genericUnits, makeUnit(i, secID, "generic-scope", fmt.Sprintf("并非通用结论 %d", i), nil))
+	}
+	if edges := run(genericUnits, genericSecs); len(edges) != 0 {
+		t.Fatalf("generic shared scope must skip refutes/qualifies, got %d: %+v", len(edges), edges)
+	}
+
+	// A bounded non-generic scope links each later unit to at most one most
+	// recent earlier unit per relation (5 later units -> at most 5 edges).
+	var boundedSecs []synthSection
+	var boundedUnits []readingUnit
+	for i := 1; i <= 10; i++ {
+		secID := fmt.Sprintf("sec-%d", i)
+		boundedSecs = append(boundedSecs, synthSection{id: secID, title: fmt.Sprintf("Bounded %d", i), paragraphs: []string{fmt.Sprintf("第%d节给出可核验的陈述。", i)}})
+		statement := fmt.Sprintf("共同结论 %d", i)
+		if i > 5 {
+			statement = fmt.Sprintf("并非共同结论 %d", i)
+		}
+		boundedUnits = append(boundedUnits, makeUnit(i, secID, "bounded-scope", statement, nil))
+	}
+	edges := run(boundedUnits, boundedSecs)
+	if len(edges) == 0 || len(edges) > 5 {
+		t.Fatalf("expected bounded refutes edges (1..5), got %d: %+v", len(edges), edges)
+	}
+	fromCount := map[string]int{}
+	for _, edge := range edges {
+		if edge.Relation != "refutes" {
+			t.Fatalf("unexpected edge relation %q: %+v", edge.Relation, edge)
+		}
+		fromCount[edge.FromID]++
+		if fromCount[edge.FromID] > 1 {
+			t.Fatalf("later unit must link to at most one earlier unit per relation: %+v", edges)
+		}
+	}
+}
+
+func projectionTestUnit(doc *model.CanonicalDocument, id, secID, scope, kind, statement, anchorID, epi string) readingUnit {
+	var evidence []model.EvidenceBind
+	if anchorID != "" {
+		evidence = []model.EvidenceBind{{AnchorID: anchorID, BlockID: "blk-" + id, Role: "primary", Required: true}}
+	} else {
+		evidence = []model.EvidenceBind{{BlockID: "blk-" + id, Role: "context", Required: false}}
+	}
+	return readingUnit{Unit: model.EvidenceUnit{
+		ID: id, BookID: doc.Book.BookID, RevisionID: readingRevision(doc), SectionID: secID,
+		Kind: kind, Scope: scope, Statement: statement, Evidence: evidence,
+		SupportLogic: "all", EpistemicStatus: epi,
+	}}
+}
+
+func projectionTestEngine(t *testing.T) (*library.Library, *Engine) {
+	t.Helper()
+	root := t.TempDir()
+	if _, err := library.Init(root); err != nil {
+		t.Fatal(err)
+	}
+	lib, err := library.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return lib, NewEngine(lib, nil, nil, nil, nil, nil)
+}
+
+func TestReadingProjectionExcludesHeadingOnlyAndBoilerplate(t *testing.T) {
+	lib, eng := projectionTestEngine(t)
+	doc := synthReadingDoc("book-proj-filter", "Projection Filter", "rev-1",
+		synthSection{id: "h1", title: "Heading Only", paragraphs: []string{"Tiny."}},
+		synthSection{id: "s2", title: "Body", paragraphs: []string{"This body paragraph is long enough to be treated as real section content."}},
+	)
+	units := []readingUnit{
+		projectionTestUnit(doc, "u_heading", "h1", "heading-row", "claim", "[claim] 标题占位主张", "a_heading", "fact_grounded"),
+		projectionTestUnit(doc, "u_boiler", "s2", "boiler-row", "claim", "[claim] 仅含标题尚无正文论述", "a_boiler", "fact_grounded"),
+		projectionTestUnit(doc, "u_keep", "s2", "body-row", "claim", "[claim] 真正的内容主张", "a_keep", "fact_grounded"),
+	}
+	edges := []model.EvidenceEdge{
+		{ID: "e_h", BookID: doc.Book.BookID, RevisionID: "rev-1", FromID: "u_heading", Relation: "supports", ToID: "u_keep", Status: "active"},
+		{ID: "e_b", BookID: doc.Book.BookID, RevisionID: "rev-1", FromID: "u_boiler", Relation: "supports", ToID: "u_keep", Status: "active"},
+	}
+	cls := model.BookClassification{PrimaryLens: string(model.LensExpository)}
+	if _, _, _, err := eng.projectReadingViews(doc, units, edges, nil, cls, map[string]model.ReadingLens{}); err != nil {
+		t.Fatal(err)
+	}
+	mx, err := LoadBookMatrix(lib, doc.Book.BookID, "rev-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mx.Cells) != 1 || !reflect.DeepEqual(mx.Cells[0].UnitIDs, []string{"u_keep"}) {
+		t.Fatalf("heading-only/boilerplate units must be excluded from matrix: %+v", mx.Cells)
+	}
+	if !reflect.DeepEqual(mx.Rows, []string{"body-row"}) {
+		t.Fatalf("filtered rows leaked into matrix: %v", mx.Rows)
+	}
+	mm, err := LoadBookMindmap(lib, doc.Book.BookID, "rev-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var evidenceCells int
+	for _, node := range mm.Nodes {
+		if node.NodeKind == "evidence_cell" {
+			evidenceCells++
+			if !reflect.DeepEqual(node.UnitIDs, []string{"u_keep"}) {
+				t.Fatalf("filtered unit leaked into mindmap cell: %+v", node)
+			}
+		}
+	}
+	if evidenceCells != 1 || len(mm.Edges) != 0 {
+		t.Fatalf("expected one kept evidence cell and no edges from filtered units, cells=%d edges=%+v", evidenceCells, mm.Edges)
+	}
+	if len(units) != 3 {
+		t.Fatalf("projection must not delete input units: %d", len(units))
+	}
+}
+
+func TestReadingProjectionConciseCellTextPreservesBindings(t *testing.T) {
+	lib, eng := projectionTestEngine(t)
+	doc := synthReadingDoc("book-proj-concise", "Concise Projection", "rev-1",
+		synthSection{id: "s1", title: "Body", paragraphs: []string{"This body paragraph is long enough to be treated as real section content."}},
+	)
+	longTail := strings.Repeat("长", 260)
+	units := []readingUnit{
+		projectionTestUnit(doc, "u1", "s1", "core-thesis", "claim", "[claim] 假设依据一不应被选中", "a_1", "hypothesis"),
+		projectionTestUnit(doc, "u2", "s1", "core-thesis", "claim", "[definition] 事实依据一", "a_2", "fact_grounded"),
+		projectionTestUnit(doc, "u3", "s1", "core-thesis", "claim", "[premise] 事实依据二"+longTail, "a_3", "fact_grounded"),
+		projectionTestUnit(doc, "u4", "s1", "core-thesis", "claim", "[claim] 假设依据二不应被选中", "a_4", "hypothesis"),
+	}
+	cls := model.BookClassification{PrimaryLens: string(model.LensExpository)}
+	if _, _, _, err := eng.projectReadingViews(doc, units, nil, nil, cls, map[string]model.ReadingLens{}); err != nil {
+		t.Fatal(err)
+	}
+	mx, err := LoadBookMatrix(lib, doc.Book.BookID, "rev-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mx.Cells) != 1 {
+		t.Fatalf("expected one matrix cell, got %+v", mx.Cells)
+	}
+	cell := mx.Cells[0]
+	if len([]rune(cell.Text)) > 220 {
+		t.Fatalf("matrix cell text exceeds 220 runes: %d %q", len([]rune(cell.Text)), cell.Text)
+	}
+	if !strings.Contains(cell.Text, "事实依据一") || !strings.Contains(cell.Text, "事实依据二") {
+		t.Fatalf("cell text did not select top fact_grounded units: %q", cell.Text)
+	}
+	if strings.Contains(cell.Text, "假设依据") || strings.Contains(cell.Text, "[definition]") || strings.Contains(cell.Text, "[premise]") {
+		t.Fatalf("cell text kept low-signal units or raw bracket kinds: %q", cell.Text)
+	}
+	if !strings.HasSuffix(cell.Text, "（共 4 条依据）") {
+		t.Fatalf("cell text missing evidence count suffix: %q", cell.Text)
+	}
+	wantUnitIDs := []string{"u1", "u2", "u3", "u4"}
+	wantAnchors := []string{"a_1", "a_2", "a_3", "a_4"}
+	if !reflect.DeepEqual(cell.UnitIDs, wantUnitIDs) || !reflect.DeepEqual(cell.AnchorIDs, wantAnchors) {
+		t.Fatalf("matrix cell bindings must stay complete: units=%v anchors=%v", cell.UnitIDs, cell.AnchorIDs)
+	}
+	mm, err := LoadBookMindmap(lib, doc.Book.BookID, "rev-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leaf *model.MindmapNode
+	for i := range mm.Nodes {
+		if mm.Nodes[i].NodeKind == "evidence_cell" {
+			leaf = &mm.Nodes[i]
+			break
+		}
+	}
+	if leaf == nil {
+		t.Fatal("missing evidence cell node")
+	}
+	if !strings.HasPrefix(leaf.Title, "主张: ") || strings.HasPrefix(leaf.Title, "claim:") {
+		t.Fatalf("evidence cell title must use localized column label: %q", leaf.Title)
+	}
+	if len([]rune(leaf.Title)) > 220 || !strings.HasSuffix(leaf.Title, "（共 4 条依据）") {
+		t.Fatalf("evidence cell title must be concise with count suffix: %d %q", len([]rune(leaf.Title)), leaf.Title)
+	}
+	if strings.Contains(leaf.Title, "假设依据") || strings.Contains(leaf.Title, "[premise]") {
+		t.Fatalf("evidence cell title kept low-signal unit or bracket kind: %q", leaf.Title)
+	}
+	if !reflect.DeepEqual(leaf.UnitIDs, wantUnitIDs) || !reflect.DeepEqual(leaf.AnchorIDs, wantAnchors) {
+		t.Fatalf("mindmap node bindings must stay complete: units=%v anchors=%v", leaf.UnitIDs, leaf.AnchorIDs)
+	}
+}
+
+func TestReadingProjectionCapsMindmapEdgesAt40(t *testing.T) {
+	lib, eng := projectionTestEngine(t)
+	doc := synthReadingDoc("book-proj-edges", "Edge Projection", "rev-1",
+		synthSection{id: "s1", title: "Body", paragraphs: []string{"This body paragraph is long enough to be treated as real section content."}},
+	)
+	var units []readingUnit
+	for i := 0; i < 12; i++ {
+		id := fmt.Sprintf("u%02d", i)
+		units = append(units, projectionTestUnit(doc, id, "s1", fmt.Sprintf("row-%02d", i), "claim", fmt.Sprintf("主张 %d", i), "a_"+id, "fact_grounded"))
+	}
+	priorities := []string{"supersedes", "supersedes", "refutes", "refutes", "resolves", "resolves", "qualifies", "qualifies", "supports", "supports"}
+	var edges []model.EvidenceEdge
+	count := 0
+	for i := 0; i < len(units) && count < 50; i++ {
+		for j := 0; j < len(units) && count < 50; j++ {
+			if i == j {
+				continue
+			}
+			rel := "cites"
+			if count < len(priorities) {
+				rel = priorities[count]
+			}
+			edges = append(edges, model.EvidenceEdge{
+				ID: fmt.Sprintf("e%02d", count), BookID: doc.Book.BookID, RevisionID: "rev-1",
+				FromID: units[i].Unit.ID, Relation: rel, ToID: units[j].Unit.ID,
+				Evidence: []model.EvidenceBind{{AnchorID: "a_" + units[i].Unit.ID, BlockID: "blk-" + units[i].Unit.ID, Role: "primary", Required: true}},
+				Status:   "active",
+			})
+			count++
+		}
+	}
+	cls := model.BookClassification{PrimaryLens: string(model.LensExpository)}
+	if _, _, _, err := eng.projectReadingViews(doc, units, edges, nil, cls, map[string]model.ReadingLens{}); err != nil {
+		t.Fatal(err)
+	}
+	mm, err := LoadBookMindmap(lib, doc.Book.BookID, "rev-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mm.Edges) != 40 {
+		t.Fatalf("expected mindmap edges capped at 40, got %d", len(mm.Edges))
+	}
+	gotRelations := map[string]int{}
+	for i, edge := range mm.Edges {
+		gotRelations[edge.Relation]++
+		if i > 0 && edgePriorityForTest(mm.Edges[i-1].Relation) > edgePriorityForTest(edge.Relation) {
+			t.Fatalf("mindmap edges are not priority-ordered: %+v", mm.Edges[:min(12, len(mm.Edges))])
+		}
+	}
+	for _, rel := range []string{"supersedes", "refutes", "resolves", "qualifies", "supports"} {
+		if gotRelations[rel] != 2 {
+			t.Fatalf("priority relation %q missing from capped edges: %v", rel, gotRelations)
+		}
+	}
+	if gotRelations["cites"] != 30 {
+		t.Fatalf("expected remaining cites edges after cap, got %v", gotRelations)
+	}
+}
+
+func edgePriorityForTest(rel string) int {
+	switch rel {
+	case "supersedes":
+		return 0
+	case "refutes":
+		return 1
+	case "resolves":
+		return 2
+	case "qualifies":
+		return 3
+	case "supports":
+		return 4
+	default:
+		return 5
+	}
+}
+
+func TestReadingProjectionStructuralGroupBadgeAggregatesChildren(t *testing.T) {
+	lib, eng := projectionTestEngine(t)
+	doc := synthReadingDoc("book-proj-badge", "Badge Projection", "rev-1",
+		synthSection{id: "s1", title: "Body", paragraphs: []string{"This body paragraph is long enough to be treated as real section content."}},
+	)
+	doc.Coverage = append(doc.Coverage, model.BlockCoverageEntry{
+		BlockID: "unrelated-anomaly", SectionID: "s1", Stream: "body", Disposition: "parse_anomaly", Reason: "unrelated parse anomaly",
+	})
+	units := []readingUnit{
+		projectionTestUnit(doc, "u_verified", "s1", "thesis", "claim", "核心主张有直接锚点", "a_verified", "fact_grounded"),
+		projectionTestUnit(doc, "u_review", "s1", "thesis", "qualification", "限定条件缺乏直接锚点", "", "hypothesis"),
+		projectionTestUnit(doc, "u_only_review", "s1", "draft", "claim", "草稿主张缺乏直接锚点", "", "hypothesis"),
+	}
+	cls := model.BookClassification{PrimaryLens: string(model.LensExpository)}
+	if _, _, _, err := eng.projectReadingViews(doc, units, nil, nil, cls, map[string]model.ReadingLens{}); err != nil {
+		t.Fatal(err)
+	}
+	mm, err := LoadBookMindmap(lib, doc.Book.BookID, "rev-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rowGroups := map[string]model.MindmapNode{}
+	leafByUnit := map[string]model.MindmapNode{}
+	var root model.MindmapNode
+	for _, node := range mm.Nodes {
+		switch node.NodeKind {
+		case "structural_group":
+			if node.ParentID == "" {
+				root = node
+			} else if strings.HasPrefix(node.Title, "thesis（") || strings.HasPrefix(node.Title, "draft（") {
+				rowGroups[strings.Split(node.Title, "（")[0]] = node
+			}
+		case "evidence_cell":
+			if len(node.UnitIDs) == 1 {
+				leafByUnit[node.UnitIDs[0]] = node
+			}
+		}
+	}
+	if leafByUnit["u_verified"].Display.Group != "verified_evidence" {
+		t.Fatalf("verified child status altered: %+v", leafByUnit["u_verified"])
+	}
+	if leafByUnit["u_review"].Display.Group != "needs_review" || leafByUnit["u_only_review"].Display.Group != "needs_review" {
+		t.Fatalf("review child status must be preserved faithfully: %+v %+v", leafByUnit["u_review"], leafByUnit["u_only_review"])
+	}
+	thesis := rowGroups["thesis"]
+	if thesis.Display.Group != "verified_evidence" || thesis.Status.Anchor != model.AnchorActive {
+		t.Fatalf("group with verified child must not be stamped needs_review: %+v", thesis)
+	}
+	draft := rowGroups["draft"]
+	if draft.Display.Group != "needs_review" {
+		t.Fatalf("group with zero verified children must stay needs_review: %+v", draft)
+	}
+	if root.Display.Group != "verified_evidence" {
+		t.Fatalf("root group with verified descendant should be verified: %+v", root)
+	}
+}
+
+func TestReadingRefreshViewWikiSlugs(t *testing.T) {
+	lib, eng := projectionTestEngine(t)
+	bookID, revID, hubSlug := "book-refresh-slugs", "rev-1", "book-refresh-slugs"
+	doc := synthReadingDoc(bookID, "Refresh Slugs", revID,
+		synthSection{id: "s1", title: "One", paragraphs: []string{"This first body paragraph is long enough to count as real content."}},
+		synthSection{id: "s2", title: "Two", paragraphs: []string{"This second body paragraph is long enough to count as real content."}},
+		synthSection{id: "s3", title: "Three", paragraphs: []string{"This third body paragraph is long enough to count as real content."}},
+	)
+	units := []readingUnit{
+		projectionTestUnit(doc, "u1", "s1", "row-1", "claim", "第一行主张", "a_1", "fact_grounded"),
+		projectionTestUnit(doc, "u2", "s2", "row-2", "claim", "第二行主张", "a_2", "fact_grounded"),
+		projectionTestUnit(doc, "u3", "s3", "row-3", "claim", "第三行主张", "a_3", "fact_grounded"),
+	}
+	cls := model.BookClassification{PrimaryLens: string(model.LensExpository)}
+	if _, _, _, err := eng.projectReadingViews(doc, units, nil, nil, cls, map[string]model.ReadingLens{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(lib.WikiDir(), "sources"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lib.WikiDir(), "sources", hubSlug+".md"), []byte("---\n---\nhub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Re-project now that the hub exists: hub slug binds immediately.
+	if _, _, _, err := eng.projectReadingViews(doc, units, nil, nil, cls, map[string]model.ReadingLens{}); err != nil {
+		t.Fatal(err)
+	}
+	mm, err := LoadBookMindmap(lib, bookID, revID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range mm.Nodes {
+		switch node.NodeKind {
+		case "evidence_cell":
+			if node.WikiSlug != hubSlug {
+				t.Fatalf("projection did not bind existing hub slug immediately: %+v", node)
+			}
+		case "structural_group":
+			if node.WikiSlug != "" {
+				t.Fatalf("structural group must not carry wiki_slug: %+v", node)
+			}
+		}
+	}
+	manifest := model.PagePartitionManifest{BookID: bookID, RevisionID: revID, Entries: []model.PagePartitionEntry{
+		{PartitionID: "part-1", SubpageNum: 1, Slug: hubSlug + "_d1", Title: "row-1", SectionIDs: []string{"s1"}},
+		{PartitionID: "part-2", SubpageNum: 2, Slug: hubSlug + "_d2", Title: "row-2", SectionIDs: []string{"s2"}},
+	}}
+	if err := writeJSONAtomic(filepath.Join(readingDir(lib, bookID, revID), "partitions.json"), manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := RefreshReadingViewWikiSlugs(lib, bookID, revID, hubSlug, map[string]string{"s2": "_d2"}); err != nil {
+		t.Fatal(err)
+	}
+	mm, err = LoadBookMindmap(lib, bookID, revID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cellSlug := map[string]string{}
+	for _, node := range mm.Nodes {
+		if node.NodeKind == "evidence_cell" && len(node.UnitIDs) == 1 {
+			cellSlug[node.UnitIDs[0]] = node.WikiSlug
+		}
+		if node.NodeKind == "structural_group" && node.WikiSlug != "" {
+			t.Fatalf("structural group got wiki_slug after refresh: %+v", node)
+		}
+	}
+	if cellSlug["u1"] != hubSlug+"_d1" || cellSlug["u2"] != hubSlug+"_d2" || cellSlug["u3"] != hubSlug {
+		t.Fatalf("unexpected refreshed mindmap slugs: %v", cellSlug)
+	}
+	mx, err := LoadBookMatrix(lib, bookID, revID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mxSlug := map[string]string{}
+	for _, cell := range mx.Cells {
+		if len(cell.UnitIDs) == 1 {
+			mxSlug[cell.UnitIDs[0]] = cell.WikiSlug
+		}
+	}
+	if mxSlug["u1"] != hubSlug+"_d1" || mxSlug["u2"] != hubSlug+"_d2" || mxSlug["u3"] != hubSlug {
+		t.Fatalf("unexpected refreshed matrix slugs: %v", mxSlug)
+	}
+	// Without a published hub, unmatched cells must not fabricate a slug.
+	if err := os.Remove(filepath.Join(lib.WikiDir(), "sources", hubSlug+".md")); err != nil {
+		t.Fatal(err)
+	}
+	if err := RefreshReadingViewWikiSlugs(lib, bookID, revID, hubSlug, map[string]string{"s2": "_d2"}); err != nil {
+		t.Fatal(err)
+	}
+	mm, err = LoadBookMindmap(lib, bookID, revID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range mm.Nodes {
+		if node.NodeKind == "evidence_cell" && slices.Contains(node.UnitIDs, "u3") && node.WikiSlug != "" {
+			t.Fatalf("unmatched node got slug without published hub: %+v", node)
+		}
 	}
 }

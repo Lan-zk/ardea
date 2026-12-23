@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Lan-zk/ardea/internal/model"
@@ -149,6 +150,44 @@ var (
 	reSyntopicalDefinition      = regexp.MustCompile(`(?i)(是指|指的是|定义为|意思是|means|refers to|defined as|is defined as)`)
 )
 
+var syntopicalCompositeSplitters = []string{
+	"、", "，", ",", "；", ";", "。", "？", "?", "\n", "/", "／", "：",
+	" versus ", " vs ", "以及", "还是", "与", "和", "及", "或",
+}
+
+var syntopicalStopTerms = map[string]bool{
+	"吗": true, "呢": true, "吧": true, "啊": true, "呀": true, "么": true,
+	"的": true, "之": true, "与": true, "和": true, "及": true, "或": true,
+	"在": true, "是": true, "为": true, "了": true, "也": true, "就": true,
+	"都": true, "而": true, "把": true, "被": true, "对": true, "于": true,
+	"以": true, "等": true, "这": true, "那": true, "其": true, "该": true,
+	"每": true, "各": true, "个": true, "者": true, "所": true, "地": true,
+	"得": true, "着": true, "过": true, "以及": true, "还是": true,
+	"是否": true, "什么": true, "如何": true, "为什么": true, "哪些": true,
+	"哪个": true, "怎样": true, "怎么": true, "多少": true, "何时": true,
+	"which": true, "what": true, "how": true, "why": true, "is": true,
+	"are": true, "the": true, "a": true, "an": true, "of": true,
+	"vs": true, "versus": true, "and": true, "or": true, "to": true,
+	"in": true, "on": true, "for": true, "with": true, "by": true,
+	"from": true, "as": true, "at": true, "be": true, "do": true,
+	"does": true, "did": true, "it": true, "this": true, "that": true,
+	"can": true, "should": true, "would": true, "could": true,
+}
+
+func syntopicalIsStopTerm(t string) bool {
+	if t == "" {
+		return true
+	}
+	if syntopicalStopTerms[t] {
+		return true
+	}
+	r := []rune(t)
+	if len(r) == 1 {
+		return !unicode.IsLetter(r[0]) && !unicode.IsDigit(r[0])
+	}
+	return false
+}
+
 func syntopicalTermsForIssue(issue string, extra []string) []string {
 	raw := []string{issue}
 	for _, e := range extra {
@@ -156,16 +195,34 @@ func syntopicalTermsForIssue(issue string, extra []string) []string {
 			raw = append(raw, e)
 		}
 	}
-	// Split question clauses on punctuation while retaining the full phrase.
-	for _, splitter := range []string{"？", "?", "；", ";", "。", "\n", "，", ",", " vs ", " versus "} {
-		for _, part := range strings.Split(issue, splitter) {
-			if part = strings.TrimSpace(part); part != "" {
-				raw = append(raw, part)
-				for _, sub := range strings.Fields(part) {
-					if utf8.RuneCountInString(sub) >= 2 {
-						raw = append(raw, sub)
-					}
+	// Split composite clauses progressively, longest separators first so
+	// multi-character conjunctions (e.g. 以及) are not fragmented by shorter ones.
+	splitters := slices.Clone(syntopicalCompositeSplitters)
+	sort.SliceStable(splitters, func(i, j int) bool {
+		return utf8.RuneCountInString(splitters[i]) > utf8.RuneCountInString(splitters[j])
+	})
+	parts := []string{issue}
+	for _, splitter := range splitters {
+		var next []string
+		for _, part := range parts {
+			pieces := strings.Split(part, splitter)
+			if len(pieces) == 1 {
+				next = append(next, part)
+				continue
+			}
+			for _, piece := range pieces {
+				if piece = strings.TrimSpace(piece); piece != "" {
+					next = append(next, piece)
+					raw = append(raw, piece)
 				}
+			}
+		}
+		parts = next
+	}
+	for _, part := range append([]string(nil), raw...) {
+		for _, sub := range strings.Fields(part) {
+			if utf8.RuneCountInString(sub) >= 2 {
+				raw = append(raw, sub)
 			}
 		}
 	}
@@ -176,9 +233,7 @@ func syntopicalTermsForIssue(issue string, extra []string) []string {
 		if t == "" || utf8.RuneCountInString(t) < 1 || seen[t] {
 			continue
 		}
-		// Drop pure question particles that would match every passage.
-		switch t {
-		case "吗", "呢", "是否", "什么", "如何", "为什么", "which", "what", "how", "why", "is", "are", "the", "a", "an", "of":
+		if syntopicalIsStopTerm(t) {
 			continue
 		}
 		seen[t] = true
@@ -758,9 +813,14 @@ func (e *Engine) SyntopicalMatrix(ctx context.Context, opts SyntopicalOptions) (
 	for _, nt := range opts.NeutralTerms {
 		report.NeutralTerms = append(report.NeutralTerms, nt)
 	}
+	multiIssue := len(issues) > 1
 	for _, issue := range issues {
-		issueTerms := syntopicalTermsForIssue(issue, opts.Terms)
-		positions := syntopicalPositionsForIssue(issue, issueTerms, opts.Terms, books, e.Meta, ctx)
+		var extraTerms []string
+		if !multiIssue {
+			extraTerms = opts.Terms
+		}
+		issueTerms := syntopicalTermsForIssue(issue, extraTerms)
+		positions := syntopicalPositionsForIssue(issue, issueTerms, extraTerms, books, e.Meta, ctx)
 		row := SyntopicalIssue{Issue: issue, Terms: issueTerms, Cells: make([]SyntopicalCell, 0, len(works)), Works: map[string]SyntopicalCell{}}
 		matrixRow := map[string]SyntopicalCell{}
 		neutral := NeutralTermMap{NeutralTerm: issue, Term: issue, Issue: issue, Mappings: []NeutralTermMapping{}}
