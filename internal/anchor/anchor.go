@@ -11,6 +11,13 @@ import (
 	"github.com/Lan-zk/ardea/internal/model"
 )
 
+func attributionSnapshot(section model.Section, b model.Block) *model.AttributionSnapshot {
+	return &model.AttributionSnapshot{
+		Zone: section.Zone, Contributor: section.Contributor, ContributorRole: section.ContributorRole,
+		BlockKind: b.Kind, RefByBlockID: b.RefByBlockID,
+	}
+}
+
 func MintAnchor(doc *model.CanonicalDocument, sectionID, evidenceQuote string) (*model.Anchor, error) {
 	a, _, err := MintAnchorChecked(doc, sectionID, evidenceQuote)
 	return a, err
@@ -24,11 +31,11 @@ func MintAnchorChecked(doc *model.CanonicalDocument, sectionID, evidenceQuote st
 	if doc == nil || q == "" {
 		return nil, 0, fmt.Errorf("missing document or empty quote")
 	}
-	var path []string
+	var section model.Section
 	var text strings.Builder
 	for _, s := range doc.Sections {
 		if s.SectionID == sectionID {
-			path = s.HeadingPath
+			section = s
 			break
 		}
 	}
@@ -64,7 +71,7 @@ func MintAnchorChecked(doc *model.CanonicalDocument, sectionID, evidenceQuote st
 				hash := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d|%s", doc.Book.BookID, doc.Revision.RevisionID, sectionID, at, exact)))
 				firstAnchor = &model.Anchor{
 					AnchorID: fmt.Sprintf("a_%x", hash[:16]), BookID: doc.Book.BookID, RevisionID: doc.Revision.RevisionID,
-					SectionID: sectionID, BlockID: b.BlockID, SectionPath: slices.Clone(path), PageLabel: b.PageLabel,
+					SectionID: sectionID, BlockID: b.BlockID, SectionPath: slices.Clone(section.HeadingPath), Attribution: attributionSnapshot(section, b), PageLabel: b.PageLabel,
 					Exact: exact, Prefix: string(before[max(0, len(before)-40):]), Suffix: string(after[:min(40, len(after))]),
 					NormOffsetHint: at, Status: model.AnchorActive, CreatedAt: time.Now().UTC(),
 				}
@@ -171,10 +178,10 @@ func MintAnchorAt(doc *model.CanonicalDocument, blockID string, rawStart, rawEnd
 		return nil, fmt.Errorf("selected range in block %q does not align with section normalized text", blockID)
 	}
 
-	var path []string
+	var section model.Section
 	for _, s := range doc.Sections {
 		if s.SectionID == b.SectionID {
-			path = s.HeadingPath
+			section = s
 			break
 		}
 	}
@@ -183,7 +190,7 @@ func MintAnchorAt(doc *model.CanonicalDocument, blockID string, rawStart, rawEnd
 	hash := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d|%s", doc.Book.BookID, doc.Revision.RevisionID, b.SectionID, at, exact)))
 	return &model.Anchor{
 		AnchorID: fmt.Sprintf("a_%x", hash[:16]), BookID: doc.Book.BookID, RevisionID: doc.Revision.RevisionID,
-		SectionID: b.SectionID, BlockID: b.BlockID, SectionPath: slices.Clone(path), PageLabel: b.PageLabel,
+		SectionID: b.SectionID, BlockID: b.BlockID, SectionPath: slices.Clone(section.HeadingPath), Attribution: attributionSnapshot(section, b), PageLabel: b.PageLabel,
 		Exact: exact, Prefix: string(before[max(0, len(before)-40):]), Suffix: string(after[:min(40, len(after))]),
 		NormOffsetHint: at, Status: model.AnchorActive, CreatedAt: time.Now().UTC(),
 	}, nil

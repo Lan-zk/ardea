@@ -13,13 +13,14 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/model"
 )
 
 var (
-	reAnchorRef   = regexp.MustCompile(`\[\^(a_[0-9a-f]{8,32})\]`)
-	reNumberedRef = regexp.MustCompile(`\[\^(\d+)\]`)
-	reWikiLink    = regexp.MustCompile(`\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]`)
+	reCitation   = regexp.MustCompile(`\[\^(a_[\w-]+)\]|\{\{quote:(a_[\w-]+)\}\}`)
+	reDefinition = regexp.MustCompile(`(?m)^\[\^a_[\w-]+\]:[^\n]*(?:\n    [^\n]*)*(?:\n|$)`)
+	reWikiLink   = regexp.MustCompile(`\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]`)
 )
 
 // SectionBlock represents a top-level or H2 markdown section in a Wiki page.
@@ -334,23 +335,16 @@ func ExtractAnchorIDs(md string) []string {
 	return ExtractAnchorIDsWithMap(md, nil)
 }
 
-// ExtractAnchorIDsWithMap returns deduplicated sorted anchor IDs cited as [^a_...] or [^n]
-// (resolved through the frontmatter anchors map).
+// CitationBody resolves managed footnotes without treating their definitions as citations.
+func CitationBody(md string, anchors map[string]string) string {
+	return reDefinition.ReplaceAllString(anchor.ExpandNumberedCitations(md, anchors), "")
+}
+
+// ExtractAnchorIDsWithMap includes raw quotes and managed numbered references.
 func ExtractAnchorIDsWithMap(md string, anchors map[string]string) []string {
 	seen := make(map[string]struct{})
-	for _, m := range reAnchorRef.FindAllStringSubmatch(md, -1) {
-		if len(m) > 1 {
-			seen[m[1]] = struct{}{}
-		}
-	}
-	if len(anchors) > 0 {
-		for _, m := range reNumberedRef.FindAllStringSubmatch(md, -1) {
-			if len(m) > 1 {
-				if id := anchors[m[1]]; id != "" {
-					seen[id] = struct{}{}
-				}
-			}
-		}
+	for _, m := range reCitation.FindAllStringSubmatch(CitationBody(md, anchors), -1) {
+		seen[m[1]+m[2]] = struct{}{}
 	}
 	out := make([]string, 0, len(seen))
 	for id := range seen {

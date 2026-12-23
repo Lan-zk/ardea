@@ -20,6 +20,13 @@ type Store struct{ db *sql.DB }
 
 var _ storage.MetaStore = (*Store)(nil)
 
+const backlinkSchema = `CREATE TABLE IF NOT EXISTS backlinks (
+ anchor_id TEXT, block_id TEXT, book_id TEXT, wiki_slug TEXT, wiki_title TEXT,
+ role TEXT NOT NULL DEFAULT 'citation', PRIMARY KEY(anchor_id,wiki_slug,role)
+);
+CREATE INDEX IF NOT EXISTS idx_backlinks_block ON backlinks(block_id);
+`
+
 const schema = `
 CREATE TABLE IF NOT EXISTS books (
  book_id TEXT PRIMARY KEY, title TEXT, author TEXT, language TEXT, genre TEXT, format TEXT,
@@ -50,7 +57,8 @@ CREATE TABLE IF NOT EXISTS anchors (
  section_path_json TEXT, page_label TEXT, exact TEXT, prefix TEXT, suffix TEXT,
  norm_offset_hint INTEGER, status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','needs_review','orphaned')),
  candidate_block_id TEXT, candidate_exact TEXT, candidate_prefix TEXT, candidate_suffix TEXT, migration_note TEXT,
- created_at DATETIME
+ attribution_json TEXT NOT NULL DEFAULT 'null', attribution_drift INTEGER NOT NULL DEFAULT 0,
+ attribution_drift_note TEXT NOT NULL DEFAULT '', created_at DATETIME
 );
 CREATE TABLE IF NOT EXISTS concepts (
  concept_id TEXT PRIMARY KEY, canonical TEXT, kind TEXT, aliases_json TEXT, description TEXT, topic_id TEXT, updated_at DATETIME
@@ -58,9 +66,26 @@ CREATE TABLE IF NOT EXISTS concepts (
 CREATE TABLE IF NOT EXISTS links (
  source_slug TEXT, target_slug TEXT, kind TEXT, weight REAL, PRIMARY KEY(source_slug,target_slug,kind)
 );
-CREATE TABLE IF NOT EXISTS backlinks (
- anchor_id TEXT, block_id TEXT, book_id TEXT, wiki_slug TEXT, wiki_title TEXT, PRIMARY KEY(anchor_id,wiki_slug)
+CREATE TABLE IF NOT EXISTS evidence_units (
+ unit_id TEXT PRIMARY KEY, book_id TEXT NOT NULL, revision_id TEXT NOT NULL, section_id TEXT NOT NULL,
+ kind TEXT NOT NULL, scope TEXT, voice_json TEXT, statement TEXT, qualifiers_json TEXT,
+ support_logic TEXT, epistemic_status TEXT, story_time_order INTEGER, narrative_order INTEGER, created_at DATETIME
 );
+CREATE TABLE IF NOT EXISTS evidence_edges (
+ edge_id TEXT PRIMARY KEY, book_id TEXT NOT NULL, revision_id TEXT NOT NULL,
+ from_id TEXT NOT NULL REFERENCES evidence_units(unit_id), relation TEXT NOT NULL,
+ to_id TEXT NOT NULL REFERENCES evidence_units(unit_id), evidence_json TEXT, status TEXT
+);
+CREATE TABLE IF NOT EXISTS unit_evidence (
+ unit_id TEXT NOT NULL REFERENCES evidence_units(unit_id) ON DELETE CASCADE,
+ anchor_id TEXT NOT NULL, qref_id TEXT NOT NULL, block_id TEXT NOT NULL, role TEXT NOT NULL, required INTEGER NOT NULL,
+ PRIMARY KEY(unit_id,anchor_id,qref_id,block_id,role)
+);
+CREATE INDEX IF NOT EXISTS idx_units_book ON evidence_units(book_id);
+CREATE INDEX IF NOT EXISTS idx_units_section ON evidence_units(section_id);
+CREATE INDEX IF NOT EXISTS idx_edges_book ON evidence_edges(book_id);
+CREATE INDEX IF NOT EXISTS idx_edges_from ON evidence_edges(from_id);
+CREATE INDEX IF NOT EXISTS idx_edges_to ON evidence_edges(to_id);
 CREATE TABLE IF NOT EXISTS cards (
  card_id TEXT PRIMARY KEY, book_id TEXT, revision_id TEXT, section_id TEXT,
  summary TEXT, claims_count INTEGER NOT NULL DEFAULT 0, updated_at DATETIME
@@ -90,9 +115,8 @@ CREATE TABLE IF NOT EXISTS job_items (
 CREATE INDEX IF NOT EXISTS idx_blocks_book_seq ON blocks(book_id,revision_id,seq);
 CREATE INDEX IF NOT EXISTS idx_blocks_section ON blocks(section_id,seq);
 CREATE INDEX IF NOT EXISTS idx_anchors_book ON anchors(book_id,revision_id,block_id);
-CREATE INDEX IF NOT EXISTS idx_backlinks_block ON backlinks(block_id);
 CREATE INDEX IF NOT EXISTS idx_book_tags_tag ON book_tags(tag);
-`
+` + backlinkSchema
 
 func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0755); err != nil {
@@ -107,6 +131,10 @@ func Open(dbPath string) (*Store, error) {
 	if _, err = db.Exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL;` + schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("initialize sqlite: %w", err)
+	}
+	if err = ensureBacklinkRoles(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate sqlite backlinks: %w", err)
 	}
 	if err = ensureAnchorColumns(db); err != nil {
 		db.Close()
@@ -186,32 +214,38 @@ func ensureColumnDef(db *sql.DB, table, col, def string) error {
 	return err
 }
 
-func ensureAnchorColumns(db *sql.DB) error {
-	rows, err := db.Query(`PRAGMA table_info(anchors)`)
+func ensureBacklinkRoles(db *sql.DB) error {
+	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	existing := make(map[string]bool)
-	for rows.Next() {
-		var cid int
-		var name, ctype string
-		var notnull, pk int
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return err
-		}
-		existing[name] = true
-	}
-	if err := rows.Err(); err != nil {
+	defer tx.Rollback()
+	var rolePK int
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(pk),0) FROM pragma_table_info('backlinks') WHERE name='role'`).Scan(&rolePK); err != nil {
 		return err
 	}
-	for _, col := range []string{"candidate_block_id", "candidate_exact", "candidate_prefix", "candidate_suffix", "migration_note"} {
-		if !existing[col] {
-			if _, err := db.Exec(`ALTER TABLE anchors ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
-				return err
-			}
+	if rolePK == 0 {
+		// Rebuild the key and its index together. A failed copy leaves the old table intact.
+		if _, err := tx.Exec(`ALTER TABLE backlinks RENAME TO backlinks_old;
+ DROP INDEX IF EXISTS idx_backlinks_block;` + backlinkSchema + `
+ INSERT INTO backlinks(anchor_id,block_id,book_id,wiki_slug,wiki_title)
+ SELECT anchor_id,block_id,book_id,wiki_slug,wiki_title FROM backlinks_old;
+ DROP TABLE backlinks_old;`); err != nil {
+			return err
 		}
+	}
+	return tx.Commit()
+}
+
+func ensureAnchorColumns(db *sql.DB) error {
+	if err := ensureColumns(db, "anchors", []string{"candidate_block_id", "candidate_exact", "candidate_prefix", "candidate_suffix", "migration_note", "attribution_drift_note"}); err != nil {
+		return err
+	}
+	if err := ensureColumnDef(db, "anchors", "attribution_json", "TEXT NOT NULL DEFAULT 'null'"); err != nil {
+		return err
+	}
+	if err := ensureColumnDef(db, "anchors", "attribution_drift", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
 	}
 	for _, trg := range []string{
 		`CREATE TRIGGER IF NOT EXISTS trg_anchors_status_insert BEFORE INSERT ON anchors
@@ -220,6 +254,9 @@ func ensureAnchorColumns(db *sql.DB) error {
 		`CREATE TRIGGER IF NOT EXISTS trg_anchors_status_update BEFORE UPDATE ON anchors
 		 WHEN NEW.status NOT IN ('active','needs_review','orphaned')
 		 BEGIN SELECT RAISE(ABORT, 'invalid anchor status'); END;`,
+		`CREATE TRIGGER IF NOT EXISTS trg_anchors_revoke_backlinks AFTER UPDATE OF status,attribution_drift ON anchors
+   WHEN NEW.status <> 'active' OR NEW.attribution_drift <> 0
+   BEGIN DELETE FROM backlinks WHERE anchor_id = NEW.anchor_id; END;`,
 	} {
 		if _, err := db.Exec(trg); err != nil {
 			return err
@@ -426,6 +463,9 @@ func (s *Store) getBook(ctx context.Context, q querier, query string, args ...an
 
 func (s *Store) DeleteBook(ctx context.Context, bookID string) error {
 	return s.transaction(ctx, func(tx *sql.Tx) error {
+		if err := deleteReadingGraph(ctx, tx, bookID); err != nil {
+			return err
+		}
 		for _, q := range []string{
 			"DELETE FROM card_concepts WHERE card_id IN (SELECT card_id FROM cards WHERE book_id=?)",
 			"DELETE FROM claims WHERE book_id=?",
@@ -791,7 +831,7 @@ func (s *Store) GetAttributionWindow(ctx context.Context, id string, window int)
 	return &w, nil
 }
 
-const anchorCols = "anchor_id,book_id,revision_id,section_id,block_id,section_path_json,page_label,exact,prefix,suffix,norm_offset_hint,status,candidate_block_id,candidate_exact,candidate_prefix,candidate_suffix,migration_note,created_at"
+const anchorCols = "anchor_id,book_id,revision_id,section_id,block_id,section_path_json,page_label,exact,prefix,suffix,norm_offset_hint,status,candidate_block_id,candidate_exact,candidate_prefix,candidate_suffix,migration_note,created_at,attribution_json,attribution_drift,attribution_drift_note"
 
 func (s *Store) SaveAnchor(ctx context.Context, a *model.Anchor) error {
 	return s.SaveAnchors(ctx, []model.Anchor{*a})
@@ -814,14 +854,15 @@ func (s *Store) SaveAnchors(ctx context.Context, anchors []model.Anchor) error {
 			} else if !errors.Is(err, sql.ErrNoRows) {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, `INSERT INTO anchors (`+anchorCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			_, err := tx.ExecContext(ctx, `INSERT INTO anchors (`+anchorCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
  ON CONFLICT(anchor_id) DO UPDATE SET book_id=excluded.book_id,revision_id=excluded.revision_id,
  section_id=excluded.section_id,block_id=excluded.block_id,section_path_json=excluded.section_path_json,
  page_label=excluded.page_label,exact=excluded.exact,prefix=excluded.prefix,suffix=excluded.suffix,
  norm_offset_hint=excluded.norm_offset_hint,status=excluded.status,
  candidate_block_id=excluded.candidate_block_id,candidate_exact=excluded.candidate_exact,
  candidate_prefix=excluded.candidate_prefix,candidate_suffix=excluded.candidate_suffix,
- migration_note=excluded.migration_note`, a.AnchorID, a.BookID, a.RevisionID, a.SectionID, a.BlockID, jsonField{a.SectionPath}, a.PageLabel, a.Exact, a.Prefix, a.Suffix, a.NormOffsetHint, a.Status, a.CandidateBlockID, a.CandidateExact, a.CandidatePrefix, a.CandidateSuffix, a.MigrationNote, a.CreatedAt.UTC())
+ migration_note=excluded.migration_note,attribution_json=excluded.attribution_json,
+ attribution_drift=excluded.attribution_drift,attribution_drift_note=excluded.attribution_drift_note`, a.AnchorID, a.BookID, a.RevisionID, a.SectionID, a.BlockID, jsonField{a.SectionPath}, a.PageLabel, a.Exact, a.Prefix, a.Suffix, a.NormOffsetHint, a.Status, a.CandidateBlockID, a.CandidateExact, a.CandidatePrefix, a.CandidateSuffix, a.MigrationNote, a.CreatedAt.UTC(), jsonField{a.Attribution}, a.AttributionDrift, a.AttributionDriftNote)
 			if err != nil {
 				return err
 			}
@@ -832,7 +873,7 @@ func (s *Store) SaveAnchors(ctx context.Context, anchors []model.Anchor) error {
 
 func scanAnchor(row scanner) (*model.Anchor, error) {
 	var v model.Anchor
-	err := row.Scan(&v.AnchorID, &v.BookID, &v.RevisionID, &v.SectionID, &v.BlockID, jsonField{&v.SectionPath}, &v.PageLabel, &v.Exact, &v.Prefix, &v.Suffix, &v.NormOffsetHint, &v.Status, &v.CandidateBlockID, &v.CandidateExact, &v.CandidatePrefix, &v.CandidateSuffix, &v.MigrationNote, &v.CreatedAt)
+	err := row.Scan(&v.AnchorID, &v.BookID, &v.RevisionID, &v.SectionID, &v.BlockID, jsonField{&v.SectionPath}, &v.PageLabel, &v.Exact, &v.Prefix, &v.Suffix, &v.NormOffsetHint, &v.Status, &v.CandidateBlockID, &v.CandidateExact, &v.CandidatePrefix, &v.CandidateSuffix, &v.MigrationNote, &v.CreatedAt, jsonField{&v.Attribution}, &v.AttributionDrift, &v.AttributionDriftNote)
 	if err != nil {
 		return nil, err
 	}
@@ -901,7 +942,10 @@ func (s *Store) ReplaceWikiLinks(ctx context.Context, slug string, links []model
 			}
 		}
 		for _, v := range backlinks {
-			_, err := tx.ExecContext(ctx, "INSERT INTO backlinks (anchor_id,block_id,book_id,wiki_slug,wiki_title) VALUES (?,?,?,?,?)", v.AnchorID, v.BlockID, v.BookID, slug, v.WikiTitle)
+			if v.Role == "" {
+				v.Role = "citation"
+			}
+			_, err := tx.ExecContext(ctx, "INSERT INTO backlinks (anchor_id,block_id,book_id,wiki_slug,wiki_title,role) VALUES (?,?,?,?,?,?)", v.AnchorID, v.BlockID, v.BookID, slug, v.WikiTitle, v.Role)
 			if err != nil {
 				return err
 			}
@@ -942,17 +986,17 @@ func (s *Store) ListLinks(ctx context.Context) ([]model.Link, error) {
 	}, "SELECT source_slug,target_slug,kind,weight FROM links ORDER BY source_slug,target_slug,kind")
 }
 
-const backlinkSelect = "SELECT anchor_id,block_id,book_id,wiki_slug,wiki_title FROM backlinks "
-const backlinksByBlock = backlinkSelect + "WHERE block_id=? ORDER BY wiki_slug,anchor_id"
+const backlinkSelect = "SELECT anchor_id,block_id,book_id,wiki_slug,wiki_title,role FROM backlinks "
+const backlinksByBlock = backlinkSelect + "WHERE block_id=? ORDER BY wiki_slug,anchor_id,role"
 
 func scanBacklink(row scanner) (*model.Backlink, error) {
 	var v model.Backlink
-	err := row.Scan(&v.AnchorID, &v.BlockID, &v.BookID, &v.WikiSlug, &v.WikiTitle)
+	err := row.Scan(&v.AnchorID, &v.BlockID, &v.BookID, &v.WikiSlug, &v.WikiTitle, &v.Role)
 	return &v, err
 }
 
 func (s *Store) ListBacklinksForAnchor(ctx context.Context, id string) ([]model.Backlink, error) {
-	return list(ctx, s.db, scanBacklink, backlinkSelect+"WHERE anchor_id=? ORDER BY wiki_slug", id)
+	return list(ctx, s.db, scanBacklink, backlinkSelect+"WHERE anchor_id=? ORDER BY wiki_slug,role", id)
 }
 
 func (s *Store) ListBacklinksForBlock(ctx context.Context, id string) ([]model.Backlink, error) {

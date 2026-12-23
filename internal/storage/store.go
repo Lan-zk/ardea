@@ -151,6 +151,14 @@ type MetaStore interface {
 	ListBacklinksForAnchor(ctx context.Context, anchorID string) ([]model.Backlink, error)
 	ListBacklinksForBlock(ctx context.Context, blockID string) ([]model.Backlink, error)
 
+	// Derived index of the published reading graph.
+	ReplaceBookReadingGraph(ctx context.Context, bookID string, units []model.EvidenceUnit, edges []model.EvidenceEdge) error
+	DeleteBookReadingGraph(ctx context.Context, bookID string) error
+	ListUnitsByBook(ctx context.Context, bookID string) ([]model.EvidenceUnit, error)
+	ListUnitsBySection(ctx context.Context, sectionID string) ([]model.EvidenceUnit, error)
+	ListEdgesByBook(ctx context.Context, bookID string) ([]model.EvidenceEdge, error)
+	ListEdgesByUnit(ctx context.Context, unitID string) ([]model.EvidenceEdge, error)
+
 	// Rebuildable Derived Card & Claim Indexes
 	UpsertCard(ctx context.Context, card model.SectionCard, contributor string) error
 	ReplaceBookCards(ctx context.Context, bookID string, cards []model.SectionCard, contributorBySection map[string]string) error

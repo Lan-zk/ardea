@@ -105,16 +105,19 @@ func normalizeLower(values []string) []string {
 
 // BookClassification is the persisted human/AI classification for one book.
 type BookClassification struct {
-	Title            string   `yaml:"title,omitempty" json:"title,omitempty"`
-	Author           string   `yaml:"author,omitempty" json:"author,omitempty"`
-	WorkID           string   `yaml:"work_id,omitempty" json:"work_id,omitempty"`
-	IndexOnly        bool     `yaml:"index_only,omitempty" json:"index_only,omitempty"`
-	Profile          string   `yaml:"profile,omitempty" json:"profile,omitempty"`
-	Tags             []string `yaml:"tags,omitempty" json:"tags,omitempty"`
-	ParserHint       string   `yaml:"parser_hint,omitempty" json:"parser_hint,omitempty"`
-	TagSource        string   `yaml:"tag_source,omitempty" json:"tag_source,omitempty"`
-	SuggestedTags    []string `yaml:"suggested_tags,omitempty" json:"suggested_tags,omitempty"`
-	SuggestedProfile string   `yaml:"suggested_profile,omitempty" json:"suggested_profile,omitempty"`
+	PrimaryLens          string                `yaml:"primary_lens,omitempty" json:"primary_lens,omitempty"`
+	SecondaryLenses      []string              `yaml:"secondary_lenses,omitempty" json:"secondary_lenses,omitempty"`
+	SectionLensOverrides []SectionLensOverride `yaml:"section_lens_overrides,omitempty" json:"section_lens_overrides,omitempty"`
+	Title                string                `yaml:"title,omitempty" json:"title,omitempty"`
+	Author               string                `yaml:"author,omitempty" json:"author,omitempty"`
+	WorkID               string                `yaml:"work_id,omitempty" json:"work_id,omitempty"`
+	IndexOnly            bool                  `yaml:"index_only,omitempty" json:"index_only,omitempty"`
+	Profile              string                `yaml:"profile,omitempty" json:"profile,omitempty"`
+	Tags                 []string              `yaml:"tags,omitempty" json:"tags,omitempty"`
+	ParserHint           string                `yaml:"parser_hint,omitempty" json:"parser_hint,omitempty"`
+	TagSource            string                `yaml:"tag_source,omitempty" json:"tag_source,omitempty"`
+	SuggestedTags        []string              `yaml:"suggested_tags,omitempty" json:"suggested_tags,omitempty"`
+	SuggestedProfile     string                `yaml:"suggested_profile,omitempty" json:"suggested_profile,omitempty"`
 }
 
 // CurationBooks maps to curation/books.yaml.

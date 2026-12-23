@@ -51,8 +51,15 @@ func MigrateAnchorsWithOptions(oldAnchors []model.Anchor, newDoc *model.Canonica
 		if cand, tier := mc.find(old); cand != nil {
 			a := old
 			a.RevisionID = revID
+			next := attributionSnapshot(mc.sections[cand.sectionID], *mc.blocks[cand.blockIdx].block)
+			// A later rebind must not clear a pending attribution review.
+			if old.Attribution != nil && !old.Attribution.Equal(*next) {
+				a.AttributionDrift = true
+				a.AttributionDriftNote = fmt.Sprintf("归属变化：%+v → %+v", *old.Attribution, *next)
+			}
 			ambiguous := opts.AmbiguityToNeedsReview && cand.ambiguous
 			if tier == 1 && cand.exact == old.Exact && !ambiguous {
+				a.Attribution = next
 				a.SectionID = cand.sectionID
 				a.BlockID = cand.blockID
 				a.SectionPath = cand.sectionPath

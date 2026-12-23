@@ -15,6 +15,7 @@ import (
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/storage"
+	"github.com/Lan-zk/ardea/internal/wiki"
 )
 
 type ExportResult struct {
@@ -31,7 +32,6 @@ type ExportOptions struct {
 	Scope   model.Scope
 }
 
-var definition = regexp.MustCompile(`(?m)^\[\^a_[\w-]+\]:[^\n]*(?:\n    [^\n]*)*(?:\n|$)`)
 var citation = regexp.MustCompile(`\[\^(a_[\w-]+)\]|\{\{quote:(a_[\w-]+)\}\}`)
 var subpageSuffix = regexp.MustCompile(`_d\d+$`)
 
@@ -154,9 +154,40 @@ func pageMatchesFilter(ctx context.Context, meta storage.MetaStore, p model.Wiki
 
 type note struct{ id, source, quote string }
 
-func prepare(ctx context.Context, meta storage.MetaStore, body string) (string, []note, error) {
-	// Rebuild generated footnotes from the authoritative text, including multiline quotes.
-	body = definition.ReplaceAllString(strings.ReplaceAll(body, "\r\n", "\n"), "")
+// Use the same anchor snapshot for the eligibility decision and its rendering.
+type pageAnchors struct {
+	storage.MetaStore
+	byID map[string]*model.Anchor
+}
+
+func (m pageAnchors) GetAnchor(ctx context.Context, id string) (*model.Anchor, error) {
+	if a, ok := m.byID[id]; ok {
+		return a, nil
+	}
+	a, err := m.MetaStore.GetAnchor(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		a, err = nil, nil
+	}
+	if err == nil {
+		m.byID[id] = a
+	}
+	return a, err
+}
+
+func prepare(ctx context.Context, meta storage.MetaStore, page *model.WikiPage) (string, []note, error) {
+	body := wiki.CitationBody(page.Body, page.Frontmatter.Anchors)
+	if meta == nil && citation.MatchString(body) {
+		return "", nil, fmt.Errorf("missing citation metadata")
+	}
+	cache := pageAnchors{meta, map[string]*model.Anchor{}}
+	links, err := wiki.EvaluateFormalBacklinks(ctx, cache, page)
+	if err != nil {
+		return "", nil, err
+	}
+	formal := make(map[string]bool)
+	for _, link := range links {
+		formal[link.AnchorID] = true
+	}
 	var notes []note
 	seen := map[string]bool{}
 	for _, m := range citation.FindAllStringSubmatch(body, -1) {
@@ -165,42 +196,24 @@ func prepare(ctx context.Context, meta storage.MetaStore, body string) (string, 
 			continue
 		}
 		seen[id] = true
-		if meta == nil {
-			return "", nil, fmt.Errorf("missing metadata for %s", id)
-		}
-		a, err := meta.GetAnchor(ctx, id)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				notes = append(notes, note{id, "[原典引用缺失]", "索引中未找到该原典锚点记录（所属书籍可能已被移除，或索引尚未同步）"})
-				body = strings.ReplaceAll(body, "{{quote:"+id+"}}", "[^"+id+"]")
-				continue
-			}
-			return "", nil, fmt.Errorf("anchor %s: %w", id, err)
-		}
+		a := cache.byID[id]
+		body = strings.ReplaceAll(body, "{{quote:"+id+"}}", "[^"+id+"]")
 		if a == nil {
-			notes = append(notes, note{id, "[原典引用缺失]", "索引中未找到该原典锚点记录（所属书籍可能已被移除，或索引尚未同步）"})
-			body = strings.ReplaceAll(body, "{{quote:"+id+"}}", "[^"+id+"]")
+			notes = append(notes, note{id, "[引用缺失]", "索引中未找到该锚点记录"})
 			continue
 		}
 		b, err := meta.GetBook(ctx, a.BookID)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				notes = append(notes, note{id, "[原典书目缺失]", a.Exact})
-				body = strings.ReplaceAll(body, "{{quote:"+id+"}}", "[^"+id+"]")
-				continue
-			}
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return "", nil, fmt.Errorf("book %s: %w", a.BookID, err)
 		}
-		if b == nil {
-			notes = append(notes, note{id, "[原典书目缺失]", a.Exact})
-			body = strings.ReplaceAll(body, "{{quote:"+id+"}}", "[^"+id+"]")
-			continue
+		source := "[原典书目缺失]"
+		if b != nil && err == nil {
+			source = b.Author + anchor.FormatBookTitle(b.Title)
 		}
-		source := fmt.Sprintf("%s%s", b.Author, anchor.FormatBookTitle(b.Title))
 		if a.Status == model.AnchorOrphaned {
-			source = "[已失效引用] " + source
-		} else if a.Status == model.AnchorNeedsReview {
-			source = "[待复核引用] " + source
+			source = "[引用缺失] " + source
+		} else if !formal[id] {
+			source = "[待核对] " + source
 		}
 		if len(a.SectionPath) > 0 {
 			source += " " + strings.Join(a.SectionPath, " / ")
@@ -209,7 +222,10 @@ func prepare(ctx context.Context, meta storage.MetaStore, body string) (string, 
 			source += " " + a.PageLabel
 		}
 		quoteText := a.Exact
-		if a.Status == model.AnchorNeedsReview {
+		if a.Status == model.AnchorNeedsReview || a.AttributionDrift {
+			if a.AttributionDriftNote != "" {
+				quoteText += "（" + a.AttributionDriftNote + "）"
+			}
 			if a.MigrationNote != "" {
 				quoteText += "（" + a.MigrationNote + "）"
 			}
@@ -218,7 +234,6 @@ func prepare(ctx context.Context, meta storage.MetaStore, body string) (string, 
 			}
 		}
 		notes = append(notes, note{id, source, quoteText})
-		body = strings.ReplaceAll(body, "{{quote:"+id+"}}", "[^"+id+"]")
 	}
 	return strings.TrimSpace(body), notes, nil
 }
@@ -291,8 +306,7 @@ func exportPages(ctx context.Context, lib *library.Library, meta storage.MetaSto
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		expanded := anchor.ExpandNumberedCitations(p.Body, p.Frontmatter.Anchors)
-		body, notes, err := prepare(ctx, meta, expanded)
+		body, notes, err := prepare(ctx, meta, &p)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", p.RelPath, err)
 		}
