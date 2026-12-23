@@ -335,6 +335,23 @@ func (s *Server) Handler() http.Handler {
 				default:
 					status = 500
 				}
+				if pattern == "POST /api/v1/reindex" {
+					code := ""
+					switch {
+					case errors.Is(err, service.ErrReplayMissingShards):
+						code = "replay_missing_shards"
+					case errors.Is(err, service.ErrReplayCorruptShard):
+						code = "replay_corrupt_shard"
+					case errors.Is(err, service.ErrVectorSpaceMismatch):
+						code = "vector_space_mismatch"
+					case errors.Is(err, service.ErrMissingEmbedInputs):
+						code = "missing_embed_inputs"
+					}
+					if code != "" {
+						respond(w, http.StatusConflict, map[string]string{"code": code, "error": err.Error()})
+						return
+					}
+				}
 				fail(w, status, err.Error())
 				return
 			}
@@ -863,6 +880,10 @@ func (s *Server) testConfig(r *http.Request) (any, error) {
 
 // Reindex removes .ardea, which may also contain the live listener.
 func (s *Server) reindex(r *http.Request) (result any, err error) {
+	var opts service.ReindexOptions
+	if err = decodeOptional(r, &opts); err != nil {
+		return nil, err
+	}
 	dir := filepath.Join(s.svc.Lib.Root, ".ardea")
 	if strings.HasPrefix(s.socket, dir+string(os.PathSeparator)) {
 		tmp := filepath.Join(s.svc.Lib.Root, ".api-"+rand.Text())
@@ -878,7 +899,7 @@ func (s *Server) reindex(r *http.Request) (result any, err error) {
 		}()
 	}
 	s.latest.Store(nil)
-	return s.svc.Reindex(r.Context())
+	return s.svc.ReindexWithOptions(r.Context(), opts)
 }
 
 // Keep the latest progress and terminal event. Slow clients can skip intermediate

@@ -1860,11 +1860,15 @@ func friendlyVectorError(err error) string {
 	}
 	msg := err.Error()
 	lower := strings.ToLower(msg)
-	if strings.Contains(lower, "provenance metadata") || strings.Contains(lower, "ardea reindex") {
-		return "当前向量索引元数据不完整，请点击右侧「重建索引」。"
-	}
-	if strings.Contains(lower, "mismatch") || strings.Contains(lower, "dim") {
-		return "当前向量索引与所选模型不一致，请点击右侧「重建索引」。"
+	switch {
+	case strings.Contains(lower, "missing_embed_inputs"), strings.Contains(lower, "ardea build"):
+		return "缺少原文或卡片，请先运行 ardea build 重建输入。"
+	case strings.Contains(lower, "vector_space_mismatch"), strings.Contains(lower, "vector space mismatch"), strings.Contains(lower, "dim"):
+		return "向量空间与当前模型不一致。请恢复原配置，或运行 ardea reindex --reembed 重新生成向量（可能收费）。"
+	case strings.Contains(lower, "--reembed"), strings.Contains(lower, "replay_missing_shards"), strings.Contains(lower, "replay_corrupt_shard"):
+		return "向量分片缺失或损坏。请恢复备份，或运行 ardea reindex --reembed 补建向量（可能收费）。"
+	case strings.Contains(lower, "provenance metadata"), strings.Contains(lower, "ardea reindex"):
+		return "索引缓存不完整，请点击「重建索引」离线回放本地分片（ardea reindex）。"
 	}
 	return msg
 }

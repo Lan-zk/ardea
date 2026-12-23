@@ -3,6 +3,7 @@ package service_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,6 +140,12 @@ func TestReindexRestoresAnchorsConceptsWikiLinksAndVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if _, err := svc.Reindex(ctx); !errors.Is(err, service.ErrReplayMissingShards) || provider.calls != 0 {
+		t.Fatalf("legacy replay: %v, calls=%d", err, provider.calls)
+	}
+	if _, err := svc.ReindexWithOptions(ctx, service.ReindexOptions{Reembed: true}); err != nil {
+		t.Fatal(err)
+	}
 	reRes, err := svc.Reindex(ctx)
 	if err != nil {
 		t.Fatalf("Reindex: %v", err)
@@ -188,8 +195,8 @@ func TestReindexRestoresAnchorsConceptsWikiLinksAndVectors(t *testing.T) {
 	provider.mu.Lock()
 	calls := provider.calls
 	provider.mu.Unlock()
-	if calls == 0 {
-		t.Fatal("expected Reindex to call Provider.Embed")
+	if calls != 1 {
+		t.Fatalf("expected one explicit embed only, got %d", calls)
 	}
 }
 
@@ -294,7 +301,7 @@ func TestReindexAnchorFallbackFromCards(t *testing.T) {
 	if err := os.WriteFile(cardsPath, append(cardData, '\n'), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.Reindex(ctx); err != nil {
+	if _, err := svc.ReindexWithOptions(ctx, service.ReindexOptions{Reembed: true}); err != nil {
 		t.Fatal(err)
 	}
 	got, err := svc.Meta.GetAnchor(ctx, a.AnchorID)

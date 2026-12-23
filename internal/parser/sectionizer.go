@@ -81,6 +81,7 @@ func finish(d *model.CanonicalDocument, o ParseOptions) *model.CanonicalDocument
 			}
 		}
 	}
+	buildCoverageAndNav(d)
 	return d
 }
 

@@ -3,171 +3,116 @@
 package hnsw
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+	"maps"
 	"os"
-	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/Lan-zk/ardea/internal/storage"
+	"github.com/Lan-zk/ardea/internal/storage/embeddings"
 )
 
-type persistedRecord struct {
-	Vec  []float32         `json:"vec"`
-	Meta map[string]string `json:"meta,omitempty"`
-}
-
-// Store implements storage.VectorIndex on Windows using a pure-Go cosine index
-// (avoiding coder/hnsw's Unix-only renameio dependency).
+// A saved index scans directly from disk. Only mutation materializes its vectors.
 type Store struct {
-	mu         sync.RWMutex
-	path       string
-	vecs       map[string][]float32
-	meta       map[string]map[string]string
-	prov       storage.VectorSpaceMeta
-	dim        int
-	generation int64
+	mu    sync.RWMutex
+	path  string
+	prov  storage.VectorSpaceMeta
+	disk  *embeddings.Manifest
+	items map[string]BatchItem
 }
+type BatchItem = storage.BatchItem
 
-type storeManifest struct {
-	Generation  int64                   `json:"generation"`
-	Count       int                     `json:"count"`
-	Dim         int                     `json:"dim"`
-	IDsSHA256   string                  `json:"ids_sha256,omitempty"`
-	DataSHA256  string                  `json:"data_sha256,omitempty"`
-	SpaceSHA256 string                  `json:"space_sha256,omitempty"`
-	Provenance  storage.VectorSpaceMeta `json:"provenance,omitempty"`
-}
+func NewMemoryStore() *Store { return &Store{items: map[string]BatchItem{}} }
 
-func sha256Hex(data []byte) string {
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
-func hashVecIDs(vecs map[string][]float32) string {
-	ids := make([]string, 0, len(vecs))
-	for id := range vecs {
-		ids = append(ids, id)
+func OpenLazy(path string) (*Store, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("empty vector index path")
 	}
-	sort.Strings(ids)
-	h := sha256.New()
-	for _, id := range ids {
-		h.Write([]byte(id))
-		h.Write([]byte{0})
+	s := NewMemoryStore()
+	s.path = path
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		return s, nil
 	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-func spacePath(path string) string {
-	return path + ".space.json"
-}
-
-func manifestPath(path string) string {
-	return path + ".manifest.json"
-}
-
-// NewMemoryStore creates an in-memory vector index for ephemeral nearest-neighbor search.
-func NewMemoryStore() *Store {
-	return &Store{
-		vecs: make(map[string][]float32),
-		meta: make(map[string]map[string]string),
+	m, err := embeddings.ReadManifest(path)
+	if err != nil {
+		return nil, fmt.Errorf("open vector shard, run ardea reindex: %w", err)
 	}
+	b, _ := json.Marshal(m.SpaceMeta)
+	if m.SpaceID != fmt.Sprintf("%x", sha256.Sum256(b)) || m.Kind != "cache" {
+		return nil, errors.New("invalid cache provenance, run ardea reindex")
+	}
+	s.disk, s.prov, s.items = &m, m.SpaceMeta, nil
+	return s, nil
 }
 
 func Open(path string) (*Store, error) {
-	if strings.TrimSpace(path) == "" {
-		return nil, fmt.Errorf("hnsw: store path is empty")
-	}
-	s := &Store{
-		path: path,
-		vecs: make(map[string][]float32),
-		meta: make(map[string]map[string]string),
-	}
-	data, err := os.ReadFile(path)
+	s, err := OpenLazy(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return s, nil
-		}
-		return nil, fmt.Errorf("hnsw: read %s: %w", path, err)
+		return nil, err
 	}
-	var actualDataHash string
-	if len(data) > 0 {
-		actualDataHash = sha256Hex(data)
-		var saved map[string]persistedRecord
-		if err := json.Unmarshal(data, &saved); err != nil {
-			return nil, fmt.Errorf("hnsw: decode %s: %w", path, err)
+	if s.disk != nil {
+		if err = embeddings.Stream(path, *s.disk, nil); err != nil {
+			return nil, err
 		}
-		for id, rec := range saved {
-			if len(rec.Vec) == 0 {
-				return nil, fmt.Errorf("hnsw: empty vector for %q", id)
-			}
-			if s.dim == 0 {
-				s.dim = len(rec.Vec)
-			} else if len(rec.Vec) != s.dim {
-				return nil, fmt.Errorf("hnsw: mixed dimensions in %s (%d != %d): run 'ardea reindex'", path, len(rec.Vec), s.dim)
-			}
-			s.vecs[id] = rec.Vec
-			if rec.Meta != nil {
-				s.meta[id] = rec.Meta
-			}
-		}
-	}
-	var actualSpaceHash string
-	if spData, spErr := os.ReadFile(spacePath(path)); spErr == nil && len(spData) > 0 {
-		actualSpaceHash = sha256Hex(spData)
-		if err := json.Unmarshal(spData, &s.prov); err != nil {
-			return nil, fmt.Errorf("hnsw: decode vector space provenance: %w", err)
-		}
-		if s.prov.Dim > 0 && s.dim > 0 && s.prov.Dim != s.dim {
-			return nil, fmt.Errorf("hnsw: vector space dim mismatch (space=%d vecs=%d): run 'ardea reindex'", s.prov.Dim, s.dim)
-		}
-	} else if spErr != nil && !os.IsNotExist(spErr) {
-		return nil, fmt.Errorf("hnsw: read vector space provenance: %w", spErr)
-	}
-	if mfData, mfErr := os.ReadFile(manifestPath(path)); mfErr == nil && len(mfData) > 0 {
-		var mf storeManifest
-		if err := json.Unmarshal(mfData, &mf); err != nil {
-			return nil, fmt.Errorf("hnsw: decode manifest: %w", err)
-		}
-		if mf.Count != len(s.vecs) {
-			return nil, fmt.Errorf("hnsw: manifest count mismatch (manifest=%d vecs=%d): run 'ardea reindex'", mf.Count, len(s.vecs))
-		}
-		if mf.Dim > 0 && s.dim > 0 && mf.Dim != s.dim {
-			return nil, fmt.Errorf("hnsw: manifest dim mismatch (manifest=%d vecs=%d): run 'ardea reindex'", mf.Dim, s.dim)
-		}
-		if mf.DataSHA256 != "" && mf.DataSHA256 != actualDataHash {
-			return nil, fmt.Errorf("hnsw: manifest data digest mismatch: run 'ardea reindex'")
-		}
-		if mf.IDsSHA256 != "" && mf.IDsSHA256 != hashVecIDs(s.vecs) {
-			return nil, fmt.Errorf("hnsw: manifest id-set mismatch: run 'ardea reindex'")
-		}
-		if mf.DataSHA256 != "" && mf.SpaceSHA256 != actualSpaceHash {
-			return nil, fmt.Errorf("hnsw: manifest space provenance digest mismatch: run 'ardea reindex'")
-		}
-		if s.prov != (storage.VectorSpaceMeta{}) && mf.Provenance != (storage.VectorSpaceMeta{}) && s.prov != mf.Provenance {
-			return nil, fmt.Errorf("hnsw: manifest provenance mismatch with space sidecar: run 'ardea reindex'")
-		}
-		if s.prov == (storage.VectorSpaceMeta{}) && mf.Provenance != (storage.VectorSpaceMeta{}) {
-			s.prov = mf.Provenance
-		}
-		s.generation = mf.Generation
-	} else if mfErr != nil && !os.IsNotExist(mfErr) {
-		return nil, fmt.Errorf("hnsw: read manifest: %w", mfErr)
 	}
 	return s, nil
 }
 
+func (s *Store) EnsureLoaded() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadLocked()
+}
+
+func (s *Store) loadLocked() error {
+	if s.disk == nil {
+		return nil
+	}
+	items := map[string]BatchItem{}
+	err := embeddings.Stream(s.path, *s.disk, func(r embeddings.Row, v []float32) error {
+		items[r.RowID] = BatchItem{ID: r.RowID, Vec: slices.Clone(v), Meta: r.Meta}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	s.items, s.disk = items, nil
+	return nil
+}
+
+func (s *Store) Lookup(id string) ([]float32, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadLocked() != nil {
+		return nil, false
+	}
+	it, ok := s.items[id]
+	return slices.Clone(it.Vec), ok
+}
+
 func (s *Store) Has(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.loadLocked() != nil {
+		return false
+	}
+	_, ok := s.items[id]
+	return ok
+}
+
+func (s *Store) Len() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.vecs[id]
-	return ok
+	if s.disk != nil {
+		return s.disk.Count
+	}
+	return len(s.items)
 }
 
 func (s *Store) Provenance() storage.VectorSpaceMeta {
@@ -179,10 +124,13 @@ func (s *Store) Provenance() storage.VectorSpaceMeta {
 func (s *Store) SetProvenance(meta storage.VectorSpaceMeta) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.loadLocked(); err != nil {
+		return err
+	}
 	if meta.Dim == 0 && s.prov.Dim > 0 {
 		meta.Dim = s.prov.Dim
 	}
-	if len(s.vecs) > 0 && s.prov != (storage.VectorSpaceMeta{}) {
+	if len(s.items) > 0 && s.prov != (storage.VectorSpaceMeta{}) {
 		if mismatch, reason := vectorSpaceMismatch(s.prov, meta); mismatch {
 			return fmt.Errorf("hnsw: vector space mismatch: %s", reason)
 		}
@@ -210,242 +158,117 @@ func vectorSpaceMismatch(existing, incoming storage.VectorSpaceMeta) (bool, stri
 	return false, ""
 }
 
-func (s *Store) Len() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return len(s.vecs)
+func (s *Store) Upsert(id string, v []float32, meta map[string]string) error {
+	return s.BatchUpsert([]BatchItem{{ID: id, Vec: v, Meta: meta}})
 }
 
-func (s *Store) Upsert(id string, vec []float32, meta map[string]string) error {
-	if id == "" {
-		return fmt.Errorf("hnsw: vector id is empty")
-	}
-	if len(vec) == 0 {
-		return fmt.Errorf("hnsw: vector %q is empty", id)
-	}
+func (s *Store) BatchUpsert(items []BatchItem) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.dim > 0 && len(vec) != s.dim {
-		return fmt.Errorf("hnsw: vector dimension %d does not match index dimension %d", len(vec), s.dim)
+	if err := s.loadLocked(); err != nil {
+		return err
 	}
-	if s.prov.Dim > 0 && len(vec) != s.prov.Dim {
-		return fmt.Errorf("hnsw: vector dimension %d does not match provenance dimension %d", len(vec), s.prov.Dim)
+	dim := s.prov.Dim
+	seen := map[string]bool{}
+	for _, it := range items {
+		if it.ID == "" || seen[it.ID] {
+			return errors.New("empty or duplicate id")
+		}
+		seen[it.ID] = true
+		if dim == 0 {
+			dim = len(it.Vec)
+		}
+		if err := embeddings.ValidateVector(it.Vec, dim); err != nil {
+			return err
+		}
 	}
-	if s.dim == 0 {
-		s.dim = len(vec)
+	s.prov.Dim = dim
+	for _, it := range items {
+		s.items[it.ID] = BatchItem{ID: it.ID, Vec: slices.Clone(it.Vec), Meta: maps.Clone(it.Meta)}
 	}
-	if s.prov.Dim == 0 {
-		s.prov.Dim = len(vec)
-	}
-	s.vecs[id] = append([]float32(nil), vec...)
-	cp := make(map[string]string, len(meta))
-	for k, v := range meta {
-		cp[k] = v
-	}
-	s.meta[id] = cp
 	return nil
 }
 
-func (s *Store) DeleteByBook(bookID string) error {
-	if bookID == "" {
+func (s *Store) DeleteByBook(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.loadLocked(); err != nil {
+		return err
+	}
+	for key, it := range s.items {
+		if it.Meta["book_id"] == id {
+			delete(s.items, key)
+		}
+	}
+	return nil
+}
+
+func (s *Store) Search(q []float32, k int, books []string) ([]storage.SearchHit, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	matches, err := embeddings.ExactTopK(func(visit func(embeddings.Row, []float32) error) error {
+		if s.disk != nil {
+			return embeddings.Stream(s.path, *s.disk, visit)
+		}
+		for id, it := range s.items {
+			if err := visit(embeddings.Row{RowID: id, BookID: it.Meta["book_id"], Meta: it.Meta}, it.Vec); err != nil {
+				return err
+			}
+		}
 		return nil
+	}, q, k, books)
+	if err != nil {
+		return nil, err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for id, m := range s.meta {
-		if m["book_id"] == bookID {
-			delete(s.meta, id)
-			delete(s.vecs, id)
-		}
-	}
-	if len(s.vecs) == 0 {
-		s.dim = 0
-	}
-	return nil
-}
-
-func (s *Store) Search(query []float32, topK int, filterBookIDs []string) ([]storage.SearchHit, error) {
-	if len(query) == 0 {
-		return nil, errors.New("hnsw: query vector is required")
-	}
-	if topK <= 0 {
-		return nil, nil
-	}
-	var allowed map[string]struct{}
-	if len(filterBookIDs) > 0 {
-		allowed = make(map[string]struct{}, len(filterBookIDs))
-		for _, id := range filterBookIDs {
-			if id != "" {
-				allowed[id] = struct{}{}
-			}
-		}
-	}
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if len(s.vecs) > 0 && s.dim > 0 && len(query) != s.dim {
-		return nil, fmt.Errorf("hnsw: query dimension %d does not match index dimension %d", len(query), s.dim)
-	}
-	type scored struct {
-		id    string
-		score float64
-		meta  map[string]string
-	}
-	var results []scored
-	for id, vec := range s.vecs {
-		m := s.meta[id]
-		if allowed != nil {
-			if _, ok := allowed[m["book_id"]]; !ok {
-				continue
-			}
-		}
-		results = append(results, scored{
-			id:    id,
-			score: cosineSimilarity(query, vec),
-			meta:  m,
-		})
-	}
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].score == results[j].score {
-			return results[i].id < results[j].id
-		}
-		return results[i].score > results[j].score
-	})
-	if len(results) > topK {
-		results = results[:topK]
-	}
-
-	hits := make([]storage.SearchHit, 0, len(results))
-	for _, r := range results {
-		kind := r.meta["kind"]
-		if kind == "" {
-			kind = "section"
-		}
-		var secPath []string
-		if sp := r.meta["section_path"]; sp != "" {
-			secPath = strings.Split(sp, " / ")
-		}
-		hits = append(hits, storage.SearchHit{
-			DocID:       r.id,
-			Kind:        kind,
-			BookID:      r.meta["book_id"],
-			BookTitle:   r.meta["book_title"],
-			SectionID:   firstNonEmpty(r.meta["section_id"], r.id),
-			BlockID:     r.meta["block_id"],
-			PageLabel:   r.meta["page_label"],
-			SectionPath: secPath,
-			Snippet:     r.meta["snippet"],
-			Score:       r.score,
-			Source:      "semantic",
-		})
+	hits := make([]storage.SearchHit, len(matches))
+	for i, m := range matches {
+		hits[i] = storage.VectorHit(m.Row.RowID, m.Row.Meta, m.Score)
 	}
 	return hits, nil
-}
-
-func writeBytesAtomicWin(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
 }
 
 func (s *Store) Save() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	saved := make(map[string]persistedRecord, len(s.vecs))
-	for id, vec := range s.vecs {
-		saved[id] = persistedRecord{Vec: vec, Meta: s.meta[id]}
+	if s.disk != nil {
+		return nil
 	}
-	prov := s.prov
-	dim := s.dim
-	if dim == 0 {
-		dim = prov.Dim
+	if s.path == "" {
+		return errors.New("missing storage path")
 	}
-	data, err := json.Marshal(saved)
+	ids := slices.Sorted(maps.Keys(s.items))
+	rows := make([]embeddings.Row, len(ids))
+	vecs := make([][]float32, len(ids))
+	for i, id := range ids {
+		it := s.items[id]
+		rows[i] = embeddings.Row{RowIndex: i, RowID: id, BookID: it.Meta["book_id"], SectionID: it.Meta["section_id"], Meta: it.Meta}
+		vecs[i] = it.Vec
+	}
+	b, _ := json.Marshal(s.prov)
+	m := embeddings.Manifest{Generation: rand.Text(), Kind: "cache", SpaceID: fmt.Sprintf("%x", sha256.Sum256(b)), SpaceMeta: s.prov, Dim: s.prov.Dim}
+	tmp := s.path + ".tmp-" + m.Generation
+	if err := embeddings.WriteShardAtomic(tmp, m, rows, vecs); err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	next, err := embeddings.ReadManifest(tmp)
 	if err != nil {
 		return err
 	}
-	if err := writeBytesAtomicWin(s.path, data); err != nil {
+	old := s.path + ".old-" + m.Generation
+	err = os.Rename(s.path, old)
+	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	var spaceHash string
-	if prov != (storage.VectorSpaceMeta{}) {
-		provBytes, err := json.Marshal(prov)
-		if err != nil {
-			return err
-		}
-		spaceHash = sha256Hex(provBytes)
-		if err := writeBytesAtomicWin(spacePath(s.path), provBytes); err != nil {
-			return err
-		}
-	} else if err := os.Remove(spacePath(s.path)); err != nil && !os.IsNotExist(err) {
+	if err = os.Rename(tmp, s.path); err != nil {
+		_ = os.Rename(old, s.path)
 		return err
 	}
-	s.generation++
-	mfBytes, err := json.Marshal(storeManifest{
-		Generation:  s.generation,
-		Count:       len(s.vecs),
-		Dim:         dim,
-		IDsSHA256:   hashVecIDs(s.vecs),
-		DataSHA256:  sha256Hex(data),
-		SpaceSHA256: spaceHash,
-		Provenance:  prov,
-	})
-	if err != nil {
-		return err
-	}
-	return writeBytesAtomicWin(manifestPath(s.path), mfBytes)
+	_ = os.RemoveAll(old)
+	s.items, s.disk = nil, &next
+	return nil
 }
 
 func (s *Store) Close() error { return nil }
 
-func cosineSimilarity(a, b []float32) float64 {
-	if len(a) != len(b) || len(a) == 0 {
-		return 0
-	}
-	var dot, na, nb float64
-	for i := range a {
-		fa, fb := float64(a[i]), float64(b[i])
-		dot += fa * fb
-		na += fa * fa
-		nb += fb * fb
-	}
-	if na == 0 || nb == 0 {
-		return 0
-	}
-	return dot / (math.Sqrt(na) * math.Sqrt(nb))
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}
+var _ storage.VectorIndex = (*Store)(nil)

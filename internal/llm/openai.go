@@ -1500,3 +1500,30 @@ var (
 	_ ModelProvider  = (*OpenAIProvider)(nil)
 	_ StreamProvider = (*OpenAIProvider)(nil)
 )
+
+// ConfiguredEmbedIdentity never resolves fallback endpoints or probes /models.
+func (p *OpenAIProvider) ConfiguredEmbedIdentity() (provider, baseURL, model string) {
+	if p == nil {
+		return "", "", ""
+	}
+	return "openai", p.baseURL, p.embeddingModel
+}
+
+func (p *CompositeProvider) ConfiguredEmbedIdentity() (provider, baseURL, model string) {
+	if p == nil {
+		return "", "", ""
+	}
+	if p.UseLocal && p.Local != nil {
+		return "local", "local://hash", "local-hash"
+	}
+	target := p.Embedder
+	if target == nil {
+		target = p.Chat
+	}
+	if id, ok := target.(interface {
+		ConfiguredEmbedIdentity() (string, string, string)
+	}); ok {
+		return id.ConfiguredEmbedIdentity()
+	}
+	return "", "", ""
+}
