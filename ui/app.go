@@ -514,7 +514,7 @@ func (a *App) refreshHealthQueues() {
 
 func viewSupportsInspector(key string) bool {
 	switch docTabKind(key) {
-	case "wiki", "reader", "thread", "outputs":
+	case "wiki", "reader", "thread", "outputs", "book_mindmap":
 		return true
 	default:
 		return false
@@ -553,6 +553,8 @@ func tabIcon(key string) gfx.Icon {
 	case "wiki":
 		return views.IconWiki
 	case "map":
+		return views.IconMap
+	case "book_mindmap":
 		return views.IconMap
 	case "outputs":
 		return views.IconOutputs
@@ -617,6 +619,11 @@ func (a *App) tabDisplayTitle(key string) string {
 		return "Wiki"
 	case "map":
 		return "知识地图"
+	case "book_mindmap":
+		if strings.TrimSpace(a.m.bookMindmap.BookTitle) != "" {
+			return "导图 · " + views.TruncateLabel(a.m.bookMindmap.BookTitle, 10)
+		}
+		return "导图与矩阵"
 	case "outputs":
 		return "产出"
 	case "health":
@@ -1270,6 +1277,42 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 		})
 
+	case "book_mindmap":
+		views.RenderBookMindmap(tok, &a.m.bookMindmap, views.BookMindmapActions{
+			OnBackToLibrary: func() {
+				a.activateTab("library")
+			},
+			OnOpenReader: func(bookID, sectionID string) {
+				a.openReaderAt(bookID, sectionID, "", "", true)
+			},
+			OnOpenWiki: func(slug string) {
+				a.openWikiPage(slug, true)
+			},
+			OnInspectAnchor: func(anchorID string) {
+				a.inspectAnchor(anchorID)
+			},
+			OnSelectNode: func(node model.MindmapNode) {
+				if len(node.AnchorIDs) > 0 {
+					a.inspectAnchor(node.AnchorIDs[0])
+				} else if node.WikiSlug != "" {
+					a.openWikiPage(node.WikiSlug, true)
+				}
+			},
+			OnSelectCell: func(cell model.MatrixCell) {
+				if len(cell.AnchorIDs) > 0 {
+					a.inspectAnchor(cell.AnchorIDs[0])
+				} else if cell.WikiSlug != "" {
+					a.openWikiPage(cell.WikiSlug, true)
+				}
+			},
+			OnRunDeepBuild: func(bookID string) {
+				a.triggerBookDeepBuild(bookID)
+			},
+			OnExport: func(format string) {
+				a.exportBookMindmap(format)
+			},
+		})
+
 	case "health":
 		views.RenderHealth(tok, &a.m.health, views.HealthActions{
 			OnRunBuild: func(mode, budgetUSD string, dryRun bool) {
@@ -1279,7 +1322,10 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 				a.cancelBuild()
 			},
 			OnReindex: func() {
-				a.runReindexAsync()
+				a.runReindexAsync(false)
+			},
+			OnReembed: func() {
+				a.runReindexAsync(true)
 			},
 			OnRunLint: func() {
 				a.runLintAsync()
@@ -1333,6 +1379,9 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 			OnBackToLibrary: func() {
 				a.activateTab("library")
+			},
+			OnOpenMindmap: func(bookID string) {
+				a.openBookMindmap(bookID)
 			},
 			OnToggleInspector: func() {
 				a.m.inspector.Open = !a.m.inspector.Open
@@ -1406,8 +1455,8 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 				}
 				a.m.library.OrganizeTargetIDs = []string{a.m.reader.BookID}
 				a.m.library.OrganizeTargetLabel = views.FormatBookTitle(views.TruncateLabel(a.m.reader.BookTitle, 24))
-				if a.m.library.OrganizeMode == "" {
-					a.m.library.OrganizeMode = "preview"
+				if a.m.library.OrganizeMode == "" || a.m.library.OrganizeMode == "preview" {
+					a.m.library.OrganizeMode = "inspect"
 				}
 				a.m.library.OrganizeEstimate = ""
 				a.m.library.OrganizeModalOpen = true
@@ -1658,6 +1707,9 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 			OnReadBook: func(bookID string) {
 				a.openReaderAt(bookID, "", "", "", true)
+			},
+			OnOpenMindmap: func(bookID string) {
+				a.openBookMindmap(bookID)
 			},
 			OnAskBook: func(bookID string) {
 				a.startNewThreadForBook(bookID)
@@ -5608,16 +5660,131 @@ func (a *App) runBuildForBooksAsync(bookIDs []string, mode, budgetStr string, dr
 	}()
 }
 
-func (a *App) runReindexAsync() {
+func (a *App) openBookMindmap(bookID string) {
+	if a.svc == nil || a.svc.Meta == nil || a.svc.Lib == nil || strings.TrimSpace(bookID) == "" {
+		return
+	}
+	ctx := context.Background()
+	bk, err := a.svc.Meta.GetBook(ctx, bookID)
+	if err != nil || bk == nil {
+		a.m.toasts.Show("打开导图失败", "未找到书籍记录", v.ToastError)
+		return
+	}
+	st := views.BookMindmapViewState{
+		BookID:     bk.BookID,
+		BookTitle:  bk.Title,
+		RevisionID: bk.ActiveRevID,
+		SubMode:    "mindmap",
+	}
+	if xray, xErr := pipeline.LoadBookXRay(a.svc.Lib, bk.BookID, bk.ActiveRevID); xErr == nil {
+		st.XRay = xray
+	}
+	mm, mmErr := pipeline.LoadBookMindmap(a.svc.Lib, bk.BookID, bk.ActiveRevID)
+	if mmErr == nil {
+		st.Mindmap = mm
+	}
+	mx, mxErr := pipeline.LoadBookMatrix(a.svc.Lib, bk.BookID, bk.ActiveRevID)
+	if mxErr == nil {
+		st.Matrix = mx
+	}
+	if mm == nil && mx == nil {
+		st.ErrorMessage = "当前版本尚未生成单书导图与二维矩阵，请先执行深度精读 (deep)。"
+	} else {
+		st.StatusNote = fmt.Sprintf("版本 %s · 节点 %d · 矩阵 %d 行 × %d 列", bk.ActiveRevID, lenOrZeroNodes(mm), lenOrZeroRows(mx), lenOrZeroCols(mx))
+	}
+	a.m.bookMindmap = st
+	a.activateTab("book_mindmap")
+}
+
+func lenOrZeroNodes(mm *model.BookMindmap) int {
+	if mm == nil {
+		return 0
+	}
+	return len(mm.Nodes)
+}
+
+func lenOrZeroRows(mx *model.BookMatrix) int {
+	if mx == nil {
+		return 0
+	}
+	return len(mx.Rows)
+}
+
+func lenOrZeroCols(mx *model.BookMatrix) int {
+	if mx == nil {
+		return 0
+	}
+	return len(mx.Columns)
+}
+
+func (a *App) triggerBookDeepBuild(bookID string) {
+	bookID = strings.TrimSpace(bookID)
+	budget := strings.TrimSpace(a.m.health.BudgetUSD)
+	if bookID == "" {
+		a.runBuildAsync("deep", budget, false)
+		return
+	}
+	a.runBuildForBooksAsync([]string{bookID}, "deep", budget, false)
+}
+
+func (a *App) exportBookMindmap(format string) {
+	if a.svc == nil || a.svc.Lib == nil || a.m.bookMindmap.Mindmap == nil {
+		return
+	}
+	mm := *a.m.bookMindmap.Mindmap
+	bookID := strings.TrimSpace(a.m.bookMindmap.BookID)
+	if bookID == "" {
+		bookID = strings.TrimSpace(mm.BookID)
+	}
+	if bookID == "" || bookID == "." || bookID == ".." || strings.ContainsAny(bookID, "/\\") || filepath.Base(bookID) != bookID {
+		a.m.toasts.Show("导出失败", "无效的书籍标识，已拒绝导出", v.ToastError)
+		return
+	}
+	outDir := filepath.Join(a.svc.Lib.Root, "outputs", "mindmaps")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		a.m.toasts.Show("导出失败", err.Error(), v.ToastError)
+		return
+	}
+	var dst string
+	var data []byte
+	var err error
+	switch format {
+	case "canvas":
+		dst = filepath.Join(outDir, bookID+".canvas")
+		data, err = export.ExportMindmapCanvas(mm)
+	case "markmap":
+		dst = filepath.Join(outDir, bookID+".markmap.md")
+		data = []byte(export.ExportMindmapMarkmap(mm))
+	default:
+		return
+	}
+	if err != nil {
+		a.m.toasts.Show("导出失败", err.Error(), v.ToastError)
+		return
+	}
+	if err := os.WriteFile(dst, data, 0o644); err != nil {
+		a.m.toasts.Show("导出失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.lastExportPath = dst
+	a.m.bookMindmap.StatusNote = "已导出：" + dst
+	a.m.toasts.Show("导图已导出", filepath.Base(dst), v.ToastSuccess)
+}
+
+func (a *App) runReindexAsync(reembed bool) {
 	svc := a.svc
 	if svc == nil {
 		return
 	}
 	ctx, _, gen, done := a.beginBackground()
-	a.m.status = "正在重建向量索引..."
+	if reembed {
+		a.m.status = "正在显式补建向量并重建索引..."
+	} else {
+		a.m.status = "正在离线重放分片并重建索引..."
+	}
 	go func() {
 		defer done()
-		res, err := svc.Reindex(ctx)
+		res, err := svc.ReindexWithOptions(ctx, service.ReindexOptions{Reembed: reembed})
 		canceled := ctx.Err() != nil
 		if err != nil && !canceled {
 			log.Printf("ardea-desktop: reindex failed: %v", err)
@@ -5631,8 +5798,9 @@ func (a *App) runReindexAsync() {
 					a.m.status = "已取消重建索引"
 					return
 				}
-				a.m.status = "重建索引失败：" + err.Error()
-				a.m.toasts.Show("Reindex 失败", err.Error(), v.ToastError)
+				friendly := friendlyVectorError(err)
+				a.m.status = "重建索引失败：" + friendly
+				a.m.toasts.Show("Reindex 失败", friendly, v.ToastError)
 				return
 			}
 			a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Vector, a.svc.Provider, a.svc.Budget)

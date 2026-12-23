@@ -28,6 +28,7 @@ type Runner struct {
 	Vector   storage.VectorIndex
 	Provider llm.ModelProvider
 	Fallback *pipeline.Engine
+	Verifier *PostAnswerVerifier
 }
 
 // NewRunner constructs a research agent runner bound to library storage and model provider.
@@ -311,6 +312,43 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 
 	filled, citedQRefs, outHints := r.finalizeAnswer(ctx, rawAnswer, question, ledger, bookIDs, restricted)
+
+	// Selective risk-triggered post-answer verification against ONLY evidence visible this turn.
+	verifierDowngraded := false
+	verifier := r.Verifier
+	if verifier == nil && r.Provider != nil {
+		verifier = NewPostAnswerVerifier(r.Lib, r.Meta, r.Provider)
+		verifier.Model = modelName
+		verifier.Temperature = temp
+	}
+	if verifier != nil {
+		remainingTools := maxToolCalls - toolCallsUsed
+		remainingRunes := maxEvidenceRunes - evidenceRunesUsed
+		vRes, vErr := verifier.VerifyWithBudget(ctx, question, filled, ledger, VerificationBudget{
+			RemainingToolCalls:     remainingTools,
+			RemainingEvidenceRunes: remainingRunes,
+			MaxWindow:              maxWindow,
+		})
+		if vErr != nil {
+			if errors.Is(vErr, context.Canceled) || errors.Is(vErr, context.DeadlineExceeded) {
+				return nil, vErr
+			}
+		} else if vRes != nil && vRes.Triggered {
+			spentUSD += vRes.CostUSD
+			if vRes.RereadCount > 0 {
+				toolCallsUsed += vRes.RereadCount
+				evidenceRunesUsed += vRes.RereadOutputSize
+				trace = append(trace, workspace.AgentTraceStep{Tool: vRes.RereadTool, Summary: "post-answer bounded re-read"})
+			}
+			if vRes.Downgraded {
+				verifierDowngraded = true
+			}
+			if vRes.Answer != "" && vRes.Answer != filled {
+				filled = vRes.Answer
+			}
+		}
+	}
+
 	if len(outHints) == 0 && len(preOutOfScopeHints) > 0 {
 		outHints = preOutOfScopeHints
 	}
@@ -330,6 +368,9 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 	if len(excludedTargets) > 0 {
 		partialReasons = append(partialReasons, fmt.Sprintf("部分显式指定书目已被当前筛选范围排除（%s）", strings.Join(excludedTargets, ", ")))
+	}
+	if verifierDowngraded {
+		partialReasons = append(partialReasons, "回答后核验发现未获本轮可见原典证据支持的表述，已降级/隔离")
 	}
 	partialReason := strings.Join(partialReasons, "；")
 	if filled != streamedRaw.String() {

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -84,9 +85,10 @@ func (e *Engine) RebuildWikiPage(ctx context.Context, slug string) (*model.WikiP
 }
 
 type pageSpec struct {
-	fm      model.WikiFrontmatter
-	cards   []model.SectionCard
-	concept *model.Concept
+	fm          model.WikiFrontmatter
+	cards       []model.SectionCard
+	concept     *model.Concept
+	partitionID string
 }
 
 type bookSource struct {
@@ -410,7 +412,7 @@ func (b *build) pages(ctx context.Context, cards []model.SectionCard, tree *MapT
 		}
 		return "other"
 	}
-	if b.opts.Mode == "preview" && targetSlug == "" {
+	if b.mode == "inspect" && targetSlug == "" {
 		previewLimit := min(5, maxAuto)
 		selected := selectBalancedConcepts(concepts, previewLimit, pinned, nil, bucketOf)
 		concepts = selected
@@ -718,7 +720,7 @@ func (b *build) compile(ctx context.Context, cards []model.SectionCard, tree *Ma
 		}
 		return err
 	}
-	if slug == "" && b.opts.Mode != "preview" && !scoped {
+	if slug == "" && b.mode != "inspect" && !scoped {
 		b.s4Mu.Lock()
 		active := maps.Clone(b.activeSlugs)
 		b.s4Mu.Unlock()
@@ -815,6 +817,7 @@ func buildPageFingerprint(
 	anchorStatusDigest string,
 	maxCards int,
 	mode string,
+	extras ...string,
 ) string {
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "cards=%s\ntitle=%s\ntopic=%s\nfile=%s\nprompt=%s\npatch=%s\nmodel=%s\nlang=%s\ndesc=%s\nsections=%s\nstances=%s\nepistemic=%s\nreq_anchor=%t\nanchors=%s\nmax=%d\nmode=%s\n",
@@ -828,7 +831,12 @@ func buildPageFingerprint(
 	for _, c := range concepts {
 		_, _ = fmt.Fprintf(h, "c=%s\n", c)
 	}
-	return "sha256:" + hex.EncodeToString(h.Sum(nil))
+	for _, extra := range extras {
+		if strings.TrimSpace(extra) != "" {
+			_, _ = fmt.Fprintf(h, "extra=%s\n", extra)
+		}
+	}
+	return "sha256:" + hex.EncodeToString(h.Sum(nil)) + "|mode=" + strings.TrimSpace(mode)
 }
 
 func splitSourceCards(title string, cards []model.SectionCard, maxCards int) ([][]model.SectionCard, []string) {
@@ -871,6 +879,906 @@ func filterCardsToActiveAnchors(cards []model.SectionCard, dbActive map[string]b
 	return out
 }
 
+type evidenceBlockRecord struct {
+	BlockID         string                `json:"block_id"`
+	SectionID       string                `json:"section_id,omitempty"`
+	SectionPath     []string              `json:"section_path,omitempty"`
+	Zone            string                `json:"zone,omitempty"`
+	Contributor     string                `json:"contributor,omitempty"`
+	ContributorRole string                `json:"contributor_role,omitempty"`
+	BlockKind       model.BlockKind       `json:"block_kind,omitempty"`
+	PageLabel       string                `json:"page_label,omitempty"`
+	Text            string                `json:"text"`
+	FootnoteRefs    []model.FootnoteRef   `json:"footnote_refs,omitempty"`
+	Footnotes       []evidenceBlockRecord `json:"footnotes,omitempty"`
+}
+
+func (b *build) evidenceBlockRecord(win *storage.AttributionWindow, blk model.Block, a *model.Anchor, footnotes map[string]evidenceBlockRecord) evidenceBlockRecord {
+	sec := win.SectionFor(blk)
+	if sec.SectionID == "" {
+		sec = win.Section
+	}
+	zone := sec.Zone
+	contributor := sec.Contributor
+	contrib := sec.ContributorRole
+	if a != nil && a.Attribution != nil {
+		if zone == "" {
+			zone = a.Attribution.Zone
+		}
+		if contributor == "" {
+			contributor = a.Attribution.Contributor
+		}
+		if contrib == "" {
+			contrib = a.Attribution.ContributorRole
+		}
+	}
+	path := append([]string(nil), sec.HeadingPath...)
+	text := blk.RawText
+	if text == "" {
+		text = blk.NormText
+	}
+	rec := evidenceBlockRecord{
+		BlockID: blk.BlockID, SectionID: blk.SectionID, SectionPath: path,
+		Zone: zone, Contributor: contributor, ContributorRole: contrib,
+		BlockKind: blk.Kind, PageLabel: blk.PageLabel, Text: text,
+		FootnoteRefs: append([]model.FootnoteRef(nil), blk.FootnoteRefs...),
+	}
+	for _, ref := range blk.FootnoteRefs {
+		if fn, ok := footnotes[ref.FootnoteID]; ok && len(rec.Footnotes) < 16 {
+			rec.Footnotes = append(rec.Footnotes, fn)
+		}
+	}
+	if blk.Kind == model.BlockFootnote && blk.RefByBlockID != "" && len(rec.FootnoteRefs) == 0 {
+		rec.FootnoteRefs = []model.FootnoteRef{{FootnoteID: blk.RefByBlockID}}
+	}
+	return rec
+}
+
+func (b *build) evidenceContextMap(win *storage.AttributionWindow, a *model.Anchor, sourceLabel string) map[string]any {
+	footnotes := map[string]evidenceBlockRecord{}
+	for _, fn := range win.Footnotes {
+		footnotes[fn.BlockID] = b.evidenceBlockRecord(win, fn, nil, nil)
+	}
+	target := b.evidenceBlockRecord(win, win.Target, a, footnotes)
+	before := make([]evidenceBlockRecord, 0, len(win.Before))
+	for _, blk := range win.Before {
+		before = append(before, b.evidenceBlockRecord(win, blk, nil, footnotes))
+	}
+	after := make([]evidenceBlockRecord, 0, len(win.After))
+	for _, blk := range win.After {
+		after = append(after, b.evidenceBlockRecord(win, blk, nil, footnotes))
+	}
+	sectionPath := append([]string(nil), win.Section.HeadingPath...)
+	context := map[string]any{
+		"anchor_id":        a.AnchorID,
+		"book_id":          a.BookID,
+		"book_title":       win.Book.Title,
+		"source_label":     sourceLabel,
+		"section_id":       win.Section.SectionID,
+		"section_path":     sectionPath,
+		"block_id":         target.BlockID,
+		"block_kind":       target.BlockKind,
+		"zone":             target.Zone,
+		"contributor":      target.Contributor,
+		"contributor_role": target.ContributorRole,
+		"text":             target.Text,
+		"exact":            a.Exact,
+		"target":           target,
+		"target_block":     win.Target.RawText,
+		"before":           before,
+		"after":            after,
+		"footnotes":        target.Footnotes,
+	}
+	if len(target.Footnotes) == 0 && len(win.Footnotes) > 0 {
+		var all []evidenceBlockRecord
+		for _, fn := range win.Footnotes {
+			all = append(all, footnotes[fn.BlockID])
+		}
+		context["footnotes"] = all
+	}
+	return context
+}
+
+func (b *build) evidenceContextForAnchor(ctx context.Context, anchorID, bookID, sourceLabel string) (map[string]any, string) {
+	if b.Meta == nil {
+		return nil, "window_unavailable"
+	}
+	a, aErr := safeMeta(func() (*model.Anchor, error) { return b.Meta.GetAnchor(ctx, anchorID) })
+	if aErr != nil || a == nil {
+		return nil, "window_unavailable"
+	}
+	if a.Status != model.AnchorActive {
+		return nil, "anchor_inactive"
+	}
+	if a.AttributionDrift {
+		return nil, "attribution_drift"
+	}
+	if strings.TrimSpace(a.BlockID) == "" {
+		return nil, "window_unavailable"
+	}
+	win, wErr := safeMeta(func() (*storage.AttributionWindow, error) {
+		return b.Meta.GetAttributionWindow(ctx, a.BlockID, 2)
+	})
+	if wErr != nil || win == nil {
+		return nil, "window_unavailable"
+	}
+	if strings.TrimSpace(sourceLabel) == "" && win.Book.Title != "" {
+		sourceLabel = formatBookSourceLabel(win.Book.Title, model.BookClassification{})
+	}
+	return b.evidenceContextMap(win, a, sourceLabel), ""
+}
+
+type evidencePackCandidate struct {
+	category string
+	card     model.SectionCard
+	claim    model.Claim
+}
+
+var (
+	reEvidenceDefinition = regexp.MustCompile(`(?i)(定义|是指|指的是|所谓|means|defined as|refers to|is defined as)`)
+	reEvidenceCondition  = regexp.MustCompile(`(?i)(如果|若|当|除非|只有|前提|条件|情况下|但|然而|不过|除非|unless|provided|only if|except|however|although|if )`)
+	reEvidenceCounter    = regexp.MustCompile(`(?i)(反驳|反对|质疑|相反|反例|并非|不成立|refute|objection|counterargument|counterexample|contrary|opposes|not true)`)
+)
+
+func classifyEvidenceClaim(cl model.Claim, card model.SectionCard) string {
+	text := cl.Proposition + "\n" + cl.EvidenceQuote
+	lowerProp := strings.ToLower(text)
+	if cl.AuthorStance == model.StanceRefute || cl.AuthorStance == model.StanceIronic {
+		return "counterarguments"
+	}
+	if reEvidenceCounter.MatchString(text) {
+		return "counterarguments"
+	}
+	proposer := strings.TrimSpace(cl.Proposer)
+	author := proposer == "" || strings.EqualFold(proposer, "author") || proposer == "作者" || proposer == "本书作者"
+	if cl.AuthorStance == model.StanceReport && !author {
+		return "counterarguments"
+	}
+	if reEvidenceDefinition.MatchString(text) {
+		return "definitions"
+	}
+	if cl.Modality == model.ModalityProbable || cl.Modality == model.ModalityHypothetical || reEvidenceCondition.MatchString(text) {
+		return "qualifiers"
+	}
+	_ = lowerProp
+	_ = card
+	return "supporting"
+}
+
+func (b *build) buildEvidencePacks(ctx context.Context, inputs []model.SectionCard, sourceLabel func(bookID, title string) string) (packs []map[string]any, omitted []map[string]any, omittedCount int) {
+	const (
+		packBatchSize = 8
+		packMaxTotal  = 24
+	)
+	categories := []string{"definitions", "supporting", "qualifiers", "counterarguments"}
+	queues := map[string][]map[string]any{}
+	seen := map[string]bool{}
+	for _, card := range inputs {
+		for _, cl := range card.Claims {
+			if cl.AnchorID == "" || seen[cl.AnchorID] {
+				continue
+			}
+			seen[cl.AnchorID] = true
+			category := classifyEvidenceClaim(cl, card)
+			contextMap, reason := b.evidenceContextForAnchor(ctx, cl.AnchorID, card.BookID, sourceLabel(card.BookID, ""))
+			if contextMap == nil {
+				omitted = append(omitted, map[string]any{
+					"anchor_id": cl.AnchorID, "card_id": card.CardID,
+					"proposition": cl.Proposition, "reason": reason,
+				})
+				continue
+			}
+			contextMap["category"] = category
+			contextMap["card_id"] = card.CardID
+			contextMap["proposition"] = cl.Proposition
+			queues[category] = append(queues[category], contextMap)
+		}
+	}
+	var sequence []map[string]any
+	for len(sequence) < packMaxTotal {
+		progressed := false
+		for _, cat := range categories {
+			if len(queues[cat]) == 0 {
+				continue
+			}
+			sequence = append(sequence, queues[cat][0])
+			queues[cat] = queues[cat][1:]
+			progressed = true
+			if len(sequence) >= packMaxTotal {
+				break
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+	for _, cat := range categories {
+		for _, item := range queues[cat] {
+			omitted = append(omitted, map[string]any{
+				"anchor_id": item["anchor_id"], "card_id": item["card_id"],
+				"proposition": firstNonEmptyString(fmt.Sprint(item["proposition"]), firstNonEmptyString(fmt.Sprint(item["exact"]), fmt.Sprint(item["text"]))),
+				"reason":      "pack_cap_exceeded",
+			})
+		}
+	}
+	totalBatches := max(1, (len(sequence)+packBatchSize-1)/packBatchSize)
+	if len(sequence) == 0 {
+		totalBatches = 0
+	}
+	for batch := 0; batch < len(sequence); batch += packBatchSize {
+		end := min(batch+packBatchSize, len(sequence))
+		pack := map[string]any{
+			"pack_id": fmt.Sprintf("pack_%d", batch/packBatchSize+1),
+			"batch":   batch/packBatchSize + 1, "total_batches": totalBatches,
+		}
+		for _, cat := range categories {
+			pack[cat] = []map[string]any{}
+		}
+		for _, item := range sequence[batch:end] {
+			cat := fmt.Sprint(item["category"])
+			pack[cat] = append(pack[cat].([]map[string]any), item)
+		}
+		if len(omitted) > 0 {
+			pack["omitted_anchors"] = omitted
+		}
+		packs = append(packs, pack)
+	}
+	omittedCount = len(omitted)
+	return packs, omitted, omittedCount
+}
+
+func attributionSnapshotHash(a *model.AttributionSnapshot) string {
+	if a == nil {
+		return ""
+	}
+	data, err := json.Marshal(a)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(data))[:16]
+}
+
+func (b *build) pageFingerprintExtras(ctx context.Context, cards []model.SectionCard, links []availableLink, partitionIDs []string) []string {
+	var extras []string
+	if b.Meta != nil {
+		books := map[string]bool{}
+		for _, c := range cards {
+			if strings.TrimSpace(c.BookID) != "" {
+				books[c.BookID] = true
+			}
+		}
+		bookIDs := slices.Sorted(maps.Keys(books))
+		var graphParts []string
+		for _, bookID := range bookIDs {
+			units, uErr := safeMeta(func() ([]model.EvidenceUnit, error) { return b.Meta.ListUnitsByBook(ctx, bookID) })
+			edges, eErr := safeMeta(func() ([]model.EvidenceEdge, error) { return b.Meta.ListEdgesByBook(ctx, bookID) })
+			if uErr != nil || eErr != nil || (len(units) == 0 && len(edges) == 0) {
+				continue
+			}
+			slices.SortFunc(units, func(a, c model.EvidenceUnit) int { return strings.Compare(a.ID, c.ID) })
+			slices.SortFunc(edges, func(a, c model.EvidenceEdge) int { return strings.Compare(a.ID, c.ID) })
+			data, err := json.Marshal(struct {
+				Units []model.EvidenceUnit `json:"units"`
+				Edges []model.EvidenceEdge `json:"edges"`
+			}{units, edges})
+			if err != nil {
+				continue
+			}
+			sum := sha256.Sum256(data)
+			graphParts = append(graphParts, fmt.Sprintf("%s:%x", bookID, sum[:12]))
+		}
+		if len(graphParts) > 0 {
+			extras = append(extras, "reading_graph="+strings.Join(graphParts, ","))
+		}
+	}
+	if len(links) > 0 {
+		filtered := make([]availableLink, 0, len(links))
+		for _, l := range links {
+			if l.Slug == "index" || l.Slug == "log" {
+				continue
+			}
+			filtered = append(filtered, l)
+		}
+		if len(filtered) > 0 {
+			slices.SortFunc(filtered, func(a, c availableLink) int {
+				if a.Slug != c.Slug {
+					return strings.Compare(a.Slug, c.Slug)
+				}
+				return strings.Compare(a.Title, c.Title)
+			})
+			data, err := json.Marshal(filtered)
+			if err == nil {
+				sum := sha256.Sum256(data)
+				extras = append(extras, fmt.Sprintf("links=%x", sum[:12]))
+			}
+		}
+	}
+	if len(partitionIDs) > 0 {
+		ids := slices.Clone(partitionIDs)
+		slices.Sort(ids)
+		extras = append(extras, "partitions="+strings.Join(ids, ","))
+	}
+	return extras
+}
+
+func activeManifestPartitionIDs(m *model.PagePartitionManifest) []string {
+	if m == nil {
+		return nil
+	}
+	var ids []string
+	for _, e := range m.Entries {
+		if !e.Retired && e.PartitionID != "" {
+			ids = append(ids, e.PartitionID)
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func partitionManifestPath(lib *library.Library, pageType, hubSlug string, cards []model.SectionCard) string {
+	rev := ""
+	bookID := hubSlug
+	for _, c := range cards {
+		if rev == "" && strings.TrimSpace(c.RevisionID) != "" {
+			rev = strings.TrimSpace(c.RevisionID)
+		}
+		if bookID == hubSlug && strings.TrimSpace(c.BookID) != "" {
+			bookID = strings.TrimSpace(c.BookID)
+		}
+	}
+	if pageType == "source" {
+		if rev == "" {
+			rev = "latest"
+		}
+		return filepath.Join(lib.Root, "build", "reading", bookID, rev, "partitions.json")
+	}
+	return filepath.Join(lib.Root, "build", "partitions", hubSlug+".json")
+}
+
+func (b *build) manifestPathFor(ctx context.Context, pageType, hubSlug string, cards []model.SectionCard) string {
+	if pageType != "source" {
+		return partitionManifestPath(b.Lib, pageType, hubSlug, cards)
+	}
+	rev := ""
+	bookID := hubSlug
+	for _, c := range cards {
+		if rev == "" && strings.TrimSpace(c.RevisionID) != "" {
+			rev = strings.TrimSpace(c.RevisionID)
+		}
+		if strings.TrimSpace(c.BookID) != "" {
+			bookID = strings.TrimSpace(c.BookID)
+			break
+		}
+	}
+	if b.Meta != nil && (rev == "" || bookID == hubSlug) {
+		if bk, err := safeMeta(func() (*model.Book, error) { return b.Meta.GetBook(ctx, bookID) }); err == nil && bk != nil {
+			if rev == "" && strings.TrimSpace(bk.ActiveRevID) != "" {
+				rev = strings.TrimSpace(bk.ActiveRevID)
+			}
+		}
+	}
+	if rev == "" {
+		rev = "latest"
+	}
+	return filepath.Join(b.Lib.Root, "build", "reading", bookID, rev, "partitions.json")
+}
+
+func loadPartitionManifest(path string) (*model.PagePartitionManifest, bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return &model.PagePartitionManifest{Entries: []model.PagePartitionEntry{}}, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return &model.PagePartitionManifest{Entries: []model.PagePartitionEntry{}}, true, nil
+	}
+	var m model.PagePartitionManifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, true, fmt.Errorf("parse partition manifest %s: %w", path, err)
+	}
+	if m.Entries == nil {
+		m.Entries = []model.PagePartitionEntry{}
+	}
+	return &m, true, nil
+}
+
+func fingerprintMode(fp string) string {
+	for _, marker := range []string{"|mode=", "\nmode="} {
+		if idx := strings.LastIndex(fp, marker); idx >= 0 {
+			rest := fp[idx+len(marker):]
+			if cut := strings.IndexAny(rest, "\n| "); cut >= 0 {
+				rest = rest[:cut]
+			}
+			if mode := strings.TrimSpace(rest); mode != "" {
+				return mode
+			}
+		}
+	}
+	return ""
+}
+
+func isProtectedFullOrDeepPage(old *model.WikiPage) bool {
+	if old == nil {
+		return false
+	}
+	switch fingerprintMode(old.Frontmatter.BuildFingerprint) {
+	case "full", "deep":
+		return true
+	case "inspect", "preview":
+		return len(old.Frontmatter.Subpages) > 0
+	}
+	// Legacy machine-built pages carry a plain hash without an encoded mode;
+	// treat them as published (full) pages rather than downgrading them.
+	if strings.TrimSpace(old.Frontmatter.BuildFingerprint) != "" {
+		return true
+	}
+	return len(old.Frontmatter.Subpages) > 0
+}
+
+type partitionCandidate struct {
+	partitionID  string
+	slug         string
+	title        string
+	num          int
+	sectionIDs   map[string]bool
+	anchorIDs    map[string]bool
+	sourceHashes []string
+	legacy       bool
+}
+
+type partitionAssignment struct {
+	partitionID string
+	slug        string
+	title       string
+	num         int
+	sectionIDs  []string
+	anchorIDs   []string
+}
+
+type partitionPlan struct {
+	manifestPath  string
+	manifest      model.PagePartitionManifest
+	entries       []model.PagePartitionEntry
+	activeIDs     []string
+	assignments   []partitionAssignment
+	staleSlugs    []string
+	preserveSlugs map[string]bool
+}
+
+func setOf(values ...string) map[string]bool {
+	out := map[string]bool{}
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" {
+			out[v] = true
+		}
+	}
+	return out
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func overlapCount(a, b map[string]bool) int {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	n := 0
+	for k := range a {
+		if b[k] {
+			n++
+		}
+	}
+	return n
+}
+
+func (b *build) planPartitions(ctx context.Context, hubSlug, pageType string, schema model.PageTypeSchema, allCards []model.SectionCard, groups [][]model.SectionCard, titles []string) (*partitionPlan, error) {
+	manifestPath := b.manifestPathFor(ctx, pageType, hubSlug, allCards)
+	oldManifest, _, err := loadPartitionManifest(manifestPath)
+	if err != nil {
+		return nil, err
+	}
+	plan := &partitionPlan{
+		manifestPath: manifestPath,
+		manifest: model.PagePartitionManifest{
+			BookID: oldManifest.BookID, RevisionID: oldManifest.RevisionID,
+		},
+		preserveSlugs: map[string]bool{},
+	}
+	if len(allCards) > 0 {
+		if plan.manifest.BookID == "" {
+			plan.manifest.BookID = allCards[0].BookID
+		}
+		if plan.manifest.RevisionID == "" {
+			for _, c := range allCards {
+				if strings.TrimSpace(c.RevisionID) != "" {
+					plan.manifest.RevisionID = c.RevisionID
+					break
+				}
+			}
+		}
+	}
+	activeByPID := map[string]model.PagePartitionEntry{}
+	manifestSlugs := map[string]bool{}
+	maxNum := 0
+	for _, e := range oldManifest.Entries {
+		if e.SubpageNum > maxNum {
+			maxNum = e.SubpageNum
+		}
+		if e.Slug != "" {
+			manifestSlugs[e.Slug] = true
+		}
+		if !e.Retired && e.PartitionID != "" {
+			activeByPID[e.PartitionID] = e
+		}
+	}
+	dir := filepath.Join(b.Lib.WikiDir(), schema.Directory)
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return nil, readErr
+	}
+	prefix := hubSlug + "_d"
+	// Current card hashes map back to section IDs for matching legacy pages.
+	hashToSection := map[string]string{}
+	for _, c := range allCards {
+		if _, _, hErr := cardHashes([]model.SectionCard{c}); hErr == nil {
+			_, h, _ := cardHashes([]model.SectionCard{c})
+			if h != "" {
+				hashToSection[h] = c.SectionID
+			}
+		}
+	}
+	var candidates []*partitionCandidate
+	for _, e := range oldManifest.Entries {
+		if e.Retired || e.PartitionID == "" {
+			continue
+		}
+		c := &partitionCandidate{
+			partitionID: e.PartitionID, slug: e.Slug, title: e.Title, num: e.SubpageNum,
+			sectionIDs: setOf(e.SectionIDs...), anchorIDs: setOf(e.AnchorIDs...),
+		}
+		if p, pErr := readPage(b.Lib, filepath.Join(schema.Directory, e.Slug+".md")); pErr == nil && p != nil {
+			c.sourceHashes = append(c.sourceHashes, p.Frontmatter.SourceCardHashes...)
+			for _, h := range p.Frontmatter.SourceCardHashes {
+				if sid := hashToSection[h]; sid != "" {
+					c.sectionIDs[sid] = true
+				}
+			}
+			for _, id := range p.AnchorIDs {
+				if id != "" {
+					c.anchorIDs[id] = true
+				}
+			}
+			for _, id := range p.Frontmatter.Anchors {
+				if id != "" {
+					c.anchorIDs[id] = true
+				}
+			}
+		}
+		candidates = append(candidates, c)
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || filepath.Ext(ent.Name()) != ".md" {
+			continue
+		}
+		name := strings.TrimSuffix(ent.Name(), ".md")
+		if !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		numStr := strings.TrimPrefix(name, prefix)
+		if numStr == "" {
+			continue
+		}
+		if _, convErr := strconv.Atoi(numStr); convErr != nil {
+			continue
+		}
+		num, _ := strconv.Atoi(numStr)
+		if num > maxNum {
+			maxNum = num
+		}
+		if manifestSlugs[name] {
+			continue
+		}
+		page, pErr := readPage(b.Lib, filepath.Join(schema.Directory, ent.Name()))
+		if pErr != nil || page == nil {
+			continue
+		}
+		c := &partitionCandidate{
+			slug: name, num: num, legacy: true,
+			sectionIDs: setOf(), anchorIDs: setOf(),
+			sourceHashes: append([]string(nil), page.Frontmatter.SourceCardHashes...),
+		}
+		for _, h := range page.Frontmatter.SourceCardHashes {
+			if sid := hashToSection[h]; sid != "" {
+				c.sectionIDs[sid] = true
+			}
+		}
+		for _, id := range page.AnchorIDs {
+			if id != "" {
+				c.anchorIDs[id] = true
+			}
+		}
+		for _, id := range page.Frontmatter.Anchors {
+			if id != "" {
+				c.anchorIDs[id] = true
+			}
+		}
+		// Fallback: infer section/anchor overlap from the page's source cards.
+		if len(c.sectionIDs) == 0 && len(c.anchorIDs) == 0 {
+			for _, card := range allCards {
+				if card.SectionID != "" && strings.Contains(page.Body, card.SectionID) {
+					c.sectionIDs[card.SectionID] = true
+				}
+			}
+		}
+		candidates = append(candidates, c)
+	}
+	nextNum := maxNum + 1
+	assignedSlugs := map[string]bool{}
+	matchedOldPID := map[string]bool{}
+	usedLegacy := map[string]bool{}
+	var assignments []partitionAssignment
+	var groupSets []struct {
+		sections map[string]bool
+		anchors  map[string]bool
+		title    string
+		pid      string
+	}
+	for idx, group := range groups {
+		secSet := setOf()
+		ancSet := setOf()
+		for _, card := range group {
+			if card.SectionID != "" {
+				secSet[card.SectionID] = true
+			}
+			for _, cl := range card.Claims {
+				if cl.AnchorID != "" {
+					ancSet[cl.AnchorID] = true
+				}
+			}
+		}
+		secIDs := sortedKeys(secSet)
+		ancIDs := sortedKeys(ancSet)
+		pid := model.MintPersistentID("part", hubSlug, strings.Join(secIDs, "\x1f"), strings.Join(ancIDs, "\x1f"))
+		for slices.ContainsFunc(groupSets, func(g struct {
+			sections map[string]bool
+			anchors  map[string]bool
+			title    string
+			pid      string
+		}) bool {
+			return g.pid == pid
+		}) {
+			pid = model.MintPersistentID("part", hubSlug, pid, strconv.Itoa(idx))
+		}
+		title := fmt.Sprintf("%s：维度 %d", hubSlug, idx+1)
+		if idx < len(titles) && strings.TrimSpace(titles[idx]) != "" {
+			title = strings.TrimSpace(titles[idx])
+		}
+		groupSets = append(groupSets, struct {
+			sections map[string]bool
+			anchors  map[string]bool
+			title    string
+			pid      string
+		}{secSet, ancSet, title, pid})
+	}
+	// Map hashes of any current group to its section IDs so legacy pages
+	// recording a multi-card SourceCardHashes group still match by overlap.
+	groupHashSections := map[string]map[string]bool{}
+	groupHashAnchors := map[string]map[string]bool{}
+	for gi, group := range groups {
+		if gi >= len(groupSets) {
+			break
+		}
+		_, gh, hErr := cardHashes(group)
+		if hErr == nil && gh != "" {
+			groupHashSections[gh] = groupSets[gi].sections
+			groupHashAnchors[gh] = groupSets[gi].anchors
+		}
+	}
+	for _, cand := range candidates {
+		for _, h := range cand.sourceHashes {
+			if secs, ok := groupHashSections[h]; ok {
+				for sid := range secs {
+					cand.sectionIDs[sid] = true
+				}
+				if ancs := groupHashAnchors[h]; ancs != nil {
+					for aid := range ancs {
+						cand.anchorIDs[aid] = true
+					}
+				}
+			}
+		}
+	}
+	for _, g := range groupSets {
+		pid, secSet, ancSet, title := g.pid, g.sections, g.anchors, g.title
+		slug := ""
+		num := 0
+		if oldEntry, ok := activeByPID[pid]; ok {
+			slug = oldEntry.Slug
+			num = oldEntry.SubpageNum
+			matchedOldPID[pid] = true
+		} else {
+			// Legacy matching: unique section/anchor overlap, keep ambiguous pages.
+			bestScore := 0
+			var best []*partitionCandidate
+			for _, cand := range candidates {
+				if !cand.legacy || usedLegacy[cand.slug] {
+					continue
+				}
+				score := overlapCount(secSet, cand.sectionIDs) + overlapCount(ancSet, cand.anchorIDs)
+				if score <= 0 {
+					continue
+				}
+				if score > bestScore {
+					bestScore = score
+					best = []*partitionCandidate{cand}
+				} else if score == bestScore {
+					best = append(best, cand)
+				}
+			}
+			if len(best) == 1 {
+				cand := best[0]
+				slug = cand.slug
+				num = cand.num
+				usedLegacy[slug] = true
+			} else if len(best) > 1 {
+				for _, cand := range best {
+					plan.preserveSlugs[cand.slug] = true
+				}
+			}
+		}
+		if slug == "" || num == 0 {
+			// Fresh monotonically increasing _dN; retired numbers are never reused.
+			for {
+				slug = fmt.Sprintf("%s_d%d", hubSlug, nextNum)
+				num = nextNum
+				nextNum++
+				if !manifestSlugs[slug] && !assignedSlugs[slug] && !plan.preserveSlugs[slug] {
+					if _, statErr := os.Stat(filepath.Join(dir, slug+".md")); errors.Is(statErr, os.ErrNotExist) {
+						break
+					}
+				}
+			}
+		}
+		assignedSlugs[slug] = true
+		assignment := partitionAssignment{
+			partitionID: pid, slug: slug, title: title, num: num,
+			sectionIDs: sortedKeys(secSet), anchorIDs: sortedKeys(ancSet),
+		}
+		assignments = append(assignments, assignment)
+	}
+	// Build final entries: updated active entries + retired old entries + fresh legacy.
+	finalByPID := map[string]model.PagePartitionEntry{}
+	for _, a := range assignments {
+		finalByPID[a.partitionID] = model.PagePartitionEntry{
+			PartitionID: a.partitionID, SubpageNum: a.num, Slug: a.slug, Title: a.title,
+			SectionIDs: a.sectionIDs, AnchorIDs: a.anchorIDs, Retired: false,
+		}
+	}
+	for _, old := range oldManifest.Entries {
+		if old.PartitionID == "" {
+			continue
+		}
+		if _, activeNow := finalByPID[old.PartitionID]; activeNow {
+			continue
+		}
+		old.Retired = true
+		if old.Slug != "" && !assignedSlugs[old.Slug] {
+			plan.staleSlugs = append(plan.staleSlugs, old.Slug)
+		}
+		finalByPID[old.PartitionID] = old
+	}
+	for _, cand := range candidates {
+		if !cand.legacy {
+			continue
+		}
+		if usedLegacy[cand.slug] || assignedSlugs[cand.slug] || manifestSlugs[cand.slug] {
+			continue
+		}
+		if plan.preserveSlugs[cand.slug] {
+			continue
+		}
+		plan.staleSlugs = append(plan.staleSlugs, cand.slug)
+	}
+	var finalEntries []model.PagePartitionEntry
+	for _, e := range finalByPID {
+		finalEntries = append(finalEntries, e)
+	}
+	slices.SortFunc(finalEntries, func(a, c model.PagePartitionEntry) int {
+		if a.SubpageNum != c.SubpageNum {
+			return a.SubpageNum - c.SubpageNum
+		}
+		if a.PartitionID != c.PartitionID {
+			return strings.Compare(a.PartitionID, c.PartitionID)
+		}
+		return strings.Compare(a.Slug, c.Slug)
+	})
+	plan.entries = finalEntries
+	plan.manifest.Entries = finalEntries
+	plan.assignments = assignments
+	plan.activeIDs = activeManifestPartitionIDs(&plan.manifest)
+	slices.Sort(plan.staleSlugs)
+	plan.staleSlugs = slices.Compact(plan.staleSlugs)
+	return plan, nil
+}
+
+func (b *build) finalizePartitionPlan(ctx context.Context, schema model.PageTypeSchema, plan *partitionPlan) error {
+	if plan == nil {
+		return nil
+	}
+	wikiDir := b.Lib.WikiDir()
+	for _, stale := range plan.staleSlugs {
+		rel := filepath.Join(schema.Directory, stale+".md")
+		page, err := readPage(b.Lib, rel)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			continue
+		}
+		if wiki.HasHumanEdits(page) {
+			b.s4Mu.Lock()
+			if b.activeSlugs == nil {
+				b.activeSlugs = map[string]bool{}
+			}
+			b.activeSlugs[page.Slug] = true
+			b.s4Mu.Unlock()
+			continue
+		}
+		_ = archivePage(wikiDir, rel)
+	}
+	for slug := range plan.preserveSlugs {
+		b.s4Mu.Lock()
+		if b.activeSlugs == nil {
+			b.activeSlugs = map[string]bool{}
+		}
+		b.activeSlugs[slug] = true
+		b.s4Mu.Unlock()
+	}
+	if plan.manifestPath == "" {
+		return nil
+	}
+	data, err := json.MarshalIndent(plan.manifest, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(plan.manifestPath, append(data, '\n'))
+}
+
+func (b *build) hasPartitionArtifacts(schema model.PageTypeSchema, hubSlug string, old *model.WikiPage, manifestPath string) bool {
+	if _, err := os.Stat(manifestPath); err == nil {
+		return true
+	}
+	if old != nil && len(old.Frontmatter.Subpages) > 0 {
+		return true
+	}
+	dir := filepath.Join(b.Lib.WikiDir(), schema.Directory)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	prefix := hubSlug + "_d"
+	for _, ent := range entries {
+		if ent.IsDir() || filepath.Ext(ent.Name()) != ".md" {
+			continue
+		}
+		name := strings.TrimSuffix(ent.Name(), ".md")
+		if strings.HasPrefix(name, prefix) {
+			if _, err := strconv.Atoi(strings.TrimPrefix(name, prefix)); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTypeSchema, links []availableLink, extractedByBook map[string]int) error {
 	fm := p.fm
 	fm.Title = schema.TitlePrefix + fm.Title
@@ -895,8 +1803,17 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		b.s4Mu.Unlock()
 		return err
 	}
+	isSubpage := reSubpageSlug.MatchString(fm.Slug)
+	if b.mode == "inspect" && old != nil && isProtectedFullOrDeepPage(old) {
+		// Inspect is read-only over published full/deep pages and their subpages.
+		if b.Meta != nil {
+			return b.syncPage(ctx, old)
+		}
+		return nil
+	}
 	allCards := slices.Clone(p.cards)
 	dbActiveAnchors := map[string]bool{}
+	packEligibleAnchors := map[string]bool{}
 	var anchorStatusParts []string
 	if b.Meta != nil {
 		seenStatus := map[string]bool{}
@@ -906,10 +1823,22 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 					continue
 				}
 				seenStatus[cl.AnchorID] = true
-				a, aErr := b.Meta.GetAnchor(ctx, cl.AnchorID)
+				a, aErr := safeMeta(func() (*model.Anchor, error) { return b.Meta.GetAnchor(ctx, cl.AnchorID) })
 				if aErr == nil && a != nil && a.Status == model.AnchorActive {
+					// Active drifted anchors remain eligible for an explicit
+					// attribution_drift omission in evidence packs, but never for
+					// citable evidence contexts.
+					packEligibleAnchors[cl.AnchorID] = true
+				}
+				if aErr == nil && a != nil && a.Status == model.AnchorActive && !a.AttributionDrift {
 					dbActiveAnchors[cl.AnchorID] = true
-					anchorStatusParts = append(anchorStatusParts, cl.AnchorID+":1")
+					part := cl.AnchorID + ":1"
+					if h := attributionSnapshotHash(a.Attribution); h != "" {
+						part += ":attr=" + h
+					}
+					anchorStatusParts = append(anchorStatusParts, part)
+				} else if aErr == nil && a != nil && a.AttributionDrift {
+					anchorStatusParts = append(anchorStatusParts, cl.AnchorID+":drift")
 				} else {
 					anchorStatusParts = append(anchorStatusParts, cl.AnchorID+":0")
 				}
@@ -921,6 +1850,7 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 			for _, cl := range card.Claims {
 				if cl.AnchorID != "" {
 					dbActiveAnchors[cl.AnchorID] = true
+					packEligibleAnchors[cl.AnchorID] = true
 				}
 			}
 		}
@@ -938,11 +1868,32 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	if old != nil && old.Frontmatter.OnDemand {
 		fm.OnDemand = true
 	}
+	manifestPath := ""
+	manifestExists := false
+	var existingManifest *model.PagePartitionManifest
+	if !isSubpage {
+		manifestPath = b.manifestPathFor(ctx, fm.PageType, p.fm.Slug, allCards)
+		if m, exists, mErr := loadPartitionManifest(manifestPath); mErr == nil {
+			manifestExists = exists
+			if exists {
+				existingManifest = m
+			}
+		} else {
+			return mErr
+		}
+	}
+	prePartitionIDs := activeManifestPartitionIDs(existingManifest)
+	if isSubpage && p.partitionID != "" {
+		prePartitionIDs = []string{p.partitionID}
+	}
+	originalLinks := slices.Clone(links)
+	preExtras := b.pageFingerprintExtras(ctx, allCards, originalLinks, prePartitionIDs)
 	fm.BuildFingerprint = buildPageFingerprint(
 		fm, file, b.Lib.Prompts[file], b.Lib.Prompts["s4_patch.md"],
 		b.Lib.Config.LLM.StrongModel, b.Lib.Config.Library.OutputLanguage, schema.Description,
 		schema.Sections, b.Lib.WikiRules.StanceValues, b.Lib.WikiRules.EpistemicLabels,
-		b.Lib.WikiRules.RequireAnchorInClaim, strings.Join(anchorStatusParts, ","), maxCards, b.opts.Mode,
+		b.Lib.WikiRules.RequireAnchorInClaim, strings.Join(anchorStatusParts, ","), maxCards, b.mode,
+		preExtras...,
 	)
 
 	if old != nil && !b.opts.ForceRebuild && old.Frontmatter.SourceCardsHash == fm.SourceCardsHash &&
@@ -984,11 +1935,11 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	}
 
 	var hubSubpages []availableLink
-	isSubpage := reSubpageSlug.MatchString(fm.Slug)
-	if maxCards > 0 && len(allCards) > maxCards && !isSubpage {
-		var subgroups [][]model.SectionCard
-		var subNames []string
-		if fm.PageType == "source" && b.opts.Mode == "full" {
+	var partPlan *partitionPlan
+	var subgroups [][]model.SectionCard
+	var subNames []string
+	if !isSubpage && b.mode != "inspect" && maxCards > 0 && len(allCards) > maxCards {
+		if fm.PageType == "source" && (b.mode == "full" || b.mode == "deep") {
 			subgroups, subNames = splitSourceCards(fm.Title, allCards, maxCards)
 		} else if fm.PageType == "concept" || fm.PageType == "entity" || fm.PageType == "topic" || fm.PageType == "work" {
 			scopedForSplit := allCards
@@ -1003,63 +1954,71 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 				return splitErr
 			}
 		}
+	}
+	shouldPlan := !isSubpage && b.mode != "inspect" && (len(subgroups) >= 2 || manifestExists || b.hasPartitionArtifacts(schema, p.fm.Slug, old, manifestPath))
+	if shouldPlan {
+		var planGroups [][]model.SectionCard
+		var planTitles []string
 		if len(subgroups) >= 2 {
-			subSpecs := make([]pageSpec, len(subgroups))
-			fm.Subpages = make([]string, 0, len(subgroups))
-			for idx, subCards := range subgroups {
-				subSlug := fmt.Sprintf("%s_d%d", p.fm.Slug, idx+1)
-				subTitle := subNames[idx]
-				if subTitle == "" {
-					subTitle = fmt.Sprintf("%s：分论 %d", p.fm.Title, idx+1)
-				}
-				fm.Subpages = append(fm.Subpages, subSlug)
-				subSpecs[idx] = pageSpec{
-					fm: model.WikiFrontmatter{
-						Slug:     subSlug,
-						PageType: fm.PageType,
-						Title:    subTitle,
-						Topic:    p.fm.Topic,
-						Concepts: p.fm.Concepts,
-					},
-					cards:   subCards,
-					concept: p.concept,
-				}
-				hubSubpages = append(hubSubpages, availableLink{Slug: subSlug, Title: schema.TitlePrefix + subTitle, PageType: fm.PageType})
-			}
-			subErrs := make([]error, len(subSpecs))
-			var subWG sync.WaitGroup
-			for idx, sp := range subSpecs {
-				subWG.Go(func() {
-					if err := b.compilePage(ctx, sp, schema, links, extractedByBook); err != nil {
-						subErrs[idx] = fmt.Errorf("%s: %w", sp.fm.Slug, err)
-					}
-				})
-			}
-			subWG.Wait()
-			if err := errors.Join(subErrs...); err != nil {
-				return err
-			}
-			if b.opts.Mode != "preview" {
-				for k := len(subgroups) + 1; k <= 32; k++ {
-					staleRel := filepath.Join(schema.Directory, fmt.Sprintf("%s_d%d.md", p.fm.Slug, k))
-					stalePage, rErr := readPage(b.Lib, staleRel)
-					if rErr != nil {
-						if errors.Is(rErr, os.ErrNotExist) {
-							continue
-						}
-						break
-					}
-					if wiki.HasHumanEdits(stalePage) {
-						b.s4Mu.Lock()
-						b.activeSlugs[stalePage.Slug] = true
-						b.s4Mu.Unlock()
-						continue
-					}
-					_ = archivePage(b.Lib.WikiDir(), staleRel)
-				}
-			}
-			links = append(links, hubSubpages...)
+			planGroups, planTitles = subgroups, subNames
 		}
+		var planErr error
+		partPlan, planErr = b.planPartitions(ctx, p.fm.Slug, fm.PageType, schema, allCards, planGroups, planTitles)
+		if planErr != nil {
+			return planErr
+		}
+	}
+	if len(subgroups) >= 2 && partPlan != nil && len(partPlan.assignments) == len(subgroups) {
+		subSpecs := make([]pageSpec, len(subgroups))
+		fm.Subpages = make([]string, 0, len(subgroups))
+		for idx, subCards := range subgroups {
+			assign := partPlan.assignments[idx]
+			subSlug := assign.slug
+			subTitle := assign.title
+			if subTitle == "" {
+				subTitle = fmt.Sprintf("%s：分论 %d", p.fm.Title, idx+1)
+			}
+			fm.Subpages = append(fm.Subpages, subSlug)
+			subSpecs[idx] = pageSpec{
+				fm: model.WikiFrontmatter{
+					Slug:     subSlug,
+					PageType: fm.PageType,
+					Title:    subTitle,
+					Topic:    p.fm.Topic,
+					Concepts: p.fm.Concepts,
+				},
+				cards:       subCards,
+				concept:     p.concept,
+				partitionID: assign.partitionID,
+			}
+			hubSubpages = append(hubSubpages, availableLink{Slug: subSlug, Title: schema.TitlePrefix + subTitle, PageType: fm.PageType})
+		}
+		subErrs := make([]error, len(subSpecs))
+		var subWG sync.WaitGroup
+		for idx, sp := range subSpecs {
+			subWG.Go(func() {
+				if err := b.compilePage(ctx, sp, schema, originalLinks, extractedByBook); err != nil {
+					subErrs[idx] = fmt.Errorf("%s: %w", sp.fm.Slug, err)
+				}
+			})
+		}
+		subWG.Wait()
+		if err := errors.Join(subErrs...); err != nil {
+			return err
+		}
+		links = append(links, hubSubpages...)
+	} else if partPlan != nil {
+		fm.Subpages = nil
+	}
+	if partPlan != nil {
+		// Store the planned member partition IDs in the hub fingerprint.
+		fm.BuildFingerprint = buildPageFingerprint(
+			fm, file, b.Lib.Prompts[file], b.Lib.Prompts["s4_patch.md"],
+			b.Lib.Config.LLM.StrongModel, b.Lib.Config.Library.OutputLanguage, schema.Description,
+			schema.Sections, b.Lib.WikiRules.StanceValues, b.Lib.WikiRules.EpistemicLabels,
+			b.Lib.WikiRules.RequireAnchorInClaim, strings.Join(anchorStatusParts, ","), maxCards, b.mode,
+			b.pageFingerprintExtras(ctx, allCards, originalLinks, partPlan.activeIDs)...,
+		)
 	}
 	workIDs := b.workIDMap(ctx)
 	libraryBooks, secCounts, zones := b.libraryMetaCache(ctx)
@@ -1107,6 +2066,10 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 			if len(changed) > 0 {
 				inputs = sampleWithWorkZones(changed, maxCards, workIDs, zones)
 			} else {
+				// Link-map/fingerprint refresh with no changed cards needs a clean
+				// full compile; incremental patch expects changed-card input.
+				file = "s4_compile.md"
+				existing = ""
 				inputs = p.cards
 			}
 		}
@@ -1116,6 +2079,7 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 			inputs = narrowed
 		}
 	}
+	packsInputs := filterCardsToActiveAnchors(inputs, packEligibleAnchors, b.Lib.WikiRules.RequireAnchorInClaim)
 	inputs = filterCardsToActiveAnchors(inputs, dbActiveAnchors, b.Lib.WikiRules.RequireAnchorInClaim)
 	type bookCoverage struct {
 		BookID            string `json:"book_id"`
@@ -1183,6 +2147,7 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		}
 		return ""
 	}
+	evidencePacks, packsOmittedAnchors, packsOmittedCount := b.buildEvidencePacks(ctx, packsInputs, sourceLabel)
 	var evidenceContexts []map[string]any
 	var omittedEvidence []map[string]string
 	seenCtxAnchors := map[string]bool{}
@@ -1211,34 +2176,22 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 					})
 					continue
 				}
-				if a, aErr := b.Meta.GetAnchor(ctx, cl.AnchorID); aErr == nil && a != nil && a.Status == model.AnchorActive && a.BlockID != "" {
-					if win, wErr := b.Meta.GetAttributionWindow(ctx, a.BlockID, 2); wErr == nil && win != nil {
-						var before, after []string
-						for _, blk := range win.Before {
-							before = append(before, blk.RawText)
-						}
-						for _, blk := range win.After {
-							after = append(after, blk.RawText)
-						}
-						evidenceContexts = append(evidenceContexts, map[string]any{
-							"anchor_id":    cl.AnchorID,
-							"book_title":   win.Book.Title,
-							"source_label": sourceLabel(card.BookID, win.Book.Title),
-							"section_path": win.Section.HeadingPath,
-							"before":       before,
-							"exact":        a.Exact,
-							"target_block": win.Target.RawText,
-							"after":        after,
-						})
-						continue
-					}
+				contextMap, reason := b.evidenceContextForAnchor(ctx, cl.AnchorID, card.BookID, sourceLabel(card.BookID, ""))
+				if contextMap != nil {
+					contextMap["book_title"] = firstNonEmptyString(fmt.Sprint(contextMap["book_title"]), "")
+					contextMap["source_label"] = firstNonEmptyString(fmt.Sprint(contextMap["source_label"]), sourceLabel(card.BookID, ""))
+					evidenceContexts = append(evidenceContexts, contextMap)
+					continue
+				}
+				if reason == "" {
+					reason = "window_unavailable"
 				}
 				omittedContexts++
 				omittedEvidence = append(omittedEvidence, map[string]string{
 					"anchor_id":   cl.AnchorID,
 					"card_id":     card.CardID,
 					"proposition": cl.Proposition,
-					"reason":      "window_unavailable",
+					"reason":      reason,
 				})
 			}
 		}
@@ -1248,11 +2201,18 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		"description": schema.Description, "sections": schema.Sections,
 		"existing_body": existing, "cards": inputs, "available_links": links,
 		"hub_subpages": hubSubpages, "removed_anchors": removedAnchors, "removed_cards_count": removedCardsCount,
-		"build_mode": b.opts.Mode, "book_coverage": coverage,
+		"build_mode": b.mode, "book_coverage": coverage,
 		"language": b.Lib.Config.Library.OutputLanguage,
 	}
 	if len(evidenceContexts) > 0 {
 		payloadMap["evidence_contexts"] = evidenceContexts
+	}
+	if len(evidencePacks) > 0 {
+		payloadMap["evidence_packs"] = evidencePacks
+	}
+	if len(packsOmittedAnchors) > 0 {
+		payloadMap["evidence_packs_omitted"] = packsOmittedCount
+		payloadMap["evidence_packs_omitted_anchors"] = packsOmittedAnchors
 	}
 	if len(bookSources) > 0 {
 		payloadMap["book_sources"] = bookSources
@@ -1268,6 +2228,12 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	formatInstr := "输出完整 Markdown 正文，按 sections 使用 ## 标题。区分原文明示、跨书归纳与无直接证据；严禁将内部字段名（如 book_coverage/endorse/refute/report）写成双链或英文代码标签，立场请用“作者主张/批驳/转述”。仅使用所给证据的真实 ID，不要生成脚注定义，也不要用反引号包裹脚注 `[^a_xxxx]`。正文论述默认用“凝练转述 + [^a_xxxx]”，仅在独立引文块或关键定义处写 {{quote:a_xxxx}}，严禁在 {{quote:a_xxxx}} 外再套引号或紧跟 [^a_xxxx]。请在正文中自然地用 [[slug|标题]] 链接相关概念、主题和来源，只能使用 available_links 中的其他页面，严禁写成 `\\[[` 转义形式。"
 	if len(omittedEvidence) > 0 {
 		formatInstr += " 注意：evidence_contexts_omitted_anchors 中列出的高风险断言未能附上完整归因窗口，引用时须格外审慎或明确标注待核实，切勿擅自断定作者立场。"
+	}
+	if len(evidencePacks) > 0 {
+		formatInstr += " 编研时优先参考 evidence_packs：按 definitions/supporting/qualifiers/counterarguments 组装定义、支持、限定条件与反方/反例；每个块记录保留 zone/contributor/contributor_role/block_kind/text 与关联 footnotes。缺少关键支持证据或归属漂移时应缩窄或悬置断言，并在正文诚实标注，不得脑补或越过限定条件。"
+		if packsOmittedCount > 0 {
+			formatInstr += " evidence_packs_omitted_anchors 已列出因批次上限未展开的锚点，不得把未展开视为不存在。"
+		}
 	}
 	if len(b.Lib.WikiRules.EpistemicLabels) > 0 {
 		formatInstr += " 认识论标签请使用：" + strings.Join(b.Lib.WikiRules.EpistemicLabels, "、") + "。"
@@ -1331,7 +2297,15 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 	if err != nil && !(old == nil && errors.Is(err, os.ErrNotExist)) {
 		return err
 	}
-	return b.savePageScoped(ctx, rel, latest, fm, body, hashes, allowedAnchors)
+	if err := b.savePageScoped(ctx, rel, latest, fm, body, hashes, allowedAnchors); err != nil {
+		return err
+	}
+	if partPlan != nil {
+		if err := b.finalizePartitionPlan(ctx, schema, partPlan); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 var (

@@ -2,6 +2,7 @@ package hnsw
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -165,7 +166,7 @@ func TestPersistenceReload(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("graph file missing: %v", err)
 	}
-	if _, err := os.Stat(path + ".meta.json"); err != nil {
+	if _, err := os.Stat(rowPath(path)); err != nil {
 		t.Fatalf("metadata sidecar missing: %v", err)
 	}
 	if err := store.Close(); err != nil {
@@ -252,7 +253,7 @@ func TestDeleteLastNodeThenUpsertAndNestedSavePath(t *testing.T) {
 	if reloaded.Len() != 1 {
 		t.Fatalf("nested reload Len = %d, want 1", reloaded.Len())
 	}
-	if _, err := os.Stat(path + ".meta.json"); err != nil {
+	if _, err := os.Stat(rowPath(path)); err != nil {
 		t.Fatalf("original sidecar missing: %v", err)
 	}
 }
@@ -306,17 +307,26 @@ func TestHasAndProvenanceMismatch(t *testing.T) {
 	_ = reopened.Close()
 
 	// Tamper manifest provenance to differ from .space.json -> Open must reject!
-	mfBytes, err := os.ReadFile(manifestPath(path))
+	mfPath, spPath := path+".manifest.json", path+".space.json"
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		mfPath = filepath.Join(path, "manifest.json")
+		spPath = mfPath
+	}
+	mfBytes, err := os.ReadFile(mfPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var mf storeManifest
+	var mf map[string]any
 	if err := json.Unmarshal(mfBytes, &mf); err != nil {
 		t.Fatal(err)
 	}
-	mf.Provenance.Model = "tampered-model"
+	key := "provenance"
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		key = "space_meta"
+	}
+	mf[key].(map[string]any)["model"] = "tampered-model"
 	badMF, _ := json.Marshal(mf)
-	if err := os.WriteFile(manifestPath(path), badMF, 0o644); err != nil {
+	if err := os.WriteFile(mfPath, badMF, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open(path); err == nil {
@@ -324,13 +334,68 @@ func TestHasAndProvenanceMismatch(t *testing.T) {
 	}
 
 	// Restore valid manifest, then tamper .space.json -> digest check must reject!
-	if err := os.WriteFile(manifestPath(path), mfBytes, 0o644); err != nil {
+	if err := os.WriteFile(mfPath, mfBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(spacePath(path), []byte(`{"provider":"openai","base_url":"https://api.example.com/v1","model":"tampered","input_version":"v2","dim":3}`), 0o644); err != nil {
+	if err := os.WriteFile(spPath, []byte(`{"provider":"openai","base_url":"https://api.example.com/v1","model":"tampered","input_version":"v2","dim":3}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Open(path); err == nil {
 		t.Fatal("expected Open to reject tampered .space.json digest")
+	}
+}
+
+func rowPath(path string) string {
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		return filepath.Join(path, "rows.jsonl")
+	}
+	return path + ".meta.json"
+}
+
+func TestLazyBatch(t *testing.T) {
+	s, path := newStore(t)
+	items := []BatchItem{{ID: "a", Vec: []float32{1, 0}}, {ID: "b", Vec: []float32{0, 1}}}
+	if err := s.BatchUpsert(items); err != nil {
+		t.Fatal(err)
+	}
+	items[1].Vec = []float32{1, 1}
+	if err := s.BatchUpsert(items); err != nil || s.Len() != 2 {
+		t.Fatal(err)
+	}
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+	data := path
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		data = filepath.Join(path, "vectors.bin")
+	}
+	if err := os.WriteFile(data, []byte("bad"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lazy, err := OpenLazy(path)
+	if err != nil || lazy.Len() != 2 || lazy.Provenance().Dim != 2 {
+		t.Fatal(err)
+	}
+	if err := lazy.EnsureLoaded(); err == nil {
+		t.Fatal("corrupt graph loaded")
+	}
+}
+
+func TestFilteredLargeGraphExactTies(t *testing.T) {
+	s := NewMemoryStore()
+	items := make([]BatchItem, 5002)
+	for i := range items {
+		book := "target"
+		if i%2 == 0 {
+			book = "excluded"
+		}
+		items[i] = BatchItem{ID: fmt.Sprintf("%05d", len(items)-i), Vec: []float32{1, 0}, Meta: map[string]string{"book_id": book}}
+	}
+	if err := s.BatchUpsert(items); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := s.Search([]float32{1, 0}, 2, []string{"target"})
+	if err != nil || len(hits) != 2 || hits[0].DocID != "00001" || hits[1].DocID != "00003" {
+		t.Fatal(hits, err)
 	}
 }

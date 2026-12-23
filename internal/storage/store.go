@@ -151,6 +151,14 @@ type MetaStore interface {
 	ListBacklinksForAnchor(ctx context.Context, anchorID string) ([]model.Backlink, error)
 	ListBacklinksForBlock(ctx context.Context, blockID string) ([]model.Backlink, error)
 
+	// Derived index of the published reading graph.
+	ReplaceBookReadingGraph(ctx context.Context, bookID string, units []model.EvidenceUnit, edges []model.EvidenceEdge) error
+	DeleteBookReadingGraph(ctx context.Context, bookID string) error
+	ListUnitsByBook(ctx context.Context, bookID string) ([]model.EvidenceUnit, error)
+	ListUnitsBySection(ctx context.Context, sectionID string) ([]model.EvidenceUnit, error)
+	ListEdgesByBook(ctx context.Context, bookID string) ([]model.EvidenceEdge, error)
+	ListEdgesByUnit(ctx context.Context, unitID string) ([]model.EvidenceEdge, error)
+
 	// Rebuildable Derived Card & Claim Indexes
 	UpsertCard(ctx context.Context, card model.SectionCard, contributor string) error
 	ReplaceBookCards(ctx context.Context, bookID string, cards []model.SectionCard, contributorBySection map[string]string) error
@@ -341,4 +349,25 @@ func RRFMergeWeighted(lists [][]SearchHit, weights []float64, k, limit, maxPerBo
 		}
 	}
 	return out
+}
+
+// BatchItem is a single vector mutation. Stores copy caller-owned slices and maps.
+type BatchItem struct {
+	ID   string
+	Vec  []float32
+	Meta map[string]string
+}
+
+func VectorHit(id string, meta map[string]string, score float64) SearchHit {
+	hit := SearchHit{DocID: meta["doc_id"], Kind: meta["kind"], BookID: meta["book_id"], BookTitle: meta["book_title"], SectionID: meta["section_id"], BlockID: meta["block_id"], AnchorID: meta["anchor_id"], PageLabel: meta["page_label"], Snippet: meta["snippet"], Score: score, Source: "semantic"}
+	if hit.DocID == "" {
+		hit.DocID = id
+	}
+	if hit.Kind == "" {
+		hit.Kind = "section"
+	}
+	if hit.SectionID == "" {
+		hit.SectionID = id
+	}
+	return hit
 }

@@ -52,6 +52,10 @@ func newRootCmd() *cobra.Command {
 		newBooksCmd(opts),
 		newBuildCmd(opts),
 		newMapCmd(opts),
+		newMindmapCmd(opts),
+		newMatrixCmd(opts),
+		newSyntopicalCmd(opts),
+		newImpactCmd(opts),
 		newWikiCmd(opts),
 		newQueryCmd(opts),
 		newLintCmd(opts),
@@ -338,9 +342,10 @@ func newReadCmd(opts *cliOptions) *cobra.Command {
 }
 
 func newReindexCmd(opts *cliOptions) *cobra.Command {
-	return &cobra.Command{
+	var reembed bool
+	cmd := &cobra.Command{
 		Use:   "reindex",
-		Short: "Destroy .ardea/ and rebuild all indexes from source and build files",
+		Short: "Replay verified local shards and rebuild indexes offline (no model calls)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, err := service.Open(opts.libraryDir, service.WithSkipAllIndexes())
@@ -352,7 +357,7 @@ func newReindexCmd(opts *cliOptions) *cobra.Command {
 			if _, err := workspace.MigrateLegacyWorkspace(svc.Lib.Root); err != nil {
 				return err
 			}
-			res, err := svc.Reindex(context.Background())
+			res, err := svc.ReindexWithOptions(cmd.Context(), service.ReindexOptions{Reembed: reembed})
 			if err != nil {
 				return err
 			}
@@ -364,6 +369,8 @@ func newReindexCmd(opts *cliOptions) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&reembed, "reembed", false, "Regenerate vectors from existing cards and Doc-IR (may incur embedding charges, never runs Chat). For missing inputs, run ardea build.")
+	return cmd
 }
 
 func newBooksCmd(opts *cliOptions) *cobra.Command {
@@ -493,6 +500,9 @@ func newBuildCmd(opts *cliOptions) *cobra.Command {
 		Use:   "build",
 		Short: "Run LLM-Wiki S1-S4 pipeline (cards, concept merge, map, wiki pages)",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if strings.EqualFold(strings.TrimSpace(mode), "preview") {
+				fmt.Fprintln(os.Stderr, "[notice] build mode 'preview' is deprecated; use 'inspect' instead")
+			}
 			var svcOpts []service.Option
 			if budget > 0 {
 				svcOpts = append(svcOpts, service.WithBudget(budget))
@@ -537,7 +547,7 @@ func newBuildCmd(opts *cliOptions) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&mode, "mode", "full", "Build mode: full|preview")
+	cmd.Flags().StringVar(&mode, "mode", "full", "Build mode: inspect|full|deep (preview accepted as legacy alias for inspect)")
 	cmd.Flags().Float64Var(&budget, "budget", 0, "Maximum USD budget override (<=0 uses ardea.toml default)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Estimate token and USD cost without calling LLM")
 	cmd.Flags().StringSliceVar(&bookIDs, "book", nil, "Limit build to specific book_id(s)")
@@ -1214,4 +1224,176 @@ func newPluginsCmd(opts *cliOptions) *cobra.Command {
 		group.AddCommand(&cobra.Command{Use: action + " <id>", Args: cobra.ExactArgs(1), RunE: edit})
 	}
 	return group
+}
+
+func newMindmapCmd(opts *cliOptions) *cobra.Command {
+	var format string
+	cmd := &cobra.Command{
+		Use:   "mindmap <book_id>",
+		Short: "Display or export a book's projected mindmap",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir, service.WithSkipBleve())
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+			bk, err := svc.Meta.GetBook(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			mm, err := pipeline.LoadBookMindmap(svc.Lib, bk.BookID, bk.ActiveRevID)
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(mm)
+			}
+			switch strings.ToLower(strings.TrimSpace(format)) {
+			case "", "summary":
+				fmt.Printf("Mindmap: %s (lens=%s, %d nodes, %d edges)\n", mm.Title, mm.Lens, len(mm.Nodes), len(mm.Edges))
+				for _, n := range mm.Nodes {
+					fmt.Printf("- [%s | %s] %s\n", n.NodeKind, n.Display.Label, n.Title)
+				}
+			case "markmap":
+				fmt.Print(export.ExportMindmapMarkmap(*mm))
+			case "canvas":
+				raw, err := export.ExportMindmapCanvas(*mm)
+				if err != nil {
+					return err
+				}
+				_, err = os.Stdout.Write(append(raw, '\n'))
+				return err
+			default:
+				return fmt.Errorf("unsupported mindmap format %q (summary|markmap|canvas)", format)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&format, "format", "summary", "Output format: summary|markmap|canvas")
+	return cmd
+}
+
+func newMatrixCmd(opts *cliOptions) *cobra.Command {
+	var format string
+	cmd := &cobra.Command{
+		Use:   "matrix <book_id>",
+		Short: "Display or export a book's projected 2D matrix",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir, service.WithSkipBleve())
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+			bk, err := svc.Meta.GetBook(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			mx, err := pipeline.LoadBookMatrix(svc.Lib, bk.BookID, bk.ActiveRevID)
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(mx)
+			}
+			switch strings.ToLower(strings.TrimSpace(format)) {
+			case "", "markdown", "md":
+				fmt.Print(export.ExportMatrixMarkdown(*mx))
+			case "html":
+				fmt.Print(export.ExportMatrixHTML(*mx))
+			default:
+				return fmt.Errorf("unsupported matrix format %q (markdown|html)", format)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&format, "format", "markdown", "Output format: markdown|html")
+	return cmd
+}
+
+func newSyntopicalCmd(opts *cliOptions) *cobra.Command {
+	var (
+		bookIDs []string
+		issues  []string
+		terms   []string
+		scope   scopeFlags
+	)
+	cmd := &cobra.Command{
+		Use:   "syntopical <question>",
+		Short: "Build a question-triggered cross-book syntopical matrix",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir)
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+			rep, err := newEngine(svc).SyntopicalMatrix(cmd.Context(), pipeline.SyntopicalOptions{
+				Question: args[0],
+				Issues:   issues,
+				Terms:    terms,
+				BookIDs:  bookIDs,
+				Scope:    scope.scope(),
+			})
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(rep)
+			}
+			fmt.Printf("Syntopical Matrix (%d issues, %d scope books)\n", len(rep.Issues), len(rep.ScopeBooks))
+			for _, iss := range rep.Issues {
+				for _, cell := range iss.Cells {
+					fmt.Printf("- [%s x %s] %s: %s\n", cell.Issue, cell.WorkID, cell.Status, cell.Display.Label)
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringSliceVar(&bookIDs, "book", nil, "Restrict to specific book_id(s)")
+	cmd.Flags().StringSliceVar(&issues, "issue", nil, "Explicit comparative issue(s)")
+	cmd.Flags().StringSliceVar(&terms, "term", nil, "Comparative term seed(s)")
+	scope.register(cmd)
+	return cmd
+}
+
+func newImpactCmd(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "impact [book_id]",
+		Short: "Show pending cross-book alignments or the read-only impact diff for a book",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			svc, err := service.Open(opts.libraryDir, service.WithSkipBleve())
+			if err != nil {
+				return err
+			}
+			defer svc.Close()
+			if len(args) == 0 {
+				pending, err := pipeline.ListPendingAlignments(svc.Lib)
+				if err != nil {
+					return err
+				}
+				if opts.jsonOutput {
+					return printJSON(pending)
+				}
+				if len(pending.BookIDs) == 0 {
+					fmt.Println("No pending cross-book alignments.")
+					return nil
+				}
+				fmt.Printf("Pending alignments (%d): %s\n", len(pending.BookIDs), strings.Join(pending.BookIDs, ", "))
+				return nil
+			}
+			rep, err := newEngine(svc).ComputeBookImpact(cmd.Context(), args[0])
+			if err != nil {
+				return err
+			}
+			if opts.jsonOutput {
+				return printJSON(rep)
+			}
+			fmt.Printf("Impact for %s: %d affected pages, %d attribution drifts, %d gap candidates, %d counterevidence candidates\n",
+				rep.BookID, len(rep.AffectedPages), len(rep.AttributionDrifts), len(rep.GapCandidates), len(rep.CounterevidenceCandidates))
+			return nil
+		},
+	}
 }

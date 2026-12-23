@@ -628,12 +628,19 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 						})
 
 					case "build":
+						if st.DefaultMode == "" || st.DefaultMode == "preview" {
+							st.DefaultMode = "inspect"
+						}
 						settingRow(tok, "默认整理深度", "书库 AI 整理的默认方式", func() {
-							v.Choice(&st.DefaultMode, []string{"preview", "full"}, func(m string) string {
-								if m == "full" {
+							v.Choice(&st.DefaultMode, []string{"inspect", "full", "deep"}, func(m string) string {
+								switch m {
+								case "full":
+									return "全文建库"
+								case "deep":
 									return "深度精读"
+								default:
+									return "快速检视"
 								}
-								return "快速概览"
 							})
 						})
 						settingRow(tok, "单节切分长度上限", "长章节切分时的最大字符数", func() {

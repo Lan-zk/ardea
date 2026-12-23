@@ -10,17 +10,19 @@ import (
 type AuthorStance string
 
 const (
-	StanceEndorse   AuthorStance = "endorse"
-	StanceReport    AuthorStance = "report"
-	StanceRefute    AuthorStance = "refute"
-	StanceIronic    AuthorStance = "ironic"
-	StanceUncertain AuthorStance = "uncertain"
+	StanceEndorse       AuthorStance = "endorse"
+	StanceReport        AuthorStance = "report"
+	StanceRefute        AuthorStance = "refute"
+	StanceIronic        AuthorStance = "ironic"
+	StanceNotApplicable AuthorStance = "not_applicable"
+	StanceUnknown       AuthorStance = "unknown"
+	StanceUncertain     AuthorStance = "uncertain"
 )
 
-// ValidAuthorStance reports whether s is one of the 5 allowed stance values.
+// ValidAuthorStance reports whether s is one of the allowed stance values.
 func ValidAuthorStance(s AuthorStance) bool {
 	switch s {
-	case StanceEndorse, StanceReport, StanceRefute, StanceIronic, StanceUncertain:
+	case StanceEndorse, StanceReport, StanceRefute, StanceIronic, StanceUncertain, StanceNotApplicable, StanceUnknown:
 		return true
 	default:
 		return false
@@ -57,6 +59,7 @@ const EmbedInputVersion = "v2"
 
 // Claim is a structured proposition tied to a verified verbatim anchor.
 type Claim struct {
+	ClaimID            string                  `json:"claim_id,omitempty"`
 	Proposition        string                  `json:"proposition"`
 	Proposer           string                  `json:"proposer"`
 	AuthorStance       AuthorStance            `json:"author_stance"`
@@ -68,6 +71,7 @@ type Claim struct {
 
 // SectionCard is the intermediate knowledge unit bridging books and Wiki pages.
 type SectionCard struct {
+	UnitIDs     []string  `json:"unit_ids,omitempty"`
 	CardID      string    `json:"card_id"`
 	BookID      string    `json:"book_id"`
 	RevisionID  string    `json:"revision_id"`

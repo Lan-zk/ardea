@@ -164,7 +164,7 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 	var cards []model.SectionCard
 	relevantCards := 0
 	var selectedCards []model.SectionCard
-	var blockIDs []string
+	var blockCandidates []queryBlockCandidate
 	var windows []*storage.AttributionWindow
 	var hasUnresolvedAnaphor bool
 	wantedBooks := map[string]bool{}
@@ -193,21 +193,72 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 			}
 		}
 		selectedCards = selectQueryCards(cards, terms, 5)
-		blockIDs, err = e.queryBlockIDsScoped(ctx, question, lexicalQuery, bookIDs, restricted)
+		blockCandidates, err = e.queryBlockCandidatesScoped(ctx, question, lexicalQuery, bookIDs, restricted)
 		if err != nil {
 			return nil, err
 		}
-		if len(blockIDs) == 0 {
-			blockIDs = e.blockIDsFromCards(ctx, selectedCards)
+		if len(blockCandidates) == 0 {
+			for _, id := range e.blockIDsFromCards(ctx, selectedCards) {
+				blockCandidates = append(blockCandidates, queryBlockCandidate{
+					BlockID:   id,
+					MatchKind: retrieval.MatchKindBlock,
+				})
+			}
 		}
-		if len(blockIDs) > 0 && e.Meta != nil {
-			blockIDs, hasUnresolvedAnaphor = e.expandContiguousArgumentBlocks(ctx, blockIDs, question)
+		if len(blockCandidates) > 0 && e.Meta != nil {
+			// Keep contiguous same-heading argument block selection intact for genuinely
+			// matched blocks; navigation-only section hits must not silently expand into
+			// "matched" body blocks.
+			var matchedIDs []string
+			for _, c := range blockCandidates {
+				if c.MatchKind == retrieval.MatchKindBlock {
+					matchedIDs = append(matchedIDs, c.BlockID)
+				}
+			}
+			if len(matchedIDs) > 0 {
+				expanded, unresolved := e.expandContiguousArgumentBlocks(ctx, matchedIDs, question)
+				hasUnresolvedAnaphor = unresolved
+				byID := make(map[string]queryBlockCandidate, len(blockCandidates))
+				for _, c := range blockCandidates {
+					if prev, ok := byID[c.BlockID]; !ok || (prev.MatchKind != retrieval.MatchKindBlock && c.MatchKind == retrieval.MatchKindBlock) {
+						byID[c.BlockID] = c
+					}
+				}
+				merged := make([]queryBlockCandidate, 0, len(expanded)+len(blockCandidates))
+				seenMerged := map[string]bool{}
+				for _, id := range expanded {
+					if seenMerged[id] {
+						continue
+					}
+					seenMerged[id] = true
+					if c, ok := byID[id]; ok {
+						merged = append(merged, c)
+					} else {
+						merged = append(merged, queryBlockCandidate{BlockID: id, MatchKind: retrieval.MatchKindBlock})
+					}
+				}
+				// Preserve navigation-only candidates that were not part of matched expansion.
+				for _, c := range blockCandidates {
+					if c.MatchKind == retrieval.MatchKindSectionNav && !seenMerged[c.BlockID] {
+						seenMerged[c.BlockID] = true
+						merged = append(merged, c)
+					}
+				}
+				blockCandidates = merged
+			}
 		}
-		for _, blockID := range blockIDs {
+		matchedBlocks := map[string]bool{}
+		for _, c := range blockCandidates {
+			if c.MatchKind == retrieval.MatchKindBlock {
+				matchedBlocks[c.BlockID] = true
+			}
+		}
+		navOnly := map[string]string{}
+		for _, c := range blockCandidates {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			w, err := e.Meta.GetAttributionWindow(ctx, blockID, window)
+			w, err := e.Meta.GetAttributionWindow(ctx, c.BlockID, window)
 			if err != nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
@@ -219,7 +270,13 @@ func (e *Engine) Query(ctx context.Context, opts QueryOptions) (*QueryResult, er
 					continue
 				}
 				windows = append(windows, w)
+				if c.MatchKind == retrieval.MatchKindSectionNav && !matchedBlocks[c.BlockID] {
+					navOnly[c.BlockID] = c.SectionID
+				}
 			}
+		}
+		if len(navOnly) > 0 {
+			ctx = withNavOnlyBlocks(ctx, navOnly)
 		}
 	}
 	var outOfScopeHints []string
@@ -512,7 +569,32 @@ func (e *Engine) queryBlockIDs(ctx context.Context, question string, bookIDs []s
 	return e.queryBlockIDsScoped(ctx, question, question, bookIDs, len(bookIDs) > 0)
 }
 
+// queryBlockCandidate keeps the match classification and section identity of a fused
+// block hit so navigation-only section hits stay distinguishable from matched body blocks.
+type queryBlockCandidate struct {
+	BlockID   string
+	SectionID string
+	MatchKind retrieval.SectionMatchKind
+}
+
+// queryBlockIDsScoped returns fused block IDs (backward-compatible projection).
 func (e *Engine) queryBlockIDsScoped(ctx context.Context, rawQuestion, lexicalQuery string, bookIDs []string, restricted bool) ([]string, error) {
+	candidates, err := e.queryBlockCandidatesScoped(ctx, rawQuestion, lexicalQuery, bookIDs, restricted)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var ids []string
+	for _, c := range candidates {
+		if c.BlockID != "" && !seen[c.BlockID] {
+			seen[c.BlockID] = true
+			ids = append(ids, c.BlockID)
+		}
+	}
+	return ids, nil
+}
+
+func (e *Engine) queryBlockCandidatesScoped(ctx context.Context, rawQuestion, lexicalQuery string, bookIDs []string, restricted bool) ([]queryBlockCandidate, error) {
 	if restricted && len(bookIDs) == 0 {
 		return nil, nil
 	}
@@ -553,23 +635,48 @@ func (e *Engine) queryBlockIDsScoped(ctx context.Context, rawQuestion, lexicalQu
 			}
 		}
 	}
+	metaByKey := map[string]queryBlockCandidate{}
 	// Resolve section hits to their best matching block while preserving block-level diversity
-	// across distinct blocks within the same section before weighted RRF fusion.
+	// across distinct blocks within the same section and keeping navigation-only hits distinct
+	// from genuinely matched body blocks during weighted RRF fusion.
 	resolveBlockHits := func(hits []storage.SearchHit) []storage.SearchHit {
 		out := make([]storage.SearchHit, 0, len(hits))
 		for _, h := range hits {
 			id := h.BlockID
+			match := retrieval.SectionBlockMatch{
+				SectionID: h.SectionID,
+				MatchKind: retrieval.MatchKindBlock,
+				Matched:   true,
+			}
 			if (id == "" || h.Kind == "section") && h.SectionID != "" {
-				if resolved, _ := retrieval.ResolveSectionBlocks(ctx, e.Meta, h.SectionID, rawQuestion, 1); len(resolved) > 0 {
-					id = resolved[0].BlockID
+				match = retrieval.ResolveSectionBlockMatch(ctx, e.Meta, h.SectionID, rawQuestion, 1)
+				if len(match.Blocks) > 0 {
+					id = match.Blocks[0].BlockID
 				}
 			}
 			if id == "" {
 				continue
 			}
 			h.BlockID = id
-			h.SectionID = "" // key RRF by BlockID to preserve intra-section block diversity
 			h.DocID = id
+			if match.MatchKind == retrieval.MatchKindSectionNav {
+				// Preserve SectionID and MatchKind; keying RRF by SectionID keeps a zero-overlap
+				// navigation-only body[0] distinct from an ordinary matched block hit.
+				h.SectionID = match.SectionID
+				h.Kind = string(retrieval.MatchKindSectionNav)
+				metaByKey[match.SectionID] = queryBlockCandidate{
+					BlockID:   id,
+					SectionID: match.SectionID,
+					MatchKind: retrieval.MatchKindSectionNav,
+				}
+			} else {
+				h.SectionID = "" // key matched RRF by BlockID to preserve intra-section block diversity
+				h.Kind = "block"
+				metaByKey[id] = queryBlockCandidate{
+					BlockID:   id,
+					MatchKind: retrieval.MatchKindBlock,
+				}
+			}
 			out = append(out, h)
 		}
 		return out
@@ -588,22 +695,61 @@ func (e *Engine) queryBlockIDsScoped(ctx context.Context, rawQuestion, lexicalQu
 		k, 6, 0,
 	)
 	seen := map[string]bool{}
-	var ids []string
+	var candidates []queryBlockCandidate
 	for _, h := range fused {
-		if h.BlockID != "" && !seen[h.BlockID] {
-			seen[h.BlockID] = true
-			ids = append(ids, h.BlockID)
+		key := h.SectionID
+		if key == "" {
+			key = h.BlockID
+		}
+		if key == "" {
+			key = h.DocID
+		}
+		cand, ok := metaByKey[key]
+		if !ok {
+			if h.BlockID == "" {
+				continue
+			}
+			cand = queryBlockCandidate{BlockID: h.BlockID, MatchKind: retrieval.MatchKindBlock}
+		}
+		if cand.BlockID == "" {
+			continue
+		}
+		dedupe := string(cand.MatchKind) + "|" + cand.SectionID + "|" + cand.BlockID
+		if seen[dedupe] {
+			continue
+		}
+		seen[dedupe] = true
+		candidates = append(candidates, cand)
+	}
+	return candidates, nil
+}
+
+// resolvedSectionBlock records the concrete block plus whether it was a genuine match or
+// only a section-level navigation clue.
+type resolvedSectionBlock struct {
+	BlockID   string
+	SectionID string
+	MatchKind retrieval.SectionMatchKind
+}
+
+func (e *Engine) bestSectionBlock(ctx context.Context, sectionID, question string) resolvedSectionBlock {
+	match := retrieval.ResolveSectionBlockMatch(ctx, e.Meta, sectionID, question, 1)
+	if len(match.Blocks) > 0 {
+		return resolvedSectionBlock{
+			BlockID:   match.Blocks[0].BlockID,
+			SectionID: match.SectionID,
+			MatchKind: match.MatchKind,
 		}
 	}
-	return ids, nil
+	return resolvedSectionBlock{
+		BlockID:   e.firstBlockID(ctx, sectionID),
+		SectionID: strings.TrimSpace(sectionID),
+		MatchKind: retrieval.MatchKindSectionNav,
+	}
 }
 
 func (e *Engine) bestBlockID(ctx context.Context, sectionID, question string) string {
-	resolved, _ := retrieval.ResolveSectionBlocks(ctx, e.Meta, sectionID, question, 1)
-	if len(resolved) > 0 {
-		return resolved[0].BlockID
-	}
-	return e.firstBlockID(ctx, sectionID)
+	return e.bestSectionBlock(ctx, sectionID, question).BlockID
 }
 
 func (e *Engine) firstBlockID(ctx context.Context, sectionID string) string {
@@ -689,10 +835,31 @@ func (e *Engine) queryPromptContextScoped(ctx context.Context, bookIDs []string,
 	return e.queryPromptContextScopedWithQRefs(ctx, bookIDs, restricted, allCards, wikiSections, cards, windows, nil, nil)
 }
 
+type navOnlyBlocksKey struct{}
+
+func withNavOnlyBlocks(ctx context.Context, navOnly map[string]string) context.Context {
+	if len(navOnly) == 0 {
+		return ctx
+	}
+	copied := make(map[string]string, len(navOnly))
+	for k, v := range navOnly {
+		copied[k] = v
+	}
+	return context.WithValue(ctx, navOnlyBlocksKey{}, copied)
+}
+
+func navOnlyBlocksFromContext(ctx context.Context) map[string]string {
+	if ctx == nil {
+		return nil
+	}
+	m, _ := ctx.Value(navOnlyBlocksKey{}).(map[string]string)
+	return m
+}
+
 func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs []string, restricted bool, allCards []model.SectionCard, wikiSections []string, cards []model.SectionCard, windows []*storage.AttributionWindow, ephemeralQRefs map[string]workspace.QueryRef, qrefTitles map[string]string) string {
 	var b strings.Builder
 	if e.Meta != nil {
-		items := retrieval.BuildBookChannelCoverage(ctx, e.Meta, allCards, bookIDs, restricted)
+		items := retrieval.BuildBookChannelCoverageWithVector(ctx, e.Meta, e.Vector, allCards, bookIDs, restricted)
 		if len(items) > 0 || restricted {
 			b.WriteString(retrieval.FormatCoverageSummary(items, restricted))
 		}
@@ -754,31 +921,43 @@ func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs 
 	if len(windows) > 0 {
 		anchorCache := map[string][]model.Anchor{}
 		docCache := map[string]*model.CanonicalDocument{}
+		navOnly := navOnlyBlocksFromContext(ctx)
 		var wb strings.Builder
 		wb.WriteString("\n## 原典归因窗口（Attribution Windows）\n")
 		includedWindows := 0
 		for _, w := range windows {
+			navSecID := navOnly[w.Target.BlockID]
+			isNavOnly := navSecID != ""
 			var entry strings.Builder
 			fmt.Fprintf(&entry, "\n### 《%s》 — %s（%s）\n",
 				w.Book.Title, strings.Join(w.Section.HeadingPath, " / "), FormatSectionAttribution(w.Section))
+			if isNavOnly {
+				if navSecID == "" {
+					navSecID = w.Section.SectionID
+				}
+				fmt.Fprintf(&entry, "命中类型：章节级语义导航（section_navigation_only；section_id=%s；未与问题字面重合，首段仅作导航，尚未定位相关原段；可用 read_section(book_id=%s, section_id=%s) 查看本节，不得将本段当作直接匹配原段引用）\n",
+					navSecID, w.Book.BookID, navSecID)
+			}
 			if w.Target.PageLabel != "" {
 				fmt.Fprintf(&entry, "页码：%s\n", w.Target.PageLabel)
 			}
 			seenAnchors := map[string]bool{}
-			if w.Anchor != nil {
+			if !isNavOnly && w.Anchor != nil {
 				seenAnchors[w.Anchor.AnchorID] = true
 				fmt.Fprintf(&entry, "可用锚点：[^%s] 原文：%q\n", w.Anchor.AnchorID, w.Anchor.Exact)
 			}
-			for _, a := range e.anchorsForBlock(ctx, anchorCache, w.Book.BookID, w.Target.BlockID) {
-				if seenAnchors[a.AnchorID] {
-					continue
+			if !isNavOnly {
+				for _, a := range e.anchorsForBlock(ctx, anchorCache, w.Book.BookID, w.Target.BlockID) {
+					if seenAnchors[a.AnchorID] {
+						continue
+					}
+					seenAnchors[a.AnchorID] = true
+					fmt.Fprintf(&entry, "可用锚点：[^%s] 原文：%q\n", a.AnchorID, a.Exact)
 				}
-				seenAnchors[a.AnchorID] = true
-				fmt.Fprintf(&entry, "可用锚点：[^%s] 原文：%q\n", a.AnchorID, a.Exact)
 			}
 			var pendingQRef workspace.QueryRef
 			var hasPendingQRef bool
-			if ephemeralQRefs != nil {
+			if !isNavOnly && ephemeralQRefs != nil {
 				if qref, ok := e.mintEphemeralQRef(w, docCache); ok {
 					pendingQRef = qref
 					hasPendingQRef = true
@@ -792,9 +971,12 @@ func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs 
 					fmt.Fprintf(&entry, "前文：%s\n", blk.RawText)
 				}
 			}
-			if hasPendingQRef {
+			switch {
+			case isNavOnly:
+				fmt.Fprintf(&entry, "命中段（导航线索 block=%s）：%s\n", w.Target.BlockID, w.Target.RawText)
+			case hasPendingQRef:
 				fmt.Fprintf(&entry, "命中段（block=%s, 整段引用=[^%s]）：%s\n", w.Target.BlockID, pendingQRef.QRefID, w.Target.RawText)
-			} else {
+			default:
 				fmt.Fprintf(&entry, "命中段（block=%s）：%s\n", w.Target.BlockID, w.Target.RawText)
 			}
 			for _, blk := range w.After {

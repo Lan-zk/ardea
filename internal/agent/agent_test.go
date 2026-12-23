@@ -676,11 +676,12 @@ func TestAgentHardeningPromptProtocolLedgerAndSemanticGate(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Vector.Upsert(secs[0].SectionID, make([]float32, 64), map[string]string{"book_id": book1, "section_id": secs[0].SectionID}); err != nil {
-		t.Fatal(err)
-	}
 	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
 	localProv := &llm.CompositeProvider{Chat: nonStream, UseLocal: true, Local: llm.NewLocalEmbedder(64)}
+	navVecs := localProv.Local.EmbedTexts([]string{"xyzzy_nonexistent_term"})
+	if err := svc.Vector.Upsert(secs[0].SectionID, navVecs[0], map[string]string{"book_id": book1, "section_id": secs[0].SectionID}); err != nil {
+		t.Fatal(err)
+	}
 	ledgerNav := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, localProv, []string{book1}, true, 1)
 	outNav, _, err := ledgerNav.toolSearchPassages(ctx, "xyzzy_nonexistent_term", nil, false, false, "", 4)
 	if err != nil {
@@ -912,11 +913,12 @@ func TestAgentToolOutputContractsSearchWindowPaginationWikiClaims(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Vector.Upsert(longSecID, make([]float32, 64), map[string]string{"book_id": longBookID, "section_id": longSecID}); err != nil {
-		t.Fatal(err)
-	}
 	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
 	localProv := &llm.CompositeProvider{Chat: &nonStreamChatProvider{reply: "ok"}, UseLocal: true, Local: llm.NewLocalEmbedder(64)}
+	longVecs := localProv.Local.EmbedTexts([]string{"zzzz_no_lexical_overlap"})
+	if err := svc.Vector.Upsert(longSecID, longVecs[0], map[string]string{"book_id": longBookID, "section_id": longSecID}); err != nil {
+		t.Fatal(err)
+	}
 	navLedger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, localProv, []string{longBookID}, true, 1)
 	navOut, _, err := navLedger.toolSearchPassages(ctx, "zzzz_no_lexical_overlap", nil, false, false, longBookID, 4)
 	if err != nil {

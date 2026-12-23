@@ -15,6 +15,8 @@ import (
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage/bleve"
+	"github.com/Lan-zk/ardea/internal/storage/hnsw"
+	"github.com/Lan-zk/ardea/internal/storage/sqlite"
 	"github.com/Lan-zk/ardea/internal/workspace"
 )
 
@@ -392,6 +394,9 @@ func (s *Service) syncImport(ctx context.Context, doc *model.CanonicalDocument, 
 	if err = os.Rename(mapPath, mapPath+".stale"); err != nil && !os.IsNotExist(err) {
 		return err
 	}
+	if err = s.updateCommitments(id, reparse); err != nil {
+		return err
+	}
 	return removeIfPresent(log)
 }
 
@@ -416,24 +421,60 @@ func (s *Service) recoverPendingTransactions(ctx context.Context) error {
 	if len(tombs) == 0 && len(logs) == 0 {
 		return nil
 	}
-	// CLI reindex normally skips opening live indexes. Borrow handles only for recovery.
-	if s.Meta == nil {
-		tmp := &Service{Lib: s.Lib}
-		if err = tmp.reopenStores(nil); err != nil {
+	// Never import old graphs or open possibly damaged SQLite/Bleve during
+	// recovery. Seed only the active books needed for map pruning in scratch.
+	root := s.Lib.Root
+	scratch, err := os.MkdirTemp(root, ".ardea.staging-recovery-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(scratch)
+	tmp := &Service{Lib: s.Lib, skipAllIndexes: true}
+	defer tmp.Close()
+	tmp.Meta, err = sqlite.Open(filepath.Join(scratch, "meta.sqlite"))
+	if err != nil {
+		return err
+	}
+	tmp.Lexical, err = bleve.Open(filepath.Join(scratch, "bleve"))
+	if err != nil {
+		return err
+	}
+	tmp.Vector, err = hnsw.Open(filepath.Join(scratch, "vectors.hnsw"))
+	if err != nil {
+		return err
+	}
+	state, err := loadRevisions(s.Lib)
+	if err != nil {
+		return err
+	}
+	for id, rec := range state.Books {
+		if _, deleting := tombs[id]; deleting || rec.Deleted {
+			continue
+		}
+		doc, err := readDocument(s.Lib.DocIRPath(id, rec.ActiveRev))
+		if err != nil {
 			return err
 		}
-		defer tmp.Close()
-		return tmp.recoverPendingTransactions(ctx)
-	}
-	if s.Lexical == nil {
-		idx, err := bleve.Open(s.Lib.BlevePath())
-		if err != nil {
-			return fmt.Errorf("open bleve for pending transaction: %w", err)
+		if err = tmp.Meta.UpsertDocument(ctx, doc); err != nil {
+			return err
 		}
-		defer idx.Close()
-		tmp := &Service{Lib: s.Lib, Meta: s.Meta, Vector: s.Vector, Lexical: idx}
-		return tmp.recoverPendingTransactions(ctx)
 	}
+	if err = tmp.applyPending(ctx, tombs, logs); err != nil {
+		return err
+	}
+	// Invalidate the disposable cache even if a subsequent replay fails.
+	if err = removeIfPresent(filepath.Join(root, ".ardea", "generation.json")); err != nil {
+		return err
+	}
+	if s.skipAllIndexes {
+		return nil
+	}
+	_, err = s.reindexLocked(ctx, ReindexOptions{})
+	return err
+}
+
+func (s *Service) applyPending(ctx context.Context, tombs map[string]bookTombstone, logs []string) error {
+	var err error
 	for _, tb := range tombs {
 		if _, err = s.finishDeletion(ctx, tb); err != nil {
 			return err

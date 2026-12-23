@@ -201,19 +201,46 @@ func ExtractUnicodeTerms(q string) []string {
 	return terms
 }
 
-// ResolveSectionBlocks selects up to maxBlocks most relevant non-heading blocks
+// SectionMatchKind classifies how a section-level hit was resolved to a concrete block.
+type SectionMatchKind string
+
+const (
+	// MatchKindBlock means at least one in-section body block actually overlapped the
+	// query terms and the returned block is a genuine matched body block.
+	MatchKindBlock SectionMatchKind = "matched_block"
+	// MatchKindSectionNav means the section hit had zero lexical overlap with any body
+	// block; the returned block (normally body[0]) is only a chapter/section-level
+	// navigation clue and must not be presented as a matched quotation.
+	MatchKindSectionNav SectionMatchKind = "section_navigation_only"
+)
+
+// SectionBlockMatch carries structured section-hit resolution results so callers cannot
+// accidentally discard whether the resolved block actually matched the query.
+type SectionBlockMatch struct {
+	SectionID string
+	Blocks    []model.Block
+	Matched   bool
+	MatchKind SectionMatchKind
+}
+
+// ResolveSectionBlockMatch selects up to maxBlocks most relevant non-heading blocks
 // within sectionID using within-section inverse-block-frequency weighting of query terms.
-// When no block matches any query term, it returns the first non-heading block with matched=false.
-func ResolveSectionBlocks(ctx context.Context, meta storage.MetaStore, sectionID, rawQuestion string, maxBlocks int) ([]model.Block, bool) {
-	if meta == nil || strings.TrimSpace(sectionID) == "" {
-		return nil, false
+// It always preserves SectionID and distinguishes a genuine matched block
+// (MatchKindBlock) from a zero-overlap navigation-only fallback (MatchKindSectionNav).
+func ResolveSectionBlockMatch(ctx context.Context, meta storage.MetaStore, sectionID, rawQuestion string, maxBlocks int) SectionBlockMatch {
+	res := SectionBlockMatch{
+		SectionID: strings.TrimSpace(sectionID),
+		MatchKind: MatchKindSectionNav,
+	}
+	if meta == nil || res.SectionID == "" {
+		return res
 	}
 	if maxBlocks <= 0 {
 		maxBlocks = 1
 	}
-	blocks, err := meta.ListSectionBlocks(ctx, sectionID)
+	blocks, err := meta.ListSectionBlocks(ctx, res.SectionID)
 	if err != nil || len(blocks) == 0 {
-		return nil, false
+		return res
 	}
 	var body []model.Block
 	for _, b := range blocks {
@@ -222,11 +249,13 @@ func ResolveSectionBlocks(ctx context.Context, meta storage.MetaStore, sectionID
 		}
 	}
 	if len(body) == 0 {
-		return []model.Block{blocks[0]}, false
+		res.Blocks = []model.Block{blocks[0]}
+		return res
 	}
 	terms := ExtractUnicodeTerms(rawQuestion)
 	if len(terms) == 0 {
-		return []model.Block{body[0]}, false
+		res.Blocks = []model.Block{body[0]}
+		return res
 	}
 
 	lowered := make([]string, len(body))
@@ -268,7 +297,8 @@ func ResolveSectionBlocks(ctx context.Context, meta storage.MetaStore, sectionID
 		}
 	}
 	if len(hits) == 0 {
-		return []model.Block{body[0]}, false
+		res.Blocks = []model.Block{body[0]}
+		return res
 	}
 	sort.SliceStable(hits, func(i, j int) bool {
 		if hits[i].score != hits[j].score {
@@ -281,21 +311,67 @@ func ResolveSectionBlocks(ctx context.Context, meta storage.MetaStore, sectionID
 	for i := 0; i < limit; i++ {
 		out = append(out, hits[i].blk)
 	}
-	return out, true
+	res.Blocks = out
+	res.Matched = true
+	res.MatchKind = MatchKindBlock
+	return res
+}
+
+// ResolveSectionBlocks selects up to maxBlocks most relevant non-heading blocks
+// within sectionID using within-section inverse-block-frequency weighting of query terms.
+// When no block matches any query term, it returns the first non-heading block with matched=false.
+// Deprecated wrapper kept for backward compatibility; prefer ResolveSectionBlockMatch.
+func ResolveSectionBlocks(ctx context.Context, meta storage.MetaStore, sectionID, rawQuestion string, maxBlocks int) ([]model.Block, bool) {
+	match := ResolveSectionBlockMatch(ctx, meta, sectionID, rawQuestion, maxBlocks)
+	return match.Blocks, match.Matched
 }
 
 // BookCoverage describes a book's actual extraction and retrieval channel status.
+// Existing fields (ExtractedSections, TotalSections, IndexOnly, Channel) are preserved for
+// compatibility; the orthogonal fields disclose each coverage dimension separately so
+// skipped non-content sections and card-only state are never mistaken for vector coverage.
 type BookCoverage struct {
 	BookID            string
 	Title             string
-	ExtractedSections int
-	TotalSections     int
+	ExtractedSections int // distinct sections that have an extracted card (raw, compatibility field)
+	TotalSections     int // all parsed sections including skipped non-content sections (compatibility field)
 	IndexOnly         bool
 	Channel           string
+
+	EligibleSections    int  // content sections eligible for extraction/indexing (excludes skipped non-content)
+	SkippedSections     int  // non-content sections excluded from the eligible denominator
+	ParsedSections      int  // eligible sections with at least one parsed block in metadata
+	LexicalIndexed      int  // eligible sections available to the rebuildable lexical channel
+	VectorIndexed       int  // eligible sections actually present in the vector index when verified
+	InterpretedSections int  // eligible sections that have an extracted section card
+	VectorKnown         bool // true when a vector index was supplied and VectorIndexed was probed
+}
+
+// isSkippedCoverageSection reports whether a section is non-content material that must not
+// count in the coverage denominator (zones, bibliography, index, TOC, copyright, etc.).
+func isSkippedCoverageSection(sec model.Section) bool {
+	zone := strings.ToLower(strings.TrimSpace(sec.Zone))
+	if zone == "bibliography" || zone == "index" {
+		return true
+	}
+	return model.IsNonContentSection(sec.HeadingPath, sec.Title, 0)
 }
 
 // BuildBookChannelCoverage summarizes per-book extraction counts and active retrieval channels.
+// It cannot probe a vector index, so VectorKnown stays false and vector readiness is never
+// inferred from card counts; use BuildBookChannelCoverageWithVector when a VectorIndex exists.
 func BuildBookChannelCoverage(ctx context.Context, meta storage.MetaStore, cards []model.SectionCard, bookIDs []string, restricted bool) []BookCoverage {
+	return buildBookChannelCoverage(ctx, meta, nil, cards, bookIDs, restricted)
+}
+
+// BuildBookChannelCoverageWithVector behaves like BuildBookChannelCoverage, but probes vec.Has
+// per eligible section so VectorIndexed reflects the actual vector index rather than card counts.
+// When vec is nil it falls back to BuildBookChannelCoverage semantics (VectorKnown=false).
+func BuildBookChannelCoverageWithVector(ctx context.Context, meta storage.MetaStore, vec storage.VectorIndex, cards []model.SectionCard, bookIDs []string, restricted bool) []BookCoverage {
+	return buildBookChannelCoverage(ctx, meta, vec, cards, bookIDs, restricted)
+}
+
+func buildBookChannelCoverage(ctx context.Context, meta storage.MetaStore, vec storage.VectorIndex, cards []model.SectionCard, bookIDs []string, restricted bool) []BookCoverage {
 	if meta == nil {
 		return nil
 	}
@@ -324,33 +400,91 @@ func BuildBookChannelCoverage(ctx context.Context, meta storage.MetaStore, cards
 		if restricted && !wanted[bk.BookID] {
 			continue
 		}
-		extCount := len(extracted[bk.BookID])
+		extractedSet := extracted[bk.BookID]
+		extCount := len(extractedSet)
 		secs, sErr := meta.ListSections(ctx, bk.BookID, bk.ActiveRevID)
 		total := 0
 		if sErr == nil {
 			total = len(secs)
 		}
-		var channel string
-		switch {
-		case bk.IndexOnly:
-			channel = "仅词法（index_only，已退出自动语义召回）"
-		case extCount == 0:
-			channel = "仅词法（未构建卡片/向量）"
-		case total > 0 && extCount < total:
-			channel = "部分语义+全词法（抽样/未全量构建）"
-		default:
-			channel = "语义+词法"
+		eligible, skipped, parsed, interpreted := 0, 0, 0, 0
+		vecIndexed := 0
+		vectorKnown := vec != nil
+		if sErr != nil {
+			// Section enumeration failed: keep legacy counts and avoid inventing a denominator.
+			interpreted = extCount
+		} else {
+			for _, sec := range secs {
+				if isSkippedCoverageSection(sec) {
+					skipped++
+					continue
+				}
+				eligible++
+				if blks, bErr := meta.ListSectionBlocks(ctx, sec.SectionID); bErr == nil && len(blks) > 0 {
+					parsed++
+				}
+				if extractedSet[sec.SectionID] {
+					interpreted++
+				}
+				if vec != nil && vec.Has(sec.SectionID) {
+					vecIndexed++
+				}
+			}
 		}
+		// Lexical indexing is built directly from parsed canonical blocks; MetaStore has no
+		// per-section lexical probe, so parsed eligible sections are the honest lexical count.
+		lexicalIndexed := parsed
+		channel := coverageChannel(bk.IndexOnly, total, eligible, interpreted, vecIndexed, vectorKnown)
 		out = append(out, BookCoverage{
-			BookID:            bk.BookID,
-			Title:             bk.Title,
-			ExtractedSections: extCount,
-			TotalSections:     total,
-			IndexOnly:         bk.IndexOnly,
-			Channel:           channel,
+			BookID:              bk.BookID,
+			Title:               bk.Title,
+			ExtractedSections:   extCount,
+			TotalSections:       total,
+			IndexOnly:           bk.IndexOnly,
+			Channel:             channel,
+			EligibleSections:    eligible,
+			SkippedSections:     skipped,
+			ParsedSections:      parsed,
+			LexicalIndexed:      lexicalIndexed,
+			VectorIndexed:       vecIndexed,
+			InterpretedSections: interpreted,
+			VectorKnown:         vectorKnown,
 		})
 	}
 	return out
+}
+
+func coverageChannel(indexOnly bool, total, eligible, interpreted, vecIndexed int, vectorKnown bool) string {
+	if indexOnly {
+		return "仅词法（index_only，已退出自动语义召回）"
+	}
+	denom := eligible
+	if denom == 0 {
+		denom = total
+	}
+	if vectorKnown {
+		switch {
+		case vecIndexed == 0 && interpreted == 0:
+			return "仅词法（未构建卡片/向量）"
+		case vecIndexed == 0:
+			return fmt.Sprintf("仅词法（有卡片但无向量索引；卡片 %d/%d 节）", interpreted, denom)
+		case denom > 0 && vecIndexed < denom:
+			return fmt.Sprintf("部分语义+全词法（向量 %d/%d 节）", vecIndexed, denom)
+		case denom > 0 && interpreted < denom:
+			return fmt.Sprintf("语义+词法（卡片 %d/%d 节）", interpreted, denom)
+		default:
+			return "语义+词法"
+		}
+	}
+	// Without a vector index the vector state is unknown; never infer it from card count.
+	switch {
+	case interpreted == 0:
+		return "仅词法（未构建卡片/向量）"
+	case denom > 0 && interpreted < denom:
+		return fmt.Sprintf("部分语义+全词法（卡片 %d/%d 节；向量未核验；抽样/未全量构建）", interpreted, denom)
+	default:
+		return fmt.Sprintf("语义+词法（卡片 %d/%d 节；向量未核验）", interpreted, denom)
+	}
 }
 
 // FormatCoverageSummary formats BookCoverage items into a human- and LLM-readable report.
@@ -362,15 +496,41 @@ func FormatCoverageSummary(items []BookCoverage, restricted bool) string {
 		return b.String()
 	}
 	for _, it := range items {
-		if it.TotalSections > 0 {
-			fmt.Fprintf(&b, "- 《%s》(%s): 已抽取 %d/%d 节 | 渠道：%s\n",
-				it.Title, it.BookID, it.ExtractedSections, it.TotalSections, it.Channel)
-		} else {
-			fmt.Fprintf(&b, "- 《%s》(%s): 已抽取 %d/未知 节 | 渠道：%s\n",
-				it.Title, it.BookID, it.ExtractedSections, it.Channel)
+		denom := it.EligibleSections
+		if denom == 0 && it.SkippedSections == 0 {
+			denom = it.TotalSections
 		}
+		extracted := it.InterpretedSections
+		if extracted == 0 && it.ExtractedSections > 0 && it.TotalSections == 0 {
+			// Section enumeration unavailable; fall back to raw card count.
+			extracted = it.ExtractedSections
+		}
+		if denom > 0 {
+			if it.SkippedSections > 0 {
+				fmt.Fprintf(&b, "- 《%s》(%s): 已抽取 %d/%d 节（跳过非正文 %d 节） | 渠道：%s",
+					it.Title, it.BookID, extracted, denom, it.SkippedSections, it.Channel)
+			} else {
+				fmt.Fprintf(&b, "- 《%s》(%s): 已抽取 %d/%d 节 | 渠道：%s",
+					it.Title, it.BookID, extracted, denom, it.Channel)
+			}
+			b.WriteString(coverageDetailSuffix(it, denom))
+		} else {
+			fmt.Fprintf(&b, "- 《%s》(%s): 已抽取 %d/未知 节 | 渠道：%s",
+				it.Title, it.BookID, extracted, it.Channel)
+		}
+		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+func coverageDetailSuffix(it BookCoverage, denom int) string {
+	var vector string
+	if it.VectorKnown {
+		vector = fmt.Sprintf("向量 %d/%d 节", it.VectorIndexed, denom)
+	} else {
+		vector = "向量未核验"
+	}
+	return fmt.Sprintf(" | 覆盖明细：解析 %d/%d 节 · 词法 %d/%d 节 · %s", it.ParsedSections, denom, it.LexicalIndexed, denom, vector)
 }
 
 // ContiguousHeadingSections returns sectionID along with up to one preceding and one

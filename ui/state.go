@@ -30,7 +30,7 @@ type LibraryEntry struct {
 }
 
 type uiState struct {
-	active      string // "library" | "wiki" | "map" | "outputs" | "health" | "reader" | "thread" | "onboarding" | "settings"
+	active      string // "library" | "wiki" | "map" | "book_mindmap" | "outputs" | "health" | "reader" | "thread" | "onboarding" | "settings"
 	sidebarOpen bool
 	openTabs    []string
 	status      string
@@ -66,6 +66,7 @@ type uiState struct {
 	wiki           views.WikiViewState
 	search         views.SearchViewState
 	mapState       views.MapViewState
+	bookMindmap    views.BookMindmapViewState
 	outputs        views.OutputsViewState
 	health         views.HealthViewState
 	reader         views.ReaderViewState
@@ -182,7 +183,7 @@ func newUIState(lib *library.Library) uiState {
 			FilterKind: "all",
 		},
 		health: views.HealthViewState{
-			BuildMode: "preview",
+			BuildMode: "inspect",
 			VectorOK:  true,
 		},
 		reader: views.ReaderViewState{
@@ -255,8 +256,8 @@ func (st *uiState) applyLibraryConfig(lib *library.Library) {
 	st.settings.EmbedBaseURL = lib.Config.Embedding.BaseURL
 	st.settings.EmbedModel = lib.Config.Embedding.Model
 	st.settings.DefaultMode = lib.Config.Build.DefaultMode
-	if st.settings.DefaultMode == "" {
-		st.settings.DefaultMode = "preview"
+	if st.settings.DefaultMode == "" || st.settings.DefaultMode == "preview" {
+		st.settings.DefaultMode = "inspect"
 	}
 	if lib.Config.Build.SectionMaxRune > 0 {
 		st.settings.MaxPageTokens = fmt.Sprintf("%d", lib.Config.Build.SectionMaxRune)
@@ -629,6 +630,11 @@ func (a *App) refreshAll() {
 		a.m.health.VectorOK = true
 		exp := a.svc.ExpectedVectorSpace()
 		a.m.health.VectorMessage = fmt.Sprintf("向量模型一致：%s (%s)", exp.Model, exp.Provider)
+	}
+	if pending, pErr := pipeline.ListPendingAlignments(a.svc.Lib); pErr == nil && pending != nil {
+		a.m.health.PendingAlignments = append([]string(nil), pending.BookIDs...)
+	} else {
+		a.m.health.PendingAlignments = nil
 	}
 
 	// Refresh plugin/parser settings state.
@@ -1860,11 +1866,15 @@ func friendlyVectorError(err error) string {
 	}
 	msg := err.Error()
 	lower := strings.ToLower(msg)
-	if strings.Contains(lower, "provenance metadata") || strings.Contains(lower, "ardea reindex") {
-		return "当前向量索引元数据不完整，请点击右侧「重建索引」。"
-	}
-	if strings.Contains(lower, "mismatch") || strings.Contains(lower, "dim") {
-		return "当前向量索引与所选模型不一致，请点击右侧「重建索引」。"
+	switch {
+	case strings.Contains(lower, "missing_embed_inputs"), strings.Contains(lower, "ardea build"):
+		return "缺少原文或卡片，请先运行 ardea build 重建输入。"
+	case strings.Contains(lower, "vector_space_mismatch"), strings.Contains(lower, "vector space mismatch"), strings.Contains(lower, "dim"):
+		return "向量空间与当前模型不一致。请恢复原配置，或运行 ardea reindex --reembed 重新生成向量（可能收费）。"
+	case strings.Contains(lower, "--reembed"), strings.Contains(lower, "replay_missing_shards"), strings.Contains(lower, "replay_corrupt_shard"):
+		return "向量分片缺失或损坏。请恢复备份，或运行 ardea reindex --reembed 补建向量（可能收费）。"
+	case strings.Contains(lower, "provenance metadata"), strings.Contains(lower, "ardea reindex"):
+		return "索引缓存不完整，请点击「重建索引」离线回放本地分片（ardea reindex）。"
 	}
 	return msg
 }

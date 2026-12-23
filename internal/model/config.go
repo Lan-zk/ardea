@@ -1,14 +1,17 @@
 package model
 
+import "fmt"
+
 // LibraryConfig maps to ardea.toml at the root of a library directory.
 type LibraryConfig struct {
-	Version   int               `toml:"version" json:"version"`
-	Library   LibraryMetaConfig `toml:"library" json:"library"`
-	LLM       LLMConfig         `toml:"llm" json:"llm"`
-	Embedding EmbeddingConfig   `toml:"embedding" json:"embedding"`
-	Search    SearchConfig      `toml:"search" json:"search"`
-	Build     BuildConfig       `toml:"build" json:"build"`
-	Parsers   ParsersConfig     `toml:"parsers,omitempty" json:"parsers,omitempty"`
+	Experiments ExperimentsConfig `toml:"experiments,omitempty" json:"experiments,omitempty"`
+	Version     int               `toml:"version" json:"version"`
+	Library     LibraryMetaConfig `toml:"library" json:"library"`
+	LLM         LLMConfig         `toml:"llm" json:"llm"`
+	Embedding   EmbeddingConfig   `toml:"embedding" json:"embedding"`
+	Search      SearchConfig      `toml:"search" json:"search"`
+	Build       BuildConfig       `toml:"build" json:"build"`
+	Parsers     ParsersConfig     `toml:"parsers,omitempty" json:"parsers,omitempty"`
 
 	// Deprecated: preserve legacy entries for migration only. Never authorize
 	// automatic execution from library configuration.
@@ -139,4 +142,23 @@ type BookOverride struct {
 	Title  string `yaml:"title,omitempty" json:"title,omitempty"`
 	Author string `yaml:"author,omitempty" json:"author,omitempty"`
 	Genre  string `yaml:"genre,omitempty" json:"genre,omitempty"`
+}
+
+type ExperimentsConfig struct {
+	PassageWindowVectors bool   `toml:"passage_window_vectors" json:"passage_window_vectors"`
+	PassagePrefixMode    string `toml:"passage_prefix_mode" json:"passage_prefix_mode"`
+	PropositionVectors   bool   `toml:"proposition_vectors" json:"proposition_vectors"`
+	SubgraphPPR          bool   `toml:"subgraph_ppr" json:"subgraph_ppr"`
+	RerankEnabled        bool   `toml:"rerank_enabled" json:"rerank_enabled"`
+}
+
+func (e *ExperimentsConfig) ApplyDefaults() error {
+	switch e.PassagePrefixMode {
+	case "":
+		e.PassagePrefixMode = "none"
+	case "none", "deterministic_header", "llm_context":
+	default:
+		return fmt.Errorf("invalid experiments.passage_prefix_mode %q", e.PassagePrefixMode)
+	}
+	return nil
 }

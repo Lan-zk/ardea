@@ -335,6 +335,23 @@ func (s *Server) Handler() http.Handler {
 				default:
 					status = 500
 				}
+				if pattern == "POST /api/v1/reindex" {
+					code := ""
+					switch {
+					case errors.Is(err, service.ErrReplayMissingShards):
+						code = "replay_missing_shards"
+					case errors.Is(err, service.ErrReplayCorruptShard):
+						code = "replay_corrupt_shard"
+					case errors.Is(err, service.ErrVectorSpaceMismatch):
+						code = "vector_space_mismatch"
+					case errors.Is(err, service.ErrMissingEmbedInputs):
+						code = "missing_embed_inputs"
+					}
+					if code != "" {
+						respond(w, http.StatusConflict, map[string]string{"code": code, "error": err.Error()})
+						return
+					}
+				}
 				fail(w, status, err.Error())
 				return
 			}
@@ -347,6 +364,97 @@ func (s *Server) Handler() http.Handler {
 			respond(w, status, result)
 		})
 	}
+	route("GET /api/v1/books/{id}/mindmap", func(r *http.Request) (any, error) {
+		bk, err := svc.Meta.GetBook(r.Context(), r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		return pipeline.LoadBookMindmap(svc.Lib, bk.BookID, bk.ActiveRevID)
+	})
+	route("GET /api/v1/books/{id}/matrix", func(r *http.Request) (any, error) {
+		bk, err := svc.Meta.GetBook(r.Context(), r.PathValue("id"))
+		if err != nil {
+			return nil, err
+		}
+		return pipeline.LoadBookMatrix(svc.Lib, bk.BookID, bk.ActiveRevID)
+	})
+	route("PUT /api/v1/books/{id}/lens", func(r *http.Request) (any, error) {
+		var in struct {
+			PrimaryLens          string                      `json:"primary_lens"`
+			SecondaryLenses      []string                    `json:"secondary_lenses"`
+			SectionLensOverrides []model.SectionLensOverride `json:"section_lens_overrides"`
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		primary := strings.ToLower(strings.TrimSpace(in.PrimaryLens))
+		if primary != "" && !model.ValidReadingLens(primary) {
+			return nil, invalid("invalid primary_lens")
+		}
+		var secondary []string
+		for _, l := range in.SecondaryLenses {
+			l = strings.ToLower(strings.TrimSpace(l))
+			if l == "" {
+				continue
+			}
+			if !model.ValidReadingLens(l) {
+				return nil, invalid("invalid secondary_lens: " + l)
+			}
+			secondary = append(secondary, l)
+		}
+		overrides := make([]model.SectionLensOverride, 0, len(in.SectionLensOverrides))
+		for _, ov := range in.SectionLensOverrides {
+			ov.Lens = strings.ToLower(strings.TrimSpace(ov.Lens))
+			if !model.ValidReadingLens(ov.Lens) {
+				return nil, invalid("invalid section override lens: " + ov.Lens)
+			}
+			overrides = append(overrides, ov)
+		}
+		bookID := r.PathValue("id")
+		cls, err := svc.SetBookLens(r.Context(), bookID, primary, secondary, overrides)
+		if err != nil {
+			return nil, err
+		}
+		return cls, nil
+	})
+	route("POST /api/v1/syntopical", func(r *http.Request) (any, error) {
+		var in struct {
+			pipeline.SyntopicalOptions
+			Tag         stringList `json:"tag"`
+			AnyTag      stringList `json:"any_tag"`
+			ExcludeTag  stringList `json:"exclude_tag"`
+			Profile     stringList `json:"profile"`
+			TagsAll     stringList `json:"tags_all"`
+			TagsAny     stringList `json:"tags_any"`
+			ExcludeTags stringList `json:"exclude_tags"`
+			Profiles    stringList `json:"profiles"`
+		}
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		opts := in.SyntopicalOptions
+		sf := ScopeFields{
+			Scope:       opts.Scope,
+			Tag:         in.Tag,
+			AnyTag:      in.AnyTag,
+			ExcludeTag:  in.ExcludeTag,
+			Profile:     in.Profile,
+			TagsAll:     in.TagsAll,
+			TagsAny:     in.TagsAny,
+			ExcludeTags: in.ExcludeTags,
+			Profiles:    in.Profiles,
+		}
+		if sc := sf.scope(); !sc.IsEmpty() {
+			opts.Scope = sc
+		}
+		return s.engine().SyntopicalMatrix(r.Context(), opts)
+	})
+	route("GET /api/v1/impact", func(r *http.Request) (any, error) {
+		if bid := strings.TrimSpace(r.URL.Query().Get("book_id")); bid != "" {
+			return s.engine().ComputeBookImpact(r.Context(), bid)
+		}
+		return pipeline.ListPendingAlignments(svc.Lib)
+	})
 	route("GET /api/v1/books/{id}/pages/{page}", func(r *http.Request) (any, error) {
 		page, err := strconv.Atoi(r.PathValue("page"))
 		if err != nil || page < 1 {
@@ -863,6 +971,10 @@ func (s *Server) testConfig(r *http.Request) (any, error) {
 
 // Reindex removes .ardea, which may also contain the live listener.
 func (s *Server) reindex(r *http.Request) (result any, err error) {
+	var opts service.ReindexOptions
+	if err = decodeOptional(r, &opts); err != nil {
+		return nil, err
+	}
 	dir := filepath.Join(s.svc.Lib.Root, ".ardea")
 	if strings.HasPrefix(s.socket, dir+string(os.PathSeparator)) {
 		tmp := filepath.Join(s.svc.Lib.Root, ".api-"+rand.Text())
@@ -878,7 +990,7 @@ func (s *Server) reindex(r *http.Request) (result any, err error) {
 		}()
 	}
 	s.latest.Store(nil)
-	return s.svc.Reindex(r.Context())
+	return s.svc.ReindexWithOptions(r.Context(), opts)
 }
 
 // Keep the latest progress and terminal event. Slow clients can skip intermediate
@@ -1011,7 +1123,12 @@ func (s *Server) startBuild(r *http.Request) (any, error) {
 	if opts.Mode == "" {
 		opts.Mode = "full"
 	}
-	if (opts.Mode != "full" && opts.Mode != "preview") || opts.BudgetUSD < 0 || opts.Concurrency < 0 {
+	switch strings.ToLower(strings.TrimSpace(opts.Mode)) {
+	case "inspect", "full", "deep", "preview":
+	default:
+		return nil, invalid("invalid build options")
+	}
+	if opts.BudgetUSD < 0 || opts.Concurrency < 0 {
 		return nil, invalid("invalid build options")
 	}
 	now := time.Now().UTC()
