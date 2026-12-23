@@ -338,7 +338,6 @@ func renderXRayCards(tok Tokens, xray *model.BookXRay) {
 				Pill("预读识别", tok.CardAlt, tok.TextMuted)
 			})
 			for i, item := range xray.Outline {
-				v.KeyInt(i)
 				v.Wrap(fmt.Sprintf("%d. %s", i+1, item)).FontSize(12).Color(tok.Text)
 			}
 		})
@@ -349,8 +348,7 @@ func renderXRayCards(tok Tokens, xray *model.BookXRay) {
 				v.Text("核心阅读问题").FontSize(13.5).Bold().Color(tok.Text).Grow(1)
 				Pill("待验证假设", tok.WarnBg, tok.WarnFg)
 			})
-			for i, q := range xray.Questions {
-				v.KeyInt(i)
+			for _, q := range xray.Questions {
 				v.Wrap("• " + q).FontSize(12).Color(tok.Text)
 			}
 		})
@@ -361,8 +359,7 @@ func renderXRayCards(tok Tokens, xray *model.BookXRay) {
 				v.Text("待验证假设").FontSize(13.5).Bold().Color(tok.Text).Grow(1)
 				Pill("非已读结论", tok.GapBg, tok.GapFg)
 			})
-			for i, h := range xray.Hypotheses {
-				v.KeyInt(i)
+			for _, h := range xray.Hypotheses {
 				v.Wrap("• " + h).FontSize(12).Color(tok.TextMuted)
 			}
 		})
@@ -602,9 +599,9 @@ func renderSelectedNodeDetail(tok Tokens, st *BookMindmapViewState, node model.M
 			v.Column().Gap(6).Children(func() {
 				v.Text(fmt.Sprintf("关联证据单元（%d 条）", len(node.UnitIDs))).FontSize(11.5).Bold().Color(tok.TextMuted)
 				for i, uid := range node.UnitIDs {
-					v.Key("ndu:" + uid)
 					if u, ok := st.UnitsByID[uid]; ok {
 						stLbl, stBg, stFg := stanceBadge(tok, string(u.Voice.AuthorStance))
+						v.Key("ndu:" + uid)
 						v.Column().Background(tok.Card).Border(1, tok.BorderSub).Radius(7).Pad(10).Gap(4).Children(func() {
 							v.Flow().Gap(6).Items(v.Center).Children(func() {
 								Pill(unitKindLabel(u.Kind), tok.CardAlt, tok.TextMuted)
@@ -614,8 +611,7 @@ func renderSelectedNodeDetail(tok Tokens, st *BookMindmapViewState, node model.M
 								}
 							})
 							v.Wrap(u.Statement).FontSize(12).Color(tok.Text)
-							for qi, qf := range u.Qualifiers {
-								v.KeyInt(qi)
+							for _, qf := range u.Qualifiers {
 								v.Wrap("限定：" + qf.Text).FontSize(11).Color(tok.TextMuted)
 							}
 						})
@@ -762,9 +758,9 @@ func renderBookMatrixSubView(tok Tokens, st *BookMindmapViewState, act BookMindm
 						v.Wrap(cell.Text).FontSize(12).Color(tok.Text)
 					}
 					for _, uid := range cell.UnitIDs {
-						v.Key("mxdu:" + uid)
 						if u, found := st.UnitsByID[uid]; found {
 							stLbl, stBg, stFg := stanceBadge(tok, string(u.Voice.AuthorStance))
+							v.Key("mxdu:" + uid)
 							v.Column().Background(tok.Card).Border(1, tok.BorderSub).Radius(7).Pad(10).Gap(4).Children(func() {
 								v.Flow().Gap(6).Items(v.Center).Children(func() {
 									Pill(unitKindLabel(u.Kind), tok.CardAlt, tok.TextMuted)

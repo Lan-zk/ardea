@@ -1881,10 +1881,12 @@ func (a *App) drawStatusBar(tok views.Tokens) {
 			} else if pct > 100 {
 				pct = 100
 			}
-			v.Text(fmt.Sprintf("整理中 %d%% · %s", pct, views.TruncateLabel(orDefaultStr(a.m.health.BuildStage, "处理中"), 24))).FontSize(11).Color(tok.AccentText)
-			if v.Button("停止").XSmall().Ghost().Tooltip("停止 AI 整理").Clicked() {
-				a.cancelBuild()
-			}
+			v.Row().Gap(6).Items(v.Center).Children(func() {
+				v.Text(fmt.Sprintf("整理中 %d%% · %s", pct, views.TruncateLabel(orDefaultStr(a.m.health.BuildStage, "处理中"), 24))).FontSize(11).Color(tok.AccentText)
+				if v.Button("停止").XSmall().Ghost().Tooltip("停止 AI 整理").Clicked() {
+					a.cancelBuild()
+				}
+			})
 		}
 		if a.m.updater.status == "available" {
 			v.Key("update-pill")
@@ -1898,10 +1900,12 @@ func (a *App) drawStatusBar(tok views.Tokens) {
 		}
 		if a.m.importing {
 			v.Key("import-progress")
-			v.Text(fmt.Sprintf("%d%%", a.m.importProgress)).FontSize(11).Mono().Color(tok.Accent)
-			if v.Button("取消导入").XSmall().Ghost().Tooltip("取消当前导入").Clicked() {
-				a.cancelImport()
-			}
+			v.Row().Gap(6).Items(v.Center).Children(func() {
+				v.Text(fmt.Sprintf("%d%%", a.m.importProgress)).FontSize(11).Mono().Color(tok.Accent)
+				if v.Button("取消导入").XSmall().Ghost().Tooltip("取消当前导入").Clicked() {
+					a.cancelImport()
+				}
+			})
 		}
 		v.Text(views.TruncateLabel(a.m.status, 42)).FontSize(11).Color(tok.TextMuted)
 		if strings.TrimSpace(a.m.lastExportPath) != "" {
