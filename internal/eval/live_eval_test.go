@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -155,13 +156,45 @@ func TestLiveEvalVsHybridBaseline(t *testing.T) {
 	svc.Lib.Config.Embedding.Provider = "openai"
 	svc.Lib.Config.Embedding.BaseURL = baseURL
 	svc.Lib.Config.Embedding.Model = embedModel
-	realProv := llm.NewOpenAIProvider(llm.OpenAIConfig{
+	rawProv := llm.NewOpenAIProvider(llm.OpenAIConfig{
 		BaseURL:        baseURL,
 		APIKey:         apiKey,
 		ChatModel:      chatModel,
 		EmbeddingModel: embedModel,
 	})
-	svc.Provider = &llm.CompositeProvider{Chat: realProv, Embedder: realProv, ChatModel: chatModel}
+
+	// One shared ledger covers both arms (Ardea engine and manual baseline) plus shared
+	// indexing overhead. Strict pricing (opt-in via ARDEA_EVAL_STRICT_PRICING=1) pauses
+	// the run instead of silently falling back when a model has no pricing entry.
+	budgetLimit := 1.5
+	if rawLimit := strings.TrimSpace(os.Getenv("ARDEA_EVAL_BUDGET_USD")); rawLimit != "" {
+		parsed, parseErr := strconv.ParseFloat(rawLimit, 64)
+		if parseErr != nil || parsed <= 0 {
+			t.Fatalf("invalid ARDEA_EVAL_BUDGET_USD %q", rawLimit)
+		}
+		budgetLimit = parsed
+	}
+	sharedBudget := llm.NewBudgetTracker(budgetLimit)
+	if os.Getenv("ARDEA_EVAL_STRICT_PRICING") == "1" {
+		sharedBudget.SetStrictPricing(true)
+		if !llm.HasKnownPricing(chatModel) || !llm.HasKnownPricing(embedModel) {
+			reason := "unknown model pricing"
+			if !llm.HasKnownPricing(chatModel) {
+				reason += " (chat=" + chatModel + ")"
+			}
+			if !llm.HasKnownPricing(embedModel) {
+				reason += " (embedding=" + embedModel + ")"
+			}
+			sharedBudget.MarkIncomplete(reason)
+			t.Fatalf("strict pricing enabled but %s", reason)
+		}
+	}
+
+	// Ardea engine uses provider copies bound to the shared ledger; the baseline arm uses
+	// the unbound raw provider with explicit ReserveSharedBudget/SettleSharedBudget calls.
+	ardeaChatProv := rawProv.WithBudget(sharedBudget)
+	ardeaEmbedProv := rawProv.WithBudget(sharedBudget)
+	svc.Provider = &llm.CompositeProvider{Chat: ardeaChatProv, Embedder: ardeaEmbedProv, ChatModel: chatModel}
 
 	corpusDir := filepath.Join(t.TempDir(), "corpus")
 	if err := os.MkdirAll(corpusDir, 0o755); err != nil {
@@ -183,10 +216,16 @@ func TestLiveEvalVsHybridBaseline(t *testing.T) {
 	if _, err := svc.AddBook(ctx, book2, service.AddOptions{Title: "契约与商业信用"}); err != nil {
 		t.Fatal(err)
 	}
-	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, nil)
-	res, err := eng.RunBuild(ctx, pipeline.BuildOptions{Mode: "full", BudgetUSD: 1.5})
+	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, sharedBudget)
+	res, err := eng.RunBuild(ctx, pipeline.BuildOptions{Mode: "full", BudgetUSD: budgetLimit})
 	if err != nil {
-		t.Fatal(err)
+		sharedBudget.MarkIncomplete("build failed: " + err.Error())
+		t.Fatalf("build failed: %v", err)
+	}
+	// Indexing is shared overhead on the single ledger (build runs on its own scoped
+	// ledger internally, so charge its actual spend explicitly here).
+	if err := RecordSharedOverhead(sharedBudget, "build_index", res.SpentUSD); err != nil {
+		t.Fatalf("shared budget exhausted during build: %v (incomplete: %s)", err, sharedBudget.IncompleteReason())
 	}
 	lint, err := eng.Lint(ctx, pipeline.LintOptions{})
 	if err != nil {
@@ -198,11 +237,20 @@ func TestLiveEvalVsHybridBaseline(t *testing.T) {
 		{Question: "两本书在法治与社会秩序/商业信用方面有何共同强调？", MustDiffer: true, RequiredTerms: []string{"法治", "契约"}, MinActiveAnchor: 1},
 		{Question: "这两本书是否讨论了量子计算芯片架构？", ExpectGap: true, RequiredTerms: []string{"未", "空白"}},
 	}
+	baselineSystemPrompt := "仅根据以下检索片段回答问题。"
+	const baselineMaxTokens = 512
 	var scores []evalScore
 	for _, tc := range cases {
+		if err := CheckBudgetReady(sharedBudget); err != nil {
+			t.Fatalf("shared budget unusable before Ardea query: %v", err)
+		}
 		qRes, err := eng.Query(ctx, pipeline.QueryOptions{Question: tc.Question})
 		if err != nil {
-			t.Fatal(err)
+			sharedBudget.MarkIncomplete("ardea query failed: " + err.Error())
+			t.Fatalf("ardea query failed: %v (budget incomplete: %s)", err, sharedBudget.IncompleteReason())
+		}
+		if sharedBudget.IsIncomplete() {
+			t.Fatalf("shared budget marked incomplete during Ardea query: %s", sharedBudget.IncompleteReason())
 		}
 		rawHits, err := svc.Search(ctx, storage.SearchQuery{Query: tc.Question, Mode: storage.SearchHybrid, Limit: 5})
 		if err != nil {
@@ -212,17 +260,30 @@ func TestLiveEvalVsHybridBaseline(t *testing.T) {
 		for _, h := range rawHits {
 			snippets = append(snippets, h.Snippet)
 		}
-		baseResp, err := svc.Provider.ChatText(ctx, llm.ChatRequest{
+		baselineUserPrompt := tc.Question + "\n\n" + strings.Join(snippets, "\n")
+		promptTokens := llm.EstimateTokens(baselineSystemPrompt + baselineUserPrompt)
+		charge, err := ReserveSharedBudget(sharedBudget, chatModel, promptTokens, baselineMaxTokens)
+		if err != nil {
+			sharedBudget.MarkIncomplete("baseline reserve failed: " + err.Error())
+			t.Fatalf("baseline budget reserve failed: %v (incomplete: %s)", err, sharedBudget.IncompleteReason())
+		}
+		baseResp, err := rawProv.ChatText(ctx, llm.ChatRequest{
 			Model:       chatModel,
 			Temperature: 0,
-			MaxTokens:   512,
+			MaxTokens:   baselineMaxTokens,
 			Messages: []llm.Message{
-				{Role: "system", Content: "仅根据以下检索片段回答问题。"},
-				{Role: "user", Content: tc.Question + "\n\n" + strings.Join(snippets, "\n")},
+				{Role: "system", Content: baselineSystemPrompt},
+				{Role: "user", Content: baselineUserPrompt},
 			},
 		})
 		if err != nil {
-			t.Fatal(err)
+			ReleaseSharedBudget(sharedBudget, charge)
+			sharedBudget.MarkIncomplete("baseline call failed: " + err.Error())
+			t.Fatalf("baseline call failed: %v", err)
+		}
+		actualCost := llm.EstimateCost(chatModel, promptTokens, llm.EstimateTokens(baseResp.Content))
+		if err := SettleSharedBudget(sharedBudget, charge, actualCost); err != nil {
+			t.Fatalf("baseline budget settlement failed: %v (incomplete: %s)", err, sharedBudget.IncompleteReason())
 		}
 		sc := scoreEvalAnswer(ctx, svc.Meta, tc, qRes, baseResp.Content, len(rawHits))
 		scores = append(scores, sc)
@@ -230,10 +291,16 @@ func TestLiveEvalVsHybridBaseline(t *testing.T) {
 			t.Fatalf("eval case failed %+v", sc)
 		}
 	}
+	budgetBreakdown := sharedBudget.Breakdown()
+	if budgetBreakdown.Incomplete || sharedBudget.IsIncomplete() {
+		t.Fatalf("shared budget incomplete at end of live eval: %s", sharedBudget.IncompleteReason())
+	}
 	report := map[string]any{
 		"build":             res,
 		"ardea_lint_errors": lint.ErrorCount,
 		"scores":            scores,
+		"budget":            budgetBreakdown,
+		"budget_limit_usd":  sharedBudget.LimitUSD(),
 	}
 	b, _ := json.MarshalIndent(report, "", "  ")
 	t.Logf("live comparative eval report:\n%s", string(b))
