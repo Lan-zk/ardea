@@ -415,6 +415,55 @@ func TestW6SyntopicalCompositeIssueSplittingAndNoTermBleed(t *testing.T) {
 			t.Fatalf("issue 秩序与主权 should match %s, got %+v", id, cell)
 		}
 	}
+
+	// Composite list question without explicit Issues/Terms splits into separate rows.
+	auto, err := e.SyntopicalMatrix(ctx, SyntopicalOptions{
+		Question: "自由、秩序与主权",
+		BookIDs:  allBooks,
+	})
+	if err != nil {
+		t.Fatalf("SyntopicalMatrix auto-split: %v", err)
+	}
+	wantIssues := []string{"自由", "秩序", "主权"}
+	if len(auto.Issues) != len(wantIssues) {
+		t.Fatalf("auto-split issues count=%d, want %v (got %+v)", len(auto.Issues), wantIssues, auto.Issues)
+	}
+	matchedBook := map[string]string{
+		"自由": book1,
+		"秩序": book2,
+		"主权": book3,
+	}
+	for i, want := range wantIssues {
+		if auto.Issues[i].Issue != want {
+			t.Fatalf("auto-split issue[%d]=%q, want %q", i, auto.Issues[i].Issue, want)
+		}
+		row := auto.Matrix[want]
+		if row == nil {
+			t.Fatalf("missing auto-split matrix row %q", want)
+		}
+		wantBook := matchedBook[want]
+		if cell := row[wantBook]; cell.Status == SyntopicalStatusNotFound {
+			t.Fatalf("auto-split issue %q should match %s, got %+v", want, wantBook, cell)
+		}
+		for _, id := range allBooks {
+			if id == wantBook {
+				continue
+			}
+			if cell := row[id]; cell.Status != SyntopicalStatusNotFound || cell.Status == SyntopicalStatusIncommensurable {
+				t.Fatalf("auto-split issue %q: unrelated book %s must be not_found_in_audited_scope, got %+v", want, id, cell)
+			}
+		}
+	}
+
+	// Prose interrogative question stays intact; English vs splits cleanly.
+	prose := syntopicalIssuesFromQuestion("不同作者如何看待自由与秩序？")
+	if len(prose) != 1 || prose[0] != "不同作者如何看待自由与秩序？" {
+		t.Fatalf("prose question should not split, got %v", prose)
+	}
+	vs := syntopicalIssuesFromQuestion("Liberty vs Order")
+	if len(vs) != 2 || vs[0] != "Liberty" || vs[1] != "Order" {
+		t.Fatalf("vs list should split into [Liberty Order], got %v", vs)
+	}
 }
 
 func TestW6InspectNeverDowngradesFullOrDeepAndDeepHook(t *testing.T) {

@@ -148,7 +148,76 @@ type syntopicalPosition struct {
 var (
 	reSyntopicalConditionClause = regexp.MustCompile(`(?i)(如果|若|当|只要|除非|前提|条件|情况下|when|if|unless|provided|only if)`)
 	reSyntopicalDefinition      = regexp.MustCompile(`(?i)(是指|指的是|定义为|意思是|means|refers to|defined as|is defined as)`)
+	reSyntopicalVersus          = regexp.MustCompile(`(?i)\s+(?:versus|vs\.?)\s+`)
 )
+
+var syntopicalIssueProseMarkers = []string{
+	"？", "?", "。", "如何", "怎么", "怎样", "为什么", "为何",
+	"是否", "什么", "哪些", "哪个", "how ", "what ", "why ", "which ", "whether ",
+}
+
+var syntopicalIssueListSplitters = []string{
+	"、", "，", ",", "；", ";", "\n", "/", "／",
+	"以及", "还是", "与", "和", "及", "或",
+}
+
+func syntopicalIssuesFromQuestion(question string) []string {
+	q := strings.TrimSpace(question)
+	if q == "" {
+		return nil
+	}
+	lowerQ := strings.ToLower(q)
+	for _, marker := range syntopicalIssueProseMarkers {
+		if strings.Contains(lowerQ, marker) {
+			return []string{q}
+		}
+	}
+	parts := reSyntopicalVersus.Split(q, -1)
+	splitters := slices.Clone(syntopicalIssueListSplitters)
+	sort.SliceStable(splitters, func(i, j int) bool {
+		return utf8.RuneCountInString(splitters[i]) > utf8.RuneCountInString(splitters[j])
+	})
+	for _, splitter := range splitters {
+		var next []string
+		for _, part := range parts {
+			pieces := strings.Split(part, splitter)
+			if len(pieces) == 1 {
+				next = append(next, part)
+				continue
+			}
+			for _, piece := range pieces {
+				if piece = strings.TrimSpace(piece); piece != "" {
+					next = append(next, piece)
+				}
+			}
+		}
+		parts = next
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" || syntopicalIsStopTerm(strings.ToLower(p)) {
+			continue
+		}
+		key := strings.ToLower(p)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, p)
+	}
+	if len(out) < 2 || len(out) > 8 {
+		return []string{q}
+	}
+	for _, p := range out {
+		n := utf8.RuneCountInString(p)
+		if n < 1 || n > 16 {
+			return []string{q}
+		}
+	}
+	return out
+}
 
 var syntopicalCompositeSplitters = []string{
 	"、", "，", ",", "；", ";", "。", "？", "?", "\n", "/", "／", "：",
@@ -725,7 +794,7 @@ func (e *Engine) SyntopicalMatrix(ctx context.Context, opts SyntopicalOptions) (
 		}
 	}
 	if len(issues) == 0 && strings.TrimSpace(opts.Question) != "" {
-		issues = []string{strings.TrimSpace(opts.Question)}
+		issues = syntopicalIssuesFromQuestion(opts.Question)
 	}
 	if len(issues) == 0 {
 		return nil, errors.New("syntopical: question or issues required")
