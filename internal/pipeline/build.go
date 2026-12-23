@@ -277,8 +277,12 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	if err = b.extract(ctx, tasks); err != nil {
 		return b.result, fmt.Errorf("S1: %w", err)
 	}
-	if b.mode == "deep" && e.DeepReadingHook != nil {
-		if err = e.DeepReadingHook(ctx, docs); err != nil {
+	if b.mode == "deep" {
+		if e.DeepReadingHook != nil {
+			if err = e.DeepReadingHook(ctx, docs); err != nil {
+				return b.result, fmt.Errorf("deep reading: %w", err)
+			}
+		} else if err = e.RunDeepReading(ctx, docs, 0); err != nil {
 			return b.result, fmt.Errorf("deep reading: %w", err)
 		}
 	}

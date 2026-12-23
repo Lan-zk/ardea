@@ -556,7 +556,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 						Model: "litmus", FinishReason: "tool_calls",
 						ToolCalls: []llm.ToolCall{{ID: "t1", Name: "read_section", Arguments: fmt.Sprintf(`{"book_id":%q,"section_id":%q}`, alphaT1.BookID, docT1[len(docT1)-1].SectionID)}},
 					}, nil
-				default:
+				case 1:
 					toolOut := req.Messages[len(req.Messages)-1].Content
 					l2Ag25 = strings.Contains(toolOut, "旧派的常见立论") && strings.Contains(toolOut, "然而，作者明确反驳") && strings.Contains(toolOut, "脚注（独立作者未确认")
 					var rebutQRef string
@@ -572,6 +572,8 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 						return &llm.ChatResponse{Content: "未找到反驳段落引用。", Model: "litmus", FinishReason: "stop"}, nil
 					}
 					return &llm.ChatResponse{Content: fmt.Sprintf("初段为论敌转述，作者在后文明确反驳了法则先于自由[^%s]。", rebutQRef), Model: "litmus", FinishReason: "stop"}, nil
+				default:
+					return &llm.ChatResponse{Content: `{"checks":[]}`, Model: "litmus", FinishReason: "stop"}, nil
 				}
 			},
 		}
@@ -641,18 +643,22 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		var l2Work bool
 		agWork := &litmusAgentProvider{
 			step: func(callIdx int, req llm.ChatRequest) (*llm.ChatResponse, error) {
-				if callIdx == 0 {
+				switch callIdx {
+				case 0:
 					return &llm.ChatResponse{
 						Model: "litmus", FinishReason: "tool_calls",
 						ToolCalls: []llm.ToolCall{{ID: "t1", Name: "list_claims", Arguments: `{"concept":"自由"}`}},
 					}, nil
+				case 1:
+					toolOut := req.Messages[len(req.Messages)-1].Content
+					l2Work = strings.Contains(toolOut, "《自由辩难》") && strings.Contains(toolOut, "stance=report") && strings.Contains(toolOut, "contributor=张译者")
+					return &llm.ChatResponse{
+						Content: "甲的多译本主张自由为前提[^a_31000002]，张译者在译序另有阐释[^a_31000001]，乙仅作转述[^a_34000001]。",
+						Model:   "litmus", FinishReason: "stop",
+					}, nil
+				default:
+					return &llm.ChatResponse{Content: `{"checks":[]}`, Model: "litmus", FinishReason: "stop"}, nil
 				}
-				toolOut := req.Messages[len(req.Messages)-1].Content
-				l2Work = strings.Contains(toolOut, "《自由辩难》") && strings.Contains(toolOut, "stance=report") && strings.Contains(toolOut, "contributor=张译者")
-				return &llm.ChatResponse{
-					Content: "甲的多译本主张自由为前提[^a_31000002]，张译者在译序另有阐释[^a_31000001]，乙仅作转述[^a_34000001]。",
-					Model:   "litmus", FinishReason: "stop",
-				}, nil
 			},
 		}
 		resWork, errWork := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agWork, nil).Run(ctx, agent.RunRequest{
@@ -663,6 +669,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		record("G3-1", "跨书对读与同源去重", "甲三译本+译序+乙转述同源识别（必过题）", l0Work, l1Work, l2Work, l3Work, "work_id balance + contributor + stance=report")
 
 		// 3.2: Explicit translation comparison preserves requested editions
+		var g32QRefs []string
 		agProv := &litmusAgentProvider{
 			step: func(callIdx int, req llm.ChatRequest) (*llm.ChatResponse, error) {
 				switch callIdx {
@@ -674,8 +681,28 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 							{ID: "t2", Name: "search_passages", Arguments: fmt.Sprintf(`{"query":"自由","book_id":%q}`, alphaT2.BookID)},
 						},
 					}, nil
-				default:
+				case 1:
+					g32QRefs = nil
+					for _, m := range req.Messages {
+						if m.Role == "tool" {
+							if found := extractQRefs(m.Content); len(found) > 0 {
+								g32QRefs = append(g32QRefs, found[0])
+							}
+						}
+					}
+					if len(g32QRefs) >= 2 {
+						return &llm.ChatResponse{Content: fmt.Sprintf("已分别对照甲的两个译本[^%s][^%s]。", g32QRefs[0], g32QRefs[1]), Model: "litmus", FinishReason: "stop"}, nil
+					}
 					return &llm.ChatResponse{Content: "已分别对照甲的两个译本。", Model: "litmus", FinishReason: "stop"}, nil
+				default:
+					payload, _ := json.Marshal(map[string]any{
+						"claims": []map[string]any{{
+							"index":          0,
+							"verdict":        "supported",
+							"evidence_scope": g32QRefs,
+						}},
+					})
+					return &llm.ChatResponse{Content: string(payload), Model: "litmus", FinishReason: "stop"}, nil
 				}
 			},
 		}
