@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
 
@@ -30,6 +31,31 @@ type BookChoice struct {
 	Title string
 }
 
+// ThreadSyntopicalCell is one work's comparative position for an issue row.
+type ThreadSyntopicalCell struct {
+	WorkID    string
+	BookTitle string
+	Status    string
+	Label     string
+	Reason    string
+	AnchorIDs []string
+}
+
+// ThreadSyntopicalIssue groups cross-book positions for one comparative issue.
+type ThreadSyntopicalIssue struct {
+	Issue string
+	Terms []string
+	Cells []ThreadSyntopicalCell
+}
+
+// ThreadSyntopicalMatrix renders an ephemeral cross-book comparison table in Thread.
+type ThreadSyntopicalMatrix struct {
+	Question       string
+	ScopeBookCount int
+	Issues         []ThreadSyntopicalIssue
+	NeutralTerms   []string
+}
+
 // ThreadViewState holds state for the Codex-style Q&A Thread workspace.
 type ThreadViewState struct {
 	AnchorLabels    map[string]string
@@ -37,6 +63,7 @@ type ThreadViewState struct {
 	Title           string
 	BookNames       []string
 	Messages        []ThreadMessage
+	SyntopicalByMsg map[string]*ThreadSyntopicalMatrix
 	Input           string
 	OutputMode      string // "chat" | "md" | "ppt" | "outline"
 	SelectedModel   string
@@ -126,6 +153,7 @@ var threadOutputModes = []struct {
 	Label string
 }{
 	{"chat", "原典问答"},
+	{"syntopical", "跨书对比表"},
 	{"md", "生成长文报告"},
 	{"ppt", "制作 PPT 幻灯片"},
 	{"outline", "整理对比大纲"},
@@ -504,6 +532,10 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 										})
 									}
 
+									if mx := st.SyntopicalByMsg[msg.ID]; mx != nil {
+										renderThreadSyntopicalMatrix(tok, mx, act)
+									}
+
 									if msg.OutputID != "" {
 										outID := msg.OutputID
 										v.Row().Background(tok.Card).Border(1, tok.Border).Radius(10).PadX(14).PadY(10).Gap(10).Items(v.Center).Children(func() {
@@ -745,6 +777,63 @@ func findMessageQueryRef(msg ThreadMessage, qrefID string) (QueryRef, bool) {
 		}
 	}
 	return QueryRef{}, false
+}
+
+func syntopicalBadgeColors(tok Tokens, status string) (bg, fg gfx.Color) {
+	switch status {
+	case "support":
+		return tok.DirectBg, tok.DirectFg
+	case "conflict":
+		return tok.DangerBg, tok.DangerFg
+	case "conditional":
+		return tok.WarnBg, tok.WarnFg
+	case "incommensurable":
+		return tok.SynthBg, tok.SynthFg
+	default:
+		return tok.GapBg, tok.GapFg
+	}
+}
+
+func renderThreadSyntopicalMatrix(tok Tokens, mx *ThreadSyntopicalMatrix, act ThreadActions) {
+	v.Column().Background(tok.Surface).Border(1, tok.Border).Radius(10).Pad(14).Gap(10).FillWidth().Children(func() {
+		v.Flow().Gap(8).Items(v.Center).Children(func() {
+			Pill("跨书主题对比", tok.AccentSoft, tok.AccentText)
+			Pill(fmt.Sprintf("%d 本书", mx.ScopeBookCount), tok.CardAlt, tok.TextMuted)
+			v.Text("临时比较标尺（不改书库词表）").FontSize(11).Color(tok.TextFaint)
+		})
+		for ii, iss := range mx.Issues {
+			v.Key("syn-iss:" + strconv.Itoa(ii))
+			v.Column().Background(tok.Card).Border(1, tok.BorderSub).Radius(8).Pad(10).Gap(6).FillWidth().Children(func() {
+				v.Text(iss.Issue).FontSize(13).Bold().Color(tok.Text)
+				for ci, cell := range iss.Cells {
+					v.Key("syn-cell:" + strconv.Itoa(ii) + ":" + strconv.Itoa(ci))
+					bBg, bFg := syntopicalBadgeColors(tok, cell.Status)
+					v.Row().Background(tok.CardAlt).Radius(6).PadX(10).PadY(7).Gap(8).Items(v.Start).FillWidth().Children(func() {
+						v.Text(TruncateLabel(orDefault(cell.BookTitle, cell.WorkID), 18)).FontSize(12).Bold().Color(tok.Text).Width(130).Shrink(0)
+						v.Column().Gap(3).Grow(1).Children(func() {
+							Pill(orDefault(cell.Label, cell.Status), bBg, bFg)
+							if strings.TrimSpace(cell.Reason) != "" && cell.Reason != cell.Label {
+								v.Wrap(TruncateLabel(cell.Reason, 120)).FontSize(11).Color(tok.TextMuted)
+							}
+							if len(cell.AnchorIDs) > 0 {
+								v.Flow().Gap(4).Children(func() {
+									for ai, aid := range cell.AnchorIDs {
+										if ai >= 3 {
+											break
+										}
+										id := aid
+										if CiteChipLabeled(tok, fmt.Sprintf("syn-a:%d:%d:%s", ii, ci, id), id, fmt.Sprintf("引文 %d", ai+1), false, id) && act.OnSelectCite != nil {
+											act.OnSelectCite(id)
+										}
+									}
+								})
+							}
+						})
+					})
+				}
+			})
+		}
+	})
 }
 
 func threadScopeSummaryLine(msg ThreadMessage) string {

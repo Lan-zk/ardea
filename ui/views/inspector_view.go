@@ -461,9 +461,9 @@ func stanceBadge(tok Tokens, stance string) (label string, bg, fg gfx.Color) {
 
 func renderInspectorClaims(tok Tokens, st *InspectorState, act InspectorActions) {
 	if len(st.Claims) == 0 {
-		msg := "当前页面暂无已抽取的观点。在书库对本书运行「AI 整理（深度精读）」后，可在此核对提出者、立场与原文依据。"
+		msg := "当前页面暂无已抽取的观点。在书库对本书运行「AI 整理（整理成库或后台深研）」后，可在此核对提出者、立场与原文依据。"
 		if st.ClaimsForSection {
-			msg = "当前章节暂无已抽取的观点。在书库对本书运行「AI 整理（深度精读）」后，可在此核对提出者、立场与原文依据。"
+			msg = "当前章节暂无已抽取的观点。在书库对本书运行「AI 整理（整理成库或后台深研）」后，可在此核对提出者、立场与原文依据。"
 		}
 		v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(12).Children(func() {
 			v.Wrap(msg).FontSize(12).Color(tok.TextMuted)

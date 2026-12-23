@@ -3,6 +3,7 @@ package views
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	v "github.com/vivaui/viva/ui"
 )
@@ -43,12 +44,25 @@ type UnmatchedWorkItem struct {
 	SampleBooks  []string
 }
 
+// HealthImpactSummary mirrors pipeline.BookImpactReport for the maintenance UI.
+type HealthImpactSummary struct {
+	BookID               string
+	AffectedPages        []string
+	AttributionDrifts    int
+	GapCandidates        int
+	CounterevidenceCount int
+}
+
 // HealthViewState holds Build, VectorSpace, and Lint diagnostic state.
 type HealthViewState struct {
 	BookCount          int
 	WikiCount          int
 	BuildMode          string // "inspect" | "full" | "deep" (accepts "preview" alias)
+	BuildModeActive    string
+	BuildBookLabel     string
+	BuildStartedAt     time.Time
 	PendingAlignments  []string
+	ActiveImpact       *HealthImpactSummary
 	BudgetUSD          string
 	Building           bool
 	BuildStage         string
@@ -73,6 +87,8 @@ type HealthViewState struct {
 // HealthActions wires Build, Reindex, and Lint controls to the app controller.
 type HealthActions struct {
 	OnRunBuild          func(mode, budgetUSD string, dryRun bool)
+	OnRunFullAlignment  func()
+	OnLoadImpact        func(bookID string)
 	OnCancelBuild       func()
 	OnReindex           func()
 	OnReembed           func()
@@ -88,9 +104,7 @@ type HealthActions struct {
 
 // RenderHealth renders the Build & Health Diagnostics Center.
 func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
-	if st.BuildMode == "" || st.BuildMode == "preview" {
-		st.BuildMode = "inspect"
-	}
+	st.BuildMode = NormalizeBuildMode(st.BuildMode)
 
 	v.Scroll().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
 		v.Column().Gap(14).PadX(28).PadY(22).MaxWidth(840).Children(func() {
@@ -105,16 +119,7 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 					Pill("支持预算上限", tok.CardAlt, tok.TextMuted)
 				})
 				v.Flow().Gap(8).Items(v.Center).Children(func() {
-					v.Choice(&st.BuildMode, []string{"inspect", "full", "deep"}, func(m string) string {
-						switch m {
-						case "full":
-							return "全量整理"
-						case "deep":
-							return "深度精读"
-						default:
-							return "检视概览"
-						}
-					})
+					v.Choice(&st.BuildMode, []string{"inspect", "full", "deep"}, BuildModeLabel)
 					v.TextField(&st.BudgetUSD, "", "预算上限（美元，可选）").Width(176)
 					if v.Button("预估费用").Small().Outline().Disabled(st.Building).Clicked() && act.OnRunBuild != nil && !st.Building {
 						act.OnRunBuild(st.BuildMode, st.BudgetUSD, true)
@@ -123,11 +128,12 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 						act.OnRunBuild(st.BuildMode, st.BudgetUSD, false)
 					}
 					if st.Building && act.OnCancelBuild != nil {
-						if v.Button("停止整理").Small().DangerOutline().Clicked() {
+						if v.Button("暂停").Small().DangerOutline().Clicked() {
 							act.OnCancelBuild()
 						}
 					}
 				})
+				v.Wrap(BuildModeHint(st.BuildMode)).FontSize(11.5).Color(tok.TextMuted)
 				v.Progress(st.BuildProgress)
 				v.Wrap(orDefault(st.BuildStage, orDefault(st.BuildSummary, "就绪"))).FontSize(12).Color(tok.TextMuted)
 			})
@@ -147,18 +153,56 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 					v.Wrap(orDefault(st.VectorMessage, "向量模型与本地语义索引一致。")).FontSize(12).Color(tok.TextMuted)
 				})
 				v.Row().Gap(6).Items(v.Center).Children(func() {
-					if v.Button("重建索引（离线）").Small().Outline().Clicked() && act.OnReindex != nil {
+					if v.Button("修复索引（离线免费）").Small().Outline().Clicked() && act.OnReindex != nil {
 						act.OnReindex()
 					}
-					if v.Button("显式补建向量").Small().Ghost().Clicked() && act.OnReembed != nil {
+					if v.Button("重建语义向量（调用向量模型）").Small().Ghost().Clicked() && act.OnReembed != nil {
 						act.OnReembed()
 					}
 				})
 			})
 			if len(st.PendingAlignments) > 0 {
-				v.Row().Background(tok.GapBg).Border(1, tok.Border).Radius(10).Pad(14).Gap(10).Items(v.Center).Children(func() {
-					Pill("待全库对齐", tok.WarnBg, tok.WarnFg)
-					v.Wrap(fmt.Sprintf("以下 %d 本书曾执行局部构建并跳过跨书 S2/S3 对齐：%s。建议运行一次全量或深度整理。", len(st.PendingAlignments), strings.Join(st.PendingAlignments, "、"))).FontSize(12).Color(tok.Text).Grow(1)
+				v.Column().Background(tok.GapBg).Border(1, tok.Border).Radius(10).Pad(14).Gap(8).Children(func() {
+					v.Row().Gap(10).Items(v.Center).Children(func() {
+						Pill("尚未融入跨书网络", tok.WarnBg, tok.WarnFg)
+						v.Wrap(fmt.Sprintf("有 %d 本书已完成单书整理，尚未融入全库跨书概念网络：%s。", len(st.PendingAlignments), strings.Join(st.PendingAlignments, "、"))).FontSize(12).Color(tok.Text).Grow(1)
+					})
+					v.Flow().Gap(8).Items(v.Center).Children(func() {
+						if act.OnRunFullAlignment != nil && !st.Building {
+							if v.Button("立即跨书对齐").Small().Secondary().Clicked() {
+								act.OnRunFullAlignment()
+							}
+						}
+						if act.OnLoadImpact != nil {
+							if v.Button("查看影响评估").Small().Outline().Clicked() {
+								act.OnLoadImpact(st.PendingAlignments[0])
+							}
+						}
+					})
+					if imp := st.ActiveImpact; imp != nil {
+						v.Column().Background(tok.Card).Border(1, tok.BorderSub).Radius(8).Pad(12).Gap(6).Children(func() {
+							v.Text(fmt.Sprintf("新书影响评估 · %s", imp.BookID)).FontSize(12.5).Bold().Color(tok.Text)
+							v.Flow().Gap(6).Children(func() {
+								Pill(fmt.Sprintf("受影响页面 %d", len(imp.AffectedPages)), tok.CardAlt, tok.Text)
+								Pill(fmt.Sprintf("归属漂移 %d", imp.AttributionDrifts), tok.WarnBg, tok.WarnFg)
+								Pill(fmt.Sprintf("缺口候选 %d", imp.GapCandidates), tok.AccentSoft, tok.AccentText)
+								Pill(fmt.Sprintf("反对证据候选 %d", imp.CounterevidenceCount), tok.GapBg, tok.GapFg)
+							})
+							if len(imp.AffectedPages) > 0 && act.OnOpenWiki != nil {
+								v.Flow().Gap(4).Children(func() {
+									for i, slug := range imp.AffectedPages {
+										if i >= 8 {
+											break
+										}
+										s := slug
+										if v.Button(s).XSmall().Ghost().Clicked() {
+											act.OnOpenWiki(s)
+										}
+									}
+								})
+							}
+						})
+					}
 				})
 			}
 

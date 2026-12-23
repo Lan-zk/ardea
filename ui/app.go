@@ -352,6 +352,9 @@ func (a *App) draw() {
 				v.Column().Grow(1).FillHeight().Children(func() {
 					a.drawTopTabsBar(tok)
 					v.Row().Height(1).FillWidth().Background(tok.Border)
+					if a.m.health.Building {
+						a.drawBackgroundBuildBar(tok)
+					}
 
 					v.Row().Grow(1).Height(0).Children(func() {
 						if a.m.inspector.Open {
@@ -1318,6 +1321,12 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnRunBuild: func(mode, budgetUSD string, dryRun bool) {
 				a.runBuildAsync(mode, budgetUSD, dryRun)
 			},
+			OnRunFullAlignment: func() {
+				a.runBuildAsync("full", a.m.health.BudgetUSD, false)
+			},
+			OnLoadImpact: func(bookID string) {
+				a.loadBookImpact(bookID)
+			},
 			OnCancelBuild: func() {
 				a.cancelBuild()
 			},
@@ -1382,6 +1391,22 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 			OnOpenMindmap: func(bookID string) {
 				a.openBookMindmap(bookID)
+			},
+			OnSelectBookSubView: func(sub string) {
+				if sub == "structure" && a.m.reader.BookID != "" {
+					a.loadBookMindmapState(a.m.reader.BookID)
+				} else if sub == "notes" && a.m.reader.BookID != "" {
+					a.loadBookNotesState(a.m.reader.BookID)
+				}
+			},
+			OnSelectBookNoteSlug: func(slug string) {
+				a.selectBookNoteSlug(slug)
+			},
+			OnOpenBookNoteInWiki: func(slug string) {
+				a.openWikiPage(slug, true)
+			},
+			OnSelectBookNoteCite: func(anchorID string) {
+				a.inspectAnchor(anchorID)
 			},
 			OnToggleInspector: func() {
 				a.m.inspector.Open = !a.m.inspector.Open
@@ -1748,6 +1773,9 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 			OnSaveClassification: func(bookID string, c model.BookClassification) {
 				a.saveBookClassification(bookID, c)
+			},
+			OnSaveBookLens: func(bookID, primary string, secondary []string) {
+				a.saveBookLens(bookID, primary, secondary)
 			},
 			OnDeleteBook: func(bookID string) {
 				a.deleteLibraryBook(bookID)
@@ -5127,6 +5155,11 @@ func (a *App) launchThreadTurn(prompt string, history []agent.HistoryTurn, outpu
 		var streamMu sync.Mutex
 		var streamBuf strings.Builder
 		var traceBuf []views.AgentTraceStep
+
+		if outputMode == "syntopical" {
+			a.runThreadSyntopicalTurn(turnCtx, gen, targetEngine, targetRoot, targetThreadID, prompt, bookIDs, scope, scopeSummary, scopeBookIDs)
+			return
+		}
 		var lastFlush time.Time
 		var flushTimer *time.Timer
 		var flushScheduled bool
@@ -5572,8 +5605,30 @@ func (a *App) runBuildForBooksAsync(bookIDs []string, mode, budgetStr string, dr
 		a.buildCancel = cancel
 		a.mu.Unlock()
 		a.m.health.Building = true
-		a.m.health.BuildProgress = 0.08
-		a.m.health.BuildStage = "正在准备 AI 整理..."
+		a.m.health.BuildProgress = 0.05
+		a.m.health.BuildModeActive = views.NormalizeBuildMode(mode)
+		a.m.health.BuildStartedAt = time.Now()
+		a.m.health.BuildBookLabel = "全库"
+		if len(bookIDs) == 1 {
+			a.m.health.BuildBookLabel = views.TruncateLabel(bookIDs[0], 20)
+			for _, bk := range a.m.library.Books {
+				if bk.ID == bookIDs[0] && strings.TrimSpace(bk.Title) != "" {
+					a.m.health.BuildBookLabel = views.TruncateLabel(bk.Title, 20)
+					break
+				}
+			}
+		} else if len(bookIDs) > 1 {
+			a.m.health.BuildBookLabel = fmt.Sprintf("%d 本书", len(bookIDs))
+		}
+		a.m.health.BuildStage = "正在准备" + views.BuildModeLabel(mode) + "..."
+		a.m.bookMindmap.Building = true
+		a.m.bookMindmap.BuildProgress = a.m.health.BuildProgress
+		a.m.bookMindmap.BuildStage = a.m.health.BuildStage
+		if a.m.reader.Mindmap != nil {
+			a.m.reader.Mindmap.Building = true
+			a.m.reader.Mindmap.BuildProgress = a.m.health.BuildProgress
+			a.m.reader.Mindmap.BuildStage = a.m.health.BuildStage
+		}
 		a.syncLibraryBuildMeta()
 	} else {
 		a.m.library.OrganizeBusy = true
@@ -5606,6 +5661,12 @@ func (a *App) runBuildForBooksAsync(bookIDs []string, mode, budgetStr string, dr
 					}
 					a.m.health.BuildProgress = frac
 					a.m.health.BuildStage = fmt.Sprintf("%s (%d/%d) %s", stage, doneN, total, msg)
+					a.m.bookMindmap.BuildProgress = frac
+					a.m.bookMindmap.BuildStage = a.m.health.BuildStage
+					if a.m.reader.Mindmap != nil {
+						a.m.reader.Mindmap.BuildProgress = frac
+						a.m.reader.Mindmap.BuildStage = a.m.health.BuildStage
+					}
 					a.syncLibraryBuildMeta()
 				})
 			},
@@ -5638,14 +5699,22 @@ func (a *App) runBuildForBooksAsync(bookIDs []string, mode, budgetStr string, dr
 			}
 			a.m.health.Building = false
 			a.m.health.BuildProgress = 1
+			a.m.bookMindmap.Building = false
+			a.m.bookMindmap.BuildProgress = 1
+			if a.m.reader.Mindmap != nil {
+				a.m.reader.Mindmap.Building = false
+				a.m.reader.Mindmap.BuildProgress = 1
+			}
 			a.syncLibraryBuildMeta()
 			if err != nil {
 				if canceled {
-					a.m.health.BuildStage = "已停止整理"
+					a.m.health.BuildStage = "已暂停（已完成进度已自动保存）"
+					a.m.bookMindmap.BuildStage = a.m.health.BuildStage
 					a.syncLibraryBuildMeta()
 					return
 				}
 				a.m.health.BuildStage = "整理失败：" + err.Error()
+				a.m.bookMindmap.BuildStage = a.m.health.BuildStage
 				a.syncLibraryBuildMeta()
 				a.m.toasts.Show("整理失败", err.Error(), v.ToastError)
 				return
@@ -5655,45 +5724,272 @@ func (a *App) runBuildForBooksAsync(bookIDs []string, mode, budgetStr string, dr
 			a.m.library.OrganizeModalOpen = false
 			a.m.library.OrganizeBannerDismissed = false
 			a.refreshAll()
+			if a.m.reader.BookID != "" {
+				a.loadBookMindmapState(a.m.reader.BookID)
+				a.loadBookNotesState(a.m.reader.BookID)
+			}
 			a.m.toasts.Show("AI 整理完成", a.m.health.BuildSummary, v.ToastSuccess)
 		})
 	}()
 }
 
-func (a *App) openBookMindmap(bookID string) {
+func (a *App) drawBackgroundBuildBar(tok views.Tokens) {
+	elapsed := ""
+	if !a.m.health.BuildStartedAt.IsZero() {
+		d := time.Since(a.m.health.BuildStartedAt).Round(time.Second)
+		elapsed = fmt.Sprintf("%02d:%02d", int(d.Minutes()), int(d.Seconds())%60)
+	}
+	modeLbl := views.BuildModeLabel(a.m.health.BuildModeActive)
+	v.Column().Background(tok.AccentSoft).Children(func() {
+		v.Row().PadX(16).PadY(6).Gap(8).Items(v.Center).Children(func() {
+			v.Icon(views.IconSparkles).Size(13, 13).Color(tok.AccentText)
+			label := modeLbl + "中"
+			if a.m.health.BuildBookLabel != "" {
+				label += " · " + a.m.health.BuildBookLabel
+			}
+			v.Text(label).FontSize(11.5).Bold().Color(tok.AccentText)
+			v.Text(views.TruncateLabel(orDefaultStr(a.m.health.BuildStage, "处理中..."), 40)).FontSize(11).Color(tok.TextMuted).Grow(1).Ellipsis()
+			if elapsed != "" {
+				v.Text(elapsed).FontSize(11).Mono().Color(tok.TextMuted)
+			}
+			v.Text("可正常阅读与搜索").FontSize(10.5).Color(tok.TextFaint)
+			if v.Button("暂停").XSmall().Outline().Clicked() {
+				a.cancelBuild()
+			}
+		})
+		v.Progress(a.m.health.BuildProgress).FillWidth()
+		v.Row().Height(1).FillWidth().Background(tok.Border)
+	})
+}
+
+func (a *App) loadBookImpact(bookID string) {
+	if a.engine == nil || strings.TrimSpace(bookID) == "" {
+		return
+	}
+	rep, err := a.engine.ComputeBookImpact(context.Background(), bookID)
+	if err != nil {
+		a.m.toasts.Show("影响评估失败", err.Error(), v.ToastError)
+		return
+	}
+	affected := make([]string, 0, len(rep.AffectedPages))
+	for _, pg := range rep.AffectedPages {
+		affected = append(affected, pg.Slug)
+	}
+	a.m.health.ActiveImpact = &views.HealthImpactSummary{
+		BookID:               bookID,
+		AffectedPages:        affected,
+		AttributionDrifts:    len(rep.AttributionDrifts),
+		GapCandidates:        len(rep.GapCandidates),
+		CounterevidenceCount: len(rep.CounterevidenceCandidates),
+	}
+}
+
+func (a *App) runThreadSyntopicalTurn(ctx context.Context, gen uint64, eng *pipeline.Engine, root, threadID, prompt string, bookIDs []string, scope model.Scope, scopeSummary string, scopeBookIDs []string) {
+	rep, err := eng.SyntopicalMatrix(ctx, pipeline.SyntopicalOptions{
+		Question: prompt,
+		Scope:    scope,
+		BookIDs:  bookIDs,
+	})
+	a.post(func() {
+		if a.libGenNow() != gen {
+			return
+		}
+		a.applyThreadState(threadID, func(st *views.ThreadViewState) {
+			st.Busy = false
+			st.BusyNote = ""
+			st.StreamingText = ""
+			st.StreamingActiveTool = ""
+			if err != nil {
+				errMsg := views.ThreadMessage{
+					ID: workspace.NewID("msg"), Role: "assistant", Text: "跨书对比失败：" + err.Error(),
+					Failed: true, CreatedAt: views.NowStamp(),
+				}
+				st.Messages = append(st.Messages, errMsg)
+				return
+			}
+			bookTitles := map[string]string{}
+			for _, bk := range a.m.library.Books {
+				bookTitles[bk.ID] = bk.Title
+			}
+			mx := &views.ThreadSyntopicalMatrix{
+				Question:       prompt,
+				ScopeBookCount: len(rep.ScopeBooks),
+			}
+			var md strings.Builder
+			fmt.Fprintf(&md, "已完成跨书主题对比（范围 %d 本书，临时比较标尺，不改书库词表）：\n\n", len(rep.ScopeBooks))
+			for _, iss := range rep.Issues {
+				vIss := views.ThreadSyntopicalIssue{Issue: iss.Issue, Terms: iss.Terms}
+				fmt.Fprintf(&md, "### %s\n", iss.Issue)
+				for _, cell := range iss.Cells {
+					title := cell.WorkID
+					if len(cell.BookIDs) > 0 && bookTitles[cell.BookIDs[0]] != "" {
+						title = bookTitles[cell.BookIDs[0]]
+					}
+					vIss.Cells = append(vIss.Cells, views.ThreadSyntopicalCell{
+						WorkID:    cell.WorkID,
+						BookTitle: title,
+						Status:    cell.Status,
+						Label:     cell.Label,
+						Reason:    cell.Reason,
+						AnchorIDs: append([]string(nil), cell.AnchorIDs...),
+					})
+					fmt.Fprintf(&md, "- **%s**：%s\n", title, cell.Label)
+				}
+				md.WriteString("\n")
+				mx.Issues = append(mx.Issues, vIss)
+			}
+			msgID := workspace.NewID("msg")
+			if st.SyntopicalByMsg == nil {
+				st.SyntopicalByMsg = map[string]*views.ThreadSyntopicalMatrix{}
+			}
+			st.SyntopicalByMsg[msgID] = mx
+			asst := views.ThreadMessage{
+				ID: msgID, Role: "assistant", Text: md.String(),
+				ScopeSummary: scopeSummary, ScopeBookIDs: append([]string(nil), scopeBookIDs...),
+				CreatedAt: views.NowStamp(),
+			}
+			st.Messages = append(st.Messages, asst)
+			_ = a.saveThreadState(root, threadID, st.Title, bookIDs, st.Messages)
+		})
+	})
+}
+
+func (a *App) bookMindmapActions() views.BookMindmapActions {
+	return views.BookMindmapActions{
+		OnBackToLibrary: func() {
+			a.activateTab("library")
+		},
+		OnOpenReader: func(bookID, sectionID string) {
+			a.m.reader.BookSubView = "reader"
+			a.openReaderAt(bookID, sectionID, "", "", true)
+		},
+		OnOpenWiki: func(slug string) {
+			a.openWikiPage(slug, true)
+		},
+		OnInspectAnchor: func(anchorID string) {
+			a.inspectAnchor(anchorID)
+		},
+		OnSelectNode: func(node model.MindmapNode) {
+			if len(node.AnchorIDs) > 0 {
+				a.inspectAnchor(node.AnchorIDs[0])
+			} else if node.WikiSlug != "" {
+				a.openWikiPage(node.WikiSlug, true)
+			}
+		},
+		OnSelectCell: func(cell model.MatrixCell) {
+			if len(cell.AnchorIDs) > 0 {
+				a.inspectAnchor(cell.AnchorIDs[0])
+			} else if cell.WikiSlug != "" {
+				a.openWikiPage(cell.WikiSlug, true)
+			}
+		},
+		OnRunDeepBuild: func(bookID string) {
+			a.triggerBookDeepBuild(bookID)
+		},
+		OnCancelBuild: func() {
+			a.cancelBuild()
+		},
+		OnAdoptLens: func(bookID, lens string) {
+			a.saveBookLens(bookID, lens, nil)
+		},
+		OnExport: func(format string) {
+			a.exportBookMindmap(format)
+		},
+	}
+}
+
+func (a *App) loadBookMindmapState(bookID string) {
 	if a.svc == nil || a.svc.Meta == nil || a.svc.Lib == nil || strings.TrimSpace(bookID) == "" {
 		return
 	}
 	ctx := context.Background()
 	bk, err := a.svc.Meta.GetBook(ctx, bookID)
 	if err != nil || bk == nil {
-		a.m.toasts.Show("打开导图失败", "未找到书籍记录", v.ToastError)
 		return
 	}
+	cls := a.svc.Lib.Classification(bk.BookID, bk.Genre)
 	st := views.BookMindmapViewState{
-		BookID:     bk.BookID,
-		BookTitle:  bk.Title,
-		RevisionID: bk.ActiveRevID,
-		SubMode:    "mindmap",
+		BookID:            bk.BookID,
+		BookTitle:         bk.Title,
+		RevisionID:        bk.ActiveRevID,
+		CurrentLens:       strings.ToLower(strings.TrimSpace(cls.PrimaryLens)),
+		LensLabel:         views.ReadingLensLabel(cls.PrimaryLens),
+		UnitsByID:         map[string]model.EvidenceUnit{},
+		FallbackSummaries: map[string]string{},
+		CollapsedNodes:    map[string]bool{},
+		Building:          a.m.health.Building,
+		BuildStage:        a.m.health.BuildStage,
+		BuildProgress:     a.m.health.BuildProgress,
 	}
-	if xray, xErr := pipeline.LoadBookXRay(a.svc.Lib, bk.BookID, bk.ActiveRevID); xErr == nil {
+	if xray, xErr := pipeline.LoadBookXRay(a.svc.Lib, bk.BookID, bk.ActiveRevID); xErr == nil && xray != nil {
 		st.XRay = xray
+		st.SuggestedLens = strings.ToLower(strings.TrimSpace(xray.SuggestedPrimaryLens))
 	}
-	mm, mmErr := pipeline.LoadBookMindmap(a.svc.Lib, bk.BookID, bk.ActiveRevID)
-	if mmErr == nil {
+	if mm, mmErr := pipeline.LoadBookMindmap(a.svc.Lib, bk.BookID, bk.ActiveRevID); mmErr == nil && mm != nil {
 		st.Mindmap = mm
+		if st.CurrentLens == "" && mm.Lens != "" {
+			st.LensLabel = views.ReadingLensLabel(mm.Lens)
+		}
 	}
-	mx, mxErr := pipeline.LoadBookMatrix(a.svc.Lib, bk.BookID, bk.ActiveRevID)
-	if mxErr == nil {
+	if mx, mxErr := pipeline.LoadBookMatrix(a.svc.Lib, bk.BookID, bk.ActiveRevID); mxErr == nil && mx != nil {
 		st.Matrix = mx
 	}
-	if mm == nil && mx == nil {
-		st.ErrorMessage = "当前版本尚未生成单书导图与二维矩阵，请先执行深度精读 (deep)。"
+	if units, uErr := a.svc.Meta.ListUnitsByBook(ctx, bk.BookID); uErr == nil {
+		for _, u := range units {
+			st.UnitsByID[u.ID] = u
+		}
+	}
+	if secs, sErr := a.svc.Meta.ListSections(ctx, bk.BookID, bk.ActiveRevID); sErr == nil {
+		for i, s := range secs {
+			st.FallbackChapters = append(st.FallbackChapters, views.ReaderChapter{
+				SectionID: s.SectionID, Title: s.Title, Order: i,
+			})
+		}
+	}
+	if raw, rErr := os.ReadFile(a.svc.Lib.CardsPath(bk.BookID)); rErr == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			var c model.SectionCard
+			if json.Unmarshal([]byte(line), &c) == nil && c.SectionID != "" && c.Summary != "" {
+				st.FallbackSummaries[c.SectionID] = c.Summary
+			}
+		}
+	}
+	if st.Mindmap != nil {
+		st.SubMode = "mindmap"
+		st.StatusNote = fmt.Sprintf("版本 %s · 节点 %d · 矩阵 %d 行 × %d 列", bk.ActiveRevID, lenOrZeroNodes(st.Mindmap), lenOrZeroRows(st.Matrix), lenOrZeroCols(st.Matrix))
+	} else if st.Matrix != nil {
+		st.SubMode = "matrix"
+	} else if st.XRay != nil {
+		st.SubMode = "xray"
+		st.StatusNote = "已加载预读假设；尚未生成完整深读导图与矩阵。"
 	} else {
-		st.StatusNote = fmt.Sprintf("版本 %s · 节点 %d · 矩阵 %d 行 × %d 列", bk.ActiveRevID, lenOrZeroNodes(mm), lenOrZeroRows(mx), lenOrZeroCols(mx))
+		st.SubMode = "mindmap"
+		st.ErrorMessage = "当前版本尚未生成单书导图与矩阵，可先浏览上方目录骨架与摘要。"
 	}
 	a.m.bookMindmap = st
-	a.activateTab("book_mindmap")
+	if a.m.reader.BookID == bk.BookID {
+		cp := st
+		a.m.reader.Mindmap = &cp
+		a.m.reader.MindmapAct = a.bookMindmapActions()
+	}
+}
+
+func (a *App) openBookMindmap(bookID string) {
+	if a.svc == nil || a.svc.Meta == nil || a.svc.Lib == nil || strings.TrimSpace(bookID) == "" {
+		return
+	}
+	if _, err := a.svc.Meta.GetBook(context.Background(), bookID); err != nil {
+		a.m.toasts.Show("打开结构失败", "未找到书籍记录", v.ToastError)
+		return
+	}
+	a.openReaderAt(bookID, "", "", "", true)
+	a.m.reader.BookSubView = "structure"
+	a.loadBookMindmapState(bookID)
+	a.loadBookNotesState(bookID)
 }
 
 func lenOrZeroNodes(mm *model.BookMindmap) int {

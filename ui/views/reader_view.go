@@ -125,6 +125,17 @@ type ReaderViewState struct {
 	CompareWikiPages     []BookChoice
 	CompareError         string
 
+	// Unified single-book workbench sub-view ("reader" | "structure" | "notes").
+	BookSubView     string
+	Mindmap         *BookMindmapViewState
+	MindmapAct      BookMindmapActions
+	NotesPages      []WikiItem
+	NotesActiveSlug string
+	NotesTitle      string
+	NotesMarkdown   string
+	NotesAnchorMap  map[string]string
+	NotesMD         MarkdownBlockState
+
 	previewLayout pdfPreviewLayout
 }
 
@@ -223,132 +234,248 @@ type ReaderActions struct {
 	OnDeleteBookmark       func(id string)
 	OnOrganizeBook         func()
 	OnOpenMindmap          func(bookID string)
+	OnSelectBookSubView    func(sub string)
+	OnSelectBookNoteSlug   func(slug string)
+	OnOpenBookNoteInWiki   func(slug string)
+	OnSelectBookNoteCite   func(anchorID string)
 }
 
-// RenderReader renders the seamless chapter sidebar + passage stream.
+// RenderReader renders the unified single-book workbench (原文 / 结构 / 笔记).
 func RenderReader(tok Tokens, st *ReaderViewState, act ReaderActions) {
 	if st.Window <= 0 {
 		st.Window = 2
 	}
+	if st.BookSubView == "" {
+		st.BookSubView = "reader"
+	}
 
-	v.Row().Grow(1).FillHeight().Children(func() {
-		if !st.TOCCollapsed {
-			v.Column().Width(224).Shrink(0).Background(tok.Bg).Pad(12).Gap(8).FillHeight().Children(func() {
-				v.Row().Items(v.Center).Children(func() {
-					v.Text("目录").FontSize(13).Bold().Color(tok.Text).Grow(1)
-					if v.Button("收起").Small().Ghost().Clicked() {
-						st.TOCCollapsed = true
-					}
-					if v.Button("书架").Small().Ghost().Clicked() && act.OnBackToLibrary != nil {
-						act.OnBackToLibrary()
+	v.Column().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
+		if st.BookID != "" {
+			v.Row().Background(tok.Rail).PadX(16).PadY(7).Gap(10).Items(v.Center).Children(func() {
+				if v.Button("书架").XSmall().Ghost().Clicked() && act.OnBackToLibrary != nil {
+					act.OnBackToLibrary()
+				}
+				v.Text(TruncateLabel(orDefault(st.BookTitle, "书籍工作台"), 30)).FontSize(13.5).Bold().Color(tok.Text).Ellipsis()
+				v.Spacer()
+				v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(7).Pad(2).Gap(2).Children(func() {
+					for _, tab := range []struct{ key, label string }{
+						{"reader", "原文"},
+						{"structure", "结构"},
+						{"notes", "笔记"},
+					} {
+						t := tab
+						if segBtn(tok, t.label, st.BookSubView == t.key) {
+							st.BookSubView = t.key
+							if act.OnSelectBookSubView != nil {
+								act.OnSelectBookSubView(t.key)
+							}
+						}
 					}
 				})
-				v.Text(TruncateLabel(orDefault(st.BookTitle, "未选择书籍"), 24)).FontSize(12).Bold().Color(tok.TextMuted)
-				if st.TOCTab == "" {
-					st.TOCTab = "chapters"
+				v.Spacer()
+				if !st.BookOrganized && act.OnOrganizeBook != nil {
+					if v.Button("AI 整理本书").Icon(IconSparkles).XSmall().Secondary().Clicked() {
+						act.OnOrganizeBook()
+					}
 				}
-				v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(7).Pad(2).Gap(2).Children(func() {
-					if segBtnGrow(tok, "章节", st.TOCTab == "chapters") {
+			})
+			v.Row().Height(1).FillWidth().Background(tok.Border)
+
+			if st.BookSubView == "structure" {
+				RenderBookStructurePanel(tok, st.Mindmap, st.MindmapAct)
+				return
+			}
+			if st.BookSubView == "notes" {
+				renderBookNotesPanel(tok, st, act)
+				return
+			}
+		}
+
+		v.Row().Grow(1).FillHeight().Children(func() {
+			if !st.TOCCollapsed {
+				v.Column().Width(224).Shrink(0).Background(tok.Bg).Pad(12).Gap(8).FillHeight().Children(func() {
+					v.Row().Items(v.Center).Children(func() {
+						v.Text("目录").FontSize(13).Bold().Color(tok.Text).Grow(1)
+						if v.Button("收起").Small().Ghost().Clicked() {
+							st.TOCCollapsed = true
+						}
+						if v.Button("书架").Small().Ghost().Clicked() && act.OnBackToLibrary != nil {
+							act.OnBackToLibrary()
+						}
+					})
+					v.Text(TruncateLabel(orDefault(st.BookTitle, "未选择书籍"), 24)).FontSize(12).Bold().Color(tok.TextMuted)
+					if st.TOCTab == "" {
 						st.TOCTab = "chapters"
 					}
-					if segBtnGrow(tok, fmt.Sprintf("书签 (%d)", len(st.Bookmarks)), st.TOCTab == "bookmarks") {
-						st.TOCTab = "bookmarks"
-					}
-				})
-				if st.TOCTab == "chapters" {
-					v.Row().Gap(4).Items(v.Center).Children(func() {
-						v.TextField(&st.TOCQuery, "筛选目录", "筛选章节...").Grow(1)
-						if strings.TrimSpace(st.TOCQuery) != "" {
-							if v.Button("").Icon(IconClose).IconOnly().XSmall().Ghost().Tooltip("清空目录筛选").Clicked() {
-								st.TOCQuery = ""
-							}
+					v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(7).Pad(2).Gap(2).Children(func() {
+						if segBtnGrow(tok, "章节", st.TOCTab == "chapters") {
+							st.TOCTab = "chapters"
+						}
+						if segBtnGrow(tok, fmt.Sprintf("书签 (%d)", len(st.Bookmarks)), st.TOCTab == "bookmarks") {
+							st.TOCTab = "bookmarks"
 						}
 					})
-				}
-				v.Row().Height(1).FillWidth().Background(tok.BorderSub)
-				v.Scroll().Grow(1).Children(func() {
-					v.Column().Gap(2).Children(func() {
-						if st.TOCTab == "bookmarks" {
-							if len(st.Bookmarks) == 0 {
-								v.Wrap("暂无书签。阅读时点击「收藏书签」即可快速回到当前章节。").FontSize(11.5).Color(tok.TextMuted).Pad(6)
-								return
+					if st.TOCTab == "chapters" {
+						v.Row().Gap(4).Items(v.Center).Children(func() {
+							v.TextField(&st.TOCQuery, "筛选目录", "筛选章节...").Grow(1)
+							if strings.TrimSpace(st.TOCQuery) != "" {
+								if v.Button("").Icon(IconClose).IconOnly().XSmall().Ghost().Tooltip("清空目录筛选").Clicked() {
+									st.TOCQuery = ""
+								}
 							}
-							for bi, bm := range st.Bookmarks {
-								item := bm
-								v.Key("bm:" + orDefault(item.ID, fmt.Sprintf("%d", bi)))
-								label := orDefault(item.Label, orDefault(item.SectionTitle, item.SectionID))
-								row := v.Row().Background(tok.Bg).Radius(6).PadSides(5, 4, 5, 8).Gap(4).Items(v.Center).Hit(v.ID(), label).Children(func() {
-									v.Column().Gap(1).Grow(1).Shrink(1).Children(func() {
-										v.Text(TruncateLabel(label, 18)).FontSize(12).Color(tok.Text).Ellipsis()
-										if strings.TrimSpace(item.BookTitle) != "" {
-											v.Text(TruncateLabel(item.BookTitle, 18)).FontSize(10).Color(tok.TextFaint).Ellipsis()
+						})
+					}
+					v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+					v.Scroll().Grow(1).Children(func() {
+						v.Column().Gap(2).Children(func() {
+							if st.TOCTab == "bookmarks" {
+								if len(st.Bookmarks) == 0 {
+									v.Wrap("暂无书签。阅读时点击「收藏书签」即可快速回到当前章节。").FontSize(11.5).Color(tok.TextMuted).Pad(6)
+									return
+								}
+								for bi, bm := range st.Bookmarks {
+									item := bm
+									v.Key("bm:" + orDefault(item.ID, fmt.Sprintf("%d", bi)))
+									label := orDefault(item.Label, orDefault(item.SectionTitle, item.SectionID))
+									row := v.Row().Background(tok.Bg).Radius(6).PadSides(5, 4, 5, 8).Gap(4).Items(v.Center).Hit(v.ID(), label).Children(func() {
+										v.Column().Gap(1).Grow(1).Shrink(1).Children(func() {
+											v.Text(TruncateLabel(label, 18)).FontSize(12).Color(tok.Text).Ellipsis()
+											if strings.TrimSpace(item.BookTitle) != "" {
+												v.Text(TruncateLabel(item.BookTitle, 18)).FontSize(10).Color(tok.TextFaint).Ellipsis()
+											}
+										})
+										if v.Button("").Icon(IconClose).IconOnly().XSmall().Ghost().Tooltip("删除书签").Clicked() && act.OnDeleteBookmark != nil {
+											act.OnDeleteBookmark(item.ID)
 										}
 									})
-									if v.Button("").Icon(IconClose).IconOnly().XSmall().Ghost().Tooltip("删除书签").Clicked() && act.OnDeleteBookmark != nil {
-										act.OnDeleteBookmark(item.ID)
+									if row.Clicked() && act.OnJumpBookmark != nil {
+										act.OnJumpBookmark(item)
+									}
+								}
+								return
+							}
+							if len(st.Chapters) == 0 {
+								v.Text("暂无章节目录").FontSize(12).Color(tok.TextMuted)
+								return
+							}
+							tq := strings.ToLower(strings.TrimSpace(st.TOCQuery))
+							shown := 0
+							for _, ch := range st.Chapters {
+								item := ch
+								title := orDefault(item.Title, item.SectionID)
+								if tq != "" && !strings.Contains(strings.ToLower(title), tq) {
+									continue
+								}
+								shown++
+								selected := item.SectionID == st.SectionID
+								bg, fg := tok.Bg, tok.TextMuted
+								if selected {
+									bg, fg = tok.Active, tok.Text
+								}
+								v.Key("ch:" + item.SectionID)
+								row := v.Row().Background(bg).Radius(6).PadX(8).PadY(6).Hit(v.ID(), title).Children(func() {
+									t := v.Text(TruncateLabel(title, 22)).FontSize(12).Color(fg)
+									if selected {
+										t.Bold()
 									}
 								})
-								if row.Clicked() && act.OnJumpBookmark != nil {
-									act.OnJumpBookmark(item)
+								if row.Clicked() && act.OnSelectChapter != nil {
+									act.OnSelectChapter(item.SectionID)
 								}
 							}
-							return
-						}
-						if len(st.Chapters) == 0 {
-							v.Text("暂无章节目录").FontSize(12).Color(tok.TextMuted)
-							return
-						}
-						tq := strings.ToLower(strings.TrimSpace(st.TOCQuery))
-						shown := 0
-						for _, ch := range st.Chapters {
-							item := ch
-							title := orDefault(item.Title, item.SectionID)
-							if tq != "" && !strings.Contains(strings.ToLower(title), tq) {
-								continue
+							if shown == 0 {
+								v.Text("无匹配章节").FontSize(11.5).Color(tok.TextFaint).Pad(6)
 							}
-							shown++
-							selected := item.SectionID == st.SectionID
-							bg, fg := tok.Bg, tok.TextMuted
-							if selected {
-								bg, fg = tok.Active, tok.Text
-							}
-							v.Key("ch:" + item.SectionID)
-							row := v.Row().Background(bg).Radius(6).PadX(8).PadY(6).Hit(v.ID(), title).Children(func() {
-								t := v.Text(TruncateLabel(title, 22)).FontSize(12).Color(fg)
-								if selected {
-									t.Bold()
-								}
-							})
-							if row.Clicked() && act.OnSelectChapter != nil {
-								act.OnSelectChapter(item.SectionID)
-							}
-						}
-						if shown == 0 {
-							v.Text("无匹配章节").FontSize(11.5).Color(tok.TextFaint).Pad(6)
-						}
+						})
 					})
 				})
-			})
 
-			v.Row().Width(1).FillHeight().Background(tok.Border)
-		}
-
-		if st.CompareOpen {
-			if st.CompareSplit.Ratio <= 0 && st.CompareSplit.Pos <= 0 {
-				st.CompareSplit = v.SplitterState{Pos: 380, Ratio: 0.56}
+				v.Row().Width(1).FillHeight().Background(tok.Border)
 			}
-			v.Row().Grow(1).FillHeight().Children(func() {
-				v.Column().Width(st.CompareSplit.Pos).Shrink(0).FillHeight().Children(func() {
-					renderReaderPrimary(tok, st, act, true)
+
+			if st.CompareOpen {
+				if st.CompareSplit.Ratio <= 0 && st.CompareSplit.Pos <= 0 {
+					st.CompareSplit = v.SplitterState{Pos: 380, Ratio: 0.56}
+				}
+				v.Row().Grow(1).FillHeight().Children(func() {
+					v.Column().Width(st.CompareSplit.Pos).Shrink(0).FillHeight().Children(func() {
+						renderReaderPrimary(tok, st, act, true)
+					})
+					v.Splitter(&st.CompareSplit).Mins(220, 220)
+					v.Column().Grow(1).FillHeight().Children(func() {
+						renderReaderComparePane(tok, st, act)
+					})
 				})
-				v.Splitter(&st.CompareSplit).Mins(220, 220)
-				v.Column().Grow(1).FillHeight().Children(func() {
-					renderReaderComparePane(tok, st, act)
+			} else {
+				renderReaderPrimary(tok, st, act, false)
+			}
+		})
+	})
+}
+
+func renderBookNotesPanel(tok Tokens, st *ReaderViewState, act ReaderActions) {
+	if len(st.NotesPages) == 0 && strings.TrimSpace(st.NotesMarkdown) == "" {
+		v.Column().Grow(1).FillWidth().Items(v.Center).Justify(v.Center).Pad(32).Children(func() {
+			EmptyState(
+				tok,
+				IconWiki,
+				"本书尚未生成读书笔记页",
+				"对本书运行「整理成库」或「后台深研」后，可在此阅读按结构组织并附原典引文的书籍笔记与分节子页。",
+				func() {
+					if act.OnOrganizeBook != nil {
+						if v.Button("AI 整理本书").Icon(IconSparkles).Small().Secondary().Clicked() {
+							act.OnOrganizeBook()
+						}
+					}
+				},
+			)
+		})
+		return
+	}
+	v.Column().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
+		v.Flow().PadX(18).PadY(10).Gap(6).Items(v.Center).Background(tok.CardAlt).Children(func() {
+			for i, pg := range st.NotesPages {
+				item := pg
+				label := orDefault(item.Title, item.Slug)
+				if i == 0 {
+					label = "总览"
+				}
+				v.Key("bnp:" + item.Slug)
+				if segBtn(tok, TruncateLabel(label, 18), st.NotesActiveSlug == item.Slug) {
+					st.NotesActiveSlug = item.Slug
+					if act.OnSelectBookNoteSlug != nil {
+						act.OnSelectBookNoteSlug(item.Slug)
+					}
+				}
+			}
+			v.Spacer()
+			if st.NotesActiveSlug != "" && act.OnOpenBookNoteInWiki != nil {
+				if v.Button("在 Wiki 中编辑").Icon(IconEdit).XSmall().Outline().Clicked() {
+					act.OnOpenBookNoteInWiki(st.NotesActiveSlug)
+				}
+			}
+		})
+		v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+		v.Scroll().Grow(1).FillHeight().Children(func() {
+			v.Column().PadX(32).PadY(22).Gap(12).MaxWidth(820).Children(func() {
+				if strings.TrimSpace(st.NotesTitle) != "" {
+					v.Text(st.NotesTitle).FontSize(18).Bold().Color(tok.Text)
+				}
+				RenderMarkdownBlock(tok, &st.NotesMD, "书籍笔记", orDefault(st.NotesMarkdown, "暂无正文内容。"), MarkdownBlockOpts{
+					AnchorMap: st.NotesAnchorMap,
+					OnClickCite: func(anchorID string) {
+						if act.OnSelectBookNoteCite != nil {
+							act.OnSelectBookNoteCite(anchorID)
+						}
+					},
+					OnClickWiki: func(slug string) {
+						if act.OnOpenBookNoteInWiki != nil {
+							act.OnOpenBookNoteInWiki(slug)
+						}
+					},
 				})
 			})
-		} else {
-			renderReaderPrimary(tok, st, act, false)
-		}
+		})
 	})
 }
 
@@ -484,11 +611,6 @@ func renderReaderPrimary(tok Tokens, st *ReaderViewState, act ReaderActions, com
 			}
 			if v.Button("下一章").XSmall().Outline().Disabled(!hasNext || act.OnNextChapter == nil).Clicked() && hasNext && act.OnNextChapter != nil {
 				act.OnNextChapter()
-			}
-			if act.OnOpenMindmap != nil && st.BookID != "" {
-				if v.Button("导图与矩阵").Icon(IconMap).XSmall().Outline().Clicked() {
-					act.OnOpenMindmap(st.BookID)
-				}
 			}
 			bmLabel := "收藏书签"
 			bmBtn := v.Button(bmLabel).Icon(IconPin).XSmall()

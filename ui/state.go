@@ -2236,6 +2236,21 @@ func (a *App) selectLibraryBook(bookID string) {
 	if a.m.library.ClassProfile == "" {
 		a.m.library.ClassProfile = model.ProfileNonfiction
 	}
+	a.m.library.ClassPrimaryLens = ""
+	a.m.library.ClassSecondaryLenses = nil
+	a.m.library.ClassSuggestedLens = ""
+	if a.svc != nil && a.svc.Lib != nil {
+		cls := a.svc.Lib.Classification(book.ID, "")
+		a.m.library.ClassPrimaryLens = strings.ToLower(strings.TrimSpace(cls.PrimaryLens))
+		a.m.library.ClassSecondaryLenses = append([]string(nil), cls.SecondaryLenses...)
+		if a.svc.Meta != nil {
+			if bk, bErr := a.svc.Meta.GetBook(context.Background(), book.ID); bErr == nil && bk != nil {
+				if xray, xErr := pipeline.LoadBookXRay(a.svc.Lib, bk.BookID, bk.ActiveRevID); xErr == nil && xray != nil {
+					a.m.library.ClassSuggestedLens = strings.ToLower(strings.TrimSpace(xray.SuggestedPrimaryLens))
+				}
+			}
+		}
+	}
 	a.m.library.ClassTagSource = strings.TrimSpace(book.TagSource)
 	a.m.library.ClassSuggestedTags = append([]string(nil), model.NormalizeTags(book.SuggestedTags)...)
 	a.m.library.ClassSuggestedProfile = model.NormalizeProfile(book.SuggestedProfile)
@@ -2307,6 +2322,99 @@ func (a *App) saveBookClassification(bookID string, c model.BookClassification) 
 	a.m.library.ClassStatus = "已保存书籍信息"
 	a.m.status = "已保存书籍信息"
 	a.m.toasts.Show("已保存书籍信息", views.TruncateLabel(updated.Title, 24), v.ToastSuccess)
+}
+
+func (a *App) friendlyLockMsg(err error) string {
+	if err == nil {
+		return ""
+	}
+	if a.m.health.Building && strings.Contains(strings.ToLower(err.Error()), "lock") {
+		return "后台深研正在运行，请先点击顶部「暂停」后再修改书目，已完成的深研进度会自动保留。"
+	}
+	return err.Error()
+}
+
+func (a *App) saveBookLens(bookID, primary string, secondary []string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		return
+	}
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" {
+		return
+	}
+	cls, err := a.svc.SetBookLens(context.Background(), bookID, primary, secondary, nil)
+	if err != nil {
+		msg := a.friendlyLockMsg(err)
+		a.m.library.ClassStatus = "保存阅读方式失败：" + msg
+		a.m.toasts.Show("保存阅读方式失败", msg, v.ToastError)
+		return
+	}
+	a.m.library.ClassPrimaryLens = cls.PrimaryLens
+	a.m.library.ClassSecondaryLenses = append([]string(nil), cls.SecondaryLenses...)
+	a.m.library.ClassStatus = "已更新阅读方式"
+	if a.m.bookMindmap.BookID == bookID {
+		a.m.bookMindmap.CurrentLens = cls.PrimaryLens
+		a.m.bookMindmap.LensLabel = views.ReadingLensLabel(cls.PrimaryLens)
+		if a.m.reader.BookID == bookID && a.m.reader.Mindmap != nil {
+			a.m.reader.Mindmap.CurrentLens = cls.PrimaryLens
+			a.m.reader.Mindmap.LensLabel = a.m.bookMindmap.LensLabel
+		}
+	}
+	a.m.toasts.Show("已更新阅读方式", views.ReadingLensLabel(cls.PrimaryLens), v.ToastSuccess)
+}
+
+func (a *App) loadBookNotesState(bookID string) {
+	a.m.reader.NotesPages = nil
+	a.m.reader.NotesActiveSlug = ""
+	a.m.reader.NotesTitle = ""
+	a.m.reader.NotesMarkdown = ""
+	a.m.reader.NotesAnchorMap = nil
+	if a.svc == nil || a.svc.Lib == nil || strings.TrimSpace(bookID) == "" {
+		return
+	}
+	prefix := bookID + "_d"
+	var pages []views.WikiItem
+	for _, it := range a.m.wiki.Items {
+		if it.Slug == bookID || strings.HasPrefix(it.Slug, prefix) {
+			pages = append(pages, it)
+		}
+	}
+	sort.SliceStable(pages, func(i, j int) bool {
+		if pages[i].Slug == bookID {
+			return true
+		}
+		if pages[j].Slug == bookID {
+			return false
+		}
+		return pages[i].Slug < pages[j].Slug
+	})
+	a.m.reader.NotesPages = pages
+	if len(pages) > 0 {
+		a.selectBookNoteSlug(pages[0].Slug)
+		return
+	}
+	if pg, err := pipeline.ReadWikiPage(a.svc.Lib, bookID); err == nil && pg != nil {
+		a.m.reader.NotesPages = []views.WikiItem{{Slug: bookID, Title: pg.Frontmatter.Title, PageType: pg.Frontmatter.PageType}}
+		a.selectBookNoteSlug(bookID)
+	}
+}
+
+func (a *App) selectBookNoteSlug(slug string) {
+	if a.svc == nil || a.svc.Lib == nil || strings.TrimSpace(slug) == "" {
+		return
+	}
+	pg, err := pipeline.ReadWikiPage(a.svc.Lib, slug)
+	if err != nil || pg == nil {
+		return
+	}
+	a.m.reader.NotesActiveSlug = slug
+	a.m.reader.NotesTitle = pg.Frontmatter.Title
+	a.m.reader.NotesMarkdown = pg.Body
+	amap := map[string]string{}
+	for _, id := range pg.Frontmatter.Anchors {
+		amap[id] = id
+	}
+	a.m.reader.NotesAnchorMap = amap
 }
 
 func (a *App) refreshPluginsState() {

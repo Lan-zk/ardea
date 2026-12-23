@@ -120,6 +120,9 @@ type LibraryViewState struct {
 	ClassTags             []string
 	ClassTagInput         string
 	ClassProfile          string
+	ClassPrimaryLens      string
+	ClassSecondaryLenses  []string
+	ClassSuggestedLens    string
 	ClassTagSource        string
 	ClassSuggestedTags    []string
 	ClassSuggestedProfile string
@@ -153,6 +156,7 @@ type LibraryActions struct {
 	OnSaveShelf          func(def model.ShelfDefinition)
 	OnDeleteShelf        func(id string)
 	OnSaveClassification func(bookID string, c model.BookClassification)
+	OnSaveBookLens       func(bookID, primary string, secondary []string)
 	OnDeleteBook         func(bookID string)
 	OnReparseBook        func(bookID string)
 	OnStartBookOCR       func(bookID string)
@@ -545,7 +549,7 @@ func renderBookActionMenu(menu *v.MenuItems, st *LibraryViewState, book BookCard
 	if menu.Item("精读原文").Icon(IconBook).Clicked() && act.OnReadBook != nil {
 		act.OnReadBook(book.ID)
 	}
-	if menu.Item("导图与矩阵").Icon(IconMap).Clicked() && act.OnOpenMindmap != nil {
+	if menu.Item("查看结构（导图/矩阵）").Icon(IconMap).Clicked() && act.OnOpenMindmap != nil {
 		act.OnOpenMindmap(book.ID)
 	}
 	if menu.Item("编辑书目与分类").Icon(IconEdit).Clicked() && act.OnSelectBook != nil {
@@ -587,9 +591,7 @@ func renderBookModals(tok Tokens, st *LibraryViewState, act LibraryActions) {
 func openOrganizeModal(st *LibraryViewState, bookIDs []string, label string) {
 	st.OrganizeTargetIDs = append([]string(nil), bookIDs...)
 	st.OrganizeTargetLabel = label
-	if st.OrganizeMode == "" || st.OrganizeMode == "preview" {
-		st.OrganizeMode = "inspect"
-	}
+	st.OrganizeMode = NormalizeBuildMode(st.OrganizeMode)
 	st.OrganizeEstimate = ""
 	st.OrganizeModalOpen = true
 }
@@ -652,9 +654,7 @@ func renderLibraryOrganizeBanner(tok Tokens, st *LibraryViewState, act LibraryAc
 
 func renderOrganizeModal(tok Tokens, st *LibraryViewState, act LibraryActions) {
 	open := true
-	if st.OrganizeMode == "" || st.OrganizeMode == "preview" {
-		st.OrganizeMode = "inspect"
-	}
+	st.OrganizeMode = NormalizeBuildMode(st.OrganizeMode)
 	targetLabel := orDefault(st.OrganizeTargetLabel, "所选书籍")
 	v.Modal(&open, "AI 整理书籍", v.ModalSpec{Width: 480}, func() {
 		v.Column().FillWidth().Gap(10).Children(func() {
@@ -673,24 +673,8 @@ func renderOrganizeModal(tok Tokens, st *LibraryViewState, act LibraryActions) {
 			}
 			v.Column().Gap(6).Children(func() {
 				v.Text("整理深度").FontSize(12).Bold().Color(tok.TextMuted)
-				v.Choice(&st.OrganizeMode, []string{"inspect", "full", "deep"}, func(m string) string {
-					switch m {
-					case "full":
-						return "全文建库"
-					case "deep":
-						return "深度精读"
-					default:
-						return "快速检视"
-					}
-				})
-				switch st.OrganizeMode {
-				case "deep":
-					v.Wrap("执行 Pass 1 检视、Pass 2A/2B 有界精读、跨章核对与审计，并生成单书导图与矩阵。").FontSize(11.5).Color(tok.TextMuted)
-				case "full":
-					v.Wrap("逐章抽取核心概念、观点立场与原典引文，生成完整的 Wiki 与知识地图。").FontSize(11.5).Color(tok.TextMuted)
-				default:
-					v.Wrap("先抽样梳理全书主线并生成待验证 X-Ray 假设，耗时更少、费用更低，不会覆盖已有精读页面。").FontSize(11.5).Color(tok.TextMuted)
-				}
+				v.Choice(&st.OrganizeMode, []string{"inspect", "full", "deep"}, BuildModeLabel)
+				v.Wrap(BuildModeHint(st.OrganizeMode)).FontSize(11.5).Color(tok.TextMuted)
 			})
 			if strings.TrimSpace(st.OrganizeEstimate) != "" {
 				v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).PadX(10).PadY(8).Children(func() {
@@ -1343,7 +1327,7 @@ func renderClassificationModal(tok Tokens, st *LibraryViewState, book *BookCard,
 	open := true
 	showAdv := st.ClassShowAdvanced || strings.TrimSpace(st.ClassWorkID) != "" || st.ClassIndexOnly
 	v.Modal(&open, "编辑书籍信息", v.ModalSpec{Width: 560}, func() {
-		v.Scroll().MaxHeight(420).FillWidth().Children(func() {
+		v.Scroll().MaxHeight(520).FillWidth().Children(func() {
 			v.Column().FillWidth().Gap(10).Children(func() {
 				v.Row().Gap(8).Items(v.Center).Children(func() {
 					v.Text(FormatBookTitle(TruncateLabel(book.Title, 32))).FontSize(12.5).Bold().Color(tok.TextMuted).Grow(1).Ellipsis()
@@ -1353,6 +1337,48 @@ func renderClassificationModal(tok Tokens, st *LibraryViewState, book *BookCard,
 						Pill("AI 建议 · 待确认", tok.WarnBg, tok.WarnFg)
 					}
 				})
+				if len(st.ClassSuggestedTags) > 0 || strings.TrimSpace(st.ClassSuggestedProfile) != "" {
+					parts := []string{}
+					if len(st.ClassSuggestedTags) > 0 {
+						parts = append(parts, "标签 "+strings.Join(st.ClassSuggestedTags, ", "))
+					}
+					if st.ClassSuggestedProfile != "" {
+						parts = append(parts, "体裁 "+libraryProfileLabel(st.ClassSuggestedProfile))
+					}
+					v.Column().Background(tok.WarnBg).Border(1, tok.BorderSub).Radius(8).PadX(10).PadY(8).Gap(6).Children(func() {
+						v.Wrap("AI 建议：" + strings.Join(parts, " · ") + "（不会自动覆盖人工分类）").FontSize(11.5).Color(tok.WarnFg)
+						v.Row().Gap(6).Items(v.Center).Children(func() {
+							v.Spacer()
+							if v.Button("忽略建议").XSmall().Ghost().Clicked() && act.OnSaveClassification != nil {
+								act.OnSaveClassification(st.ClassBookID, model.BookClassification{
+									Title:     st.ClassTitle,
+									Author:    st.ClassAuthor,
+									WorkID:    st.ClassWorkID,
+									IndexOnly: st.ClassIndexOnly,
+									Profile:   st.ClassProfile,
+									Tags:      st.ClassTags,
+								})
+							}
+							if v.Button("一键采纳建议").XSmall().Outline().Clicked() {
+								merged := model.NormalizeTags(append(append([]string(nil), st.ClassTags...), st.ClassSuggestedTags...))
+								st.ClassTags = merged
+								if strings.TrimSpace(st.ClassSuggestedProfile) != "" {
+									st.ClassProfile = model.NormalizeProfile(st.ClassSuggestedProfile)
+								}
+								if act.OnSaveClassification != nil {
+									act.OnSaveClassification(st.ClassBookID, model.BookClassification{
+										Title:     st.ClassTitle,
+										Author:    st.ClassAuthor,
+										WorkID:    st.ClassWorkID,
+										IndexOnly: st.ClassIndexOnly,
+										Profile:   st.ClassProfile,
+										Tags:      st.ClassTags,
+									})
+								}
+							}
+						})
+					})
+				}
 				v.Row().Gap(8).Items(v.Center).Children(func() {
 					v.Text("书名").FontSize(11).Color(tok.TextFaint)
 					v.TextField(&st.ClassTitle, "书名", "书名").Grow(1)
@@ -1409,6 +1435,60 @@ func renderClassificationModal(tok Tokens, st *LibraryViewState, book *BookCard,
 					})
 					v.Wrap(libraryProfileDescription(st.ClassProfile)).FontSize(11).Color(tok.TextFaint)
 				})
+				v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).Pad(10).Gap(6).Children(func() {
+					v.Row().Gap(8).Items(v.Center).Children(func() {
+						v.Text("阅读方式（阅读棱镜）").FontSize(11.5).Bold().Color(tok.Text)
+						v.Select(&st.ClassPrimaryLens, ReadingLensOptions, ReadingLensLabel).Width(220)
+					})
+					v.Wrap(ReadingLensDescription(st.ClassPrimaryLens)).FontSize(11).Color(tok.TextMuted)
+					if sug := strings.TrimSpace(st.ClassSuggestedLens); sug != "" && sug != strings.TrimSpace(st.ClassPrimaryLens) {
+						v.Row().Background(tok.WarnBg).Radius(6).PadX(8).PadY(6).Gap(8).Items(v.Center).Children(func() {
+							v.Wrap("预读分析建议阅读方式：「" + ReadingLensLabel(sug) + "」").FontSize(11).Color(tok.WarnFg).Grow(1)
+							if v.Button("采纳阅读方式").XSmall().Outline().Clicked() {
+								st.ClassPrimaryLens = sug
+								if act.OnSaveBookLens != nil {
+									act.OnSaveBookLens(st.ClassBookID, st.ClassPrimaryLens, st.ClassSecondaryLenses)
+								}
+							}
+						})
+					}
+					v.Flow().Gap(5).Items(v.Center).Children(func() {
+						v.Text("辅助视角").FontSize(10.5).Color(tok.TextFaint)
+						for _, opt := range ReadingLensOptions[1:] {
+							l := opt
+							if l == st.ClassPrimaryLens {
+								continue
+							}
+							selected := false
+							for _, s := range st.ClassSecondaryLenses {
+								if s == l {
+									selected = true
+									break
+								}
+							}
+							lbl := ReadingLensLabel(l)
+							btn := v.Button(lbl).XSmall()
+							if selected {
+								btn = btn.Secondary()
+							} else {
+								btn = btn.Outline()
+							}
+							if btn.Clicked() {
+								if selected {
+									var next []string
+									for _, s := range st.ClassSecondaryLenses {
+										if s != l {
+											next = append(next, s)
+										}
+									}
+									st.ClassSecondaryLenses = next
+								} else {
+									st.ClassSecondaryLenses = append(st.ClassSecondaryLenses, l)
+								}
+							}
+						}
+					})
+				})
 				advArrow := "▸"
 				if showAdv {
 					advArrow = "▾"
@@ -1434,48 +1514,6 @@ func renderClassificationModal(tok Tokens, st *LibraryViewState, book *BookCard,
 						}
 					})
 				}
-				if len(st.ClassSuggestedTags) > 0 || strings.TrimSpace(st.ClassSuggestedProfile) != "" {
-					parts := []string{}
-					if len(st.ClassSuggestedTags) > 0 {
-						parts = append(parts, "标签 "+strings.Join(st.ClassSuggestedTags, ", "))
-					}
-					if st.ClassSuggestedProfile != "" {
-						parts = append(parts, "体裁 "+libraryProfileLabel(st.ClassSuggestedProfile))
-					}
-					v.Column().Background(tok.WarnBg).Border(1, tok.BorderSub).Radius(8).PadX(10).PadY(8).Gap(6).Children(func() {
-						v.Wrap("AI 建议：" + strings.Join(parts, " · ") + "（不会自动覆盖人工分类）").FontSize(11.5).Color(tok.WarnFg)
-						v.Row().Gap(6).Items(v.Center).Children(func() {
-							v.Spacer()
-							if v.Button("忽略建议").XSmall().Ghost().Clicked() && act.OnSaveClassification != nil {
-								act.OnSaveClassification(st.ClassBookID, model.BookClassification{
-									Title:     st.ClassTitle,
-									Author:    st.ClassAuthor,
-									WorkID:    st.ClassWorkID,
-									IndexOnly: st.ClassIndexOnly,
-									Profile:   st.ClassProfile,
-									Tags:      st.ClassTags,
-								})
-							}
-							if v.Button("一键采纳建议").XSmall().Outline().Clicked() {
-								merged := model.NormalizeTags(append(append([]string(nil), st.ClassTags...), st.ClassSuggestedTags...))
-								st.ClassTags = merged
-								if strings.TrimSpace(st.ClassSuggestedProfile) != "" {
-									st.ClassProfile = model.NormalizeProfile(st.ClassSuggestedProfile)
-								}
-								if act.OnSaveClassification != nil {
-									act.OnSaveClassification(st.ClassBookID, model.BookClassification{
-										Title:     st.ClassTitle,
-										Author:    st.ClassAuthor,
-										WorkID:    st.ClassWorkID,
-										IndexOnly: st.ClassIndexOnly,
-										Profile:   st.ClassProfile,
-										Tags:      st.ClassTags,
-									})
-								}
-							}
-						})
-					})
-				}
 				if strings.TrimSpace(st.ClassStatus) != "" {
 					v.Text(st.ClassStatus).FontSize(11.5).Color(tok.TextMuted)
 				}
@@ -1484,13 +1522,18 @@ func renderClassificationModal(tok Tokens, st *LibraryViewState, book *BookCard,
 	}, func() {
 		if v.Button("保存分类").Icon(IconCheck).Small().Clicked() && act.OnSaveClassification != nil {
 			act.OnSaveClassification(st.ClassBookID, model.BookClassification{
-				Title:     st.ClassTitle,
-				Author:    st.ClassAuthor,
-				WorkID:    st.ClassWorkID,
-				IndexOnly: st.ClassIndexOnly,
-				Profile:   st.ClassProfile,
-				Tags:      st.ClassTags,
+				Title:           st.ClassTitle,
+				Author:          st.ClassAuthor,
+				WorkID:          st.ClassWorkID,
+				IndexOnly:       st.ClassIndexOnly,
+				Profile:         st.ClassProfile,
+				Tags:            st.ClassTags,
+				PrimaryLens:     st.ClassPrimaryLens,
+				SecondaryLenses: append([]string(nil), st.ClassSecondaryLenses...),
 			})
+			if act.OnSaveBookLens != nil {
+				act.OnSaveBookLens(st.ClassBookID, st.ClassPrimaryLens, st.ClassSecondaryLenses)
+			}
 		}
 		v.Spacer()
 		if st.ClassConfirmDelete {
