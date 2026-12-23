@@ -313,6 +313,110 @@ func TestW6SyntopicalMatrixDedupStatusesAndEphemeralNeutralTerms(t *testing.T) {
 	}
 }
 
+func TestW6SyntopicalCompositeIssueSplittingAndNoTermBleed(t *testing.T) {
+	ctx := context.Background()
+	svc, book1, _ := w6Open(t, "# 一\n\n自由是权利的基础。\n", "自由论")
+	mk := func(title, body string) string {
+		src := filepath.Join(t.TempDir(), "b.md")
+		if err := os.WriteFile(src, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		r, err := svc.AddBook(ctx, src, service.AddOptions{Title: title})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.BookID
+	}
+	book2 := mk("秩序论", "# 二\n\n秩序来自共同规则。\n")
+	book3 := mk("主权论", "# 三\n\n主权属于人民。\n")
+	book4 := mk("毒物考", "# 四\n\n水银是毒物，必须严格限制。\n")
+	claims := []struct {
+		bookID string
+		prop   string
+	}{
+		{book1, "自由是权利的基础。"},
+		{book2, "秩序来自共同规则。"},
+		{book3, "主权属于人民。"},
+		{book4, "水银是毒物，必须严格限制。"},
+	}
+	for _, item := range claims {
+		_, secs, _ := w6BookData(t, svc, item.bookID)
+		w6SaveCards(t, svc.Lib, item.bookID, []model.SectionCard{{
+			CardID: "card-" + item.bookID, BookID: item.bookID, RevisionID: secs[0].RevisionID, SectionID: secs[0].SectionID,
+			Claims: []model.Claim{{
+				ClaimID: "cl-" + item.bookID, Proposition: item.prop, EvidenceQuote: item.prop,
+				AuthorStance: model.StanceEndorse, AnchorID: "a_" + item.bookID,
+			}},
+		}})
+	}
+	terms := syntopicalTermsForIssue("自由、秩序与主权", nil)
+	termSet := map[string]bool{}
+	for _, term := range terms {
+		termSet[term] = true
+	}
+	for _, want := range []string{"自由", "秩序", "主权"} {
+		if !termSet[want] {
+			t.Fatalf("composite issue did not split into %q: terms=%v", want, terms)
+		}
+	}
+	if termSet["与"] || termSet["和"] {
+		t.Fatalf("separator leaked into terms: %v", terms)
+	}
+	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, nil)
+	allBooks := []string{book1, book2, book3, book4}
+	rep, err := e.SyntopicalMatrix(ctx, SyntopicalOptions{
+		Question: "自由、秩序与主权",
+		Issues:   []string{"自由、秩序与主权"},
+		BookIDs:  allBooks,
+	})
+	if err != nil {
+		t.Fatalf("SyntopicalMatrix composite: %v", err)
+	}
+	row := rep.Matrix["自由、秩序与主权"]
+	if row == nil {
+		t.Fatalf("missing composite issue row: %+v", rep.Issues)
+	}
+	for _, id := range []string{book1, book2, book3} {
+		if cell := row[id]; cell.Status == SyntopicalStatusNotFound {
+			t.Fatalf("book %s should match a composite component, got %+v", id, cell)
+		}
+	}
+	if cell := row[book4]; cell.Status != SyntopicalStatusNotFound || cell.Status == SyntopicalStatusIncommensurable {
+		t.Fatalf("unrelated book must stay not_found_in_audited_scope, got %+v", cell)
+	}
+
+	// Multiple issue rows must not bleed unrelated opts.Terms into each row.
+	multi, err := e.SyntopicalMatrix(ctx, SyntopicalOptions{
+		Question: "自由、秩序与主权",
+		Issues:   []string{"自由", "秩序与主权"},
+		Terms:    []string{"水银"},
+		BookIDs:  allBooks,
+	})
+	if err != nil {
+		t.Fatalf("SyntopicalMatrix multi-issue: %v", err)
+	}
+	for _, issue := range []string{"自由", "秩序与主权"} {
+		row := multi.Matrix[issue]
+		if row == nil {
+			t.Fatalf("missing multi-issue row %q", issue)
+		}
+		if cell := row[book4]; cell.Status != SyntopicalStatusNotFound {
+			t.Fatalf("issue %q: unrelated book should be not_found_in_audited_scope, got %+v", issue, cell)
+		}
+		if cell := row[book4]; len(cell.Translations) != 0 {
+			t.Fatalf("issue %q: opts.Terms bled into unrelated row: %+v", issue, cell)
+		}
+	}
+	if multi.Matrix["自由"][book2].Status != SyntopicalStatusNotFound {
+		t.Fatalf("issue 自由 should not match order-only book: %+v", multi.Matrix["自由"][book2])
+	}
+	for _, id := range []string{book2, book3} {
+		if cell := multi.Matrix["秩序与主权"][id]; cell.Status == SyntopicalStatusNotFound {
+			t.Fatalf("issue 秩序与主权 should match %s, got %+v", id, cell)
+		}
+	}
+}
+
 func TestW6InspectNeverDowngradesFullOrDeepAndDeepHook(t *testing.T) {
 	ctx := context.Background()
 	svc, bookID, _ := w6Open(t, "# 第一章\n\n礼物是无偿的。\n\n# 第二章\n\n交换是等价的。\n", "礼物论")

@@ -1801,6 +1801,11 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 		b.result.HumanPreserved++
 		err := b.syncPage(ctx, old)
 		b.s4Mu.Unlock()
+		if err == nil {
+			if rErr := b.refreshReadingViewWikiSlugs(ctx, fm, p.cards, nil); rErr != nil {
+				return rErr
+			}
+		}
 		return err
 	}
 	isSubpage := reSubpageSlug.MatchString(fm.Slug)
@@ -1930,6 +1935,11 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 				}
 			}
 			b.s4Mu.Unlock()
+			if err == nil {
+				if rErr := b.refreshReadingViewWikiSlugs(ctx, fm, allCards, nil); rErr != nil {
+					return rErr
+				}
+			}
 			return err
 		}
 	}
@@ -2305,7 +2315,49 @@ func (b *build) compilePage(ctx context.Context, p pageSpec, schema model.PageTy
 			return err
 		}
 	}
+	if err := b.refreshReadingViewWikiSlugs(ctx, fm, allCards, partPlan); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (b *build) refreshReadingViewWikiSlugs(ctx context.Context, fm model.WikiFrontmatter, cards []model.SectionCard, plan *partitionPlan) error {
+	if b == nil || b.Lib == nil || b.mode == "inspect" || fm.PageType != "source" || reSubpageSlug.MatchString(fm.Slug) {
+		return nil
+	}
+	bookID := strings.TrimSpace(fm.Slug)
+	if bookID == "" {
+		return nil
+	}
+	revID := ""
+	for _, card := range cards {
+		if revID == "" && strings.TrimSpace(card.RevisionID) != "" {
+			revID = strings.TrimSpace(card.RevisionID)
+		}
+	}
+	if revID == "" && b.Meta != nil {
+		if bk, err := safeMeta(func() (*model.Book, error) { return b.Meta.GetBook(ctx, bookID) }); err == nil && bk != nil {
+			revID = strings.TrimSpace(bk.ActiveRevID)
+		}
+	}
+	if revID == "" {
+		return nil
+	}
+	partitionSlugs := map[string]string{}
+	if plan != nil {
+		for _, assign := range plan.assignments {
+			slug := strings.TrimSpace(assign.slug)
+			if slug == "" {
+				continue
+			}
+			for _, sid := range assign.sectionIDs {
+				if sid != "" {
+					partitionSlugs[sid] = slug
+				}
+			}
+		}
+	}
+	return RefreshReadingViewWikiSlugs(b.Lib, bookID, revID, fm.Slug, partitionSlugs)
 }
 
 var (

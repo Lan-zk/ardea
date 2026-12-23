@@ -26,6 +26,34 @@ var ErrOutputTruncated = errors.New("llm: output truncated (finish_reason=length
 
 var errEmptyStreamContent = errors.New("llm: stream returned empty content")
 
+// fatalStreamError marks an in-band SSE error that must not be retried.
+type fatalStreamError struct{ err error }
+
+func (e *fatalStreamError) Error() string { return e.err.Error() }
+func (e *fatalStreamError) Unwrap() error { return e.err }
+
+var transientStreamErrorMarkers = []string{
+	"empty reply",
+	"no text or tool call",
+	"overloaded",
+	"rate_limit",
+	"temporarily unavailable",
+	"server_error",
+	"internal_error",
+	"timeout",
+	"upstream dropped",
+}
+
+func isTransientStreamError(text string) bool {
+	low := strings.ToLower(text)
+	for _, marker := range transientStreamErrorMarkers {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // OpenAIConfig configures an OpenAI-compatible chat and embedding provider.
 type OpenAIConfig struct {
 	BaseURL          string
@@ -1178,6 +1206,10 @@ func (p *OpenAIProvider) postChatWithStream(ctx context.Context, payload chatCom
 				if ctx.Err() != nil {
 					return nil, false, ctx.Err()
 				}
+				var fatal *fatalStreamError
+				if errors.As(sseErr, &fatal) {
+					return nil, false, sseErr
+				}
 				lastErr = sseErr
 				if errors.Is(sseErr, errEmptyStreamContent) && payload.Stream && attempt >= 1 {
 					payload.Stream = false
@@ -1371,7 +1403,11 @@ func readSSEChatResponse(body io.ReadCloser, idleTimeout time.Duration, cb Strea
 			continue
 		}
 		if chunk.Error != nil {
-			return nil, fmt.Errorf("llm: stream error: %v", chunk.Error)
+			err := fmt.Errorf("llm: stream error: %v", chunk.Error)
+			if isTransientStreamError(err.Error()) {
+				return nil, fmt.Errorf("%w: %v", errEmptyStreamContent, err)
+			}
+			return nil, &fatalStreamError{err: err}
 		}
 		if chunk.Model != "" {
 			modelUsed = chunk.Model

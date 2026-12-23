@@ -70,6 +70,13 @@ func readJSONFile(path string, target any) error {
 	return nil
 }
 
+func emitReadingProgress(b *build, stage string, done, total int, msg string) {
+	if b == nil || b.opts.ProgressFn == nil {
+		return
+	}
+	b.opts.ProgressFn(stage, done, total, msg)
+}
+
 func readingPromptHash(prompts map[string]string, file, format string, schema map[string]any) string {
 	schemaJSON, _ := json.Marshal(schema)
 	return wiki.HashText(prompts[file] + format + string(schemaJSON))
@@ -107,6 +114,10 @@ func (e *Engine) runBookInspectXRayWithBuild(ctx context.Context, b *build, doc 
 		b = e.newBuild(BuildOptions{Mode: "inspect"})
 	}
 	input := buildXRayInput(doc)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	emitReadingProgress(b, "预读检视 X-Ray", 0, 1, "开始预读检视")
 	var response struct {
 		SuggestedPrimaryLens     string   `json:"suggested_primary_lens"`
 		SuggestedSecondaryLenses []string `json:"suggested_secondary_lenses"`
@@ -116,6 +127,9 @@ func (e *Engine) runBookInspectXRayWithBuild(ctx context.Context, b *build, doc 
 	}
 	if _, err := b.chatWithSchema(ctx, "reading_xray.md", readingXRayFormat, input, readingXRaySchema, &response); err != nil {
 		return nil, fmt.Errorf("inspect xray: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	xray := &model.BookXRay{
 		BookID:               bookID,
@@ -141,6 +155,7 @@ func (e *Engine) runBookInspectXRayWithBuild(ctx context.Context, b *build, doc 
 	if err := writeJSONAtomic(path, xray); err != nil {
 		return nil, err
 	}
+	emitReadingProgress(b, "预读检视 X-Ray", 1, 1, "预读检视完成")
 	return xray, nil
 }
 

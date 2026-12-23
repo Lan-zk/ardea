@@ -1814,6 +1814,10 @@ func (s *Service) reindexLocked(ctx context.Context, opts ReindexOptions) (*Rein
 				return nil, fmt.Errorf("reindex cards %s: %w", doc.Book.BookID, err)
 			}
 		}
+		if err := stageSvc.reloadReadingGraph(ctx, doc); err != nil {
+			_ = stageSvc.Close()
+			return nil, err
+		}
 	}
 	if err := stageSvc.restoreCardConcepts(ctx, allActiveCards); err != nil {
 		_ = stageSvc.Close()
@@ -2169,6 +2173,318 @@ func (s *Service) reloadCardAnchors(ctx context.Context, doc *model.CanonicalDoc
 		}
 	}
 	return len(anchors), sc.Err()
+}
+
+type readingReplayUnit struct {
+	Unit  model.EvidenceUnit `json:"unit"`
+	Quote string             `json:"quote"`
+}
+
+type readingReplayEdgeEvidence struct {
+	EdgeID  string `json:"edge_id"`
+	Quote   string `json:"quote"`
+	BlockID string `json:"block_id"`
+}
+
+type readingReplayPass2A struct {
+	BookID     string              `json:"book_id"`
+	RevisionID string              `json:"revision_id"`
+	SectionID  string              `json:"section_id"`
+	Units      []readingReplayUnit `json:"units"`
+}
+
+type readingReplayPass2B struct {
+	BookID       string                      `json:"book_id"`
+	RevisionID   string                      `json:"revision_id"`
+	SectionID    string                      `json:"section_id"`
+	Units        []readingReplayUnit         `json:"units"`
+	Edges        []model.EvidenceEdge        `json:"edges"`
+	EdgeEvidence []readingReplayEdgeEvidence `json:"edge_evidence"`
+}
+
+type readingReplayPass3 struct {
+	BookID       string                      `json:"book_id"`
+	RevisionID   string                      `json:"revision_id"`
+	Edges        []model.EvidenceEdge        `json:"edges"`
+	EdgeEvidence []readingReplayEdgeEvidence `json:"edge_evidence"`
+}
+
+func mintReadingReplayAnchorFlexible(doc *model.CanonicalDocument, sectionID, quote, blockID string) *model.Anchor {
+	quote = strings.TrimSpace(quote)
+	if quote == "" {
+		return nil
+	}
+	sectionID = strings.TrimSpace(sectionID)
+	if sectionID != "" {
+		if a, _, err := anchor.MintAnchorChecked(doc, sectionID, quote); err == nil && a != nil {
+			return a
+		}
+	}
+	blockID = strings.TrimSpace(blockID)
+	blockSec := ""
+	if blockID != "" {
+		for _, blk := range doc.Blocks {
+			if blk.BlockID == blockID {
+				blockSec = blk.SectionID
+				break
+			}
+		}
+		if blockSec == "" {
+			for _, blk := range doc.Footnotes {
+				if blk.BlockID == blockID {
+					blockSec = blk.SectionID
+					break
+				}
+			}
+		}
+	}
+	if blockSec != "" && blockSec != sectionID {
+		if a, _, err := anchor.MintAnchorChecked(doc, blockSec, quote); err == nil && a != nil {
+			return a
+		}
+	}
+	for _, sec := range doc.Sections {
+		if sec.SectionID == sectionID || sec.SectionID == blockSec {
+			continue
+		}
+		if a, _, err := anchor.MintAnchorChecked(doc, sec.SectionID, quote); err == nil && a != nil {
+			return a
+		}
+	}
+	return nil
+}
+
+// reloadReadingGraph replays persisted deep-reading shards offline into the
+// unified SQLite graph and reconstructs missing verbatim anchors.
+func (s *Service) reloadReadingGraph(ctx context.Context, doc *model.CanonicalDocument) error {
+	if s == nil || s.Meta == nil || s.Lib == nil || doc == nil {
+		return nil
+	}
+	bookID := doc.Book.BookID
+	revID := doc.Revision.RevisionID
+	if revID == "" {
+		revID = doc.Book.ActiveRevID
+	}
+	if bookID == "" || revID == "" {
+		return nil
+	}
+	dir := filepath.Join(s.Lib.Root, "build", "reading", bookID, revID)
+	info, err := os.Stat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("reading replay %s: %w", bookID, err)
+	}
+	if !info.IsDir() {
+		return nil
+	}
+	readDirNames := func(sub string) ([]string, error) {
+		entries, err := os.ReadDir(filepath.Join(dir, sub))
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, nil
+			}
+			return nil, err
+		}
+		var names []string
+		for _, entry := range entries {
+			if !entry.IsDir() && filepath.Ext(entry.Name()) == ".json" {
+				names = append(names, entry.Name())
+			}
+		}
+		sort.Strings(names)
+		return names, nil
+	}
+	readShard := func(path string, target any) error {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read reading shard %s: %w", path, err)
+		}
+		if len(bytes.TrimSpace(data)) == 0 {
+			return nil
+		}
+		if err := json.Unmarshal(data, target); err != nil {
+			return fmt.Errorf("decode reading shard %s: %w", path, err)
+		}
+		return nil
+	}
+	var pass2AShards []readingReplayPass2A
+	names2A, err := readDirNames("pass2a")
+	if err != nil {
+		return fmt.Errorf("reading replay pass2a %s: %w", bookID, err)
+	}
+	for _, name := range names2A {
+		var shard readingReplayPass2A
+		if err := readShard(filepath.Join(dir, "pass2a", name), &shard); err != nil {
+			return err
+		}
+		pass2AShards = append(pass2AShards, shard)
+	}
+	var pass2BShards []readingReplayPass2B
+	names2B, err := readDirNames("pass2b")
+	if err != nil {
+		return fmt.Errorf("reading replay pass2b %s: %w", bookID, err)
+	}
+	for _, name := range names2B {
+		var shard readingReplayPass2B
+		if err := readShard(filepath.Join(dir, "pass2b", name), &shard); err != nil {
+			return err
+		}
+		pass2BShards = append(pass2BShards, shard)
+	}
+	var pass3 readingReplayPass3
+	pass3Path := filepath.Join(dir, "pass3.json")
+	if _, err := os.Stat(pass3Path); err == nil {
+		if err := readShard(pass3Path, &pass3); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("reading replay pass3 %s: %w", bookID, err)
+	}
+	units := make([]model.EvidenceUnit, 0)
+	unitIndex := map[string]int{}
+	type unitQuoteRecord struct {
+		SectionID string
+		Quote     string
+	}
+	var unitQuotes []unitQuoteRecord
+	unitSection := map[string]string{}
+	addUnits := func(records []readingReplayUnit) {
+		for _, record := range records {
+			u := record.Unit
+			if u.ID == "" {
+				continue
+			}
+			if _, exists := unitIndex[u.ID]; exists {
+				continue
+			}
+			u.BookID = bookID
+			u.RevisionID = revID
+			unitIndex[u.ID] = len(units)
+			unitSection[u.ID] = u.SectionID
+			units = append(units, u)
+			if strings.TrimSpace(record.Quote) != "" && strings.TrimSpace(u.SectionID) != "" {
+				unitQuotes = append(unitQuotes, unitQuoteRecord{SectionID: u.SectionID, Quote: record.Quote})
+			}
+		}
+	}
+	for _, shard := range pass2AShards {
+		addUnits(shard.Units)
+	}
+	for _, shard := range pass2BShards {
+		addUnits(shard.Units)
+	}
+	known := make(map[string]bool, len(units))
+	for _, u := range units {
+		known[u.ID] = true
+	}
+	for i := range units {
+		for j := range units[i].Qualifiers {
+			if units[i].Qualifiers[j].UnitID != "" && !known[units[i].Qualifiers[j].UnitID] {
+				units[i].Qualifiers[j].UnitID = ""
+			}
+		}
+	}
+	kinds := make(map[string]string, len(units))
+	for _, u := range units {
+		kinds[u.ID] = u.Kind
+	}
+	edges := make([]model.EvidenceEdge, 0)
+	edgeIDs := map[string]bool{}
+	edgePairs := map[string]bool{}
+	edgeFromSection := map[string]string{}
+	addEdge := func(edge model.EvidenceEdge) {
+		if edge.ID == "" {
+			return
+		}
+		fromKind, fromOK := kinds[edge.FromID]
+		toKind, toOK := kinds[edge.ToID]
+		if !fromOK || !toOK {
+			return
+		}
+		if err := model.ValidateEdge(fromKind, edge.Relation, toKind); err != nil {
+			return
+		}
+		edge.BookID = bookID
+		edge.RevisionID = revID
+		pairKey := edge.FromID + "|" + edge.Relation + "|" + edge.ToID
+		if edgeIDs[edge.ID] || edgePairs[pairKey] {
+			return
+		}
+		edgeIDs[edge.ID] = true
+		edgePairs[pairKey] = true
+		edgeFromSection[edge.ID] = unitSection[edge.FromID]
+		edges = append(edges, edge)
+	}
+	type edgeEvidenceRecord struct {
+		SectionID    string
+		EdgeEvidence readingReplayEdgeEvidence
+	}
+	var edgeEvidenceRecords []edgeEvidenceRecord
+	for _, shard := range pass2BShards {
+		shardSection := shard.SectionID
+		if shardSection == "" && len(shard.Units) > 0 {
+			shardSection = shard.Units[0].Unit.SectionID
+		}
+		for _, edge := range shard.Edges {
+			addEdge(edge)
+		}
+		for _, ev := range shard.EdgeEvidence {
+			edgeEvidenceRecords = append(edgeEvidenceRecords, edgeEvidenceRecord{SectionID: shardSection, EdgeEvidence: ev})
+		}
+	}
+	for _, edge := range pass3.Edges {
+		addEdge(edge)
+	}
+	for _, ev := range pass3.EdgeEvidence {
+		sectionID := edgeFromSection[ev.EdgeID]
+		edgeEvidenceRecords = append(edgeEvidenceRecords, edgeEvidenceRecord{SectionID: sectionID, EdgeEvidence: ev})
+	}
+	anchorByID := map[string]model.Anchor{}
+	addAnchor := func(a *model.Anchor) {
+		if a == nil || a.AnchorID == "" {
+			return
+		}
+		if _, exists := anchorByID[a.AnchorID]; !exists {
+			anchorByID[a.AnchorID] = *a
+		}
+	}
+	for _, record := range unitQuotes {
+		if a, _, err := anchor.MintAnchorChecked(doc, record.SectionID, record.Quote); err == nil && a != nil {
+			addAnchor(a)
+		}
+	}
+	for _, record := range edgeEvidenceRecords {
+		addAnchor(mintReadingReplayAnchorFlexible(doc, record.SectionID, record.EdgeEvidence.Quote, record.EdgeEvidence.BlockID))
+	}
+	if len(anchorByID) > 0 {
+		existing, err := s.Meta.ListAnchorsByBook(ctx, bookID)
+		if err != nil {
+			return fmt.Errorf("reading replay existing anchors %s: %w", bookID, err)
+		}
+		for _, a := range existing {
+			delete(anchorByID, a.AnchorID)
+		}
+		if len(anchorByID) > 0 {
+			ids := make([]string, 0, len(anchorByID))
+			for id := range anchorByID {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			anchors := make([]model.Anchor, 0, len(ids))
+			for _, id := range ids {
+				anchors = append(anchors, anchorByID[id])
+			}
+			if err := s.Meta.SaveAnchors(ctx, anchors); err != nil {
+				return fmt.Errorf("reading replay anchors %s: %w", bookID, err)
+			}
+		}
+	}
+	if err := s.Meta.ReplaceBookReadingGraph(ctx, bookID, units, edges); err != nil {
+		return fmt.Errorf("reading replay graph %s: %w", bookID, err)
+	}
+	return nil
 }
 
 // reloadWikiLinks rebuilds links and backlinks from wiki/**/*.md truth files.

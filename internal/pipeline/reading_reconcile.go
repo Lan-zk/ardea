@@ -95,6 +95,31 @@ func unitKeysOf(ru readingUnit) []string {
 	return sortedMapKeys(set)
 }
 
+func unitScopeAliasKeys(ru readingUnit) []string {
+	set := map[string]bool{}
+	add := func(k string) {
+		if key := normalizeTerm(k); key != "" {
+			set[key] = true
+		}
+	}
+	add(ru.Unit.Scope)
+	for _, a := range ru.Aliases {
+		add(a)
+	}
+	return sortedMapKeys(set)
+}
+
+func readingUnitRefutes(ru readingUnit) bool {
+	if ru.Unit.Kind == "counterargument" || ru.Unit.Voice.AuthorStance == model.StanceRefute {
+		return true
+	}
+	return containsAnyMarker(ru.Unit.Statement, refuteMarkers)
+}
+
+func readingUnitQualifies(ru readingUnit) bool {
+	return ru.Unit.Kind == "qualification" || len(ru.Unit.Qualifiers) > 0
+}
+
 func sortedMapKeys(m map[string]bool) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
@@ -128,6 +153,9 @@ func excerptUnitQuote(ru readingUnit) string {
 // evidence-backed edges and never edits or deletes prior Pass 2 observations.
 func (e *Engine) runPass3Reconcile(ctx context.Context, b *build, doc *model.CanonicalDocument, units []readingUnit, baseEdges []model.EvidenceEdge, lensBySection map[string]model.ReadingLens, bookLens model.ReadingLens) (reconcileOutcome, error) {
 	var out reconcileOutcome
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
 	if doc == nil {
 		return out, errors.New("pass3: nil document")
 	}
@@ -250,41 +278,92 @@ func (e *Engine) runPass3Reconcile(ctx context.Context, b *build, doc *model.Can
 		}
 	}
 
-	// 2) supersedes / qualifies / refutes between later and earlier sections.
 	allIDs := make([]string, 0, len(keyToUnits))
 	for key := range keyToUnits {
 		allIDs = append(allIDs, key)
 	}
 	sort.Strings(allIDs)
-	for _, key := range allIDs {
-		list := keyToUnits[key]
-		for i := 0; i < len(list); i++ {
-			for j := i + 1; j < len(list); j++ {
-				earlier, later := list[i], list[j]
-				if earlier.Unit.ID == later.Unit.ID {
-					continue
-				}
-				ei, li := sectionOrder[earlier.Unit.SectionID], sectionOrder[later.Unit.SectionID]
-				if li <= ei {
-					// Same section or reversed order: no "later revision" edge.
-					continue
-				}
-				// Later definition/entry spec supersedes earlier same-kind unit.
-				if (later.Unit.Kind == "definition" && earlier.Unit.Kind == "definition") ||
-					(later.Unit.Kind == "entry_spec" && (earlier.Unit.Kind == "entry_spec" || earlier.Unit.Kind == "rule")) ||
-					(later.Unit.Kind == "rule" && earlier.Unit.Kind == "entry_spec") {
+
+	// 2) supersedes / qualifies / refutes between later and earlier sections.
+	// Key on Scope + Aliases only (never broad LookupKeys), and link each later
+	// unit to at most ONE most-recent earlier unit per relation.
+	scopeKeyToUnits := map[string][]readingUnit{}
+	for _, ru := range units {
+		if ru.Unit.Kind == "note" {
+			continue
+		}
+		for _, key := range unitScopeAliasKeys(ru) {
+			scopeKeyToUnits[key] = append(scopeKeyToUnits[key], ru)
+		}
+	}
+	for key := range scopeKeyToUnits {
+		sort.SliceStable(scopeKeyToUnits[key], func(i, j int) bool {
+			si, sj := sectionOrder[scopeKeyToUnits[key][i].Unit.SectionID], sectionOrder[scopeKeyToUnits[key][j].Unit.SectionID]
+			if si != sj {
+				return si < sj
+			}
+			return scopeKeyToUnits[key][i].Unit.ID < scopeKeyToUnits[key][j].Unit.ID
+		})
+	}
+	scopeKeys := make([]string, 0, len(scopeKeyToUnits))
+	for key := range scopeKeyToUnits {
+		scopeKeys = append(scopeKeys, key)
+	}
+	sort.Strings(scopeKeys)
+	const genericScopeKeyThreshold = 12
+	linkedSupersedes := map[string]bool{}
+	linkedRefutes := map[string]bool{}
+	linkedQualifies := map[string]bool{}
+	for _, key := range scopeKeys {
+		list := scopeKeyToUnits[key]
+		generic := len(list) > genericScopeKeyThreshold
+		for j := 0; j < len(list); j++ {
+			later := list[j]
+			li := sectionOrder[later.Unit.SectionID]
+			// supersedes: later definition/entry spec supersedes earlier same-kind unit.
+			if !linkedSupersedes[later.Unit.ID] {
+				for i := j - 1; i >= 0; i-- {
+					earlier := list[i]
+					if earlier.Unit.ID == later.Unit.ID || sectionOrder[earlier.Unit.SectionID] >= li {
+						continue
+					}
+					supersedes := (later.Unit.Kind == "definition" && earlier.Unit.Kind == "definition") ||
+						(later.Unit.Kind == "entry_spec" && (earlier.Unit.Kind == "entry_spec" || earlier.Unit.Kind == "rule")) ||
+						(later.Unit.Kind == "rule" && earlier.Unit.Kind == "entry_spec")
+					if !supersedes {
+						continue
+					}
 					if addEdge(later.Unit.ID, earlier.Unit.ID, "supersedes", excerptUnitQuote(later), evidenceBlockID(later), later.Unit.SectionID) {
-						continue
+						linkedSupersedes[later.Unit.ID] = true
+						break
 					}
 				}
-				laterText := later.Unit.Statement + " " + later.Quote
-				if containsAnyMarker(laterText, refuteMarkers) {
+			}
+			if generic {
+				continue
+			}
+			if !linkedRefutes[later.Unit.ID] && readingUnitRefutes(later) {
+				for i := j - 1; i >= 0; i-- {
+					earlier := list[i]
+					if earlier.Unit.ID == later.Unit.ID || sectionOrder[earlier.Unit.SectionID] >= li {
+						continue
+					}
 					if addEdge(later.Unit.ID, earlier.Unit.ID, "refutes", excerptUnitQuote(later), evidenceBlockID(later), later.Unit.SectionID) {
-						continue
+						linkedRefutes[later.Unit.ID] = true
+						break
 					}
 				}
-				if containsAnyMarker(laterText, qualifierMarkers) {
-					addEdge(later.Unit.ID, earlier.Unit.ID, "qualifies", excerptUnitQuote(later), evidenceBlockID(later), later.Unit.SectionID)
+			}
+			if !linkedQualifies[later.Unit.ID] && readingUnitQualifies(later) {
+				for i := j - 1; i >= 0; i-- {
+					earlier := list[i]
+					if earlier.Unit.ID == later.Unit.ID || sectionOrder[earlier.Unit.SectionID] >= li {
+						continue
+					}
+					if addEdge(later.Unit.ID, earlier.Unit.ID, "qualifies", excerptUnitQuote(later), evidenceBlockID(later), later.Unit.SectionID) {
+						linkedQualifies[later.Unit.ID] = true
+						break
+					}
 				}
 			}
 		}
@@ -309,6 +388,9 @@ func (e *Engine) runPass3Reconcile(ctx context.Context, b *build, doc *model.Can
 	}
 
 	// 4) LLM-assisted reconciliation, cached by exact global input fingerprint.
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
 	if b != nil && e != nil && e.Lib != nil {
 		versions := make([]string, 0, len(units))
 		for _, ru := range units {
@@ -860,7 +942,7 @@ func (e *Engine) runPass4Audit(ctx context.Context, b *build, doc *model.Canonic
 		lens := lensBySection[sec.SectionID]
 		if distant[sec.SectionID] || semanticAuditRisk(text, unitsBySection[sec.SectionID], lens) {
 			targeted = append(targeted, sec)
-		} else {
+		} else if !isHeadingOnlySection(doc, sec) {
 			lowRisk = append(lowRisk, sec)
 		}
 	}
@@ -917,10 +999,16 @@ func (e *Engine) runPass4Audit(ctx context.Context, b *build, doc *model.Canonic
 	if len(audited) == 0 {
 		report.Discrepancies = []ReadingAuditDiscrepancy{}
 		report.SemanticDiscrepancies = []ReadingAuditDiscrepancy{}
+		emitReadingProgress(b, "语义审计", 1, 1, "无需语义审计")
 	} else if err := os.MkdirAll(filepath.Join(dir, "audit-sections"), 0o755); err != nil {
 		return nil, err
+	} else {
+		emitReadingProgress(b, "语义审计", 0, len(audited), "开始语义审计")
 	}
-	for _, sec := range audited {
+	for idx, sec := range audited {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		lens := lensBySection[sec.SectionID]
 		secUnits := unitsBySection[sec.SectionID]
 		fp := auditSectionFingerprint(e.Lib, doc, sec, lens, secUnits)
@@ -942,6 +1030,9 @@ func (e *Engine) runPass4Audit(ctx context.Context, b *build, doc *model.Canonic
 			var resp auditLLMResponse
 			if _, err := b.chatWithSchema(ctx, "reading_audit.md", readingAuditFormat, input, readingAuditSchema, &resp); err != nil {
 				return nil, fmt.Errorf("pass4 audit %s: %w", sec.SectionID, err)
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			blockSet := sectionBlockIDSet(doc, sec.SectionID)
 			unitIDs := map[string]bool{}
@@ -1016,6 +1107,10 @@ func (e *Engine) runPass4Audit(ctx context.Context, b *build, doc *model.Canonic
 		for _, n := range notes {
 			report.Notes = append(report.Notes, sec.SectionID+": "+n)
 		}
+		emitReadingProgress(b, "语义审计", idx+1, len(audited), sec.SectionID)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	sort.SliceStable(report.AuditedSections, func(i, j int) bool {
 		return sectionOrder[report.AuditedSections[i]] < sectionOrder[report.AuditedSections[j]]

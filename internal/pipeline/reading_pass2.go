@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/library"
@@ -900,6 +901,19 @@ func (e *Engine) runPass2AAll(ctx context.Context, b *build, doc *model.Canonica
 	if len(states) == 0 {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	totalPass2A := len(states)
+	emitReadingProgress(b, "深读 Pass 2A", 0, totalPass2A, "开始深读 Pass 2A")
+	var pass2AProgressDone atomic.Int64
+	var pass2AProgressMu sync.Mutex
+	emitPass2ADone := func(sectionID string) {
+		pass2AProgressMu.Lock()
+		done := int(pass2AProgressDone.Add(1))
+		emitReadingProgress(b, "深读 Pass 2A", done, totalPass2A, sectionID)
+		pass2AProgressMu.Unlock()
+	}
 	type pass2AResult struct {
 		shard       pass2AShard
 		anchors     []model.Anchor
@@ -934,6 +948,7 @@ func (e *Engine) runPass2AAll(ctx context.Context, b *build, doc *model.Canonica
 					existing.Fingerprint == fp && existing.BookID == doc.Book.BookID &&
 					existing.RevisionID == readingRevision(doc) && existing.SectionID == st.Sec.SectionID {
 					results[idx] = pass2AResult{shard: existing, fingerprint: fp, reused: true}
+					emitPass2ADone(st.Sec.SectionID)
 					continue
 				}
 				bodyBlocks, footnotes := sectionBlocks(doc, st.Sec.SectionID)
@@ -962,6 +977,7 @@ func (e *Engine) runPass2AAll(ctx context.Context, b *build, doc *model.Canonica
 					return
 				}
 				results[idx] = pass2AResult{shard: shard, anchors: anchors, fingerprint: fp, reused: false}
+				emitPass2ADone(st.Sec.SectionID)
 			}
 		})
 	}
@@ -1686,7 +1702,13 @@ func (e *Engine) runBookDeepReadingWithBuild(ctx context.Context, b *build, doc 
 	}
 	order := readingOrder2BSections(states, bookLens)
 	runReport := readingRunReport{BookID: bookID, RevisionID: revID}
-	for _, idx := range order {
+	if len(order) > 0 {
+		emitReadingProgress(b, "深读 Pass 2B", 0, len(order), "开始深读 Pass 2B")
+	}
+	for pos, idx := range order {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		st := states[idx]
 		sectionLens := st.Lens
 		if sectionLens == "" {
@@ -1795,6 +1817,7 @@ func (e *Engine) runBookDeepReadingWithBuild(ctx context.Context, b *build, doc 
 				ledger.add(ledgerEntryFromUnit(ru, st.EssayKey))
 			}
 		}
+		emitReadingProgress(b, "深读 Pass 2B", pos+1, len(order), st.Sec.SectionID)
 	}
 
 	// Record 2A reuse/recompute diagnostics.
@@ -1837,10 +1860,15 @@ func (e *Engine) runBookDeepReadingWithBuild(ctx context.Context, b *build, doc 
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	emitReadingProgress(b, "跨章核对", 0, 1, "开始跨章核对")
 	reconcile, err := e.runPass3Reconcile(ctx, b, doc, finalUnits, baseEdges, lensBySection, bookLens)
 	if err != nil {
 		return err
 	}
+	emitReadingProgress(b, "跨章核对", 1, 1, "跨章核对完成")
 	pass3 := pass3Shard{BookID: bookID, RevisionID: revID, Edges: reconcile.Edges, EdgeEvidence: reconcile.EdgeEvidence, Notes: reconcile.Notes}
 	if err := writeJSONAtomic(filepath.Join(dir, "pass3.json"), pass3); err != nil {
 		return err
@@ -1891,6 +1919,7 @@ func (e *Engine) runBookDeepReadingWithBuild(ctx context.Context, b *build, doc 
 	if err != nil {
 		return err
 	}
+	emitReadingProgress(b, "生成导图与矩阵", 1, 1, "导图与矩阵已生成")
 
 	// Stable manifest (independent of whether this run resumed or ran clean).
 	manifest := readingManifest{

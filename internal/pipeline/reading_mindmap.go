@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
@@ -146,6 +148,179 @@ func axesForLens(lens model.ReadingLens) lensAxisSpec {
 			"statement": "陈述", "qualification": "限定", "context": "语境",
 		}}
 	}
+}
+
+// isHeadingOnlySection reports whether a section has no meaningful body text
+// beyond its heading (fewer than 40 non-heading runes).
+func isHeadingOnlySection(doc *model.CanonicalDocument, sec model.Section) bool {
+	if doc == nil {
+		return false
+	}
+	body, footnotes := sectionBlocks(doc, sec.SectionID)
+	total := 0
+	for _, blocks := range [][]model.Block{body, footnotes} {
+		for _, blk := range blocks {
+			if blk.Kind == model.BlockHeading {
+				continue
+			}
+			total += utf8.RuneCountInString(blk.RawText)
+			if total >= 40 {
+				return false
+			}
+		}
+	}
+	return total < 40
+}
+
+func isBoilerplateReadingUnit(ru readingUnit) bool {
+	for _, text := range []string{ru.Unit.Statement, ru.Quote} {
+		if strings.Contains(text, "仅含标题") || strings.Contains(text, "尚无正文论述") {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnitKindPrefixTag(tag string) bool {
+	t := strings.ToLower(strings.TrimSpace(tag))
+	if t == "" || utf8.RuneCountInString(t) > 24 || strings.ContainsAny(t, " \t\r\n") {
+		return false
+	}
+	if model.ValidUnitKind(t) {
+		return true
+	}
+	hasLetter := false
+	for _, r := range t {
+		if unicode.IsLetter(r) {
+			hasLetter = true
+			continue
+		}
+		if r != '_' && r != '-' {
+			return false
+		}
+	}
+	return hasLetter
+}
+
+func stripUnitKindPrefix(s string) string {
+	s = strings.TrimSpace(s)
+	for strings.HasPrefix(s, "[") {
+		end := strings.Index(s, "]")
+		if end <= 1 || end > 32 {
+			break
+		}
+		if !isUnitKindPrefixTag(s[1:end]) {
+			break
+		}
+		s = strings.TrimSpace(s[end+1:])
+	}
+	return s
+}
+
+func readingUnitSignalRank(ru readingUnit) int {
+	rank := 30
+	switch strings.ToLower(strings.TrimSpace(ru.Unit.EpistemicStatus)) {
+	case "fact_grounded":
+		rank = 0
+	case "hypothesis":
+		rank = 10
+	case "contested":
+		rank = 20
+	}
+	if strings.TrimSpace(ru.Unit.Statement) == "" {
+		rank += 3
+	}
+	if len(unitAnchorIDs(ru)) == 0 {
+		rank += 5
+	}
+	return rank
+}
+
+func conciseUnitText(ru readingUnit, lens model.ReadingLens) string {
+	if lens == model.LensFiction {
+		return matrixCellText(ru, lens)
+	}
+	statement := stripUnitKindPrefix(ru.Unit.Statement)
+	if statement == "" {
+		statement = stripUnitKindPrefix(ru.Quote)
+	}
+	return statement
+}
+
+func conciseCellBody(us []readingUnit, lensOf func(readingUnit) model.ReadingLens) (string, string) {
+	if len(us) == 0 {
+		return "", ""
+	}
+	ordered := append([]readingUnit(nil), us...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		return readingUnitSignalRank(ordered[i]) < readingUnitSignalRank(ordered[j])
+	})
+	limit := 2
+	if len(ordered) < limit {
+		limit = len(ordered)
+	}
+	parts := make([]string, 0, limit)
+	for _, ru := range ordered[:limit] {
+		if text := strings.TrimSpace(conciseUnitText(ru, lensOf(ru))); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	suffix := ""
+	if len(us) > 2 {
+		suffix = fmt.Sprintf("（共 %d 条依据）", len(us))
+	}
+	return strings.Join(parts, "；"), suffix
+}
+
+const readingCellTextLimit = 220
+
+func conciseCellText(us []readingUnit, lensOf func(readingUnit) model.ReadingLens) string {
+	body, suffix := conciseCellBody(us, lensOf)
+	budget := readingCellTextLimit - utf8.RuneCountInString(suffix)
+	if budget < 1 {
+		budget = 1
+	}
+	return clipRunes(body, budget) + suffix
+}
+
+func conciseCellTitle(label string, us []readingUnit, lensOf func(readingUnit) model.ReadingLens) string {
+	body, suffix := conciseCellBody(us, lensOf)
+	prefix := label + ": "
+	budget := readingCellTextLimit - utf8.RuneCountInString(prefix) - utf8.RuneCountInString(suffix)
+	if budget < 1 {
+		budget = 1
+	}
+	return clipRunes(prefix+body, readingCellTextLimit-utf8.RuneCountInString(suffix)) + suffix
+}
+
+// structuralGroupStatus aggregates child badges without fabricating review
+// failures: a group is verified when any child is verified; otherwise review.
+func structuralGroupStatus(doc *model.CanonicalDocument, childDisplays []model.ReaderDisplayBadge) (model.FiveDimStatus, model.ScopeDisplayContext, model.ReaderDisplayBadge) {
+	revisionID := ""
+	if doc != nil {
+		revisionID = doc.Revision.RevisionID
+	}
+	verified := false
+	for _, d := range childDisplays {
+		if d.Group == "verified_evidence" {
+			verified = true
+			break
+		}
+	}
+	status := model.FiveDimStatus{
+		Support:       model.SupportAndAttributionStatus{LogicMode: "all"},
+		Coverage:      model.CoverageAndChannelStatus{Parsed: true, LexicalIndexed: true, VectorIndexed: true, Interpreted: true, Citable: verified},
+		Applicability: model.ApplicabilityAndComparabilityStatus{State: "applicable"},
+	}
+	if verified {
+		status.Anchor = model.AnchorActive
+		status.Support.Status = "supported"
+	} else {
+		status.Anchor = model.AnchorNeedsReview
+		status.Support.Status = "partial"
+	}
+	ctx := model.ScopeDisplayContext{RevisionID: revisionID}
+	return status, ctx, synthesizeDisplay(status, ctx)
 }
 
 func sectionByIDMap(doc *model.CanonicalDocument) map[string]model.Section {
@@ -496,6 +671,23 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 		}
 		return ""
 	}
+	hubSlug := ""
+	if info, statErr := os.Stat(filepath.Join(e.Lib.WikiDir(), "sources", bookID+".md")); statErr == nil && !info.IsDir() {
+		hubSlug = bookID
+	}
+	viewUnits := make([]readingUnit, 0, len(units))
+	for _, ru := range units {
+		if ru.Unit.ID == "" {
+			continue
+		}
+		if sec, ok := sections[ru.Unit.SectionID]; ok && isHeadingOnlySection(doc, sec) {
+			continue
+		}
+		if isBoilerplateReadingUnit(ru) {
+			continue
+		}
+		viewUnits = append(viewUnits, ru)
+	}
 
 	// Group units into cells, with dynamic row/column ordering.
 	cells := map[readingCellKey][]readingUnit{}
@@ -505,7 +697,7 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 	colsSeen := map[string]bool{}
 	rowLens := map[string]model.ReadingLens{}
 	unitCell := map[string]readingCellKey{}
-	for _, ru := range units {
+	for _, ru := range viewUnits {
 		if ru.Unit.ID == "" {
 			continue
 		}
@@ -584,22 +776,21 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 		BookID: bookID, RevisionID: revID, Title: doc.Book.Title, Lens: string(primaryLens),
 		Rows: append([]string{}, rows...), Columns: append([]string{}, cols...),
 	}
+	cellDisplays := map[readingCellKey]model.ReaderDisplayBadge{}
 	for _, r := range rows {
 		for _, c := range cols {
-			us := cells[readingCellKey{Row: r, Col: c}]
+			key := readingCellKey{Row: r, Col: c}
+			us := cells[key]
 			if len(us) == 0 {
 				continue
 			}
 			status, scopeCtx := unitStatusForDisplay(doc, us)
 			display := synthesizeDisplay(status, scopeCtx)
-			var texts []string
-			for _, ru := range us {
-				texts = append(texts, matrixCellText(ru, lensOf(ru)))
-			}
+			cellDisplays[key] = display
 			matrix.Cells = append(matrix.Cells, model.MatrixCell{
-				RowKey: r, ColKey: c, Text: clipRunes(strings.Join(texts, "；"), 900),
+				RowKey: r, ColKey: c, Text: conciseCellText(us, lensOf),
 				UnitIDs: unitIDsOf(us), AnchorIDs: unionAnchorIDs(us),
-				WikiSlug: "",
+				WikiSlug: hubSlug,
 				Status:   status, Display: display, ScopeNote: scopeCtx,
 			})
 		}
@@ -611,20 +802,16 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 
 	// Mindmap: root structural group -> row groups -> evidence cells.
 	rootID := model.MintPersistentID("mm", bookID, revID, "root", string(primaryLens))
-	rootStatus, rootCtx := unitStatusForDisplay(doc, units)
-	rootStatus.Anchor = model.AnchorActive
-	if len(units) > 0 && rootStatus.Support.Status == "partial" {
-		rootStatus.Anchor = model.AnchorNeedsReview
-	}
-	rootDisplay := synthesizeDisplay(rootStatus, rootCtx)
+	rootStatus, _, rootDisplay := structuralGroupStatus(doc, nil)
 	mindmap := model.BookMindmap{
 		BookID: bookID, RevisionID: revID, Title: doc.Book.Title, Lens: string(primaryLens),
 	}
 	mindmap.Nodes = append(mindmap.Nodes, model.MindmapNode{
-		ID: rootID, ParentID: "", Title: fmt.Sprintf("%s（%d 章 / %d 单元 / %d 边）", doc.Book.Title, len(doc.Sections), len(units), len(edges)),
+		ID: rootID, ParentID: "", Title: fmt.Sprintf("%s（%d 章 / %d 单元 / %d 边）", doc.Book.Title, len(doc.Sections), len(viewUnits), len(edges)),
 		NodeKind: "structural_group", Status: rootStatus, Display: rootDisplay,
 	})
 	rowGroupIDs := map[string]string{}
+	var rowGroupDisplays []model.ReaderDisplayBadge
 	for _, r := range rows {
 		children := make([]mindmapCell, 0)
 		for _, c := range cols {
@@ -634,13 +821,9 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 			}
 			status, scopeCtx := unitStatusForDisplay(doc, us)
 			display := synthesizeDisplay(status, scopeCtx)
-			var texts []string
-			for _, ru := range us {
-				texts = append(texts, matrixCellText(ru, lensOf(ru)))
-			}
 			children = append(children, mindmapCell{
 				RowKey: r, ColKey: c, Units: us, Section: us[0].Unit.SectionID,
-				Text: clipRunes(strings.Join(texts, "；"), 700), UnitIDs: unitIDsOf(us), Anchors: unionAnchorIDs(us),
+				Text: conciseCellText(us, lensOf), UnitIDs: unitIDsOf(us), Anchors: unionAnchorIDs(us),
 				Status: status, ScopeCtx: scopeCtx, Display: display,
 			})
 		}
@@ -649,12 +832,12 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 		}
 		groupID := model.MintPersistentID("mm", bookID, revID, "row", r)
 		rowGroupIDs[r] = groupID
-		var groupUnits []readingUnit
+		childDisplays := make([]model.ReaderDisplayBadge, 0, len(children))
 		for _, ch := range children {
-			groupUnits = append(groupUnits, ch.Units...)
+			childDisplays = append(childDisplays, ch.Display)
 		}
-		groupStatus, groupCtx := unitStatusForDisplay(doc, groupUnits)
-		groupDisplay := synthesizeDisplay(groupStatus, groupCtx)
+		groupStatus, _, groupDisplay := structuralGroupStatus(doc, childDisplays)
+		rowGroupDisplays = append(rowGroupDisplays, groupDisplay)
 		mindmap.Nodes = append(mindmap.Nodes, model.MindmapNode{
 			ID: groupID, ParentID: rootID, Title: fmt.Sprintf("%s（%d 个交叉格）", r, len(children)),
 			NodeKind: "structural_group", Status: groupStatus, Display: groupDisplay,
@@ -676,14 +859,21 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 		}
 		for _, ch := range orderedChildren {
 			leafID := model.MintPersistentID("mm", bookID, revID, "cell", ch.RowKey, ch.ColKey)
+			label := axisSpec.ColumnDesc[ch.ColKey]
+			if label == "" {
+				label = ch.ColKey
+			}
 			mindmap.Nodes = append(mindmap.Nodes, model.MindmapNode{
-				ID: leafID, ParentID: groupID, Title: ch.ColKey + ": " + ch.Text,
+				ID: leafID, ParentID: groupID, Title: conciseCellTitle(label, ch.Units, lensOf),
 				NodeKind: "evidence_cell", SectionID: ch.Section,
-				UnitIDs: ch.UnitIDs, AnchorIDs: ch.Anchors, WikiSlug: "",
+				UnitIDs: ch.UnitIDs, AnchorIDs: ch.Anchors, WikiSlug: hubSlug,
 				Status: ch.Status, Display: ch.Display,
 			})
 		}
 	}
+	rootStatus, _, rootDisplay = structuralGroupStatus(doc, rowGroupDisplays)
+	mindmap.Nodes[0].Status = rootStatus
+	mindmap.Nodes[0].Display = rootDisplay
 
 	// Secondary lenses add filter/view groups without duplicating evidence
 	// bindings or double-counting the same units.
@@ -708,13 +898,20 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 	for _, l := range secondaryLensList {
 		viewID := model.MintPersistentID("mm", bookID, revID, "secondary_view", string(l))
 		var matched []readingUnit
-		for _, ru := range units {
+		for _, ru := range viewUnits {
 			if lensOf(ru) == l {
 				matched = append(matched, ru)
 			}
 		}
-		viewStatus, viewCtx := unitStatusForDisplay(doc, matched)
-		viewDisplay := synthesizeDisplay(viewStatus, viewCtx)
+		var matchedDisplays []model.ReaderDisplayBadge
+		for _, ru := range matched {
+			if k, ok := unitCell[ru.Unit.ID]; ok {
+				if d, ok := cellDisplays[k]; ok {
+					matchedDisplays = append(matchedDisplays, d)
+				}
+			}
+		}
+		viewStatus, _, viewDisplay := structuralGroupStatus(doc, matchedDisplays)
 		mindmap.Nodes = append(mindmap.Nodes, model.MindmapNode{
 			ID: viewID, ParentID: rootID,
 			Title:    fmt.Sprintf("辅助视角 %s（过滤视图，%d 单元）", l, len(matched)),
@@ -730,18 +927,22 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 			}
 			seenCoord[k] = true
 			filterID := model.MintPersistentID("mm", bookID, revID, "secondary_filter", string(l), k.Row, k.Col)
+			display := cellDisplays[k]
+			if display.Group == "" {
+				display = viewDisplay
+			}
 			mindmap.Nodes = append(mindmap.Nodes, model.MindmapNode{
 				ID: filterID, ParentID: viewID,
 				Title:    fmt.Sprintf("%s × %s（见主视图，不重复计入证据）", k.Row, k.Col),
-				NodeKind: "lens_filter", SectionID: ru.Unit.SectionID, WikiSlug: "",
-				Status: viewStatus, Display: viewDisplay,
+				NodeKind: "lens_filter", SectionID: ru.Unit.SectionID, WikiSlug: hubSlug,
+				Status: viewStatus, Display: display,
 			})
 		}
 	}
 
 	// Edges between evidence cells.
 	leafByUnit := map[string]string{}
-	for _, ru := range units {
+	for _, ru := range viewUnits {
 		if ru.Unit.ID == "" {
 			continue
 		}
@@ -755,6 +956,7 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 		leafByUnit[ru.Unit.ID] = model.MintPersistentID("mm", bookID, revID, "cell", k.Row, k.Col)
 	}
 	edgeSeen := map[string]bool{}
+	var viewEdges []model.MindmapEdge
 	for _, ed := range edges {
 		from := leafByUnit[ed.FromID]
 		to := leafByUnit[ed.ToID]
@@ -775,10 +977,47 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 			}
 		}
 		sort.Strings(anchors)
-		mindmap.Edges = append(mindmap.Edges, model.MindmapEdge{
+		viewEdges = append(viewEdges, model.MindmapEdge{
 			ID: id, FromID: from, ToID: to, Relation: ed.Relation, AnchorIDs: sortedUnique(anchors),
 		})
 	}
+	edgePriority := func(rel string) int {
+		switch rel {
+		case "supersedes":
+			return 0
+		case "refutes":
+			return 1
+		case "resolves":
+			return 2
+		case "qualifies":
+			return 3
+		case "supports":
+			return 4
+		default:
+			return 5
+		}
+	}
+	sort.SliceStable(viewEdges, func(i, j int) bool {
+		pi, pj := edgePriority(viewEdges[i].Relation), edgePriority(viewEdges[j].Relation)
+		if pi != pj {
+			return pi < pj
+		}
+		if viewEdges[i].ID != viewEdges[j].ID {
+			return viewEdges[i].ID < viewEdges[j].ID
+		}
+		if viewEdges[i].FromID != viewEdges[j].FromID {
+			return viewEdges[i].FromID < viewEdges[j].FromID
+		}
+		if viewEdges[i].ToID != viewEdges[j].ToID {
+			return viewEdges[i].ToID < viewEdges[j].ToID
+		}
+		return viewEdges[i].Relation < viewEdges[j].Relation
+	})
+	const maxMindmapEdges = 40
+	if len(viewEdges) > maxMindmapEdges {
+		viewEdges = viewEdges[:maxMindmapEdges]
+	}
+	mindmap.Edges = append(mindmap.Edges, viewEdges...)
 	mindmapHash := readingHashJSON(mindmap)
 	if err := writeJSONAtomic(filepath.Join(dir, "mindmap.json"), mindmap); err != nil {
 		return "", "", "", err
@@ -1038,6 +1277,164 @@ func LoadPagePartitions(lib *library.Library, bookID, revID string) (*model.Page
 		return nil, err
 	}
 	return &m, nil
+}
+
+func normalizeWikiSlug(hubSlug, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	raw = strings.TrimSuffix(raw, ".md")
+	if strings.ContainsAny(raw, `/\`) {
+		raw = filepath.Base(raw)
+	}
+	if strings.HasPrefix(raw, "_d") {
+		return hubSlug + raw
+	}
+	return raw
+}
+
+// RefreshReadingViewWikiSlugs atomically updates wiki_slug bindings on the
+// persisted mindmap and matrix after a book's source hub (and _dN subpages)
+// are published.
+func RefreshReadingViewWikiSlugs(lib *library.Library, bookID, revID, hubSlug string, partitionSlugs map[string]string) error {
+	if lib == nil {
+		return errors.New("refresh reading wiki slugs: nil library")
+	}
+	bookID = strings.TrimSpace(bookID)
+	revID = strings.TrimSpace(revID)
+	hubSlug = strings.TrimSpace(hubSlug)
+	if bookID == "" || revID == "" {
+		return errors.New("refresh reading wiki slugs: missing book or revision")
+	}
+	if hubSlug == "" {
+		hubSlug = bookID
+	}
+	dir := readingDir(lib, bookID, revID)
+	mindmapPath := filepath.Join(dir, "mindmap.json")
+	matrixPath := filepath.Join(dir, "matrix.json")
+	var mindmap model.BookMindmap
+	mmErr := readJSONFile(mindmapPath, &mindmap)
+	mmExists := true
+	if mmErr != nil {
+		if errors.Is(mmErr, os.ErrNotExist) {
+			mmExists = false
+		} else {
+			return mmErr
+		}
+	}
+	var matrix model.BookMatrix
+	mxErr := readJSONFile(matrixPath, &matrix)
+	mxExists := true
+	if mxErr != nil {
+		if errors.Is(mxErr, os.ErrNotExist) {
+			mxExists = false
+		} else {
+			return mxErr
+		}
+	}
+	if !mmExists && !mxExists {
+		return nil
+	}
+	hubExists := false
+	if info, err := os.Stat(filepath.Join(lib.WikiDir(), "sources", hubSlug+".md")); err == nil && !info.IsDir() {
+		hubExists = true
+	}
+	sectionSlugs := map[string]string{}
+	entrySections := map[string][]string{}
+	manifest, manifestErr := LoadPagePartitions(lib, bookID, revID)
+	if manifestErr == nil && manifest != nil {
+		for _, e := range manifest.Entries {
+			if e.Retired || e.Slug == "" {
+				continue
+			}
+			slug := normalizeWikiSlug(hubSlug, e.Slug)
+			if slug == "" {
+				continue
+			}
+			entrySections[e.PartitionID] = append([]string(nil), e.SectionIDs...)
+			entrySections[e.Slug] = append([]string(nil), e.SectionIDs...)
+			for _, sid := range e.SectionIDs {
+				if sid != "" && sectionSlugs[sid] == "" {
+					sectionSlugs[sid] = slug
+				}
+			}
+		}
+	}
+	for key, raw := range partitionSlugs {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		slug := normalizeWikiSlug(hubSlug, raw)
+		if secs := entrySections[key]; len(secs) > 0 {
+			for _, sid := range secs {
+				if sid != "" {
+					if slug != "" {
+						sectionSlugs[sid] = slug
+					}
+				}
+			}
+			continue
+		}
+		if slug != "" {
+			sectionSlugs[key] = slug
+		}
+	}
+	unitSlug := map[string]string{}
+	if mmExists {
+		for i := range mindmap.Nodes {
+			node := &mindmap.Nodes[i]
+			if node.NodeKind == "structural_group" {
+				node.WikiSlug = ""
+				continue
+			}
+			slug := ""
+			if node.SectionID != "" {
+				slug = sectionSlugs[node.SectionID]
+			}
+			if slug == "" && hubExists {
+				slug = hubSlug
+			}
+			node.WikiSlug = slug
+			if node.NodeKind == "evidence_cell" {
+				for _, uid := range node.UnitIDs {
+					if uid != "" {
+						unitSlug[uid] = slug
+					}
+				}
+			}
+		}
+		if err := writeJSONAtomic(mindmapPath, mindmap); err != nil {
+			return err
+		}
+	}
+	if mxExists {
+		for i := range matrix.Cells {
+			cell := &matrix.Cells[i]
+			slug := ""
+			counts := map[string]int{}
+			for _, uid := range cell.UnitIDs {
+				if s := unitSlug[uid]; s != "" {
+					counts[s]++
+				}
+			}
+			bestCount := 0
+			for s, n := range counts {
+				if n > bestCount || (n == bestCount && (slug == "" || s < slug)) {
+					slug, bestCount = s, n
+				}
+			}
+			if slug == "" && hubExists {
+				slug = hubSlug
+			}
+			cell.WikiSlug = slug
+		}
+		if err := writeJSONAtomic(matrixPath, matrix); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func osReadDir(path string) ([]string, error) {
