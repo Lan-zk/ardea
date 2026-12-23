@@ -125,6 +125,7 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 	anchorCache := map[string]*model.Anchor{}
 	missingAnchors := map[string]bool{}
 	checkedAnchors := map[string]bool{}
+	driftReported := map[string]bool{}
 	var citations []lintCitation
 
 	lookupAnchor := func(id string) (*model.Anchor, bool, error) {
@@ -324,6 +325,15 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 						AnchorID: id,
 					})
 				}
+				if a.Status == model.AnchorActive && a.AttributionDrift && !driftReported[id] {
+					driftReported[id] = true
+					addIssue(LintIssue{
+						Severity: "warning", Kind: "attribution_drift",
+						File: p.RelPath, Line: lineNo,
+						Message:  fmt.Sprintf("锚点 %s 的归属已漂移（attribution drift）：%s", id, a.AttributionDriftNote),
+						AnchorID: id,
+					})
+				}
 				if !isFootnoteDef && !lintHasFootnoteDefinition(line) {
 					citations = append(citations, lintCitation{
 						anchorID: id, anchor: a, file: p.RelPath, line: lineNo, text: trimmed,
@@ -467,7 +477,89 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 			}
 		}
 	}
+	if e.Meta != nil {
+		books, bErr := safeMeta(func() ([]model.Book, error) { return e.Meta.ListBooks(ctx) })
+		if bErr == nil {
+			for _, bk := range books {
+				units, uErr := safeMeta(func() ([]model.EvidenceUnit, error) {
+					return e.Meta.ListUnitsByBook(ctx, bk.BookID)
+				})
+				if uErr != nil {
+					continue
+				}
+				for _, unit := range units {
+					if unit.SupportLogic != "all" {
+						continue
+					}
+					var required []model.EvidenceBind
+					for _, bind := range unit.Evidence {
+						if bind.Required {
+							required = append(required, bind)
+						}
+					}
+					if len(required) == 0 {
+						required = unit.Evidence
+					}
+					if len(required) == 0 {
+						addIssue(LintIssue{
+							Severity: "warning", Kind: "unit_evidence_incomplete",
+							File:    filepath.Join("build", "reading", unit.BookID),
+							Message: fmt.Sprintf("证据单元 %s 要求全部证据支持（all），但未绑定任何原典证据", unit.ID),
+						})
+						continue
+					}
+					for _, bind := range required {
+						problem := ""
+						if bind.AnchorID != "" {
+							a, exists, aErr := lookupAnchor(bind.AnchorID)
+							if aErr != nil {
+								return nil, aErr
+							}
+							if !exists {
+								problem = "missing"
+							} else if a.Status == model.AnchorOrphaned {
+								problem = "orphaned"
+							} else if a.Status == model.AnchorNeedsReview {
+								problem = "needs_review"
+							}
+						}
+						if problem == "" && bind.BlockID != "" {
+							if _, blkErr := safeMeta(func() (*model.Block, error) {
+								return e.Meta.GetBlock(ctx, bind.BlockID)
+							}); blkErr != nil {
+								problem = "missing_block"
+							}
+						}
+						if problem == "" && bind.AnchorID == "" && bind.BlockID == "" && bind.QRefID == "" {
+							problem = "missing_reference"
+						}
+						if problem != "" {
+							addIssue(LintIssue{
+								Severity: "warning", Kind: "unit_evidence_incomplete",
+								File:     filepath.Join("build", "reading", unit.BookID),
+								Message:  fmt.Sprintf("证据单元 %s 的必需证据 %s/%s 状态为 %s", unit.ID, bind.AnchorID, bind.BlockID, problem),
+								AnchorID: bind.AnchorID,
+							})
+						}
+					}
+				}
+			}
+		}
+	}
 	if e.Lib != nil {
+		if pending, pErr := ListPendingAlignments(e.Lib); pErr != nil {
+			addIssue(LintIssue{
+				Severity: "warning", Kind: "pending_alignment",
+				File:    pendingAlignmentRel,
+				Message: fmt.Sprintf("待对齐清单读取失败：%v", pErr),
+			})
+		} else if len(pending.BookIDs) > 0 {
+			addIssue(LintIssue{
+				Severity: "warning", Kind: "pending_alignment",
+				File:    pendingAlignmentRel,
+				Message: fmt.Sprintf("以下书目在局部构建中跳过了 S2/S3 全库对齐，待重新对齐：%s", strings.Join(pending.BookIDs, "、")),
+			})
+		}
 		if _, _, _, cErr := library.LoadCuration(filepath.Join(e.Lib.Root, "curation")); cErr != nil {
 			addIssue(LintIssue{
 				Severity: "error", Kind: "curation_yaml_invalid",

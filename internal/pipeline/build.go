@@ -55,15 +55,18 @@ type Engine struct {
 	Vector   storage.VectorIndex
 	Provider llm.ModelProvider
 	Budget   *llm.BudgetTracker
+	// DeepReadingHook runs between S1 cards and S4 when Mode is "deep".
+	DeepReadingHook func(ctx context.Context, docs []*model.CanonicalDocument) error
 }
 
 func NewEngine(lib *library.Library, meta storage.MetaStore, lex storage.LexicalIndex, vec storage.VectorIndex, provider llm.ModelProvider, budget *llm.BudgetTracker) *Engine {
-	return &Engine{lib, meta, lex, vec, provider, budget}
+	return &Engine{Lib: lib, Meta: meta, Lexical: lex, Vector: vec, Provider: provider, Budget: budget}
 }
 
 type build struct {
 	*Engine
 	opts                 BuildOptions
+	mode                 string
 	result               *BuildResult
 	ledger               *llm.BudgetTracker
 	providerTracksBudget bool
@@ -77,6 +80,19 @@ type build struct {
 	cachedBooks          []model.Book
 	cachedSecCounts      map[string]int
 	cachedSecZones       map[string]string
+}
+
+func normalizeBuildMode(mode string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "preview", "inspect":
+		return "inspect", nil
+	case "full":
+		return "full", nil
+	case "deep":
+		return "deep", nil
+	default:
+		return "", fmt.Errorf("unknown build mode %q", mode)
+	}
 }
 
 func (e *Engine) newBuild(opts BuildOptions) *build {
@@ -96,9 +112,13 @@ func (e *Engine) newBuild(opts BuildOptions) *build {
 	b := &build{
 		Engine: e,
 		opts:   opts,
+		mode:   opts.Mode,
 		result: &BuildResult{},
 		ledger: llm.NewBudgetTracker(limit),
 		llmSem: make(chan struct{}, max(1, opts.Concurrency)),
+	}
+	if normalized, err := normalizeBuildMode(b.mode); err == nil {
+		b.mode = normalized
 	}
 	if e.Provider != nil {
 		if rebind, ok := e.Provider.(interface {
@@ -169,8 +189,14 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	if opts.Mode == "" {
 		opts.Mode = "full"
 	}
-	if opts.Mode != "full" && opts.Mode != "preview" {
-		return nil, fmt.Errorf("unknown build mode %q", opts.Mode)
+	mode, err := normalizeBuildMode(opts.Mode)
+	if err != nil {
+		return nil, err
+	}
+	if mode == "inspect" {
+		// s1_cards retains literal preview sampling for compatibility; S4 and
+		// fingerprints use the normalized inspect mode.
+		opts.Mode = "preview"
 	}
 	if !opts.DryRun {
 		if err := e.requireRealModels(); err != nil {
@@ -185,6 +211,10 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 		}
 	}
 	b := e.newBuild(opts)
+	b.mode = mode
+	if b.mode == "inspect" {
+		b.opts.Mode = "preview"
+	}
 	defer func() { b.result.SpentUSD = b.spent() }()
 	bookIDs := make([]string, 0, len(opts.BookIDs))
 	for _, id := range opts.BookIDs {
@@ -221,7 +251,6 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	}
 	b.opts.BookIDs = bookIDs
 	var docs []*model.CanonicalDocument
-	var err error
 	if len(bookIDs) > 0 {
 		docs, err = e.documents(ctx, bookIDs)
 	} else {
@@ -248,6 +277,11 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	if err = b.extract(ctx, tasks); err != nil {
 		return b.result, fmt.Errorf("S1: %w", err)
 	}
+	if b.mode == "deep" && e.DeepReadingHook != nil {
+		if err = e.DeepReadingHook(ctx, docs); err != nil {
+			return b.result, fmt.Errorf("deep reading: %w", err)
+		}
+	}
 	hasMap := false
 	for _, p := range []string{b.mapPath(), b.mapPath() + ".stale"} {
 		if _, sErr := os.Stat(p); sErr == nil {
@@ -263,6 +297,13 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	}
 	b.partialBookBuild = len(opts.BookIDs) > 0 && opts.Scope.IsEmpty() && (hasMap || allBooksCount > len(docs))
 	if b.partialBookBuild {
+		bookIDs := make([]string, 0, len(docs))
+		for _, doc := range docs {
+			bookIDs = append(bookIDs, doc.Book.BookID)
+		}
+		if recErr := recordPendingAlignments(e.Lib, bookIDs, "partialBookBuild skipped S2/S3 cross-book alignment"); recErr != nil {
+			return b.result, recErr
+		}
 		allCards, cErr := e.readCards(ctx)
 		if cErr != nil {
 			return b.result, cErr
@@ -299,6 +340,13 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	}
 	b.result.TopicsCount = len(tree.Topics)
 	b.opts.ProgressFn("S3", 1, 1, "地图完成")
+	alignedBookIDs := make([]string, 0, len(docs))
+	for _, doc := range docs {
+		alignedBookIDs = append(alignedBookIDs, doc.Book.BookID)
+	}
+	if clearErr := clearPendingAlignments(e.Lib, alignedBookIDs); clearErr != nil {
+		return b.result, clearErr
+	}
 	if err = b.compile(ctx, allCards, tree, ""); err != nil {
 		return b.result, fmt.Errorf("S4: %w", err)
 	}

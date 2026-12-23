@@ -25,26 +25,28 @@ import (
 // turnLedger tracks all verified anchors and ephemeral QueryRefs surfaced to the
 // model during a single agent turn so post-run grounding can enforce strict whitelisting.
 type turnLedger struct {
-	mu             sync.Mutex
-	lib            *library.Library
-	meta           storage.MetaStore
-	lex            storage.LexicalIndex
-	vec            storage.VectorIndex
-	provider       llm.ModelProvider
-	bookIDs        []string
-	wantedBooks    map[string]bool
-	restricted     bool
-	maxWindow      int
-	allowedAnchors map[string]bool
-	ephemeralQRefs map[string]workspace.QueryRef
-	qrefTitles     map[string]string
-	searchedBlocks map[string]bool
-	readBlocks     map[string]bool
-	readBlockIDs   map[string]bool
-	readBooks      map[string]bool
-	docCache       map[string]*model.CanonicalDocument
-	evidenceCount  int
-	fatalGateErr   error
+	mu              sync.Mutex
+	lib             *library.Library
+	meta            storage.MetaStore
+	lex             storage.LexicalIndex
+	vec             storage.VectorIndex
+	provider        llm.ModelProvider
+	bookIDs         []string
+	wantedBooks     map[string]bool
+	restricted      bool
+	maxWindow       int
+	allowedAnchors  map[string]bool
+	ephemeralQRefs  map[string]workspace.QueryRef
+	qrefTitles      map[string]string
+	searchedBlocks  map[string]bool
+	readBlocks      map[string]bool
+	readBlockIDs    map[string]bool
+	readBooks       map[string]bool
+	docCache        map[string]*model.CanonicalDocument
+	evidenceCount   int
+	fatalGateErr    error
+	visibleEvidence []VisibleEvidence
+	visibleIndex    map[string]int
 }
 
 func newTurnLedger(lib *library.Library, meta storage.MetaStore, lex storage.LexicalIndex, vec storage.VectorIndex, prov llm.ModelProvider, bookIDs []string, restricted bool, maxWindow int) *turnLedger {
@@ -73,6 +75,7 @@ func newTurnLedger(lib *library.Library, meta storage.MetaStore, lex storage.Lex
 		readBlockIDs:   map[string]bool{},
 		readBooks:      map[string]bool{},
 		docCache:       map[string]*model.CanonicalDocument{},
+		visibleIndex:   map[string]int{},
 	}
 }
 
@@ -216,6 +219,16 @@ func (l *turnLedger) registerBlockEvidence(ctx context.Context, book model.Book,
 	var anchorBuf strings.Builder
 	const maxBlockAnchors = 4
 	shown := 0
+	var shownAnchorIDs []string
+	var shownAnchorExact []string
+	for _, a := range anchors {
+		if shown >= maxBlockAnchors {
+			break
+		}
+		shownAnchorIDs = append(shownAnchorIDs, a.AnchorID)
+		shownAnchorExact = append(shownAnchorExact, a.Exact)
+		shown++
+	}
 	l.mu.Lock()
 	l.ephemeralQRefs[qref.QRefID] = qref
 	l.qrefTitles[qref.QRefID] = book.Title
@@ -226,6 +239,7 @@ func (l *turnLedger) registerBlockEvidence(ctx context.Context, book model.Book,
 		l.readBlockIDs[blk.BlockID] = true
 		l.readBlocks[book.BookID+"@"+book.ActiveRevID+"#"+blk.BlockID] = true
 	}
+	shown = 0
 	for _, a := range anchors {
 		if shown >= maxBlockAnchors {
 			break
@@ -234,9 +248,167 @@ func (l *turnLedger) registerBlockEvidence(ctx context.Context, book model.Book,
 		fmt.Fprintf(&anchorBuf, "   - 已建锚点 [^%s] 原文：%q\n", a.AnchorID, a.Exact)
 		shown++
 	}
+	l.recordVisibleEvidenceLocked(VisibleEvidence{
+		Ref:             "[^" + qref.QRefID + "]",
+		Kind:            "block",
+		BookID:          book.BookID,
+		BookTitle:       book.Title,
+		BookAuthor:      book.Author,
+		WorkID:          book.WorkID,
+		RevisionID:      book.ActiveRevID,
+		BlockID:         blk.BlockID,
+		SectionID:       sec.SectionID,
+		SectionPath:     append([]string(nil), sec.HeadingPath...),
+		Zone:            sec.Zone,
+		Contributor:     sec.Contributor,
+		ContributorRole: sec.ContributorRole,
+		PageLabel:       blk.PageLabel,
+		BlockKind:       string(blk.Kind),
+		Quote:           blk.RawText,
+		QRefID:          qref.QRefID,
+		AnchorIDs:       shownAnchorIDs,
+		AnchorExact:     shownAnchorExact,
+	})
 	l.evidenceCount++
 	l.mu.Unlock()
 	return "[^" + qref.QRefID + "]", anchorBuf.String()
+}
+
+// recordVisibleEvidenceLocked appends or refreshes one evidence snapshot actually
+// rendered to the model in this turn. Caller must hold l.mu.
+func (l *turnLedger) recordVisibleEvidenceLocked(item VisibleEvidence) {
+	if l.visibleIndex == nil {
+		l.visibleIndex = map[string]int{}
+	}
+	key := item.Ref
+	if key == "" {
+		key = item.Kind + ":" + item.BookID + ":" + item.RevisionID + ":" + item.BlockID + ":" + item.AnchorID
+		item.Ref = key
+	}
+	if idx, ok := l.visibleIndex[key]; ok {
+		prev := l.visibleEvidence[idx]
+		// Preserve richer fields when the same ref is rendered again.
+		if item.Quote == "" {
+			item.Quote = prev.Quote
+		}
+		if len(item.Context) == 0 {
+			item.Context = prev.Context
+		}
+		if len(item.AnchorIDs) == 0 {
+			item.AnchorIDs = prev.AnchorIDs
+			item.AnchorExact = prev.AnchorExact
+		}
+		if !item.AttributionDrift {
+			item.AttributionDrift = prev.AttributionDrift
+		}
+		if item.AttributionDriftNote == "" {
+			item.AttributionDriftNote = prev.AttributionDriftNote
+		}
+		if item.Stance == "" {
+			item.Stance = prev.Stance
+		}
+		if item.Proposer == "" {
+			item.Proposer = prev.Proposer
+		}
+		if item.Proposition == "" {
+			item.Proposition = prev.Proposition
+		}
+		if item.Zone == "" {
+			item.Zone = prev.Zone
+		}
+		if item.Contributor == "" {
+			item.Contributor = prev.Contributor
+		}
+		if item.ContributorRole == "" {
+			item.ContributorRole = prev.ContributorRole
+		}
+		l.visibleEvidence[idx] = item
+		return
+	}
+	l.visibleIndex[key] = len(l.visibleEvidence)
+	l.visibleEvidence = append(l.visibleEvidence, item)
+}
+
+func (l *turnLedger) attachVisibleWindow(w *storage.AttributionWindow) {
+	if w == nil || l == nil {
+		return
+	}
+	var contextLines []string
+	addBlock := func(prefix string, blk model.Block) {
+		if strings.TrimSpace(blk.RawText) == "" {
+			return
+		}
+		blkSec := w.SectionFor(blk)
+		label := prefix
+		if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
+			label += "[" + pipeline.FormatSectionAttribution(blkSec) + "]"
+		}
+		contextLines = append(contextLines, label+": "+blk.RawText)
+	}
+	for _, blk := range w.Before {
+		addBlock("前文", blk)
+	}
+	for _, blk := range w.After {
+		addBlock("后文", blk)
+	}
+	for _, fn := range w.Footnotes {
+		fnSec := w.SectionFor(fn)
+		contextLines = append(contextLines, "脚注（独立作者未确认，关联节 "+pipeline.FormatSectionAttribution(fnSec)+"）: "+fn.RawText)
+	}
+	if len(contextLines) == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := range l.visibleEvidence {
+		item := &l.visibleEvidence[i]
+		if item.Kind == "block" && item.BookID == w.Book.BookID && item.RevisionID == w.Book.ActiveRevID && item.BlockID == w.Target.BlockID {
+			item.Context = append([]string(nil), contextLines...)
+			return
+		}
+	}
+}
+
+func (l *turnLedger) snapshotVisibleEvidence() []VisibleEvidence {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]VisibleEvidence, 0, len(l.visibleEvidence))
+	for _, item := range l.visibleEvidence {
+		cp := item
+		cp.SectionPath = append([]string(nil), item.SectionPath...)
+		cp.AnchorIDs = append([]string(nil), item.AnchorIDs...)
+		cp.AnchorExact = append([]string(nil), item.AnchorExact...)
+		cp.Context = append([]string(nil), item.Context...)
+		cp.Qualifiers = append([]string(nil), item.Qualifiers...)
+		out = append(out, cp)
+	}
+	return out
+}
+
+func (l *turnLedger) annotateVisibleClaim(anchorID string, cl storage.ClaimRecord) {
+	if l == nil || anchorID == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := range l.visibleEvidence {
+		item := &l.visibleEvidence[i]
+		if item.Kind == "anchor" && item.AnchorID == anchorID {
+			item.Stance = string(cl.AuthorStance)
+			item.Proposer = cl.Proposer
+			item.Proposition = cl.Proposition
+			if item.Contributor == "" {
+				item.Contributor = cl.Contributor
+			}
+			if item.Quote == "" {
+				item.Quote = cl.EvidenceQuote
+			}
+			return
+		}
+	}
 }
 
 func (l *turnLedger) registerAnchorID(ctx context.Context, anchorID string) bool {
@@ -252,6 +424,32 @@ func (l *turnLedger) registerAnchorID(ctx context.Context, anchorID string) bool
 	}
 	l.mu.Lock()
 	l.allowedAnchors[a.AnchorID] = true
+	item := VisibleEvidence{
+		Ref:                  "[^" + a.AnchorID + "]",
+		Kind:                 "anchor",
+		AnchorID:             a.AnchorID,
+		BookID:               a.BookID,
+		RevisionID:           a.RevisionID,
+		BlockID:              a.BlockID,
+		SectionID:            a.SectionID,
+		SectionPath:          append([]string(nil), a.SectionPath...),
+		Quote:                a.Exact,
+		PageLabel:            a.PageLabel,
+		AttributionDrift:     a.AttributionDrift,
+		AttributionDriftNote: a.AttributionDriftNote,
+	}
+	if a.Attribution != nil {
+		item.Zone = a.Attribution.Zone
+		item.Contributor = a.Attribution.Contributor
+		item.ContributorRole = a.Attribution.ContributorRole
+		item.BlockKind = string(a.Attribution.BlockKind)
+	}
+	if bk, bkErr := l.meta.GetBook(ctx, a.BookID); bkErr == nil && bk != nil {
+		item.BookTitle = bk.Title
+		item.BookAuthor = bk.Author
+		item.WorkID = bk.WorkID
+	}
+	l.recordVisibleEvidenceLocked(item)
 	l.evidenceCount++
 	l.mu.Unlock()
 	return true
@@ -324,6 +522,13 @@ func researchTools() []llm.ToolDefinition {
 				"section_id": str("Restrict to claims from this section; takes precedence if both parameters are set."),
 			}),
 		},
+		{
+			Name:        "read_book_structure",
+			Description: "Read-only concise navigation clues for one in-scope book from xray.json/mindmap.json/matrix.json under build/reading/<book_id>/<rev_id>/, or EvidenceUnit/EvidenceEdge metadata. Never mints citations or treats unread blocks as quoted evidence.",
+			Parameters: obj(map[string]any{
+				"book_id": str("Target book_id within the current scope."),
+			}, "book_id"),
+		},
 	}
 }
 
@@ -383,6 +588,14 @@ func (l *turnLedger) executeTool(ctx context.Context, tc llm.ToolCall) (output s
 			return "", "参数解析失败", fmt.Errorf("invalid list_claims args: %w", err)
 		}
 		return l.toolListClaims(ctx, args.Concept, args.SectionID)
+	case "read_book_structure":
+		var args struct {
+			BookID string `json:"book_id"`
+		}
+		if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil {
+			return "", "参数解析失败", fmt.Errorf("invalid read_book_structure args: %w", err)
+		}
+		return l.toolReadBookStructure(ctx, args.BookID)
 	default:
 		return "", "未知工具", fmt.Errorf("unknown tool %q", tc.Name)
 	}
@@ -501,6 +714,7 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query string, terms
 				continue
 			}
 			cite, anchorLines := l.registerBlockEvidence(ctx, w.Book, w.Section, w.Target, "")
+			l.attachVisibleWindow(w)
 			fmt.Fprintf(&b, "%d. 《%s》 — %s (book_id=%s, section_id=%s, block_id=%s, 命中词=%q, %s)\n   整段引用：%s\n%s%s   原文：%s\n",
 				count, w.Book.Title, strings.Join(w.Section.HeadingPath, " / "),
 				w.Book.BookID, w.Section.SectionID, w.Target.BlockID, h.MatchedTerm, pipeline.FormatSectionAttribution(w.Section), cite, anchorLines, formatCompactWindowContext(w), w.Target.RawText)
@@ -648,6 +862,7 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query string, terms
 			continue
 		}
 		cite, anchorLines := l.registerBlockEvidence(ctx, w.Book, w.Section, w.Target, "")
+		l.attachVisibleWindow(w)
 		fmt.Fprintf(&b, "%d. 《%s》 — %s (book_id=%s, section_id=%s, block_id=%s, %s)\n   整段引用：%s\n%s%s   原文：%s\n",
 			count, w.Book.Title, strings.Join(w.Section.HeadingPath, " / "),
 			w.Book.BookID, w.Section.SectionID, w.Target.BlockID, pipeline.FormatSectionAttribution(w.Section), cite, anchorLines, formatCompactWindowContext(w), w.Target.RawText)
@@ -824,6 +1039,7 @@ func (l *turnLedger) toolGetWindow(ctx context.Context, blockID, anchorID string
 		return "该段落不在当前检索范围内。", "超出范围", nil
 	}
 	cite, anchorLines := l.registerBlockEvidence(ctx, w.Book, w.Section, w.Target, focusAnchorID)
+	l.attachVisibleWindow(w)
 	var b strings.Builder
 	fmt.Fprintf(&b, "《%s》 — %s（%s）\n", w.Book.Title, strings.Join(w.Section.HeadingPath, " / "), pipeline.FormatSectionAttribution(w.Section))
 	for _, blk := range w.Before {
@@ -979,6 +1195,7 @@ func (l *turnLedger) toolListClaims(ctx context.Context, concept, sectionID stri
 			if a, aErr := l.meta.GetAnchor(ctx, cl.AnchorID); aErr == nil && a != nil && a.Exact != "" {
 				quote = a.Exact
 			}
+			l.annotateVisibleClaim(cl.AnchorID, cl)
 		}
 		count++
 		fmt.Fprintf(&b, "%d. 《%s》 | proposer=%s", count, cl.BookTitle, cl.Proposer)
@@ -998,6 +1215,266 @@ func (l *turnLedger) toolListClaims(ctx context.Context, concept, sectionID stri
 		return fmt.Sprintf("%q 在当前范围内暂无已抽取命题。", label), "0 条命题", nil
 	}
 	return b.String(), fmt.Sprintf("查询 %s 命题 (%d 条)", label, count), nil
+}
+
+func (l *turnLedger) toolReadBookStructure(ctx context.Context, bookID string) (string, string, error) {
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" || !l.inScopeBook(bookID) {
+		return fmt.Sprintf("书目 %q 不存在或不在当前检索范围内。", bookID), "书目超出范围", nil
+	}
+	if l.lib == nil {
+		return "书库未打开，无法读取结构线索。", "无书库", nil
+	}
+	var bk *model.Book
+	revID := ""
+	if l.meta != nil {
+		if got, err := l.meta.GetBook(ctx, bookID); err == nil && got != nil {
+			bk = got
+			if !l.inScopeBook(bk.BookID) {
+				return fmt.Sprintf("书目 %q 不在当前检索范围内。", bookID), "书目超出范围", nil
+			}
+			revID = strings.TrimSpace(bk.ActiveRevID)
+		}
+	}
+	readingRoot := filepath.Join(l.lib.Root, "build", "reading", bookID)
+	tryDirs := make([]string, 0, 2)
+	if revID != "" {
+		tryDirs = append(tryDirs, filepath.Join(readingRoot, revID))
+	}
+	tryDirs = append(tryDirs, readingRoot)
+	artifacts := []string{"xray.json", "mindmap.json", "matrix.json"}
+	var b strings.Builder
+	title := bookID
+	if bk != nil && strings.TrimSpace(bk.Title) != "" {
+		title = bk.Title
+	}
+	fmt.Fprintf(&b, "《%s》 只读结构线索 (book_id=%s", title, bookID)
+	if revID != "" {
+		fmt.Fprintf(&b, ", revision_id=%s", revID)
+	}
+	b.WriteString("；仅为导航线索，不构成引用，不能用于替代原典阅读)：\n")
+	foundArtifacts := 0
+	for _, name := range artifacts {
+		var data []byte
+		var usedDir string
+		for _, dir := range tryDirs {
+			raw, err := os.ReadFile(filepath.Join(dir, name))
+			if err == nil {
+				data = raw
+				usedDir = dir
+				break
+			}
+		}
+		if data == nil {
+			continue
+		}
+		// If only the shared book directory matched, prefer a revision subdir when present.
+		if usedDir == readingRoot {
+			if entries, err := os.ReadDir(readingRoot); err == nil {
+				var revDirs []string
+				for _, ent := range entries {
+					if ent.IsDir() {
+						revDirs = append(revDirs, ent.Name())
+					}
+				}
+				slices.Sort(revDirs)
+				for i := len(revDirs) - 1; i >= 0; i-- {
+					if raw, err := os.ReadFile(filepath.Join(readingRoot, revDirs[i], name)); err == nil {
+						data = raw
+						break
+					}
+				}
+			}
+		}
+		clues := summarizeStructureJSON(name, data, 16)
+		if len(clues) == 0 {
+			continue
+		}
+		foundArtifacts++
+		fmt.Fprintf(&b, "- %s:\n", name)
+		for _, clue := range clues {
+			fmt.Fprintf(&b, "  - %s\n", clue)
+		}
+	}
+	if foundArtifacts == 0 && l.meta != nil {
+		fmt.Fprintf(&b, "未找到已生成的结构文件；以下为 EvidenceUnit/EvidenceEdge 只读导航线索：\n")
+		units, uErr := l.meta.ListUnitsByBook(ctx, bookID)
+		if uErr == nil && len(units) > 0 {
+			shown := 0
+			for _, u := range units {
+				if !l.inScopeBook(u.BookID) {
+					continue
+				}
+				if strings.TrimSpace(u.Statement) == "" && len(u.Qualifiers) == 0 {
+					continue
+				}
+				voice := u.Voice.Contributor
+				if u.Voice.ContributorRole != "" {
+					voice += "(" + u.Voice.ContributorRole + ")"
+				}
+				if voice == "" && u.Voice.QuotedSpeaker != "" {
+					voice = "quoted:" + u.Voice.QuotedSpeaker
+				}
+				if voice == "" {
+					voice = "unspecified"
+				}
+				qual := ""
+				for _, q := range u.Qualifiers {
+					if strings.TrimSpace(q.Text) != "" {
+						qual = " | qualifiers=" + sanitizeStructureClue(q.Text, 120)
+						break
+					}
+				}
+				fmt.Fprintf(&b, "- [%s] %s | section=%s | voice=%s | stance=%s | scope=%s%s\n",
+					sanitizeStructureClue(u.Kind, 40), sanitizeStructureClue(u.ID, 80),
+					sanitizeStructureClue(u.SectionID, 80), sanitizeStructureClue(voice, 80),
+					sanitizeStructureClue(string(u.Voice.AuthorStance), 40),
+					sanitizeStructureClue(u.Scope, 80), qual)
+				if stmt := sanitizeStructureClue(u.Statement, 180); stmt != "" {
+					fmt.Fprintf(&b, "  说明：%s\n", stmt)
+				}
+				shown++
+				if shown >= 18 {
+					break
+				}
+			}
+			if shown == 0 {
+				fmt.Fprintf(&b, "- 暂无可用 EvidenceUnit（可能尚未抽取证据单元）。\n")
+			}
+		} else {
+			fmt.Fprintf(&b, "- 暂无可用 EvidenceUnit。\n")
+		}
+		edges, eErr := l.meta.ListEdgesByBook(ctx, bookID)
+		if eErr == nil && len(edges) > 0 {
+			shown := 0
+			for _, e := range edges {
+				if !l.inScopeBook(e.BookID) {
+					continue
+				}
+				fmt.Fprintf(&b, "- edge %s -[%s]-> %s | status=%s\n",
+					sanitizeStructureClue(e.FromID, 80), sanitizeStructureClue(e.Relation, 40),
+					sanitizeStructureClue(e.ToID, 80), sanitizeStructureClue(e.Status, 40))
+				shown++
+				if shown >= 24 {
+					break
+				}
+			}
+		}
+	}
+	out := b.String()
+	if runes := []rune(out); len(runes) > 4200 {
+		out = string(runes[:4200]) + "\n...(已截断)"
+	}
+	if foundArtifacts == 0 && !strings.Contains(out, "EvidenceUnit") && !strings.Contains(out, "- edge ") {
+		return fmt.Sprintf("《%s》暂无可用结构线索。仅可将其视为未阅读导航占位，不得据此引用原典。", title), fmt.Sprintf("无结构线索《%s》", title), nil
+	}
+	return out, fmt.Sprintf("读取《%s》结构线索", title), nil
+}
+
+var reStructureCitation = regexp.MustCompile(`\[\^[^\]]*\]|\{\{quote:[^}]*\}\}`)
+
+func sanitizeStructureClue(s string, maxRunes int) string {
+	s = reStructureCitation.ReplaceAllString(s, "")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.Join(strings.Fields(s), " ")
+	if maxRunes > 0 {
+		if rs := []rune(s); len(rs) > maxRunes {
+			s = string(rs[:maxRunes]) + "…"
+		}
+	}
+	return s
+}
+
+func summarizeStructureJSON(name string, data []byte, maxClues int) []string {
+	if len(data) == 0 {
+		return nil
+	}
+	if maxClues <= 0 {
+		maxClues = 12
+	}
+	var v any
+	var clues []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = sanitizeStructureClue(s, 180)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		clues = append(clues, s)
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			line = sanitizeStructureClue(line, 180)
+			if line != "" && !strings.HasPrefix(line, "{") && !strings.HasPrefix(line, "[") && len(clues) < maxClues {
+				add(line)
+			}
+		}
+		if len(clues) > 0 {
+			return clues
+		}
+		return []string{sanitizeStructureClue(name+"（已生成结构文件，但无法解析）", 120)}
+	}
+	visits := 0
+	var walk func(node any, path string, depth int)
+	walk = func(node any, path string, depth int) {
+		if len(clues) >= maxClues || depth > 7 || visits > 500 {
+			return
+		}
+		visits++
+		switch x := node.(type) {
+		case map[string]any:
+			keys := make([]string, 0, len(x))
+			for k := range x {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				if len(clues) >= maxClues {
+					return
+				}
+				lower := strings.ToLower(k)
+				if strings.Contains(lower, "anchor") || strings.Contains(lower, "qref") || strings.Contains(lower, "citation") {
+					continue
+				}
+				childPath := k
+				if path != "" {
+					childPath = path + "." + k
+				}
+				walk(x[k], childPath, depth+1)
+			}
+		case []any:
+			for i, it := range x {
+				if len(clues) >= maxClues {
+					return
+				}
+				if i >= 40 {
+					break
+				}
+				walk(it, path, depth+1)
+			}
+		case string:
+			val := strings.TrimSpace(x)
+			if val == "" {
+				return
+			}
+			if path != "" {
+				add(path + ": " + val)
+			} else {
+				add(val)
+			}
+		case float64, bool:
+			if path != "" {
+				add(fmt.Sprintf("%s: %v", path, x))
+			}
+		}
+	}
+	walk(v, "", 0)
+	if len(clues) == 0 {
+		clues = append(clues, sanitizeStructureClue(name+"（已生成结构文件，包含敏感锚点字段已省略）", 120))
+	}
+	return clues
 }
 
 func balanceClaimsByWorkAndStance(ctx context.Context, meta storage.MetaStore, claims []storage.ClaimRecord) []storage.ClaimRecord {
