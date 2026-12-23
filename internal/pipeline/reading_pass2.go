@@ -521,6 +521,11 @@ func pass2AFingerprint(lib *library.Library, doc *model.CanonicalDocument, sec m
 }
 
 func buildPass2AInput(doc *model.CanonicalDocument, sec model.Section, lens, snippet string) string {
+	body, footnotes := sectionBlocks(doc, sec.SectionID)
+	return buildPass2AInputForBlocks(doc, sec, body, footnotes, lens, snippet)
+}
+
+func buildPass2AInputForBlocks(doc *model.CanonicalDocument, sec model.Section, blocks, footnotes []model.Block, lens, snippet string) string {
 	var sb strings.Builder
 	sb.WriteString("Pass 2A 局部观察（仅本段）\n")
 	sb.WriteString("书名: " + doc.Book.Title + "\n")
@@ -534,8 +539,39 @@ func buildPass2AInput(doc *model.CanonicalDocument, sec model.Section, lens, sni
 		sb.WriteString("X-Ray 目录提示片段: " + snippet + "\n")
 	}
 	sb.WriteString("\n## 本段原文（逐字引用必须来自这里）\n")
-	sb.WriteString(sectionSourceText(doc, sec))
+	for _, blk := range blocks {
+		fmt.Fprintf(&sb, "[%s %s] %s\n", blk.BlockID, blk.Kind, blk.RawText)
+	}
+	for _, fn := range footnotes {
+		fmt.Fprintf(&sb, "[%s footnote] 注：%s\n", fn.BlockID, fn.RawText)
+	}
 	return sb.String()
+}
+
+func (e *Engine) runPass2ABlocks(ctx context.Context, b *build, doc *model.CanonicalDocument, sec model.Section, blocks, footnotes []model.Block, lens, snippet string) (pass2AResponse, error) {
+	input := buildPass2AInputForBlocks(doc, sec, blocks, footnotes, lens, snippet)
+	var resp pass2AResponse
+	_, err := b.chatWithSchema(ctx, "reading_pass2a.md", pass2AFormat, input, pass2ASchema, &resp)
+	if err == nil {
+		return resp, nil
+	}
+	if errors.Is(err, llm.ErrOutputTruncated) && len(blocks) > 1 {
+		mid := len(blocks) / 2
+		left, lErr := e.runPass2ABlocks(ctx, b, doc, sec, blocks[:mid], nil, lens, snippet)
+		if lErr != nil {
+			return pass2AResponse{}, lErr
+		}
+		right, rErr := e.runPass2ABlocks(ctx, b, doc, sec, blocks[mid:], footnotes, lens, snippet)
+		if rErr != nil {
+			return pass2AResponse{}, rErr
+		}
+		return pass2AResponse{
+			Units:          append(append([]readingUnitDraft(nil), left.Units...), right.Units...),
+			Definitions:    append(append([]definitionDraft(nil), left.Definitions...), right.Definitions...),
+			UnresolvedRefs: sortedUnique(append(append([]string(nil), left.UnresolvedRefs...), right.UnresolvedRefs...)),
+		}, nil
+	}
+	return pass2AResponse{}, err
 }
 
 type normalizeResult struct {
@@ -900,9 +936,9 @@ func (e *Engine) runPass2AAll(ctx context.Context, b *build, doc *model.Canonica
 					results[idx] = pass2AResult{shard: existing, fingerprint: fp, reused: true}
 					continue
 				}
-				input := buildPass2AInput(doc, st.Sec, st.Lens, st.Snippet)
-				var resp pass2AResponse
-				if _, err := b.chatWithSchema(work, "reading_pass2a.md", pass2AFormat, input, pass2ASchema, &resp); err != nil {
+				bodyBlocks, footnotes := sectionBlocks(doc, st.Sec.SectionID)
+				resp, err := e.runPass2ABlocks(work, b, doc, st.Sec, bodyBlocks, footnotes, st.Lens, st.Snippet)
+				if err != nil {
 					cancel(fmt.Errorf("pass2a %s: %w", st.Sec.SectionID, err))
 					return
 				}

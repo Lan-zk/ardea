@@ -1717,3 +1717,100 @@ func TestReadingDeepBuildSharesOuterBudgetAndSpentUSD(t *testing.T) {
 		t.Fatalf("expected outer SpentUSD to include nested X-Ray/deep reading spend, got %.2f", resAmple.SpentUSD)
 	}
 }
+
+type truncatingPass2AProvider struct {
+	mu    sync.Mutex
+	calls []string
+}
+
+func (p *truncatingPass2AProvider) ChatText(context.Context, llm.ChatRequest) (*llm.ChatResponse, error) {
+	return &llm.ChatResponse{Content: `{}`, Model: "stub"}, nil
+}
+
+func (p *truncatingPass2AProvider) ChatJSON(_ context.Context, req llm.ChatRequest, target any) (*llm.ChatResponse, error) {
+	input := req.Messages[len(req.Messages)-1].Content
+	p.mu.Lock()
+	p.calls = append(p.calls, input)
+	p.mu.Unlock()
+	// Count body blocks in the prompt; truncate whenever > 2 blocks are sent at once.
+	blockLines := 0
+	var firstBlockID, firstQuote string
+	for _, line := range strings.Split(input, "\n") {
+		if strings.HasPrefix(line, "[s1-b") && strings.Contains(line, "] ") {
+			blockLines++
+			if firstBlockID == "" {
+				head, body, _ := strings.Cut(line, "] ")
+				firstBlockID, _, _ = strings.Cut(strings.TrimPrefix(head, "["), " ")
+				firstQuote = strings.TrimSpace(body)
+			}
+		}
+	}
+	if blockLines > 2 {
+		return nil, llm.ErrOutputTruncated
+	}
+	payload := map[string]any{
+		"units": []map[string]any{{
+			"kind":             "claim",
+			"scope":            "split-test",
+			"statement":        "观察：" + firstBlockID,
+			"quote":            firstQuote,
+			"block_id":         firstBlockID,
+			"epistemic_status": "fact_grounded",
+			"voice":            map[string]any{"author_stance": "endorse"},
+		}},
+		"definitions":     []any{},
+		"unresolved_refs": []any{},
+	}
+	raw, _ := json.Marshal(payload)
+	if err := json.Unmarshal(raw, target); err != nil {
+		return nil, err
+	}
+	return &llm.ChatResponse{Content: string(raw), Model: "stub"}, nil
+}
+
+func (p *truncatingPass2AProvider) Embed(_ context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		out[i] = []float32{1, 0}
+	}
+	return out, nil
+}
+
+func (p *truncatingPass2AProvider) EstimateCost(string, int, int) float64 { return 0 }
+
+func TestReadingPass2ASplitsBlocksOnOutputTruncated(t *testing.T) {
+	root := t.TempDir()
+	lib, err := library.Init(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadedLib, err := library.Open(lib.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov := &truncatingPass2AProvider{}
+	eng := NewEngine(loadedLib, nil, nil, nil, prov, llm.NewBudgetTracker(5))
+	doc := synthReadingDoc("b-split", "分块测试书", "rev-1",
+		synthSection{id: "s1", title: "长章", paragraphs: []string{
+			"第一段陈述了一个核心论点。",
+			"第二段补充了历史背景。",
+			"第三段提出了关键限定条件。",
+			"第四段给出了反例与回应。",
+		}},
+	)
+	dir := readingDir(loadedLib, doc.Book.BookID, doc.Revision.RevisionID)
+	if err := os.MkdirAll(filepath.Join(dir, "pass2a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b := eng.newBuild(BuildOptions{Mode: "deep"})
+	states := []*sectionReadingState{{Sec: doc.Sections[0], Index: 0, Lens: model.LensExpository}}
+	if err := eng.runPass2AAll(context.Background(), b, doc, states); err != nil {
+		t.Fatalf("expected lossless split recovery on ErrOutputTruncated, got %v", err)
+	}
+	if len(states[0].Pass2A.Units) != 2 {
+		t.Fatalf("expected merged units from both split halves (2), got %d: %+v", len(states[0].Pass2A.Units), states[0].Pass2A.Units)
+	}
+	if len(prov.calls) < 3 {
+		t.Fatalf("expected 1 truncated call + 2 half calls (>=3), got %d", len(prov.calls))
+	}
+}

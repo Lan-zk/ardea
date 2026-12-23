@@ -306,7 +306,9 @@ func LoadPageTypes(dir string) (map[string]model.PageTypeSchema, error) {
 	return out, nil
 }
 
-// LoadPrompts reads all *.md prompt templates in schema/prompts/.
+// LoadPrompts reads all *.md prompt templates in schema/prompts/ and falls back
+// to embedded default templates for any newly shipped prompt missing on disk.
+// On-disk user customizations always take precedence.
 func LoadPrompts(dir string) (map[string]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -322,6 +324,23 @@ func LoadPrompts(dir string) (map[string]string, error) {
 			return nil, err
 		}
 		out[entry.Name()] = string(data)
+	}
+	const embeddedDir = "templates/schema/prompts"
+	embeddedEntries, err := fs.ReadDir(defaultTemplates, embeddedDir)
+	if err == nil {
+		for _, entry := range embeddedEntries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".md" {
+				continue
+			}
+			if _, exists := out[entry.Name()]; exists {
+				continue
+			}
+			data, readErr := fs.ReadFile(defaultTemplates, path.Join(embeddedDir, entry.Name()))
+			if readErr != nil {
+				return nil, fmt.Errorf("read embedded prompt %s: %w", entry.Name(), readErr)
+			}
+			out[entry.Name()] = string(data)
+		}
 	}
 	return out, nil
 }

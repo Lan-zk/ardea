@@ -18,6 +18,7 @@
    - `expository`：区分问题、主张、条件/限定、反论。
    - `practical`：区分场景、前提、步骤与陷阱。
 8. **状态截断**：若输入标记 `[state truncated]`，不要假设被省略的台账内容；对需要这些缺失状态的陈述只能标 `hypothesis` 并写入 `unresolved_refs`。
+9. **紧凑与去重原则**：只输出本次结合台账后**新发现的跨段关联、修正或综合单元与边**，不要把 Pass 2A 已有单元原样照抄；省略空值可选字段；`unresolved_refs` 仅记录真实未解引用或 `[state truncated]` 缺口，严禁填入常规主题名词。
 
 ## 输出 JSON 格式
 
@@ -43,7 +44,7 @@
     {
       "from_id": "u_... 或 local_0",
       "to_id": "u_... 或 local_1",
-      "relation": "supports|qualifies|counterargument|refutes|supersedes|resolves|foreshadows|defines|answers|cites|cross_ref|evidence",
+      "relation": "defines|answers|supports|refutes|qualifies|supersedes|resolves|foreshadows|cites|cross_ref",
       "quote": "支持该关系的逐字引文",
       "block_id": "b_xxx"
     }
