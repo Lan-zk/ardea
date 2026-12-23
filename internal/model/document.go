@@ -128,13 +128,16 @@ type ParseQuality struct {
 
 // CanonicalDocument is the unified parser output persisted to build/doc-ir/.
 type CanonicalDocument struct {
-	SchemaVersion string        `json:"schema_version"`
-	Book          Book          `json:"book"`
-	Revision      Revision      `json:"revision"`
-	Sections      []Section     `json:"sections"`
-	Blocks        []Block       `json:"blocks"`
-	Footnotes     []Block       `json:"footnotes"`
-	Warnings      []string      `json:"warnings,omitempty"`
-	QualityFlags  []string      `json:"quality_flags,omitempty"`
-	Quality       *ParseQuality `json:"quality,omitempty"`
+	SchemaVersion    string               `json:"schema_version"`
+	Book             Book                 `json:"book"`
+	Revision         Revision             `json:"revision"`
+	Sections         []Section            `json:"sections"`
+	Blocks           []Block              `json:"blocks"`
+	Footnotes        []Block              `json:"footnotes"`
+	Warnings         []string             `json:"warnings,omitempty"`
+	QualityFlags     []string             `json:"quality_flags,omitempty"`
+	Coverage         []BlockCoverageEntry `json:"coverage,omitempty"`
+	NavAssets        *BookNavAssets       `json:"nav_assets,omitempty"`
+	VisualCompanions []VisualCompanion    `json:"visual_companions,omitempty"`
+	Quality          *ParseQuality        `json:"quality,omitempty"`
 }

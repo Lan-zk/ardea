@@ -11,14 +11,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/Lan-zk/ardea/internal/storage"
+	"github.com/Lan-zk/ardea/internal/storage/embeddings"
 	hnswlib "github.com/coder/hnsw"
 )
 
@@ -30,6 +33,7 @@ type Store struct {
 	meta       map[string]map[string]string
 	prov       storage.VectorSpaceMeta
 	generation int64
+	lazy       *storeManifest
 }
 
 type storeManifest struct {
@@ -85,6 +89,49 @@ func NewMemoryStore() *Store {
 	}
 }
 
+// OpenLazy reads only the persisted descriptor. An untouched lazy handle
+// must never overwrite a graph on Close or Save.
+func OpenLazy(path string) (*Store, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("hnsw: path is required")
+	}
+	data, err := os.ReadFile(manifestPath(path))
+	if os.IsNotExist(err) {
+		if _, e := os.Stat(path); os.IsNotExist(e) {
+			return Open(path)
+		}
+		return nil, errors.New("hnsw: missing manifest, run ardea reindex")
+	}
+	if err != nil {
+		return nil, err
+	}
+	var m storeManifest
+	if err = json.Unmarshal(data, &m); err != nil {
+		return nil, err
+	}
+	if m.Count < 0 || (m.Count > 0 && (m.Dim <= 0 || m.Provenance.Dim != m.Dim)) || m.DataSHA256 == "" {
+		return nil, errors.New("hnsw: invalid manifest, run ardea reindex")
+	}
+	return &Store{path: path, lazy: &m, prov: m.Provenance, generation: m.Generation}, nil
+}
+
+func (s *Store) EnsureLoaded() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lazy == nil {
+		return nil
+	}
+	loaded, err := Open(s.path)
+	if err != nil {
+		return err
+	}
+	if loaded.generation != s.lazy.Generation || loaded.prov != s.prov || loaded.graph.Len() != s.lazy.Count {
+		return errors.New("hnsw: graph changed since open, run ardea reindex")
+	}
+	s.graph, s.meta, s.lazy = loaded.graph, loaded.meta, nil
+	return nil
+}
+
 // Open loads a persisted graph and metadata from path, or starts a new empty
 // cosine-distance graph when the file does not exist yet.
 func Open(path string) (*Store, error) {
@@ -106,10 +153,23 @@ func Open(path string) (*Store, error) {
 		if readErr != nil {
 			return nil, fmt.Errorf("hnsw: read graph: %w", readErr)
 		}
+		actualGraphHash := sha256Hex(graphBytes)
+		raw, err := os.ReadFile(manifestPath(path))
+		hasManifest := err == nil
+		var mf storeManifest
+		if hasManifest {
+			if err = json.Unmarshal(raw, &mf); err != nil {
+				return nil, fmt.Errorf("hnsw: decode manifest: %w", err)
+			}
+			if mf.DataSHA256 != actualGraphHash {
+				return nil, errors.New("hnsw: graph digest mismatch, run ardea reindex")
+			}
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("hnsw: read manifest: %w", err)
+		}
 		if importErr := s.graph.Import(bytes.NewReader(graphBytes)); importErr != nil {
 			return nil, fmt.Errorf("hnsw: import graph: %w", importErr)
 		}
-		actualGraphHash := sha256Hex(graphBytes)
 		var actualMetaHash string
 		data, err := os.ReadFile(metaPath(path))
 		switch {
@@ -148,39 +208,36 @@ func Open(path string) (*Store, error) {
 		} else if spErr != nil && !errors.Is(spErr, os.ErrNotExist) {
 			return nil, fmt.Errorf("hnsw: read vector space provenance: %w", spErr)
 		}
-		if mfData, mfErr := os.ReadFile(manifestPath(path)); mfErr == nil && len(mfData) > 0 {
-			var mf storeManifest
-			if err := json.Unmarshal(mfData, &mf); err != nil {
-				return nil, fmt.Errorf("hnsw: decode manifest: %w", err)
-			}
-			if mf.Count != s.graph.Len() || mf.Count != len(s.meta) {
-				return nil, fmt.Errorf("hnsw: manifest count mismatch (manifest=%d graph=%d meta=%d): run 'ardea reindex'", mf.Count, s.graph.Len(), len(s.meta))
-			}
-			if mf.Dim > 0 && s.graph.Len() > 0 && s.graph.Dims() != mf.Dim {
-				return nil, fmt.Errorf("hnsw: manifest dim mismatch (manifest=%d graph=%d): run 'ardea reindex'", mf.Dim, s.graph.Dims())
-			}
-			if mf.DataSHA256 != "" && mf.DataSHA256 != actualGraphHash {
-				return nil, fmt.Errorf("hnsw: manifest graph digest mismatch: run 'ardea reindex'")
-			}
-			if mf.MetaSHA256 != "" && mf.MetaSHA256 != actualMetaHash {
-				return nil, fmt.Errorf("hnsw: manifest metadata digest mismatch: run 'ardea reindex'")
-			}
-			if mf.IDsSHA256 != "" && mf.IDsSHA256 != hashIDSet(s.meta) {
-				return nil, fmt.Errorf("hnsw: manifest id-set mismatch: run 'ardea reindex'")
-			}
-			if mf.DataSHA256 != "" && mf.SpaceSHA256 != actualSpaceHash {
-				return nil, fmt.Errorf("hnsw: manifest space provenance digest mismatch: run 'ardea reindex'")
-			}
-			if s.prov != (storage.VectorSpaceMeta{}) && mf.Provenance != (storage.VectorSpaceMeta{}) && s.prov != mf.Provenance {
-				return nil, fmt.Errorf("hnsw: manifest provenance mismatch with space sidecar: run 'ardea reindex'")
-			}
-			if s.prov == (storage.VectorSpaceMeta{}) && mf.Provenance != (storage.VectorSpaceMeta{}) {
-				s.prov = mf.Provenance
-			}
-			s.generation = mf.Generation
-		} else if mfErr != nil && !errors.Is(mfErr, os.ErrNotExist) {
-			return nil, fmt.Errorf("hnsw: read manifest: %w", mfErr)
+		// Eager Open also supports inspecting legacy indexes. Without a
+		// descriptor, leave provenance incomplete so semantic use is rejected.
+		if !hasManifest {
+			s.prov = storage.VectorSpaceMeta{Dim: s.graph.Dims()}
+			return s, nil
 		}
+		if mf.Count != s.graph.Len() || mf.Count != len(s.meta) {
+			return nil, fmt.Errorf("hnsw: manifest count mismatch (manifest=%d graph=%d meta=%d): run 'ardea reindex'", mf.Count, s.graph.Len(), len(s.meta))
+		}
+		if mf.Dim > 0 && s.graph.Len() > 0 && s.graph.Dims() != mf.Dim {
+			return nil, fmt.Errorf("hnsw: manifest dim mismatch (manifest=%d graph=%d): run 'ardea reindex'", mf.Dim, s.graph.Dims())
+		}
+		if mf.MetaSHA256 != "" && mf.MetaSHA256 != actualMetaHash {
+			return nil, fmt.Errorf("hnsw: manifest metadata digest mismatch: run 'ardea reindex'")
+		}
+		if mf.IDsSHA256 != "" && mf.IDsSHA256 != hashIDSet(s.meta) {
+			return nil, fmt.Errorf("hnsw: manifest id-set mismatch: run 'ardea reindex'")
+		}
+		if mf.DataSHA256 != "" && mf.SpaceSHA256 != actualSpaceHash {
+			return nil, fmt.Errorf("hnsw: manifest space provenance digest mismatch: run 'ardea reindex'")
+		}
+		if s.prov != (storage.VectorSpaceMeta{}) && mf.Provenance != (storage.VectorSpaceMeta{}) && s.prov != mf.Provenance {
+			return nil, fmt.Errorf("hnsw: manifest provenance mismatch with space sidecar: run 'ardea reindex'")
+		}
+		if s.prov == (storage.VectorSpaceMeta{}) && mf.Provenance != (storage.VectorSpaceMeta{}) {
+			s.prov = mf.Provenance
+		}
+		s.generation = mf.Generation
+	case err == nil:
+		return nil, errors.New("hnsw: empty graph file, run ardea reindex")
 	case err != nil && !errors.Is(err, os.ErrNotExist):
 		return nil, fmt.Errorf("hnsw: stat graph: %w", err)
 	}
@@ -189,6 +246,9 @@ func Open(path string) (*Store, error) {
 
 // Has reports whether id exists in the vector index.
 func (s *Store) Has(id string) bool {
+	if s.EnsureLoaded() != nil {
+		return false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	_, ok := s.meta[id]
@@ -204,6 +264,9 @@ func (s *Store) Provenance() storage.VectorSpaceMeta {
 
 // SetProvenance records or verifies vector space compatibility when vectors already exist.
 func (s *Store) SetProvenance(meta storage.VectorSpaceMeta) error {
+	if err := s.EnsureLoaded(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if meta.Dim == 0 && s.prov.Dim > 0 {
@@ -241,50 +304,74 @@ func vectorSpaceMismatch(existing, incoming storage.VectorSpaceMeta) (bool, stri
 func (s *Store) Len() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.lazy != nil {
+		return s.lazy.Count
+	}
 	if s.graph == nil {
 		return 0
 	}
 	return s.graph.Len()
 }
 
-// Upsert inserts or fully replaces the node identified by id.
+type BatchItem = storage.BatchItem
+
 func (s *Store) Upsert(id string, vec []float32, meta map[string]string) error {
-	if id == "" {
-		return errors.New("hnsw: id is required")
-	}
-	if len(vec) == 0 {
-		return errors.New("hnsw: vector is required")
+	return s.BatchUpsert([]BatchItem{{ID: id, Vec: vec, Meta: meta}})
+}
+
+func (s *Store) BatchUpsert(items []BatchItem) error {
+	if err := s.EnsureLoaded(); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	dim := s.prov.Dim
 	if s.graph.Len() > 0 {
-		if dims := s.graph.Dims(); dims != len(vec) {
-			return fmt.Errorf("hnsw: vector dimension %d does not match index dimension %d", len(vec), dims)
+		dim = s.graph.Dims()
+	}
+	seen := map[string]bool{}
+	excluded := map[string]struct{}{}
+	for _, it := range items {
+		if it.ID == "" || seen[it.ID] {
+			return errors.New("hnsw: empty or duplicate id")
+		}
+		seen[it.ID] = true
+		if dim == 0 {
+			dim = len(it.Vec)
+		}
+		if err := embeddings.ValidateVector(it.Vec, dim); err != nil {
+			return err
+		}
+		if _, exists := s.meta[it.ID]; exists {
+			excluded[it.ID] = struct{}{}
 		}
 	}
-	if s.prov.Dim > 0 && len(vec) != s.prov.Dim {
-		return fmt.Errorf("hnsw: vector dimension %d does not match provenance dimension %d", len(vec), s.prov.Dim)
+	s.prov.Dim = dim
+	if len(excluded) > 0 {
+		s.rebuildLocked(excluded)
 	}
-	if s.prov.Dim == 0 {
-		s.prov.Dim = len(vec)
+	for _, it := range items {
+		s.graph.Add(hnswlib.MakeNode(it.ID, slices.Clone(it.Vec)))
+		s.meta[it.ID] = maps.Clone(it.Meta)
 	}
-	if _, exists := s.graph.Lookup(id); exists {
-		s.rebuildLocked(map[string]struct{}{id: {}})
-	}
-	vecCopy := make([]float32, len(vec))
-	copy(vecCopy, vec)
-	s.graph.Add(hnswlib.MakeNode(id, vecCopy))
-
-	metaCopy := make(map[string]string, len(meta))
-	for k, v := range meta {
-		metaCopy[k] = v
-	}
-	s.meta[id] = metaCopy
 	return nil
+}
+
+func (s *Store) Lookup(id string) ([]float32, bool) {
+	if s.EnsureLoaded() != nil {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	v, ok := s.graph.Lookup(id)
+	return slices.Clone(v), ok
 }
 
 // DeleteByBook removes every node whose metadata book_id equals bookID.
 func (s *Store) DeleteByBook(bookID string) error {
+	if err := s.EnsureLoaded(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	excluded := make(map[string]struct{})
@@ -350,105 +437,47 @@ func (s *Store) Search(query []float32, topK int, filterBookIDs []string) ([]sto
 	if topK <= 0 {
 		return nil, nil
 	}
+	if err := s.EnsureLoaded(); err != nil {
+		return nil, err
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.graph.Len() == 0 {
 		return nil, nil
 	}
-	if dims := s.graph.Dims(); dims != len(query) {
-		return nil, fmt.Errorf("hnsw: query dimension %d does not match index dimension %d", len(query), dims)
+	if s.graph.Dims() != len(query) {
+		return nil, errors.New("hnsw: query dimension mismatch")
 	}
-
-	var filter map[string]struct{}
-	if len(filterBookIDs) > 0 {
-		filter = make(map[string]struct{}, len(filterBookIDs))
-		for _, id := range filterBookIDs {
-			filter[id] = struct{}{}
+	matches, err := embeddings.ExactTopK(func(visit func(embeddings.Row, []float32) error) error {
+		emit := func(id string, v []float32) error {
+			meta := s.meta[id]
+			return visit(embeddings.Row{RowID: id, BookID: meta["book_id"], Meta: meta}, v)
 		}
-	}
-
-	distance := s.graph.Distance
-	if distance == nil {
-		distance = hnswlib.CosineDistance
-	}
-
-	var nodes []hnswlib.Node[string]
-	if s.graph.Len() <= 5000 {
-		nodes = make([]hnswlib.Node[string], 0, len(s.meta))
-		for id, meta := range s.meta {
-			if filter != nil {
-				if _, ok := filter[meta["book_id"]]; !ok {
-					continue
+		if filterBookIDs != nil || s.graph.Len() <= 5000 {
+			for id := range s.meta {
+				vec, ok := s.graph.Lookup(id)
+				if !ok {
+					return fmt.Errorf("hnsw: missing vector %s", id)
+				}
+				if err := emit(id, vec); err != nil {
+					return err
 				}
 			}
-			if vec, ok := s.graph.Lookup(id); ok {
-				nodes = append(nodes, hnswlib.MakeNode(id, vec))
+		} else {
+			for _, n := range s.graph.Search(query, min(topK, s.graph.Len())) {
+				if err := emit(n.Key, n.Value); err != nil {
+					return err
+				}
 			}
 		}
-	} else {
-		k := topK
-		if filter != nil {
-			// Bounded over-fetch on large graphs instead of scanning all N nodes unconditionally.
-			k = max(topK*16, 256)
-		}
-		if k > s.graph.Len() {
-			k = s.graph.Len()
-		}
-		nodes = s.graph.Search(query, k)
+		return nil
+	}, query, topK, filterBookIDs)
+	if err != nil {
+		return nil, err
 	}
-
-	type ranked struct {
-		key string
-		hit storage.SearchHit
-	}
-	makeHit := func(id string, meta map[string]string, vec []float32) storage.SearchHit {
-		return storage.SearchHit{
-			DocID:     firstNonEmpty(meta["doc_id"], id),
-			Kind:      firstNonEmpty(meta["kind"], "section"),
-			BookID:    meta["book_id"],
-			BookTitle: meta["book_title"],
-			SectionID: firstNonEmpty(meta["section_id"], id),
-			BlockID:   meta["block_id"],
-			AnchorID:  meta["anchor_id"],
-			PageLabel: meta["page_label"],
-			Snippet:   meta["snippet"],
-			Score:     1 - float64(distance(query, vec)),
-			Source:    "semantic",
-		}
-	}
-	matched := make([]ranked, 0, len(nodes))
-	for _, node := range nodes {
-		meta := s.meta[node.Key]
-		if filter != nil {
-			if _, ok := filter[meta["book_id"]]; !ok {
-				continue
-			}
-		}
-		matched = append(matched, ranked{key: node.Key, hit: makeHit(node.Key, meta, node.Value)})
-	}
-	if filter != nil && s.graph.Len() > 5000 && len(matched) < topK {
-		matched = matched[:0]
-		for id, meta := range s.meta {
-			if _, ok := filter[meta["book_id"]]; !ok {
-				continue
-			}
-			if vec, ok := s.graph.Lookup(id); ok {
-				matched = append(matched, ranked{key: id, hit: makeHit(id, meta, vec)})
-			}
-		}
-	}
-	sort.SliceStable(matched, func(i, j int) bool {
-		if matched[i].hit.Score == matched[j].hit.Score {
-			return matched[i].key < matched[j].key
-		}
-		return matched[i].hit.Score > matched[j].hit.Score
-	})
-	if len(matched) > topK {
-		matched = matched[:topK]
-	}
-	hits := make([]storage.SearchHit, len(matched))
-	for i, m := range matched {
-		hits[i] = m.hit
+	hits := make([]storage.SearchHit, len(matches))
+	for i, m := range matches {
+		hits[i] = storage.VectorHit(m.Row.RowID, m.Row.Meta, m.Score)
 	}
 	return hits, nil
 }
@@ -457,6 +486,9 @@ func (s *Store) Search(query []float32, topK int, filterBookIDs []string) ([]sto
 func (s *Store) Save() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.lazy != nil {
+		return nil
+	}
 	if s.graph == nil {
 		return errors.New("hnsw: store is not open")
 	}
@@ -572,15 +604,6 @@ func writeFileAtomic(path string, write func(io.Writer) error) (retErr error) {
 		return retErr
 	}
 	return nil
-}
-
-func firstNonEmpty(values ...string) string {
-	for _, v := range values {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 var _ storage.VectorIndex = (*Store)(nil)

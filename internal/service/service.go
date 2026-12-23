@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -14,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -29,6 +32,7 @@ import (
 	"github.com/Lan-zk/ardea/internal/retrieval"
 	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/storage/bleve"
+	"github.com/Lan-zk/ardea/internal/storage/embeddings"
 	"github.com/Lan-zk/ardea/internal/storage/hnsw"
 	"github.com/Lan-zk/ardea/internal/storage/sqlite"
 	"github.com/Lan-zk/ardea/internal/wiki"
@@ -182,6 +186,9 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 			return nil, fmt.Errorf("lock for curation migration: %w", lockErr)
 		}
 	}
+	if err = lib.Config.Experiments.ApplyDefaults(); err != nil {
+		return nil, err
+	}
 	reg, pluginErr := cfgOpts.parserConfig.load()
 	if pluginErr != nil {
 		reg = parser.NewDefaultRegistry()
@@ -189,11 +196,16 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 
 	var meta storage.MetaStore
 	var lex storage.LexicalIndex
-	var vec storage.VectorIndex
+	var vec *hnsw.Store
+	unlock, err := library.AcquireLock(context.Background(), lib.Root)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if err = prepareIndexes(lib, cfgOpts.skipAllIndexes, cfgOpts.provider); err != nil {
+		return nil, err
+	}
 	if !cfgOpts.skipAllIndexes {
-		if err := recoverInterruptedSwap(lib.Root); err != nil {
-			return nil, fmt.Errorf("recover interrupted reindex: %w", err)
-		}
 		var err error
 		meta, err = sqlite.Open(lib.SQLitePath())
 		if err != nil {
@@ -209,7 +221,7 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 			lex = bleveIdx
 		}
 
-		vec, err = hnsw.Open(lib.HNSWPath())
+		vec, err = hnsw.OpenLazy(lib.HNSWPath())
 		if err != nil {
 			if lex != nil {
 				_ = lex.Close()
@@ -259,7 +271,6 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 		Lib:             lib,
 		Meta:            meta,
 		Lexical:         lex,
-		Vector:          vec,
 		Parsers:         reg,
 		parserConfig:    cfgOpts.parserConfig,
 		pluginConfigErr: pluginErr,
@@ -269,6 +280,9 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 		skipAllIndexes:  cfgOpts.skipAllIndexes,
 		customProvider:  customProvider,
 	}
+	if vec != nil {
+		svc.Vector = &checkpointIndex{Store: vec, lib: lib}
+	}
 	ctx := context.Background()
 	if pluginErr == nil && cfgOpts.injected == nil {
 		if mgr := svc.PluginManager(); mgr != nil {
@@ -276,15 +290,6 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 				_ = mgr.CleanupTrash(ctx)
 			}
 		}
-	}
-	unlock, err := library.AcquireLock(ctx, lib.Root)
-	if err == nil {
-		defer unlock()
-		err = svc.recoverPendingTransactions(ctx)
-	}
-	if err != nil {
-		svc.Close()
-		return nil, err
 	}
 	return svc, nil
 }
@@ -357,6 +362,9 @@ func (s *Service) ReloadConfig() error {
 // ReloadLibraryConfig applies library edits without accessing machine permissions.
 func (s *Service) ReloadLibraryConfig() error {
 	if err := s.Lib.Reload(); err != nil {
+		return err
+	}
+	if err := s.Lib.Config.Experiments.ApplyDefaults(); err != nil {
 		return err
 	}
 	var cache *llm.FileCache
@@ -825,43 +833,85 @@ func loadTombstones(lib *library.Library) (map[string]bookTombstone, error) {
 }
 
 func recoverInterruptedSwap(root string) error {
-	oldDir := filepath.Join(root, ".ardea.old")
-	_, oldErr := os.Stat(oldDir)
-	stagingMatches, globErr := filepath.Glob(filepath.Join(root, ".ardea.staging-*"))
-	if globErr != nil {
-		return globErr
+	if _, err := workspace.MigrateLegacyWorkspace(root); err != nil {
+		return err
 	}
-	if os.IsNotExist(oldErr) && len(stagingMatches) == 0 {
-		return nil
-	}
-	if oldErr != nil && !os.IsNotExist(oldErr) {
-		return oldErr
+	lib, err := library.Open(root)
+	if err != nil {
+		return err
 	}
 	unlock, err := library.AcquireLock(context.Background(), root)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	if _, err := workspace.MigrateLegacyWorkspace(root); err != nil {
+	return prepareIndexes(lib, false, nil)
+}
+
+// Called under the library lock before opening any live cache handles.
+func prepareIndexes(lib *library.Library, skip bool, provider llm.ModelProvider) error {
+	s := &Service{Lib: lib, skipAllIndexes: true, Provider: provider, customProvider: provider != nil}
+	ctx := context.Background()
+	if err := s.recoverPendingTransactions(ctx); err != nil {
 		return err
 	}
-
-	ardeaDir := filepath.Join(root, ".ardea")
-	if _, err := os.Stat(oldDir); err == nil {
-		sqlitePath := filepath.Join(ardeaDir, "meta.sqlite")
-		if _, sErr := os.Stat(sqlitePath); os.IsNotExist(sErr) {
-			_ = os.RemoveAll(ardeaDir)
-			if rErr := os.Rename(oldDir, ardeaDir); rErr != nil {
-				return fmt.Errorf("restore .ardea.old: %w", rErr)
+	if skip {
+		return nil
+	}
+	state, err := loadRevisions(lib)
+	if err != nil {
+		return err
+	}
+	exp, err := readExpected(lib)
+	if err != nil {
+		return err
+	}
+	root := lib.Root
+	dir := filepath.Join(root, ".ardea")
+	var cache cacheGeneration
+	raw, err := os.ReadFile(filepath.Join(dir, "generation.json"))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	replay := os.IsNotExist(err) && (exp.Generation != "" || len(state.Books) > 0)
+	if err == nil {
+		expected, err := generationFor(dir, state, exp)
+		if err != nil {
+			return err
+		}
+		replay = json.Unmarshal(raw, &cache) != nil || cache != expected
+		files := []string{"meta.sqlite", "bleve"}
+		if cache.VectorManifestHash != "" {
+			files = append(files, "vectors.hnsw")
+		}
+		for _, name := range files {
+			if _, e := os.Stat(filepath.Join(dir, name)); os.IsNotExist(e) {
+				replay = true
+			} else if e != nil {
+				return e
 			}
-		} else if sErr == nil {
-			_ = os.RemoveAll(oldDir)
-		} else {
-			return sErr
 		}
 	}
-	for _, st := range stagingMatches {
-		_ = os.RemoveAll(st)
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	var stale []string
+	for _, entry := range entries {
+		if entry.Name() == ".ardea.old" || strings.HasPrefix(entry.Name(), ".ardea.staging-") {
+			replay = true
+			stale = append(stale, filepath.Join(root, entry.Name()))
+		}
+	}
+	if replay {
+		if _, err = s.reindexLocked(ctx, ReindexOptions{}); err != nil {
+			return fmt.Errorf("cache generation requires ardea reindex: %w", err)
+		}
+		for _, path := range stale {
+			if err = os.RemoveAll(path); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -1018,12 +1068,12 @@ func (s *Service) finishDeletion(ctx context.Context, tb bookTombstone) (*Remove
 		data, err := os.ReadFile(srcWikiPath)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return nil
+				return s.Meta.ReplaceWikiLinks(ctx, slug, nil, nil)
 			}
 			return err
 		}
 		page, parseErr := wiki.ParsePage(rel, string(data))
-		if parseErr == nil && wiki.HasHumanEdits(page) {
+		if parseErr != nil || wiki.HasHumanEdits(page) {
 			res.WikiPagePreserved = true
 			return nil
 		}
@@ -1040,14 +1090,24 @@ func (s *Service) finishDeletion(ctx context.Context, tb bookTombstone) (*Remove
 	if err := archiveSourceWiki(filepath.Join("sources", bookID+".md"), bookID); err != nil {
 		return nil, fmt.Errorf("archive source wiki: %w", err)
 	}
-	if subMatches, err := filepath.Glob(filepath.Join(s.Lib.WikiDir(), "sources", bookID+"_d*.md")); err == nil {
-		for _, sp := range subMatches {
-			base := filepath.Base(sp)
-			slug := strings.TrimSuffix(base, ".md")
-			if err := archiveSourceWiki(filepath.Join("sources", base), slug); err != nil {
+	subpage := regexp.MustCompile("^" + regexp.QuoteMeta(bookID) + `_d[0-9]+\.md$`)
+	for _, dir := range []string{"sources", filepath.Join(".archive", "sources")} {
+		entries, err := os.ReadDir(filepath.Join(s.Lib.WikiDir(), dir))
+		if err != nil && !os.IsNotExist(err) {
+			return nil, err
+		}
+		for _, entry := range entries {
+			base := entry.Name()
+			if entry.IsDir() || !subpage.MatchString(base) {
+				continue
+			}
+			if err := archiveSourceWiki(filepath.Join("sources", base), strings.TrimSuffix(base, ".md")); err != nil {
 				return nil, fmt.Errorf("archive source subpage %s: %w", base, err)
 			}
 		}
+	}
+	if err = s.updateCommitments(bookID, true); err != nil {
+		return nil, err
 	}
 	if err := s.pruneMapAfterBookRemoval(ctx); err != nil {
 		return nil, fmt.Errorf("prune map after book removal: %w", err)
@@ -1558,7 +1618,7 @@ func (s *Service) reopenStores(terms []string) error {
 		_ = meta.Close()
 		return err
 	}
-	vec, err := hnsw.Open(s.Lib.HNSWPath())
+	vec, err := hnsw.OpenLazy(s.Lib.HNSWPath())
 	if err != nil {
 		_ = lex.Close()
 		_ = meta.Close()
@@ -1570,12 +1630,20 @@ func (s *Service) reopenStores(terms []string) error {
 	syncBleveDisambiguation(s.Lib, lex)
 	s.Meta = meta
 	s.Lexical = lex
-	s.Vector = vec
+	s.Vector = &checkpointIndex{Store: vec, lib: s.Lib}
 	return nil
 }
 
 // Reindex rebuilds SQLite, Bleve, and HNSW cleanly in a staging directory and swaps it into .ardea/.
 func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
+	return s.ReindexWithOptions(ctx, ReindexOptions{})
+}
+
+type ReindexOptions struct {
+	Reembed bool `json:"reembed"`
+}
+
+func (s *Service) ReindexWithOptions(ctx context.Context, opts ReindexOptions) (*ReindexResult, error) {
 	if s.skipBleve && !s.skipAllIndexes {
 		return nil, errBleveRequired
 	}
@@ -1587,11 +1655,18 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 	if err = s.recoverPendingTransactions(ctx); err != nil {
 		return nil, err
 	}
+	return s.reindexLocked(ctx, opts)
+}
+
+func (s *Service) reindexLocked(ctx context.Context, opts ReindexOptions) (*ReindexResult, error) {
 	if _, err := workspace.MigrateLegacyWorkspace(s.Lib.Root); err != nil {
 		return nil, err
 	}
 
 	if err := s.Lib.Reload(); err != nil {
+		return nil, err
+	}
+	if err := s.Lib.Config.Experiments.ApplyDefaults(); err != nil {
 		return nil, err
 	}
 	if !s.customProvider {
@@ -1609,10 +1684,10 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 		}
 		doc, err := readDocument(s.Lib.DocIRPath(id, r.ActiveRev))
 		if err != nil {
-			return nil, fmt.Errorf("missing doc-ir for active revision %s@%s: %w", id, r.ActiveRev, err)
+			return nil, fmt.Errorf("%w: missing doc-ir for active revision %s@%s: %w", ErrMissingEmbedInputs, id, r.ActiveRev, err)
 		}
 		if doc.Book.BookID != id || doc.Revision.RevisionID != r.ActiveRev || (r.SHA256 != "" && doc.Book.SHA256 != r.SHA256) {
-			return nil, fmt.Errorf("active doc-ir mismatch for %s", id)
+			return nil, fmt.Errorf("%w: active doc-ir mismatch for %s", ErrMissingEmbedInputs, id)
 		}
 		latestByBook[id] = doc
 	}
@@ -1710,7 +1785,12 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 		}
 		res.AnchorsLoaded += anchorsLoaded
 
-		if cards, cErr := readCardsFile(s.Lib.CardsPath(doc.Book.BookID)); cErr == nil && len(cards) > 0 {
+		cards, cErr := readCardsFile(s.Lib.CardsPath(doc.Book.BookID))
+		if cErr != nil && !os.IsNotExist(cErr) {
+			_ = stageSvc.Close()
+			return nil, fmt.Errorf("%w: %w", ErrMissingEmbedInputs, cErr)
+		}
+		if len(cards) > 0 {
 			contribBySec := make(map[string]string, len(doc.Sections))
 			for _, sec := range doc.Sections {
 				if sec.Contributor != "" {
@@ -1719,7 +1799,11 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 			}
 			var activeCards []model.SectionCard
 			for _, c := range cards {
-				if c.RevisionID == doc.Revision.RevisionID {
+				if c.BookID != doc.Book.BookID {
+					_ = stageSvc.Close()
+					return nil, fmt.Errorf("%w: card belongs to another book", ErrMissingEmbedInputs)
+				}
+				if c.RevisionID == doc.Revision.RevisionID || c.RevisionID == "" {
 					activeCards = append(activeCards, c)
 				}
 			}
@@ -1738,7 +1822,14 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 		_ = stageSvc.Close()
 		return nil, fmt.Errorf("reindex wiki links: %w", err)
 	}
-	if err := stageSvc.rebuildVectors(ctx, latestByBook); err != nil {
+	exp, err := s.stageVectors(ctx, stageVec, latestByBook, allActiveCards, opts)
+	if err == nil {
+		err = writeGeneration(stagingDir, state, exp)
+	}
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
 		_ = stageSvc.Close()
 		return nil, err
 	}
@@ -1746,11 +1837,16 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 		return nil, fmt.Errorf("close staging stores: %w", err)
 	}
 
+	if err := embeddings.SyncDir(stagingDir); err != nil {
+		return nil, err
+	}
+	if err := os.RemoveAll(oldDir); err != nil {
+		return nil, err
+	}
 	if err := s.Close(); err != nil {
 		_ = s.reopenStores(terms)
 		return nil, fmt.Errorf("close stores before reindex swap: %w", err)
 	}
-	_ = os.RemoveAll(oldDir)
 	hadOld := false
 	if _, statErr := os.Stat(ardeaDir); statErr == nil {
 		if err := os.Rename(ardeaDir, oldDir); err != nil {
@@ -1769,18 +1865,33 @@ func (s *Service) Reindex(ctx context.Context) (*ReindexResult, error) {
 	cleanupStaging = false
 
 	rollbackSwap := func() {
+		_ = os.RemoveAll(ardeaDir)
 		if hadOld {
-			_ = os.RemoveAll(ardeaDir)
 			_ = os.Rename(oldDir, ardeaDir)
 		}
 		_ = s.reopenStores(terms)
+	}
+	if err = embeddings.SyncDir(s.Lib.Root); err != nil {
+		rollbackSwap()
+		return nil, err
 	}
 	if err := s.reopenStores(terms); err != nil {
 		rollbackSwap()
 		return nil, err
 	}
+	// The expected manifest is the single commit point. If the process dies
+	// before it moves, recovery replays the previous immutable shards.
+	if opts.Reembed {
+		if err = commitExpected(s.Lib, exp); err != nil {
+			_ = s.Close()
+			rollbackSwap()
+			return nil, err
+		}
+		if err = embeddings.SyncDir(embeddingsRoot(s.Lib)); err != nil {
+			return nil, fmt.Errorf("generation committed, sync expected.json: %w", err)
+		}
+	}
 	_ = os.RemoveAll(oldDir)
-
 	return &res, nil
 }
 
@@ -2088,120 +2199,6 @@ func (s *Service) reloadWikiLinks(ctx context.Context) error {
 	})
 }
 
-// rebuildVectors regenerates vectors.hnsw from build/cards/*.jsonl using the active provider.
-func (s *Service) rebuildVectors(ctx context.Context, docs map[string]*model.CanonicalDocument) error {
-	if s.Provider == nil || s.Vector == nil {
-		return nil
-	}
-	cardsDir := filepath.Join(s.Lib.Root, "build", "cards")
-	entries, err := os.ReadDir(cardsDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("read cards dir: %w", err)
-	}
-	type vectorItem struct {
-		sectionID string
-		input     string
-		meta      map[string]string
-	}
-	var items []vectorItem
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".jsonl" {
-			continue
-		}
-		cards, err := readCardsFile(filepath.Join(cardsDir, entry.Name()))
-		if err != nil {
-			return err
-		}
-		for _, card := range cards {
-			doc := docs[card.BookID]
-			if doc == nil || (card.RevisionID != "" && card.RevisionID != doc.Revision.RevisionID) {
-				continue
-			}
-			if doc.Book.IndexOnly || s.Lib.Classification(doc.Book.BookID, doc.Book.Genre).IndexOnly {
-				continue
-			}
-			sec, ok := findSection(doc, card.SectionID)
-			headingPath := card.HeadingPath
-			pageLabel := ""
-			var blockIDs []string
-			if ok {
-				headingPath = sec.HeadingPath
-				pageLabel = sec.PageStart
-				blockIDs = sec.BlockIDs
-			}
-			var blockTexts []string
-			firstBodyBlock := ""
-			for _, blk := range doc.Blocks {
-				if blk.SectionID == card.SectionID {
-					blockTexts = append(blockTexts, blk.RawText)
-					if firstBodyBlock == "" && blk.Kind != model.BlockHeading {
-						firstBodyBlock = blk.BlockID
-					}
-				}
-			}
-			for _, fn := range doc.Footnotes {
-				if fn.SectionID == card.SectionID {
-					blockTexts = append(blockTexts, "注："+fn.RawText)
-				}
-			}
-			if model.IsNonContentSection(headingPath, "", len(card.Claims)) {
-				continue
-			}
-			input := model.BuildSectionEmbedInput(doc.Book.Title, headingPath, card.Summary, card.Claims, strings.Join(blockTexts, "\n"))
-			meta := map[string]string{
-				"book_id":    card.BookID,
-				"book_title": doc.Book.Title,
-				"section_id": card.SectionID,
-				"snippet":    card.Summary,
-				"page_label": pageLabel,
-			}
-			if firstBodyBlock != "" {
-				meta["block_id"] = firstBodyBlock
-			} else if len(blockIDs) > 0 {
-				meta["block_id"] = blockIDs[0]
-			}
-			items = append(items, vectorItem{sectionID: card.SectionID, input: input, meta: meta})
-		}
-	}
-	if len(items) == 0 {
-		return nil
-	}
-	if cp, ok := s.Provider.(*llm.CompositeProvider); ok && cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
-		return errors.New("reindex vector rebuild requires a configured real embedding model (local/none is disabled; configure [embedding] in ardea.toml)")
-	}
-	texts := make([]string, len(items))
-	for i := range items {
-		texts[i] = items[i].input
-	}
-	vecs, err := s.Provider.Embed(ctx, texts)
-	if err != nil {
-		return fmt.Errorf("reindex embeddings: %w", err)
-	}
-	if len(vecs) != len(items) {
-		return fmt.Errorf("reindex embeddings: got %d vectors for %d inputs", len(vecs), len(items))
-	}
-	for i := range items {
-		if err := s.Vector.Upsert(items[i].sectionID, vecs[i], items[i].meta); err != nil {
-			return fmt.Errorf("reindex vector %s: %w", items[i].sectionID, err)
-		}
-	}
-	if exp, idErr := s.resolveExpectedVectorSpace(ctx); idErr != nil {
-		return idErr
-	} else if exp.Model != "" {
-		exp.Dim = len(vecs[0])
-		if err := s.Vector.SetProvenance(exp); err != nil {
-			return fmt.Errorf("set vector provenance: %w", err)
-		}
-	}
-	if err := s.Vector.Save(); err != nil {
-		return fmt.Errorf("save vectors: %w", err)
-	}
-	return nil
-}
-
 func readCardsFile(path string) ([]model.SectionCard, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -2328,4 +2325,486 @@ func writeJSONAtomic(path string, v any) error {
 		return err
 	}
 	return writeBytesAtomic(path, data)
+}
+
+var (
+	ErrReplayMissingShards = errors.New("missing vector shards: run ardea reindex --reembed (may incur embedding charges)")
+	ErrReplayCorruptShard  = errors.New("corrupt vector shard: run ardea reindex --reembed (may incur embedding charges)")
+	ErrVectorSpaceMismatch = errors.New("vector space mismatch: restore the original embedding settings or run ardea reindex --reembed")
+	ErrMissingEmbedInputs  = errors.New("missing canonical embedding inputs: run ardea build")
+)
+
+func embeddingsRoot(lib *library.Library) string {
+	return filepath.Join(lib.Root, "build", "embeddings")
+}
+
+func digest(v any) string {
+	data, _ := json.Marshal(v)
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func configHash(lib *library.Library) string {
+	cfg := lib.Config.Embedding
+	if cfg.BaseURL == "" {
+		cfg.BaseURL = lib.Config.LLM.BaseURL
+	}
+	return digest([]any{cfg.Provider, strings.TrimRight(cfg.BaseURL, "/"), cfg.FallbackBaseURLs, cfg.Model, cfg.Dimension, cfg.MaxInputRunes, model.EmbedInputVersion})
+}
+
+type cacheGeneration struct {
+	VectorManifestHash string `json:"vector_manifest_hash,omitempty"`
+	Generation         string `json:"generation"`
+	RevisionsHash      string `json:"revisions_hash"`
+	ExpectedHash       string `json:"expected_hash"`
+}
+
+func generationFor(dir string, state RevisionsState, exp embeddings.Expected) (cacheGeneration, error) {
+	g := cacheGeneration{Generation: exp.Generation, RevisionsHash: digest(state), ExpectedHash: digest(exp)}
+	// Pin the derived graph's descriptor without touching its vector payload.
+	path := filepath.Join(dir, "vectors.hnsw")
+	manifest := path + ".manifest.json"
+	if stat, err := os.Stat(path); err == nil && stat.IsDir() {
+		manifest = filepath.Join(path, "manifest.json")
+	}
+	b, err := os.ReadFile(manifest)
+	if os.IsNotExist(err) {
+		return g, nil
+	}
+	if err != nil {
+		return g, err
+	}
+	g.VectorManifestHash = fmt.Sprintf("%x", sha256.Sum256(b))
+	return g, nil
+}
+
+func writeGeneration(dir string, state RevisionsState, exp embeddings.Expected) error {
+	g, err := generationFor(dir, state, exp)
+	if err != nil {
+		return err
+	}
+	return writeJSONAtomic(filepath.Join(dir, "generation.json"), g)
+}
+
+func readExpected(lib *library.Library) (embeddings.Expected, error) {
+	exp, err := embeddings.ReadExpected(embeddingsRoot(lib))
+	if errors.Is(err, os.ErrNotExist) {
+		return embeddings.Expected{Entries: map[string]embeddings.ExpectedShardEntry{}}, nil
+	}
+	if err != nil {
+		return exp, fmt.Errorf("%w: %w", ErrReplayCorruptShard, err)
+	}
+	return exp, nil
+}
+
+func commitExpected(lib *library.Library, exp embeddings.Expected) error {
+	return writeJSONAtomic(filepath.Join(embeddingsRoot(lib), "expected.json"), exp)
+}
+
+type sectionInput struct {
+	row  embeddings.Row
+	text string
+}
+
+// Reproduce S1's input order, including the separate footnote stream.
+func sectionInputs(doc *model.CanonicalDocument, cards []model.SectionCard) ([]sectionInput, error) {
+	byID := map[string]model.Section{}
+	text := map[string][]string{}
+	first := map[string]string{}
+	ids := map[string][]string{}
+	for _, sec := range doc.Sections {
+		byID[sec.SectionID] = sec
+	}
+	for _, b := range doc.Blocks {
+		text[b.SectionID] = append(text[b.SectionID], b.RawText)
+		ids[b.SectionID] = append(ids[b.SectionID], b.BlockID)
+		if first[b.SectionID] == "" && b.Kind != model.BlockHeading {
+			first[b.SectionID] = b.BlockID
+		}
+	}
+	for id, sec := range byID {
+		if len(sec.BlockIDs) == 0 || !slices.Equal(sec.BlockIDs, ids[id]) {
+			return nil, fmt.Errorf("%w: invalid block range in %s", ErrMissingEmbedInputs, id)
+		}
+	}
+	for _, b := range doc.Footnotes {
+		text[b.SectionID] = append(text[b.SectionID], "注："+b.RawText)
+		ids[b.SectionID] = append(ids[b.SectionID], b.BlockID)
+	}
+	var inputs []sectionInput
+	seen := map[string]bool{}
+	for _, c := range cards {
+		if c.RevisionID != "" && c.RevisionID != doc.Revision.RevisionID {
+			continue
+		}
+		sec, ok := byID[c.SectionID]
+		if !ok || seen[c.SectionID] || c.BookID != doc.Book.BookID || c.CardID == "" {
+			return nil, fmt.Errorf("%w: invalid section %s", ErrMissingEmbedInputs, c.SectionID)
+		}
+		seen[c.SectionID] = true
+		if sec.Zone == "bibliography" || sec.Zone == "index" || model.IsNonContentSection(sec.HeadingPath, sec.Title, len(c.Claims)) {
+			continue
+		}
+		input := model.BuildSectionEmbedInput(doc.Book.Title, sec.HeadingPath, c.Summary, c.Claims, strings.Join(text[c.SectionID], "\n"))
+		block := first[c.SectionID]
+		if block == "" {
+			block = ids[c.SectionID][0]
+		}
+		meta := map[string]string{"book_id": c.BookID, "book_title": doc.Book.Title, "section_id": c.SectionID, "snippet": c.Summary, "page_label": sec.PageStart, "block_id": block}
+		row := embeddings.Row{RowIndex: len(inputs), RowID: c.SectionID, BookID: c.BookID, RevisionID: doc.Revision.RevisionID, SectionID: c.SectionID, BlockIDs: ids[c.SectionID], RangeEnd: len(ids[c.SectionID]), InputHash: fmt.Sprintf("%x", sha256.Sum256([]byte(input))), Meta: meta}
+		inputs = append(inputs, sectionInput{row: row, text: input})
+	}
+	return inputs, nil
+}
+
+func inputRows(inputs []sectionInput) []embeddings.Row {
+	rows := make([]embeddings.Row, len(inputs))
+	for i, in := range inputs {
+		rows[i] = in.row
+	}
+	return rows
+}
+
+func publishShard(lib *library.Library, exp embeddings.Expected, inputs []sectionInput, vecs [][]float32, space storage.VectorSpaceMeta) error {
+	rows := inputRows(inputs)
+	first := rows[0]
+	if len(vecs) != len(rows) || len(vecs[0]) == 0 {
+		return errors.New("embedding count or dimension mismatch")
+	}
+	if space.Dim == 0 {
+		space.Dim = len(vecs[0])
+	}
+	space.InputVersion = model.EmbedInputVersion
+	// A generation-qualified space directory is never overwritten, even when
+	// recomputing the same inputs with the same model.
+	entry := embeddings.ExpectedShardEntry{BookID: first.BookID, RevisionID: first.RevisionID, Kind: "section", SpaceID: digest(space) + "-" + exp.Generation, Generation: exp.Generation, ExpectedCount: len(rows), InputHash: digest(rows), ConfigHash: configHash(lib)}
+	m := embeddings.Manifest{Generation: entry.Generation, BookID: entry.BookID, RevisionID: entry.RevisionID, Kind: entry.Kind, SpaceID: entry.SpaceID, SpaceMeta: space, Dim: space.Dim}
+	dir := filepath.Join(embeddingsRoot(lib), filepath.FromSlash(entry.Key()))
+	if err := embeddings.WriteShardAtomic(dir, m, rows, vecs); err != nil {
+		return fmt.Errorf("%w: %w", ErrReplayCorruptShard, err)
+	}
+	exp.Entries[entry.Key()] = entry
+	return nil
+}
+
+func (s *Service) stageVectors(ctx context.Context, idx *hnsw.Store, docs map[string]*model.CanonicalDocument, cards []model.SectionCard, opts ReindexOptions) (embeddings.Expected, error) {
+	exp, err := readExpected(s.Lib)
+	if err != nil && !opts.Reembed {
+		return exp, err
+	}
+	byBook := map[string][]model.SectionCard{}
+	for _, c := range cards {
+		byBook[c.BookID] = append(byBook[c.BookID], c)
+	}
+	inputs := map[string][]sectionInput{}
+	for id, doc := range docs {
+		if doc.Book.IndexOnly || len(byBook[id]) == 0 {
+			continue
+		}
+		in, err := sectionInputs(doc, byBook[id])
+		if err != nil {
+			return exp, err
+		}
+		if len(in) > 0 {
+			if !opts.Reembed {
+				for i := range in {
+					in[i].text = ""
+				}
+			}
+			inputs[id] = in
+		}
+	}
+	if opts.Reembed {
+		if len(inputs) == 0 {
+			return exp, ErrMissingEmbedInputs
+		}
+		for _, e := range exp.Entries {
+			if doc := docs[e.BookID]; doc != nil && !doc.Book.IndexOnly && (e.Kind != "section" || len(inputs[e.BookID]) < e.ExpectedCount) {
+				return exp, ErrMissingEmbedInputs
+			}
+		}
+		if s.Provider == nil {
+			return exp, errors.New("configure an embedding provider before re-embedding")
+		}
+		if cp, ok := s.Provider.(*llm.CompositeProvider); ok && cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
+			return exp, errors.New("re-embedding requires a real embedding model")
+		}
+		exp = embeddings.Expected{Generation: rand.Text(), Entries: map[string]embeddings.ExpectedShardEntry{}}
+		for _, id := range slices.Sorted(maps.Keys(inputs)) {
+			in := inputs[id]
+			texts := make([]string, len(in))
+			for i, item := range in {
+				texts[i] = item.text
+			}
+			vecs, err := s.Provider.Embed(ctx, texts)
+			if err != nil {
+				return exp, fmt.Errorf("re-embed %s: %w", id, err)
+			}
+			space, err := s.resolveExpectedVectorSpace(ctx)
+			if err != nil {
+				return exp, err
+			}
+			if err = publishShard(s.Lib, exp, in, vecs, space); err != nil {
+				return exp, err
+			}
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(exp.Entries)) {
+		e := exp.Entries[key]
+		doc := docs[e.BookID]
+		if doc == nil || doc.Revision.RevisionID != e.RevisionID {
+			return exp, fmt.Errorf("%w: inactive or unsupported shard %s", ErrReplayCorruptShard, key)
+		}
+		dir, m, err := e.Open(embeddingsRoot(s.Lib))
+		if err != nil {
+			return exp, shardError(err)
+		}
+		if e.Kind != "section" {
+			return exp, fmt.Errorf("%w: unsupported shard kind %s", ErrReplayCorruptShard, e.Kind)
+		}
+		if e.ConfigHash != configHash(s.Lib) || m.SpaceMeta.InputVersion != model.EmbedInputVersion {
+			return exp, ErrVectorSpaceMismatch
+		}
+		if e.SpaceID != digest(m.SpaceMeta)+"-"+e.Generation {
+			return exp, ErrReplayCorruptShard
+		}
+		if id, ok := s.Provider.(interface {
+			ConfiguredEmbedIdentity() (string, string, string)
+		}); ok {
+			provider, base, modelName := id.ConfiguredEmbedIdentity()
+			actual := m.SpaceMeta
+			if provider != "" && actual.Provider != "" && (provider != actual.Provider || modelName != actual.Model || (base != actual.BaseURL && !slices.Contains(s.Lib.Config.Embedding.FallbackBaseURLs, actual.BaseURL))) {
+				return exp, ErrVectorSpaceMismatch
+			}
+		}
+		if doc.Book.IndexOnly {
+			if err = embeddings.Stream(dir, m, nil); err != nil {
+				return exp, shardError(err)
+			}
+			continue
+		}
+		rows := inputRows(inputs[e.BookID])
+		if len(rows) < e.ExpectedCount {
+			return exp, fmt.Errorf("%w: missing cards for %s", ErrMissingEmbedInputs, e.BookID)
+		}
+		if len(rows) != e.ExpectedCount || digest(rows) != e.InputHash {
+			return exp, fmt.Errorf("%w: input mismatch for %s", ErrReplayCorruptShard, e.BookID)
+		}
+		delete(inputs, e.BookID)
+		if idx.Len() > 0 && idx.Provenance() != m.SpaceMeta {
+			return exp, ErrVectorSpaceMismatch
+		}
+		if err = idx.SetProvenance(m.SpaceMeta); err != nil {
+			return exp, fmt.Errorf("%w: %w", ErrVectorSpaceMismatch, err)
+		}
+		batch := make([]hnsw.BatchItem, 0, 128)
+		flush := func() error {
+			err := idx.BatchUpsert(batch)
+			batch = batch[:0]
+			return err
+		}
+		err = embeddings.Stream(dir, m, func(r embeddings.Row, v []float32) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !reflect.DeepEqual(rows[r.RowIndex], r) || idx.Has(r.RowID) {
+				return fmt.Errorf("invalid row %s", r.RowID)
+			}
+			batch = append(batch, hnsw.BatchItem{ID: r.RowID, Vec: slices.Clone(v), Meta: r.Meta})
+			if len(batch) == cap(batch) {
+				return flush()
+			}
+			return nil
+		})
+		if err != nil {
+			return exp, shardError(err)
+		}
+		if err = flush(); err != nil {
+			return exp, shardError(err)
+		}
+	}
+	if len(inputs) > 0 {
+		return exp, ErrReplayMissingShards
+	}
+	if idx.Len() > 0 {
+		err = idx.Save()
+	}
+	return exp, err
+}
+
+func shardError(err error) error {
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: %w", ErrReplayMissingShards, err)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrReplayCorruptShard, err)
+}
+
+// checkpointIndex mirrors completed S1 card checkpoints without calling a
+// provider. S1 can call Save just before publishing the last card in a batch,
+// so leave that book dirty until every upsert has a matching canonical input.
+type checkpointIndex struct {
+	*hnsw.Store
+	lib   *library.Library
+	mu    sync.Mutex
+	dirty map[string]map[string]bool
+}
+
+func (v *checkpointIndex) Upsert(id string, vec []float32, meta map[string]string) error {
+	return v.BatchUpsert([]hnsw.BatchItem{{ID: id, Vec: vec, Meta: meta}})
+}
+
+func (v *checkpointIndex) BatchUpsert(items []hnsw.BatchItem) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.Store.BatchUpsert(items); err != nil {
+		return err
+	}
+	if v.dirty == nil {
+		v.dirty = map[string]map[string]bool{}
+	}
+	for _, item := range items {
+		book := item.Meta["book_id"]
+		if book == "" || item.ID != item.Meta["section_id"] {
+			continue
+		}
+		if v.dirty[book] == nil {
+			v.dirty[book] = map[string]bool{}
+		}
+		v.dirty[book][item.ID] = true
+	}
+	return nil
+}
+
+func (v *checkpointIndex) DeleteByBook(id string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	delete(v.dirty, id)
+	return v.Store.DeleteByBook(id)
+}
+
+func (v *checkpointIndex) Save() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if len(v.dirty) == 0 {
+		return v.Store.Save()
+	}
+	state, err := loadRevisions(v.lib)
+	if err != nil {
+		return err
+	}
+	exp, err := readExpected(v.lib)
+	if err != nil {
+		return err
+	}
+	exp.Generation = rand.Text()
+	for id, dirty := range v.dirty {
+		rec := state.Books[id]
+		if rec.ActiveRev == "" {
+			continue
+		}
+		cards, err := readCardsFile(v.lib.CardsPath(id))
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		doc, err := readDocument(v.lib.DocIRPath(id, rec.ActiveRev))
+		if err != nil {
+			return err
+		}
+		(&Service{Lib: v.lib}).applyClassificationToBook(&doc.Book)
+		in, err := sectionInputs(doc, cards)
+		if err != nil {
+			return err
+		}
+		pending := maps.Clone(dirty)
+		vecs := make([][]float32, len(in))
+		for i, item := range in {
+			vec, ok := v.Store.Lookup(item.row.RowID)
+			if !ok {
+				return nil
+			}
+			vecs[i] = vec
+			delete(pending, item.row.RowID)
+		}
+		if len(pending) > 0 {
+			return nil
+		}
+		for key, e := range exp.Entries {
+			if e.BookID == id && e.Kind == "section" {
+				delete(exp.Entries, key)
+			}
+		}
+		if err = publishShard(v.lib, exp, in, vecs, v.Store.Provenance()); err != nil {
+			return err
+		}
+	}
+	// A crash during the multi-file graph save must force replay on next open.
+	if err = removeIfPresent(filepath.Join(v.lib.Root, ".ardea", "generation.json")); err != nil {
+		return err
+	}
+	if err = embeddings.SyncDir(filepath.Join(v.lib.Root, ".ardea")); err != nil {
+		return err
+	}
+	if err = v.Store.Save(); err != nil {
+		return err
+	}
+	if err = writeGeneration(filepath.Join(v.lib.Root, ".ardea"), state, exp); err != nil {
+		return err
+	}
+	if err = embeddings.SyncDir(filepath.Join(v.lib.Root, ".ardea")); err != nil {
+		return err
+	}
+	if err = commitExpected(v.lib, exp); err != nil {
+		return err
+	}
+	clear(v.dirty)
+	return embeddings.SyncDir(embeddingsRoot(v.lib))
+}
+
+// Removal and reparse invalidate the affected commitments before unlinking
+// data. A pending intent makes this operation safe to repeat across crashes.
+func (s *Service) updateCommitments(id string, prune bool) error {
+	state, err := loadRevisions(s.Lib)
+	if err != nil {
+		return err
+	}
+	exp, err := readExpected(s.Lib)
+	if err != nil {
+		return err
+	}
+	if prune {
+		old := len(exp.Entries)
+		for k, e := range exp.Entries {
+			if e.BookID == id {
+				delete(exp.Entries, k)
+			}
+		}
+		if len(exp.Entries) != old {
+			exp.Generation = rand.Text()
+			if err = commitExpected(s.Lib, exp); err != nil {
+				return err
+			}
+			if err = embeddings.SyncDir(embeddingsRoot(s.Lib)); err != nil {
+				return err
+			}
+		}
+		root, err := os.OpenRoot(s.Lib.Root)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		for _, kind := range []string{"embeddings", "reading"} {
+			if err = root.RemoveAll(filepath.Join("build", kind, id)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	if s.skipAllIndexes {
+		return nil
+	}
+	return writeGeneration(filepath.Join(s.Lib.Root, ".ardea"), state, exp)
 }

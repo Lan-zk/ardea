@@ -338,9 +338,10 @@ func newReadCmd(opts *cliOptions) *cobra.Command {
 }
 
 func newReindexCmd(opts *cliOptions) *cobra.Command {
-	return &cobra.Command{
+	var reembed bool
+	cmd := &cobra.Command{
 		Use:   "reindex",
-		Short: "Destroy .ardea/ and rebuild all indexes from source and build files",
+		Short: "Replay verified local shards and rebuild indexes offline (no model calls)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, err := service.Open(opts.libraryDir, service.WithSkipAllIndexes())
@@ -352,7 +353,7 @@ func newReindexCmd(opts *cliOptions) *cobra.Command {
 			if _, err := workspace.MigrateLegacyWorkspace(svc.Lib.Root); err != nil {
 				return err
 			}
-			res, err := svc.Reindex(context.Background())
+			res, err := svc.ReindexWithOptions(cmd.Context(), service.ReindexOptions{Reembed: reembed})
 			if err != nil {
 				return err
 			}
@@ -364,6 +365,8 @@ func newReindexCmd(opts *cliOptions) *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&reembed, "reembed", false, "Regenerate vectors from existing cards and Doc-IR (may incur embedding charges, never runs Chat). For missing inputs, run ardea build.")
+	return cmd
 }
 
 func newBooksCmd(opts *cliOptions) *cobra.Command {
