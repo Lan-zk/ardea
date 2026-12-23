@@ -197,7 +197,7 @@ func TestWaveS4PinboardOutputsAndCitations(t *testing.T) {
 			t.Fatalf("md qref verification not active: %+v", it)
 		}
 	}
-	if !hasSnapshotText(d, "引文核验通过 · 全部 active") || !hasSnapshotText(d, "共 2 条原典引文") {
+	if !hasSnapshotText(d, "引文全部核验通过") || !hasSnapshotText(d, "共 2 条原典引文") {
 		t.Fatalf("verification badges for qrefs not rendered")
 	}
 
@@ -512,7 +512,7 @@ func TestWaveS4MultiViewKnowledgeMapAndRelations(t *testing.T) {
 	}
 
 	// Switch to taxonomy mode and open the SKOS relations drawer.
-	clickHitLabel(t, d, "层级主题网 BT/NT")
+	clickHitLabel(t, d, "主题层级")
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "s4-map-taxonomy")
 	if st.Mode != "taxonomy" || !st.ShowRelations {
@@ -533,7 +533,7 @@ func TestWaveS4MultiViewKnowledgeMapAndRelations(t *testing.T) {
 	if got := s4CountMapEdges(st.TaxonomyEdges, "skos_broader", "上位 (BT)"); got != 0 {
 		t.Fatalf("unexpected initial SKOS broader edges: %d", got)
 	}
-	if !hasSnapshotText(d, "SKOS 关系 (BT/NT)") || !hasSnapshotText(d, "暂无人工确认的 SKOS 关系。") {
+	if !hasSnapshotText(d, "主题层级关系") || !hasSnapshotText(d, "暂无人工确认的主题层级关系。") {
 		t.Fatalf("relations drawer initial state missing")
 	}
 
@@ -545,7 +545,7 @@ func TestWaveS4MultiViewKnowledgeMapAndRelations(t *testing.T) {
 	clickHitLabel(t, d, "添加关系")
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "s4-map-taxonomy-relation-added")
-	if st.RelationMessage == "" || !strings.Contains(st.RelationMessage, "human") {
+	if st.RelationMessage == "" || !strings.Contains(st.RelationMessage, "人工确认") {
 		t.Fatalf("relation add feedback missing: %q", st.RelationMessage)
 	}
 	if len(st.Relations) != 1 || st.Relations[0].Subject != "原典溯源" {
@@ -587,13 +587,13 @@ func TestWaveS4MultiViewKnowledgeMapAndRelations(t *testing.T) {
 	if len(tax.Relations) != 0 {
 		t.Fatalf("relation still persisted after removal: %+v", tax.Relations)
 	}
-	if len(st.Relations) != 0 || !hasSnapshotText(d, "暂无人工确认的 SKOS 关系。") {
+	if len(st.Relations) != 0 || !hasSnapshotText(d, "暂无人工确认的主题层级关系。") {
 		t.Fatalf("relations drawer not restored after removal: %+v", st.Relations)
 	}
 
 	// Switch to works mode: filters persist and datasets include owned books,
 	// edition/cross-book edges, and unmatched external work mentions.
-	clickHitLabel(t, d, "著作与提及对话网")
+	clickHitLabel(t, d, "著作关系")
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "s4-map-works")
 	if st.Mode != "works" || st.ShowRelations {

@@ -136,6 +136,8 @@ func paletteKindLabel(kind string) string {
 		return "Wiki"
 	case "output":
 		return "产出"
+	case "thread":
+		return "对话"
 	case "action":
 		return "操作"
 	case "search":

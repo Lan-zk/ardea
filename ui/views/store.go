@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -24,6 +25,8 @@ type (
 	QueryRef       = workspace.QueryRef
 	PinboardItem   = workspace.PinboardItem
 	Pinboard       = workspace.Pinboard
+	Bookmark       = workspace.Bookmark
+	Bookmarks      = workspace.Bookmarks
 )
 
 // LoadWorkspaceData migrates any legacy .ardea/workspace.json payload and loads
@@ -48,6 +51,11 @@ func DeleteThread(libDir, id string) error {
 	return workspace.DeleteThread(libDir, id)
 }
 
+// SortThreads orders threads with pinned items first, then UpdatedAt descending.
+func SortThreads(threads []Thread) {
+	workspace.SortThreads(threads)
+}
+
 // SaveOutput persists a single output document atomically.
 func SaveOutput(libDir string, doc *OutputDoc) error {
 	return workspace.SaveOutput(libDir, doc)
@@ -66,6 +74,16 @@ func LoadPinboard(libDir string) (Pinboard, error) {
 // SavePinboard persists the evidence pinboard atomically with optimistic concurrency.
 func SavePinboard(libDir string, pb *Pinboard) error {
 	return workspace.SavePinboard(libDir, pb)
+}
+
+// LoadBookmarks loads saved reader bookmarks from workspace/bookmarks.json.
+func LoadBookmarks(libDir string) (Bookmarks, error) {
+	return workspace.LoadBookmarks(libDir)
+}
+
+// SaveBookmarks persists reader bookmarks atomically with optimistic concurrency.
+func SaveBookmarks(libDir string, bm *Bookmarks) error {
+	return workspace.SaveBookmarks(libDir, bm)
 }
 
 // SaveBookAnnotations atomically replaces the annotations stored for one book.
@@ -225,7 +243,242 @@ func ExportOutputFile(doc OutputDoc, outPath string) error {
 	return os.WriteFile(outPath, []byte(b.String()), 0o644)
 }
 
+// AnchorLookupFunc resolves a persistent anchor ID to book title, section path, and verbatim quote.
+type AnchorLookupFunc func(id string) (bookTitle, sectionPath, exact string, ok bool)
+
+var reFootnoteDefLine = regexp.MustCompile(`(?m)^\[\^([^\]\r\n]+)\]:`)
+
+func existingFootnoteIDs(text string) map[string]bool {
+	out := map[string]bool{}
+	for _, m := range reFootnoteDefLine.FindAllStringSubmatch(text, -1) {
+		if len(m) >= 2 {
+			out[strings.TrimSpace(m[1])] = true
+		}
+	}
+	return out
+}
+
+func formatCitationFootnote(id, bookTitle, sectionPath, exact string) string {
+	var parts []string
+	if t := strings.TrimSpace(bookTitle); t != "" {
+		parts = append(parts, FormatBookTitle(t))
+	}
+	if s := strings.TrimSpace(sectionPath); s != "" {
+		parts = append(parts, s)
+	}
+	if q := strings.TrimSpace(exact); q != "" {
+		parts = append(parts, fmt.Sprintf("%q", q))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("[^%s]: （引文详情暂不可用）", id)
+	}
+	return fmt.Sprintf("[^%s]: %s", id, strings.Join(parts, " — "))
+}
+
+func collectMissingMessageFootnotes(msg ThreadMessage, seen map[string]bool, lookup AnchorLookupFunc) []string {
+	var lines []string
+	for _, rawID := range msg.Cites {
+		id := strings.TrimSpace(rawID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		var bookTitle, sectionPath, exact string
+		if lookup != nil {
+			bookTitle, sectionPath, exact, _ = lookup(id)
+		}
+		lines = append(lines, formatCitationFootnote(id, bookTitle, sectionPath, exact))
+	}
+	for _, ref := range msg.QueryRefs {
+		id := strings.TrimSpace(ref.QRefID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		var bookTitle string
+		if lookup != nil {
+			if bt, _, _, ok := lookup(id); ok {
+				bookTitle = bt
+			}
+		}
+		secPath := strings.Join(ref.SectionPath, " / ")
+		if ref.PageLabel != "" {
+			if secPath != "" {
+				secPath += " (" + ref.PageLabel + ")"
+			} else {
+				secPath = ref.PageLabel
+			}
+		}
+		lines = append(lines, formatCitationFootnote(id, bookTitle, secPath, ref.Exact))
+	}
+	return lines
+}
+
+// FormatMessageMarkdownWithCitations returns the message Markdown with missing
+// anchor and QueryRef footnote definitions appended without duplicating existing ones.
+func FormatMessageMarkdownWithCitations(msg ThreadMessage, lookup AnchorLookupFunc) string {
+	body := strings.TrimSpace(msg.Text)
+	seen := existingFootnoteIDs(body)
+	lines := collectMissingMessageFootnotes(msg, seen, lookup)
+	if len(lines) == 0 {
+		return body
+	}
+	if body == "" {
+		return strings.Join(lines, "\n")
+	}
+	return body + "\n\n" + strings.Join(lines, "\n")
+}
+
+// ExportThreadMarkdown formats a full Q&A thread as Markdown with a deduplicated citation summary.
+func ExportThreadMarkdown(th Thread, lookup AnchorLookupFunc) string {
+	var b strings.Builder
+	title := strings.TrimSpace(th.Title)
+	if title == "" {
+		title = "未命名对话"
+	}
+	b.WriteString("# " + title + "\n\n")
+	var meta []string
+	if strings.TrimSpace(th.UpdatedAt) != "" {
+		meta = append(meta, "更新时间："+th.UpdatedAt)
+	}
+	meta = append(meta, fmt.Sprintf("消息数：%d", len(th.Messages)))
+	if th.Pinned {
+		meta = append(meta, "状态：已置顶")
+	}
+	if th.Archived {
+		meta = append(meta, "状态：已归档")
+	}
+	b.WriteString("> " + strings.Join(meta, " · ") + "\n")
+
+	turnIdx := 0
+	allSeen := map[string]bool{}
+	var summaryFootnotes []string
+	for _, msg := range th.Messages {
+		if msg.Role == "user" {
+			turnIdx++
+			fmt.Fprintf(&b, "\n## 提问 %d\n\n", turnIdx)
+			if s := strings.TrimSpace(msg.ScopeSummary); s != "" {
+				b.WriteString("*范围：" + s + "*\n\n")
+			}
+			b.WriteString(strings.TrimSpace(msg.Text) + "\n")
+			continue
+		}
+		if turnIdx == 0 {
+			turnIdx = 1
+		}
+		var headerMeta []string
+		if m := strings.TrimSpace(msg.Model); m != "" {
+			headerMeta = append(headerMeta, m)
+		}
+		if ts := strings.TrimSpace(msg.CreatedAt); ts != "" {
+			headerMeta = append(headerMeta, ts)
+		}
+		if msg.Failed {
+			headerMeta = append(headerMeta, "调用失败")
+		}
+		header := fmt.Sprintf("\n### 回答 %d", turnIdx)
+		if len(headerMeta) > 0 {
+			header += "（" + strings.Join(headerMeta, " · ") + "）"
+		}
+		b.WriteString(header + "\n\n")
+		b.WriteString(strings.TrimSpace(msg.Text) + "\n")
+		for id := range existingFootnoteIDs(msg.Text) {
+			allSeen[id] = true
+		}
+		summaryFootnotes = append(summaryFootnotes, collectMissingMessageFootnotes(msg, allSeen, lookup)...)
+	}
+	if len(summaryFootnotes) > 0 {
+		b.WriteString("\n## 原典引文汇总\n\n")
+		b.WriteString(strings.Join(summaryFootnotes, "\n") + "\n")
+	}
+	return b.String()
+}
+
+// ExportThreadFile writes a thread as a Markdown file to outPath.
+func ExportThreadFile(th Thread, outPath string, lookup AnchorLookupFunc) error {
+	if strings.TrimSpace(outPath) == "" {
+		return fmt.Errorf("empty export path")
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(outPath, []byte(ExportThreadMarkdown(th, lookup)), 0o644)
+}
+
+// ExportWikiMarkdownFile writes a Wiki page's Markdown content to outPath.
+func ExportWikiMarkdownFile(title, slug, markdown, outPath string) error {
+	if strings.TrimSpace(outPath) == "" {
+		return fmt.Errorf("empty export path")
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return err
+	}
+	var b strings.Builder
+	h := strings.TrimSpace(title)
+	if h == "" {
+		h = strings.TrimSpace(slug)
+	}
+	if h != "" && !strings.HasPrefix(strings.TrimSpace(markdown), "# ") {
+		b.WriteString("# " + h + "\n\n")
+	}
+	b.WriteString(strings.TrimRight(markdown, "\n") + "\n")
+	return os.WriteFile(outPath, []byte(b.String()), 0o644)
+}
+
+// ExportAnnotationsMarkdown formats annotations as a readable Markdown document.
+func ExportAnnotationsMarkdown(title string, anns []Annotation, bookTitles map[string]string) string {
+	var b strings.Builder
+	if strings.TrimSpace(title) == "" {
+		title = "阅读批注"
+	}
+	b.WriteString("# " + strings.TrimSpace(title) + "\n\n")
+	fmt.Fprintf(&b, "> 共 %d 条批注\n", len(anns))
+	for i, ann := range anns {
+		bookName := strings.TrimSpace(ann.BookID)
+		if bt := strings.TrimSpace(bookTitles[ann.BookID]); bt != "" {
+			bookName = bt
+		}
+		var header []string
+		if bookName != "" {
+			header = append(header, FormatBookTitle(bookName))
+		}
+		if ts := strings.TrimSpace(ann.CreatedAt); ts != "" {
+			header = append(header, ts)
+		}
+		if ann.Original != nil && len(ann.Original.SectionPath) > 0 {
+			header = append(header, strings.Join(ann.Original.SectionPath, " / "))
+		}
+		fmt.Fprintf(&b, "\n## %d. %s\n\n", i+1, strings.Join(header, " · "))
+		quote := strings.TrimSpace(ann.Quote)
+		if quote == "" && ann.Original != nil {
+			quote = strings.TrimSpace(ann.Original.Quote)
+		}
+		if quote == "" && ann.Anchor != nil {
+			quote = strings.TrimSpace(ann.Anchor.Exact)
+		}
+		if quote != "" {
+			b.WriteString("> " + strings.ReplaceAll(quote, "\n", "\n> ") + "\n\n")
+		}
+		b.WriteString(strings.TrimSpace(ann.Note) + "\n")
+		if ann.SourceRemoved {
+			b.WriteString("\n*注：来源书目已移除，批注快照已保留。*\n")
+		}
+	}
+	return b.String()
+}
+
+// ExportAnnotationsFile writes formatted annotation Markdown to outPath.
+func ExportAnnotationsFile(title string, anns []Annotation, bookTitles map[string]string, outPath string) error {
+	if strings.TrimSpace(outPath) == "" {
+		return fmt.Errorf("empty export path")
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(outPath, []byte(ExportAnnotationsMarkdown(title, anns, bookTitles)), 0o644)
+}
+
 // NowStamp returns a short local timestamp for UI items.
 func NowStamp() string {
-	return time.Now().Format("2006-01-02 15:04")
+	return time.Now().Format("2006-01-02 15:04:05")
 }

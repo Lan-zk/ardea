@@ -12,6 +12,7 @@ type OnboardingState struct {
 	LibraryDir string
 	HasBooks   bool
 	HasModels  bool
+	HasMagpie  bool
 }
 
 // OnboardingActions wires onboarding step actions to the app controller.
@@ -35,7 +36,7 @@ func RenderOnboarding(tok Tokens, st *OnboardingState, act OnboardingActions) {
 				v.Image(BrandBitmap()).Size(40, 40).Radius(9)
 				v.Column().Gap(2).Grow(1).Children(func() {
 					v.Text("欢迎使用 Ardea").FontSize(22).Bold().Color(tok.Text)
-					v.Text("三步完成个人藏书知识工作台初始化").FontSize(12.5).Color(tok.TextMuted)
+					v.Text("三步开启你的个人书房").FontSize(12.5).Color(tok.TextMuted)
 				})
 				v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).Pad(3).Gap(2).Children(func() {
 					for i := 1; i <= 3; i++ {
@@ -55,14 +56,14 @@ func RenderOnboarding(tok Tokens, st *OnboardingState, act OnboardingActions) {
 			v.Column().Background(tok.Card).Border(1, tok.Border).Radius(12).Pad(22).Gap(14).Children(func() {
 				switch st.Step {
 				case 1:
-					v.Text("1. 选择或新建个人书库目录").FontSize(15).Bold().Color(tok.Text)
-					v.Wrap("Ardea 所有藏书、Wiki 页面、原文锚点与产出文档都保存在本地书库目录中。").FontSize(12.5).Color(tok.TextMuted)
+					v.Text("1. 选择个人书库目录").FontSize(15).Bold().Color(tok.Text)
+					v.Wrap("你的电子书、Wiki 条目、批注、证据板与导出产出都会安全保存在这个本地文件夹里。").FontSize(12.5).Color(tok.TextMuted)
 					v.Row().Background(tok.CardAlt).Radius(8).PadX(14).PadY(11).Items(v.Center).Children(func() {
-						v.Text("当前书库").FontSize(13).Bold().Color(tok.Text).Grow(1)
+						v.Text("当前目录").FontSize(13).Bold().Color(tok.Text).Grow(1)
 						v.Text(TruncateLabel(orDefault(st.LibraryDir, "尚未选择"), 42)).FontSize(12).Mono().Color(tok.TextMuted)
 					})
-					v.Row().Gap(8).Children(func() {
-						if v.Button("选择书库目录...").Small().Outline().Clicked() && act.OnSelectDir != nil {
+					v.Flow().Gap(8).Items(v.Center).Children(func() {
+						if v.Button("选择目录...").Small().Outline().Clicked() && act.OnSelectDir != nil {
 							act.OnSelectDir()
 						}
 						v.Spacer()
@@ -74,35 +75,42 @@ func RenderOnboarding(tok Tokens, st *OnboardingState, act OnboardingActions) {
 						}
 					})
 				case 2:
-					status := "尚未检测到完整模型配置"
+					status := "尚未配置 AI 模型（可随时在设置中开启）"
 					if st.HasModels {
-						status = "已检测到可用 Chat + Embedding 模型"
+						status = "已连接对话模型与语义向量模型"
 					}
-					v.Text("2. 连接推理大模型与 Embedding").FontSize(15).Bold().Color(tok.Text)
+					v.Text("2. 连接 AI 模型（可选，随时可配）").FontSize(15).Bold().Color(tok.Text)
+					v.Wrap("对话模型负责归纳与问答，向量模型负责按意思检索原典。暂不配置也可直接导入读书、做批注与关键词搜索。").FontSize(12.5).Color(tok.TextMuted)
 					v.Row().Background(tok.CardAlt).Radius(8).PadX(14).PadY(11).Items(v.Center).Children(func() {
 						v.Text(status).FontSize(13).Color(tok.Text)
 					})
-					v.Row().Gap(8).Children(func() {
-						if v.Button("一键导入 Magpie").Small().Clicked() && act.OnImportMagpie != nil {
-							act.OnImportMagpie()
+					v.Flow().Gap(8).Items(v.Center).Children(func() {
+						if st.HasMagpie {
+							if v.Button("从本机已有配置一键导入").Small().Clicked() && act.OnImportMagpie != nil {
+								act.OnImportMagpie()
+							}
 						}
-						if v.Button("前往设置填写").Small().Outline().Clicked() && act.OnOpenSettings != nil {
+						if v.Button("前往配置模型").Small().Outline().Clicked() && act.OnOpenSettings != nil {
 							act.OnOpenSettings()
 						}
 						v.Spacer()
-						if v.Button("下一步 →").Small().Secondary().Clicked() {
+						skipLbl := "暂不配置，先去读书 →"
+						if st.HasModels {
+							skipLbl = "下一步 →"
+						}
+						if v.Button(skipLbl).Small().Secondary().Clicked() {
 							st.Step = 3
 						}
 					})
 				default:
-					v.Text("3. 导入你的第一本电子书").FontSize(15).Bold().Color(tok.Text)
-					v.Wrap("支持 EPUB、PDF 与 Markdown。导入后即可在「问答」提问、「Wiki」浏览或生成「产出」。").FontSize(12.5).Color(tok.TextMuted)
-					v.Row().Gap(8).Children(func() {
+					v.Text("3. 导入电子书，开始阅读").FontSize(15).Bold().Color(tok.Text)
+					v.Wrap("支持 EPUB、PDF、Markdown 与 TXT。导入后立即可精读、做批注与关键词搜索；需要自动生成 Wiki 与知识地图时，在书库点击「AI 整理」即可。").FontSize(12.5).Color(tok.TextMuted)
+					v.Flow().Gap(8).Items(v.Center).Children(func() {
 						if v.Button("导入电子书...").Icon(IconUpload).Small().Clicked() && act.OnImportBook != nil {
 							act.OnImportBook()
 						}
 						v.Spacer()
-						if v.Button("进入工作台").Small().Secondary().Clicked() && act.OnFinish != nil {
+						if v.Button("进入书库").Small().Secondary().Clicked() && act.OnFinish != nil {
 							act.OnFinish()
 						}
 					})

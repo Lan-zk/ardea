@@ -19,7 +19,6 @@ import (
 	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/retrieval"
 	"github.com/Lan-zk/ardea/internal/storage"
-	"github.com/Lan-zk/ardea/internal/wiki"
 	"github.com/Lan-zk/ardea/internal/workspace"
 )
 
@@ -45,6 +44,7 @@ type turnLedger struct {
 	readBooks      map[string]bool
 	docCache       map[string]*model.CanonicalDocument
 	evidenceCount  int
+	fatalGateErr   error
 }
 
 func newTurnLedger(lib *library.Library, meta storage.MetaStore, lex storage.LexicalIndex, vec storage.VectorIndex, prov llm.ModelProvider, bookIDs []string, restricted bool, maxWindow int) *turnLedger {
@@ -76,18 +76,12 @@ func newTurnLedger(lib *library.Library, meta storage.MetaStore, lex storage.Lex
 	}
 }
 
-func (l *turnLedger) markRead(bookID, revID, blockID string) {
-	if bookID == "" && blockID == "" {
+func (l *turnLedger) markSearched(blockID string) {
+	if blockID == "" {
 		return
 	}
 	l.mu.Lock()
-	if bookID != "" {
-		l.readBooks[bookID] = true
-	}
-	if blockID != "" {
-		l.readBlockIDs[blockID] = true
-		l.readBlocks[bookID+"@"+revID+"#"+blockID] = true
-	}
+	l.searchedBlocks[blockID] = true
 	l.mu.Unlock()
 }
 
@@ -280,54 +274,54 @@ func researchTools() []llm.ToolDefinition {
 	return []llm.ToolDefinition{
 		{
 			Name:        "list_books",
-			Description: "列出当前检索范围内的馆藏书目、作者、作品ID、标签与章节数，用于了解藏书概况或定位书目ID。",
+			Description: "List all books in the current scope with book_id, title, author, tags, work_id (shared work grouping), and card-extraction progress.",
 			Parameters:  obj(map[string]any{}),
 		},
 		{
 			Name:        "search_passages",
-			Description: "在当前范围内的原典段落中执行关键词/语义检索，支持多词独立检索轮询交错（terms）与严格短语匹配（exact_phrase），返回命中块ID、所在章节、正文摘要及可引用标记。",
+			Description: "Search primary-text passages in the current scope, returning verbatim hits or section navigation clues. Provide either query or terms.",
 			Parameters: obj(map[string]any{
-				"query":        str("检索关键词或短语"),
-				"terms":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选，多个待追查的专名/著作名/术语/原语词形；逐词独立检索并轮询交错合并"},
-				"exact_phrase": map[string]any{"type": "boolean", "description": "可选，是否对 query 或 terms 执行严格原样短语匹配"},
-				"exclude_read": map[string]any{"type": "boolean", "description": "可选，是否跳过本轮已读过的段落"},
-				"book_id":      str("可选，进一步限定到单本书的 book_id"),
-				"limit":        integer("返回条数上限，默认 8，最大 16"),
+				"query":        str("A question or search expression. Runs lexical search, combined with semantic search when available."),
+				"terms":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "List of up to 12 distinct terms (proper names, alternate translations, original-language forms) searched lexically one by one and interleaved. When non-empty, replaces query."},
+				"exact_phrase": map[string]any{"type": "boolean", "description": "Require contiguous lexical phrase matching (case-insensitive, normalized whitespace) for query or each item in terms."},
+				"exclude_read": map[string]any{"type": "boolean", "description": "Skip blocks already returned as primary-text evidence in this turn to surface new passages."},
+				"book_id":      str("Restrict search to a single book_id within the current scope."),
+				"limit":        integer("Maximum total results to return (1-16, default 8)."),
 			}),
 		},
 		{
 			Name:        "read_section",
-			Description: "读取指定书籍的章节目录（当 section_id 为空时）或某章节的完整原典段落与脚注（带可引用标记）。",
+			Description: "List a book's table of contents (when section_id is omitted) or read blocks and footnotes from a section in order.",
 			Parameters: obj(map[string]any{
-				"book_id":    str("目标书籍 ID"),
-				"section_id": str("可选，章节 ID；留空则返回该书章节目录"),
-				"offset":     integer("可选，段落起始偏移，默认 0"),
-				"limit":      integer("可选，返回段落数上限，默认 12"),
+				"book_id":    str("Target book_id (required)."),
+				"section_id": str("Section ID to read; omit to list the book's sections."),
+				"offset":     integer("Zero-based block offset within the section (default 0). Use the returned next_offset to continue."),
+				"limit":      integer("Maximum blocks to show including headings (1-20, default 12). Long sections may stop early."),
 			}, "book_id"),
 		},
 		{
 			Name:        "get_attribution_window",
-			Description: "按 block_id 或 anchor_id 获取精确上下文窗口（前文、目标段、后文、脚注及副文本分区/贡献者归属）。",
+			Description: "Inspect the surrounding context and attribution of a passage: target block, neighboring blocks, cross-section zone/contributor shifts, and linked footnotes.",
 			Parameters: obj(map[string]any{
-				"block_id":  str("段落 block_id（与 anchor_id 二选一）"),
-				"anchor_id": str("锚点 anchor_id（与 block_id 二选一）"),
-				"window":    integer("前后文扩展段数，默认 2"),
+				"block_id":  str("Target block_id (provide either block_id or anchor_id)."),
+				"anchor_id": str("Bare anchor ID starting with a_. For whole-block qref citations, pass block_id instead."),
+				"window":    integer("Number of neighboring blocks before and after to include (1-4; omit to use the turn default)."),
 			}),
 		},
 		{
 			Name:        "read_wiki",
-			Description: "列出已编译 Wiki 页面（slug 留空时）或读取指定 Wiki 页面的完整内容与活跃引用。",
+			Description: "List compiled wiki pages (when slug is omitted) or read a wiki page by slug. When book scope is restricted, only in-scope source pages are accessible.",
 			Parameters: obj(map[string]any{
-				"slug":  str("Wiki 页面 slug；留空则按 query 筛选页面列表"),
-				"query": str("可选，slug 为空时按标题/关键词过滤"),
+				"slug":  str("Wiki page slug to read; omit to list up to 20 matching pages."),
+				"query": str("Substring filter over title, slug, and body (used only when listing pages)."),
 			}),
 		},
 		{
 			Name:        "list_claims",
-			Description: "查询已抽取的结构化命题卡片（按 concept_name/concept_id 或 section_id），包含提出者、副文本贡献者、立场与原文引文。",
+			Description: "List extracted claim cards (proposer, contributor, author stance, proposition, and quote) by concept or section, up to 15 items.",
 			Parameters: obj(map[string]any{
-				"concept":    str("概念名或 concept_id"),
-				"section_id": str("章节 ID（与 concept 二选一）"),
+				"concept":    str("Exact match (case-insensitive) against concept canonical name, alias, or concept_id. Provide either concept or section_id."),
+				"section_id": str("Restrict to claims from this section; takes precedence if both parameters are set."),
 			}),
 		},
 	}
@@ -402,6 +396,7 @@ func (l *turnLedger) toolListBooks(ctx context.Context) (string, string, error) 
 	if err != nil {
 		return "", "读取书目失败", err
 	}
+	stats, _ := l.meta.ListBookStats(ctx)
 	var b strings.Builder
 	inScope := 0
 	for _, bk := range books {
@@ -409,13 +404,22 @@ func (l *turnLedger) toolListBooks(ctx context.Context) (string, string, error) 
 			continue
 		}
 		inScope++
-		fmt.Fprintf(&b, "- `%s` 《%s》 | 作者：%s | 标签：%s | 画像：%s",
-			bk.BookID, bk.Title, bk.Author, strings.Join(bk.Tags, ","), bk.Profile)
+		st := stats[bk.BookID]
+		var ch string
+		switch {
+		case bk.IndexOnly:
+			ch = "仅词法(index_only)"
+		case st.CardCount == 0:
+			ch = "仅词法(未建卡)"
+		case st.SectionCount > 0 && st.CardCount < st.SectionCount:
+			ch = "部分语义+全词法"
+		default:
+			ch = "语义+词法"
+		}
+		fmt.Fprintf(&b, "- `%s` 《%s》 | 作者：%s | 标签：%s | 画像：%s | 已抽取 %d/%d 节 (%s)",
+			bk.BookID, bk.Title, bk.Author, strings.Join(bk.Tags, ","), bk.Profile, st.CardCount, st.SectionCount, ch)
 		if bk.WorkID != "" {
 			fmt.Fprintf(&b, " | work_id=%s", bk.WorkID)
-		}
-		if bk.IndexOnly {
-			b.WriteString(" | [仅索引]")
 		}
 		b.WriteByte('\n')
 	}
@@ -462,6 +466,9 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query string, terms
 			return "", "多词交错检索失败", err
 		}
 		if len(hits) == 0 {
+			if excludeRead {
+				return "这批候选中未命中新段落（已跳过本轮已读段落）。", "命中 0 条", nil
+			}
 			return "多词交错检索未命中新段落。", "命中 0 条", nil
 		}
 		var b strings.Builder
@@ -471,28 +478,37 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query string, terms
 				continue
 			}
 			id := h.BlockID
+			navOnly := false
 			if (id == "" || h.Kind == "section") && h.SectionID != "" {
-				if resolved, _ := retrieval.ResolveSectionBlocks(ctx, l.meta, h.SectionID, h.MatchedTerm, 1); len(resolved) > 0 {
+				if resolved, matched := retrieval.ResolveSectionBlocks(ctx, l.meta, h.SectionID, h.MatchedTerm, 1); len(resolved) > 0 {
 					id = resolved[0].BlockID
+					navOnly = !matched
 				}
 			}
 			if id == "" || (excludeSet != nil && excludeSet[id]) {
 				continue
 			}
-			w, wErr := l.meta.GetAttributionWindow(ctx, id, 0)
+			w, wErr := l.meta.GetAttributionWindow(ctx, id, 1)
 			if wErr != nil || w == nil || !l.inScopeBook(w.Book.BookID) {
 				continue
 			}
-			l.mu.Lock()
-			l.searchedBlocks[w.Target.BlockID] = true
-			l.mu.Unlock()
-			cite, anchorLines := l.registerBlockEvidence(ctx, w.Book, w.Section, w.Target, "")
+			l.markSearched(w.Target.BlockID)
 			count++
-			fmt.Fprintf(&b, "%d. 《%s》 — %s (block=%s, section=%s, 命中词=%q)\n   整段引用：%s\n%s   原文：%s\n",
+			if navOnly {
+				fmt.Fprintf(&b, "%d. 《%s》 — %s (book_id=%s, section_id=%s, block_id=%s, 命中词=%q) [首段仅作导航，尚未定位相关原段；可用 read_section(book_id=%s, section_id=%s) 查看本节]\n   首段预览：%s\n",
+					count, w.Book.Title, strings.Join(w.Section.HeadingPath, " / "),
+					w.Book.BookID, w.Section.SectionID, w.Target.BlockID, h.MatchedTerm, w.Book.BookID, w.Section.SectionID, w.Target.RawText)
+				continue
+			}
+			cite, anchorLines := l.registerBlockEvidence(ctx, w.Book, w.Section, w.Target, "")
+			fmt.Fprintf(&b, "%d. 《%s》 — %s (book_id=%s, section_id=%s, block_id=%s, 命中词=%q, %s)\n   整段引用：%s\n%s%s   原文：%s\n",
 				count, w.Book.Title, strings.Join(w.Section.HeadingPath, " / "),
-				w.Target.BlockID, w.Section.SectionID, h.MatchedTerm, cite, anchorLines, w.Target.RawText)
+				w.Book.BookID, w.Section.SectionID, w.Target.BlockID, h.MatchedTerm, pipeline.FormatSectionAttribution(w.Section), cite, anchorLines, formatCompactWindowContext(w), w.Target.RawText)
 		}
 		if count == 0 {
+			if excludeRead {
+				return "这批候选中未命中新段落（已跳过本轮已读段落）。", "命中 0 条", nil
+			}
 			return "多词交错检索未命中可用新段落。", "命中 0 条", nil
 		}
 		return b.String(), fmt.Sprintf("多词交错检索命中 %d 条", count), nil
@@ -518,31 +534,44 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query string, terms
 	var semNote string
 	if !exactPhrase && l.vec != nil && l.vec.Len() > 0 && l.provider != nil {
 		if gateErr := retrieval.CheckSemanticGate(ctx, l.lib, l.vec, l.provider); gateErr != nil {
-			semNote = fmt.Sprintf("（注：本次语义向量检索未启用：%v；仅使用词法检索）\n", gateErr)
-		} else if eligible, idxOnlyCount, fErr := retrieval.FilterSemanticEligibleBooks(ctx, l.meta, targetBooks, l.restricted || len(targetBooks) > 0); fErr != nil {
-			semNote = fmt.Sprintf("（注：语义检索范围过滤失败：%v；仅使用词法检索）\n", fErr)
-		} else if idxOnlyCount > 0 && len(eligible) == 0 {
-			semNote = "（注：当前检索范围内的书目均为 index_only，仅使用词法检索）\n"
-		} else if vecs, err := l.provider.Embed(ctx, []string{query}); err == nil && len(vecs) > 0 {
-			if vErr := retrieval.VerifyEmbeddedSpace(ctx, l.vec, l.provider, len(vecs[0])); vErr != nil {
-				semNote = fmt.Sprintf("（注：本次语义向量空间校验未通过：%v；仅使用词法检索）\n", vErr)
+			l.fatalGateErr = gateErr
+			return "", "语义检索门禁未通过", gateErr
+		}
+		eligible, idxOnlyCount, fErr := retrieval.FilterSemanticEligibleBooks(ctx, l.meta, targetBooks, l.restricted || len(targetBooks) > 0)
+		if fErr != nil {
+			return "", "语义检索范围过滤失败", fErr
+		}
+		if retrieval.ShouldSkipSemanticSearch(l.restricted || len(targetBooks) > 0, eligible, idxOnlyCount) {
+			if idxOnlyCount > 0 {
+				semNote = "（注：当前检索范围内的书目均为 index_only，仅使用词法检索）\n"
 			} else {
+				semNote = "（注：当前检索范围内没有可用的语义书目，仅使用词法检索）\n"
+			}
+		} else {
+			vecs, err := l.provider.Embed(ctx, []string{query})
+			if err != nil {
+				return "", "语义向量编码失败", err
+			}
+			if len(vecs) > 0 {
+				if vErr := retrieval.VerifyEmbeddedSpace(ctx, l.vec, l.provider, len(vecs[0])); vErr != nil {
+					l.fatalGateErr = vErr
+					return "", "语义向量空间校验未通过", vErr
+				}
 				filterIDs := targetBooks
 				if eligible != nil {
 					filterIDs = eligible
 				}
-				if hits, sErr := l.vec.Search(vecs[0], limit*2, filterIDs); sErr == nil {
-					semHits = hits
-				} else {
-					semNote = fmt.Sprintf("（注：语义向量检索失败：%v；仅使用词法检索）\n", sErr)
+				hits, sErr := l.vec.Search(vecs[0], limit*2, filterIDs)
+				if sErr != nil {
+					return "", "语义向量检索失败", sErr
 				}
+				semHits = hits
 			}
-		} else if err != nil {
-			semNote = fmt.Sprintf("（注：本次语义向量检索不可用：%v；仅使用词法检索）\n", err)
 		}
 	}
 
 	unmatchedSections := map[string]bool{}
+	matchedBlocks := map[string]bool{}
 	resolveHits := func(hits []storage.SearchHit) []storage.SearchHit {
 		out := make([]storage.SearchHit, 0, len(hits))
 		for _, h := range hits {
@@ -553,10 +582,14 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query string, terms
 			if (id == "" || h.Kind == "section") && h.SectionID != "" && l.meta != nil {
 				if resolved, matched := retrieval.ResolveSectionBlocks(ctx, l.meta, h.SectionID, query, 1); len(resolved) > 0 {
 					id = resolved[0].BlockID
-					if !matched {
+					if matched {
+						matchedBlocks[id] = true
+					} else {
 						unmatchedSections[id] = true
 					}
 				}
+			} else if id != "" {
+				matchedBlocks[id] = true
 			}
 			if id == "" {
 				continue
@@ -602,27 +635,58 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query string, terms
 		if excludeSet != nil && excludeSet[h.BlockID] {
 			continue
 		}
-		w, err := l.meta.GetAttributionWindow(ctx, h.BlockID, 0)
+		w, err := l.meta.GetAttributionWindow(ctx, h.BlockID, 1)
 		if err != nil || w == nil || !l.inScopeBook(w.Book.BookID) {
 			continue
 		}
-		l.mu.Lock()
-		l.searchedBlocks[w.Target.BlockID] = true
-		l.mu.Unlock()
-		cite, anchorLines := l.registerBlockEvidence(ctx, w.Book, w.Section, w.Target, "")
+		l.markSearched(w.Target.BlockID)
 		count++
-		note := ""
-		if unmatchedSections[w.Target.BlockID] {
-			note = " [章节语义命中，首段仅作导航，建议 read_section 精读全节]"
+		if unmatchedSections[w.Target.BlockID] && !matchedBlocks[w.Target.BlockID] {
+			fmt.Fprintf(&b, "%d. 《%s》 — %s (book_id=%s, section_id=%s, block_id=%s) [首段仅作导航，尚未定位相关原段；可用 read_section(book_id=%s, section_id=%s) 查看本节]\n   首段预览：%s\n",
+				count, w.Book.Title, strings.Join(w.Section.HeadingPath, " / "),
+				w.Book.BookID, w.Section.SectionID, w.Target.BlockID, w.Book.BookID, w.Section.SectionID, w.Target.RawText)
+			continue
 		}
-		fmt.Fprintf(&b, "%d. 《%s》 — %s (block=%s, section=%s)%s\n   整段引用：%s\n%s   原文：%s\n",
+		cite, anchorLines := l.registerBlockEvidence(ctx, w.Book, w.Section, w.Target, "")
+		fmt.Fprintf(&b, "%d. 《%s》 — %s (book_id=%s, section_id=%s, block_id=%s, %s)\n   整段引用：%s\n%s%s   原文：%s\n",
 			count, w.Book.Title, strings.Join(w.Section.HeadingPath, " / "),
-			w.Target.BlockID, w.Section.SectionID, note, cite, anchorLines, w.Target.RawText)
+			w.Book.BookID, w.Section.SectionID, w.Target.BlockID, pipeline.FormatSectionAttribution(w.Section), cite, anchorLines, formatCompactWindowContext(w), w.Target.RawText)
 	}
 	if count == 0 {
+		if excludeRead {
+			return semNote + "这批候选中未命中新段落（已跳过本轮已读段落）。", "命中 0 条", nil
+		}
 		return semNote + "当前范围内未检索到可用原典段落。", "命中 0 条", nil
 	}
 	return b.String(), fmt.Sprintf("检索 %q 命中 %d 条", query, count), nil
+}
+
+func formatCompactWindowContext(w *storage.AttributionWindow) string {
+	if w == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, blk := range w.Before {
+		blkSec := w.SectionFor(blk)
+		if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
+			fmt.Fprintf(&b, "   前文 (block_id=%s, 跨节归属 %s)：%s\n", blk.BlockID, pipeline.FormatSectionAttribution(blkSec), blk.RawText)
+		} else {
+			fmt.Fprintf(&b, "   前文 (block_id=%s)：%s\n", blk.BlockID, blk.RawText)
+		}
+	}
+	for _, blk := range w.After {
+		blkSec := w.SectionFor(blk)
+		if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
+			fmt.Fprintf(&b, "   后文 (block_id=%s, 跨节归属 %s)：%s\n", blk.BlockID, pipeline.FormatSectionAttribution(blkSec), blk.RawText)
+		} else {
+			fmt.Fprintf(&b, "   后文 (block_id=%s)：%s\n", blk.BlockID, blk.RawText)
+		}
+	}
+	for _, fn := range w.Footnotes {
+		fnSec := w.SectionFor(fn)
+		fmt.Fprintf(&b, "   脚注（独立作者未确认，关联节 %s）：%s\n", pipeline.FormatSectionAttribution(fnSec), fn.RawText)
+	}
+	return b.String()
 }
 
 func (l *turnLedger) toolReadSection(ctx context.Context, bookID, sectionID string, offset, limit int) (string, string, error) {
@@ -678,8 +742,10 @@ func (l *turnLedger) toolReadSection(ctx context.Context, bookID, sectionID stri
 	}
 	fmt.Fprintf(&b, ", 共 %d 段，当前 offset=%d)：\n\n", len(blocks), offset)
 	shown := 0
+	nextIdx := offset
 	var readContent []model.Block
 	for i := offset; i < len(blocks) && shown < limit; i++ {
+		nextIdx = i + 1
 		blk := blocks[i]
 		if strings.TrimSpace(blk.RawText) == "" {
 			continue
@@ -695,6 +761,16 @@ func (l *turnLedger) toolReadSection(ctx context.Context, bookID, sectionID stri
 		if utf8.RuneCountInString(b.String()) > 4000 {
 			break
 		}
+	}
+	nextOffset := -1
+	for k := nextIdx; k < len(blocks); k++ {
+		if strings.TrimSpace(blocks[k].RawText) != "" {
+			nextOffset = k
+			break
+		}
+	}
+	if nextOffset >= 0 {
+		fmt.Fprintf(&b, "\n本节未完，可继续调用 read_section(book_id=%s, section_id=%s, offset=%d)（next_offset=%d）。\n", bk.BookID, sec.SectionID, nextOffset, nextOffset)
 	}
 	var readNotes []model.Block
 	if fns, fErr := l.meta.ListSectionFootnotes(ctx, sectionID); fErr == nil && len(fns) > 0 && utf8.RuneCountInString(b.String()) <= 4000 {
@@ -714,7 +790,7 @@ func (l *turnLedger) toolReadSection(ctx context.Context, bookID, sectionID stri
 		}
 	}
 	if clues := extractReadOnlyClues(readContent, readNotes, 4); len(clues) > 0 {
-		b.WriteString("\n【只读线索提示（未自动加入证据池，如需追查请主动检索）】\n")
+		b.WriteString("\n【只读线索提示（可追查词语与来源）】\n")
 		for _, cl := range clues {
 			fmt.Fprintf(&b, "- %s\n", cl)
 		}
@@ -753,18 +829,18 @@ func (l *turnLedger) toolGetWindow(ctx context.Context, blockID, anchorID string
 	for _, blk := range w.Before {
 		blkSec := w.SectionFor(blk)
 		if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
-			fmt.Fprintf(&b, "前文[跨节归属 %s]：%s\n", pipeline.FormatSectionAttribution(blkSec), blk.RawText)
+			fmt.Fprintf(&b, "前文 (block_id=%s, 跨节归属 %s)：%s\n", blk.BlockID, pipeline.FormatSectionAttribution(blkSec), blk.RawText)
 		} else {
-			fmt.Fprintf(&b, "前文：%s\n", blk.RawText)
+			fmt.Fprintf(&b, "前文 (block_id=%s)：%s\n", blk.BlockID, blk.RawText)
 		}
 	}
 	fmt.Fprintf(&b, "目标段 (%s)：%s\n%s", cite, w.Target.RawText, anchorLines)
 	for _, blk := range w.After {
 		blkSec := w.SectionFor(blk)
 		if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
-			fmt.Fprintf(&b, "后文[跨节归属 %s]：%s\n", pipeline.FormatSectionAttribution(blkSec), blk.RawText)
+			fmt.Fprintf(&b, "后文 (block_id=%s, 跨节归属 %s)：%s\n", blk.BlockID, pipeline.FormatSectionAttribution(blkSec), blk.RawText)
 		} else {
-			fmt.Fprintf(&b, "后文：%s\n", blk.RawText)
+			fmt.Fprintf(&b, "后文 (block_id=%s)：%s\n", blk.BlockID, blk.RawText)
 		}
 	}
 	for _, fn := range w.Footnotes {
@@ -773,7 +849,7 @@ func (l *turnLedger) toolGetWindow(ctx context.Context, blockID, anchorID string
 		fmt.Fprintf(&b, "脚注（独立作者未确认，关联节 %s，%s）：%s\n%s", pipeline.FormatSectionAttribution(fnSec), fnCite, fn.RawText, fnAnchorLines)
 	}
 	if clues := extractReadOnlyClues([]model.Block{w.Target}, w.Footnotes, 3); len(clues) > 0 {
-		b.WriteString("\n【只读线索提示（未自动加入证据池，如需追查请主动检索）】\n")
+		b.WriteString("\n【只读线索提示（可追查词语与来源）】\n")
 		for _, cl := range clues {
 			fmt.Fprintf(&b, "- %s\n", cl)
 		}
@@ -825,14 +901,16 @@ func (l *turnLedger) toolReadWiki(ctx context.Context, slug, query string) (stri
 			return fmt.Sprintf("Wiki 页面 %q 包含当前范围外书目，已按范围隔离。", slug), "Wiki 超出范围", nil
 		}
 		expanded := anchor.ExpandNumberedCitations(p.Body, p.Frontmatter.Anchors)
-		runes := []rune(expanded)
-		if len(runes) > 4500 {
-			expanded = string(runes[:4500]) + "\n...(已截断)"
+		expanded = truncateWikiSafely(expanded, 4500)
+		pageAllowed := map[string]bool{}
+		for _, id := range extractWikiAnyAnchorIDs(expanded) {
+			if l.registerAnchorID(ctx, id) {
+				pageAllowed[id] = true
+			}
 		}
-		for _, id := range wiki.ExtractAnchorIDs(expanded) {
-			l.registerAnchorID(ctx, id)
-		}
-		return fmt.Sprintf("# %s (%s)\n（注：Wiki 锚点仅为已编研摘录，如需核对原典上下文与归属请调用 get_attribution_window。）\n\n%s", p.Frontmatter.Title, p.Slug, expanded), fmt.Sprintf("阅读 Wiki [[%s]]", p.Slug), nil
+		expanded = pipeline.QuarantineInvalidAnchors(expanded, pageAllowed)
+		expanded = pipeline.QuarantineInvalidQRefs(expanded, nil)
+		return fmt.Sprintf("# %s ([[%s]])\nCompiled wiki page. Use get_attribution_window on an anchor to inspect original passage context.\n\n%s", p.Frontmatter.Title, p.Slug, expanded), fmt.Sprintf("阅读 Wiki [[%s]]", p.Slug), nil
 	}
 	return fmt.Sprintf("未找到 Wiki 页面 %q。", slug), "Wiki 不存在", nil
 }
@@ -887,6 +965,7 @@ func (l *turnLedger) toolListClaims(ctx context.Context, concept, sectionID stri
 	}
 
 	var b strings.Builder
+	b.WriteString("Extracted claims and stances (check quotes or get_attribution_window for context):\n")
 	count := 0
 	for _, cl := range claims {
 		if !l.inScopeBook(cl.BookID) {
@@ -906,8 +985,11 @@ func (l *turnLedger) toolListClaims(ctx context.Context, concept, sectionID stri
 		if cl.Contributor != "" {
 			fmt.Fprintf(&b, " | contributor=%s", cl.Contributor)
 		}
-		fmt.Fprintf(&b, " | stance=%s | direct=%v | [^%s]\n   命题：%s\n   原文：%q\n",
-			cl.AuthorStance, cl.DirectMatch, cl.AnchorID, cl.Proposition, quote)
+		fmt.Fprintf(&b, " | stance=%s | direct=%v", cl.AuthorStance, cl.DirectMatch)
+		if cl.AnchorID != "" {
+			fmt.Fprintf(&b, " | [^%s]", cl.AnchorID)
+		}
+		fmt.Fprintf(&b, "\n   命题：%s\n   原文：%q\n", cl.Proposition, quote)
 		if count >= 15 {
 			break
 		}
@@ -966,9 +1048,46 @@ func balanceClaimsByWorkAndStance(ctx context.Context, meta storage.MetaStore, c
 }
 
 var (
-	reClueBookTitle = regexp.MustCompile(`《([^《》\n]{2,32})》`)
-	reClueOrigTerm  = regexp.MustCompile(`(?:[（(]\s*([A-Za-z\p{Greek}\p{Hebrew}][\p{L}\p{N}\s\-’']{1,30})\s*[)）]|\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b)`)
+	reClueBookTitle   = regexp.MustCompile(`《([^《》\n]{2,32})》`)
+	reClueOrigTerm    = regexp.MustCompile(`(?:[（(]\s*([A-Za-z\p{Greek}\p{Hebrew}][\p{L}\p{N}\s\-’']{1,30})\s*[)）]|\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b)`)
+	reWikiAnyAnchorID = regexp.MustCompile(`\{\{quote:(a_[\w-]+)\}\}|\[\^(a_[\w-]+)\]`)
 )
+
+func truncateWikiSafely(expanded string, maxRunes int) string {
+	runes := []rune(expanded)
+	if len(runes) <= maxRunes {
+		return expanded
+	}
+	cut := string(runes[:maxRunes])
+	trimAt := len(cut)
+	if idx := strings.LastIndex(cut, "[^"); idx >= 0 && !strings.Contains(cut[idx:], "]") {
+		trimAt = min(trimAt, idx)
+	}
+	if idx := strings.LastIndex(cut, "{{quote:"); idx >= 0 && !strings.Contains(cut[idx:], "}}") {
+		trimAt = min(trimAt, idx)
+	}
+	return cut[:trimAt] + "\n...(已截断)"
+}
+
+func extractWikiAnyAnchorIDs(md string) []string {
+	matches := reWikiAnyAnchorID.FindAllStringSubmatch(md, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(matches))
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		id := m[1]
+		if id == "" {
+			id = m[2]
+		}
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
 
 func extractReadOnlyClues(blocks []model.Block, footnotes []model.Block, limit int) []string {
 	if limit <= 0 {

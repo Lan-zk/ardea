@@ -274,6 +274,112 @@ func TestEmptyWorkspaceAndCorruptFiles(t *testing.T) {
 	}
 }
 
+func TestThreadFlagsAndSortOrder(t *testing.T) {
+	root := t.TempDir()
+	threads := []*Thread{
+		{
+			ID:        "thr_old",
+			Title:     "Old",
+			Messages:  []ThreadMessage{{ID: "m1", Role: "assistant", Text: "err", Failed: true, CreatedAt: "2026-01-01 09:00:00"}},
+			UpdatedAt: "2026-01-01 09:00:00",
+		},
+		{
+			ID:        "thr_new",
+			Title:     "New",
+			Messages:  []ThreadMessage{},
+			UpdatedAt: "2026-01-03 10:00:00",
+		},
+		{
+			ID:        "thr_pin",
+			Title:     "Pinned Older",
+			Pinned:    true,
+			Messages:  []ThreadMessage{},
+			UpdatedAt: "2026-01-02 08:00:00",
+		},
+		{
+			ID:        "thr_arch",
+			Title:     "Archived Latest",
+			Archived:  true,
+			Messages:  []ThreadMessage{},
+			UpdatedAt: "2026-01-04 12:00:00",
+		},
+	}
+	for _, th := range threads {
+		if err := SaveThread(root, th); err != nil {
+			t.Fatalf("SaveThread %s: %v", th.ID, err)
+		}
+	}
+
+	data, err := LoadWorkspaceData(root)
+	if err != nil {
+		t.Fatalf("LoadWorkspaceData: %v", err)
+	}
+	gotOrder := make([]string, len(data.Threads))
+	for i, th := range data.Threads {
+		gotOrder[i] = th.ID
+	}
+	wantOrder := []string{"thr_pin", "thr_arch", "thr_new", "thr_old"}
+	for i, want := range wantOrder {
+		if i >= len(gotOrder) || gotOrder[i] != want {
+			t.Fatalf("thread sort order = %v, want %v", gotOrder, wantOrder)
+		}
+	}
+	if !data.Threads[0].Pinned || !data.Threads[1].Archived || !data.Threads[3].Messages[0].Failed {
+		t.Fatalf("thread flags did not round-trip: %+v", data.Threads)
+	}
+}
+
+func TestThreadContextAndBookmarksPersistence(t *testing.T) {
+	root := t.TempDir()
+	th := &Thread{
+		ID:            "thr_ctx",
+		Title:         "Scoped Thread",
+		Model:         "strong-x",
+		Depth:         "deep",
+		Scope:         model.Scope{TagsAny: []string{"哲学"}, Profiles: []string{"academic"}},
+		ScopeShelfIDs: []string{"shelf-1"},
+		SelectedEvidence: []QueryRef{
+			{QRefID: "qref_1", BookID: "b_1", BlockID: "blk_1", Exact: "quoted"},
+		},
+		Messages:  []ThreadMessage{{ID: "m1", Role: "assistant", Text: "ok", SpentUSD: 0.0123, CreatedAt: "2026-12-22 15:00:00"}},
+		UpdatedAt: "2026-12-22 15:00:00",
+	}
+	if err := SaveThread(root, th); err != nil {
+		t.Fatalf("SaveThread: %v", err)
+	}
+	got, err := LoadThread(root, "thr_ctx")
+	if err != nil {
+		t.Fatalf("LoadThread: %v", err)
+	}
+	if got.Model != "strong-x" || got.Depth != "deep" || len(got.Scope.TagsAny) != 1 || got.Scope.TagsAny[0] != "哲学" ||
+		len(got.ScopeShelfIDs) != 1 || len(got.SelectedEvidence) != 1 || got.Messages[0].SpentUSD != 0.0123 {
+		t.Fatalf("thread context did not round-trip: %+v", got)
+	}
+
+	empty, err := LoadBookmarks(root)
+	if err != nil || len(empty.Items) != 0 {
+		t.Fatalf("expected empty bookmarks, got %+v err=%v", empty, err)
+	}
+	bm := Bookmarks{
+		Items: []Bookmark{
+			{ID: "bm_1", BookID: "b_1", BookTitle: "书一", SectionID: "sec_1", SectionTitle: "第一章", PassageIdx: 2, Label: "第一章", CreatedAt: "2026-12-22 15:00:00"},
+		},
+		UpdatedAt: "2026-12-22 15:00:00",
+	}
+	if err := SaveBookmarks(root, &bm); err != nil {
+		t.Fatalf("SaveBookmarks: %v", err)
+	}
+	stale := bm
+	stale.Version = 0
+	if err := SaveBookmarks(root, &stale); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("expected bookmarks version conflict, got %v", err)
+	}
+	loadedBM, err := LoadBookmarks(root)
+	if err != nil || len(loadedBM.Items) != 1 || loadedBM.Items[0].PassageIdx != 2 {
+		t.Fatalf("LoadBookmarks mismatch: %+v err=%v", loadedBM, err)
+	}
+}
+
 // Legacy structs mirror the pre-workspace/ ui/views/store.go JSON shape.
 type oldThreadMessage struct {
 	ID        string   `json:"id"`

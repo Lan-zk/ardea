@@ -126,6 +126,8 @@ func (s *Service) setBookClassification(ctx context.Context, bookID string, c *m
 		rec.Profile = model.NormalizeProfile(c.Profile)
 		rec.Tags = model.NormalizeTags(c.Tags)
 		rec.TagSource = model.TagSourceHuman
+		rec.SuggestedTags = model.NormalizeTags(c.SuggestedTags)
+		rec.SuggestedProfile = model.NormalizeProfile(c.SuggestedProfile)
 		if hint := strings.TrimSpace(c.ParserHint); hint != "" {
 			rec.ParserHint = hint
 		}

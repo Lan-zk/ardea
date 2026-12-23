@@ -181,8 +181,12 @@ func TestScopeFilteringAndHumanProtection(t *testing.T) {
 		t.Fatalf("AI tag search = %v, want only %s", got, tech)
 	}
 
-	// Once human-confirmed, later AI suggestions still cannot overwrite.
+	// Once human-confirmed, SetBookClassification clears resolved suggestions,
+	// and later AI suggestions still cannot overwrite human Tags or Profile.
 	scopeCheck(t, svc.SetBookClassification(ctx, tech, model.BookClassification{Profile: "primary_source", Tags: []string{"人工"}}))
+	if cleared := svc.Lib.Books.Books[tech]; len(cleared.SuggestedTags) != 0 || cleared.SuggestedProfile != "" {
+		t.Fatalf("expected resolved suggestions cleared after human save: %+v", cleared)
+	}
 	scopeCheck(t, svc.ApplyAISuggestedTags(ctx, tech, []string{"AI2"}, "fiction"))
 	book, err = svc.Meta.GetBook(ctx, tech)
 	scopeCheck(t, err)

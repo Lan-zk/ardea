@@ -104,4 +104,34 @@ func TestClassifySectionZone(t *testing.T) {
 	if bodyZone != "body" || bodyWho != "" {
 		t.Fatalf("expected body with empty contributor, got (%q, %q)", bodyZone, bodyWho)
 	}
+
+	// Explicit body chapters like "第一章 导言" / "Chapter 1: Introduction" must stay body even if
+	// nested under front_paratext cover/TOC in an EPUB spine.
+	for _, tc := range []struct {
+		path []string
+		tit  string
+	}{
+		{[]string{"第一章 导言"}, "第一章 导言"},
+		{[]string{"Chapter 1: Introduction"}, "Chapter 1: Introduction"},
+		{[]string{"封面", "第一章 论自由"}, "第一章 论自由"},
+		{[]string{"目录", "Chapter 1: Freedom"}, "Chapter 1: Freedom"},
+	} {
+		z, w, _ := ClassifySectionZone(tc.path, tc.tit, contribs)
+		if z != "body" || w != "" {
+			t.Fatalf("%v: expected (body, \"\"), got (%q, %q)", tc.path, z, w)
+		}
+	}
+
+	// "自序" must never be attributed to an external preface_author.
+	contribsWithPref := append(contribs, model.Contributor{Name: "王推荐序", Role: "preface_author"})
+	selfZ, selfW, selfRole := ClassifySectionZone([]string{"自序"}, "自序", contribsWithPref)
+	if selfZ != "front_paratext" || selfW != "" || selfRole != "author" {
+		t.Fatalf("自序: expected (front_paratext, \"\", \"author\"), got (%q, %q, %q)", selfZ, selfW, selfRole)
+	}
+
+	// "译后记" belongs to back_matter while preserving translator contributor.
+	postZ, postW, postRole := ClassifySectionZone([]string{"译后记"}, "译后记", contribs)
+	if postZ != "back_matter" || postW != "张译者" || postRole != "translator" {
+		t.Fatalf("译后记: expected (back_matter, \"张译者\", \"translator\"), got (%q, %q, %q)", postZ, postW, postRole)
+	}
 }

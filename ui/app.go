@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -44,6 +45,7 @@ type App struct {
 	m                uiState
 	quitFn           func()
 	titlebarInsetsFn func() (float32, float32)
+	revealPathFn     func(string) error
 
 	mu      sync.Mutex
 	closed  bool
@@ -55,6 +57,7 @@ type App struct {
 	bgSeq         uint64
 	bgCancels     map[uint64]context.CancelFunc
 	threadCancels map[string]context.CancelFunc
+	buildCancel   context.CancelFunc
 	bgWG          sync.WaitGroup
 	importToken   uint64
 	importCancel  context.CancelFunc
@@ -216,6 +219,7 @@ func (a *App) cancelBackground() {
 		delete(a.threadCancels, tid)
 	}
 	a.importCancel = nil
+	a.buildCancel = nil
 	a.mu.Unlock()
 	for _, cancel := range cancels {
 		cancel()
@@ -330,6 +334,9 @@ func (a *App) draw() {
 		if v.Shortcut(v.Alt, "down") {
 			a.openAdjacentChapter(1)
 		}
+		if v.Shortcut(v.Primary, "f") {
+			a.m.reader.FocusFindPending = true
+		}
 	}
 
 	tok := a.m.tok
@@ -375,8 +382,17 @@ func (a *App) draw() {
 								OnAddAnnotation: func(note string) {
 									a.addAnnotation(note)
 								},
+								OnEditAnnotation: func(id, note string) {
+									a.editAnnotation(id, note)
+								},
 								OnDeleteAnnotation: func(id string) {
 									a.deleteAnnotation(id)
+								},
+								OnJumpAnnotation: func(ann views.Annotation) {
+									a.jumpToAnnotation(ann)
+								},
+								OnExportAnnotations: func(allBooks bool) {
+									a.exportAnnotations(allBooks)
 								},
 								OnClearQuote: func() {
 									a.m.reader.SelectionQuote = ""
@@ -405,6 +421,15 @@ func (a *App) draw() {
 								OnPinboardAsk: func() {
 									a.askPinboard()
 								},
+								OnPinboardClear: func() {
+									a.clearPinboard()
+								},
+								OnPinboardGenerate: func(kind string) {
+									a.generateOutputFromPinboard(kind)
+								},
+								OnPinAnchor: func(anchorID string) {
+									a.pinWikiCitation(anchorID)
+								},
 							})
 						} else {
 							v.Column().Grow(1).FillHeight().Children(func() {
@@ -425,6 +450,8 @@ func (a *App) draw() {
 				a.m.palette.Open = false
 			})
 		}
+
+		a.drawThreadModals(tok)
 
 		v.Toasts(&a.m.toasts)
 	})
@@ -593,7 +620,7 @@ func (a *App) tabDisplayTitle(key string) string {
 	case "outputs":
 		return "产出"
 	case "health":
-		return "体检"
+		return "校对与维护"
 	case "reader":
 		if id != "" {
 			if a.m.reader.BookID == id && strings.TrimSpace(a.m.reader.BookTitle) != "" {
@@ -750,7 +777,7 @@ func (a *App) drawSidebar(tok views.Tokens) {
 				a.startNewThread()
 			}
 
-			// Core 5 navigation items with vector icons, left active indicator, and right-aligned counts.
+			// Core 4 primary navigation items (校对与维护 stays accessible via Settings, status alerts, ⌘5, and ⌘K).
 			libCountText := ""
 			if a.m.library.FocusActive {
 				libCountText = fmt.Sprintf("%d/%d", a.scopedBookCount(), len(a.m.library.Books))
@@ -769,7 +796,6 @@ func (a *App) drawSidebar(tok views.Tokens) {
 				{"wiki", "Wiki", views.IconWiki, len(a.m.wiki.Items), "", false},
 				{"map", "知识地图", views.IconMap, 0, "", false},
 				{"outputs", "产出", views.IconOutputs, len(a.m.outputs.Items), "", false},
-				{"health", "体检", views.IconHealth, len(a.m.health.LintIssues), "", len(a.m.health.LintIssues) > 0},
 			}
 
 			v.Column().Gap(2).Children(func() {
@@ -815,67 +841,82 @@ func (a *App) drawSidebar(tok views.Tokens) {
 			})
 
 			v.Divider()
-			v.Text("书库与问答").FontSize(11).Color(tok.TextFaint).PadX(4)
+			v.Row().PadX(4).Gap(4).Items(v.Center).Children(func() {
+				v.Text("对话").FontSize(11).Color(tok.TextFaint).Grow(1)
+				filterBtn := v.Button("").Icon(views.IconSearch).IconOnly().XSmall().Tooltip("筛选对话")
+				if a.m.threadFilterOpen {
+					filterBtn = filterBtn.Secondary()
+				} else {
+					filterBtn = filterBtn.Ghost()
+				}
+				if filterBtn.Clicked() {
+					a.m.threadFilterOpen = !a.m.threadFilterOpen
+					if !a.m.threadFilterOpen {
+						a.m.threadFilterQuery = ""
+					}
+				}
+			})
+			if a.m.threadFilterOpen {
+				v.Row().Gap(4).Items(v.Center).Children(func() {
+					v.Key("thread-filter-input")
+					v.TextField(&a.m.threadFilterQuery, "筛选对话", "筛选对话标题...").Grow(1)
+					if strings.TrimSpace(a.m.threadFilterQuery) != "" {
+						if v.Button("").Icon(views.IconClose).IconOnly().XSmall().Ghost().Tooltip("清空筛选").Clicked() {
+							a.m.threadFilterQuery = ""
+						}
+					}
+				})
+			}
+
+			if !a.m.threadMenuOpen {
+				a.m.threadMenuID = ""
+			}
+			fq := strings.ToLower(strings.TrimSpace(a.m.threadFilterQuery))
+			var activeThreads, archivedThreads []views.Thread
+			for _, th := range a.m.workspace.Threads {
+				if fq != "" && !threadMatchesFilter(th, fq) {
+					continue
+				}
+				if th.Archived {
+					archivedThreads = append(archivedThreads, th)
+				} else {
+					activeThreads = append(activeThreads, th)
+				}
+			}
 
 			v.Scroll().Grow(1).Children(func() {
 				v.Column().Gap(2).Children(func() {
-					for i := range a.m.libraries {
-						lib := a.m.libraries[i]
-						libDir := lib.Dir
+					if len(activeThreads) == 0 {
+						hint := "点击上方「新建问答」开始对话"
+						if fq != "" {
+							hint = "无匹配对话"
+						}
+						v.Text(hint).FontSize(11.5).Color(tok.TextFaint).PadX(8).PadY(8)
+					} else {
+						for _, th := range activeThreads {
+							a.drawSidebarThreadRow(tok, th)
+						}
+					}
+
+					if len(archivedThreads) > 0 {
+						expanded := a.m.showArchivedThreads || fq != ""
 						chev := views.IconChevronRight
-						if lib.Active {
+						if expanded {
 							chev = views.IconChevronDown
 						}
-						v.Key("lib:" + libDir)
-						row := v.Row().Radius(6).PadX(6).PadY(5).Gap(5).Items(v.Center).Hit(v.ID(), lib.Name).Children(func() {
-							v.Icon(chev).Size(12, 12).Color(tok.TextFaint)
-							nameTxt := v.Text(views.TruncateLabel(lib.Name, 16)).FontSize(12).Grow(1)
-							if lib.Active {
-								nameTxt.Bold().Color(tok.Text)
-							} else {
-								nameTxt.Color(tok.TextMuted)
-							}
-							if lib.Active {
-								v.Row().Size(6, 6).Radius(999).Background(tok.Accent)
-							}
-							if v.Button("").Icon(views.IconPlus).IconOnly().XSmall().Ghost().Tooltip("在此书库提问").Clicked() {
-								if !lib.Active {
-									a.switchLibrary(libDir)
-								}
-								a.startNewThread()
-							}
-						})
-						if row.Clicked() && !lib.Active {
-							a.switchLibrary(libDir)
+						v.Key("archived-threads-toggle")
+						archHdr := v.Row().Radius(6).PadSides(5, 8, 5, 6).Gap(5).Items(v.Center).
+							Hit(v.ID(), fmt.Sprintf("已归档 (%d)", len(archivedThreads))).
+							Children(func() {
+								v.Icon(chev).Size(12, 12).Color(tok.TextFaint)
+								v.Text(fmt.Sprintf("已归档 (%d)", len(archivedThreads))).FontSize(11).Color(tok.TextFaint).Grow(1)
+							})
+						if archHdr.Clicked() && fq == "" {
+							a.m.showArchivedThreads = !a.m.showArchivedThreads
 						}
-
-						if lib.Active {
-							for _, th := range a.m.workspace.Threads {
-								thread := th
-								tActive := a.m.active == "thread" && a.m.thread.ThreadID == thread.ID
-								tBg := tok.Rail
-								tFg := tok.TextMuted
-								if tActive {
-									tBg = tok.Active
-									tFg = tok.Text
-								}
-								outKind := a.threadOutputBadge(thread)
-								v.Key("th:" + thread.ID)
-								tRow := v.Row().Background(tBg).Radius(6).PadSides(5, 8, 5, 18).Gap(6).Items(v.Center).Hit(v.ID(), thread.Title).Children(func() {
-									v.Icon(views.IconFileText).Size(12, 12).Color(tok.TextFaint)
-									tTxt := v.Text(views.TruncateLabel(thread.Title, 14)).FontSize(12).Color(tFg).Grow(1)
-									if tActive {
-										tTxt.Bold()
-									}
-									if outKind != "" {
-										v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(4).PadX(4).PadY(1).Children(func() {
-											v.Text(outKind).FontSize(9.5).Color(tok.TextFaint).Bold()
-										})
-									}
-								})
-								if tRow.Clicked() {
-									a.openThreadByID(thread.ID, true)
-								}
+						if expanded {
+							for _, th := range archivedThreads {
+								a.drawSidebarThreadRow(tok, th)
 							}
 						}
 					}
@@ -885,12 +926,7 @@ func (a *App) drawSidebar(tok views.Tokens) {
 
 		// Compact bottom utility footer.
 		v.Row().Height(1).FillWidth().Background(tok.Border)
-		v.Row().Height(36).PadX(8).Gap(2).Items(v.Center).Children(func() {
-			v.Row().Size(6, 6).Radius(999).Background(tok.Green)
-			v.Text("MCP").FontSize(11).Color(tok.TextMuted).PadLeft(3)
-			if v.Button("引导").XSmall().Ghost().Clicked() {
-				a.activateTab("onboarding")
-			}
+		v.Row().Height(36).PadX(8).Gap(4).Items(v.Center).Children(func() {
 			v.Spacer()
 			if v.Button("").Icon(views.IconSearch).IconOnly().XSmall().Ghost().Tooltip("命令面板 (" + views.ShortcutHint(views.ActionCommandPalette) + ")").Clicked() {
 				a.m.palette.Open = true
@@ -924,6 +960,151 @@ func (a *App) threadOutputBadge(th views.Thread) string {
 		}
 	}
 	return ""
+}
+
+func threadMatchesFilter(th views.Thread, lowerQuery string) bool {
+	if strings.Contains(strings.ToLower(th.Title), lowerQuery) {
+		return true
+	}
+	for _, msg := range th.Messages {
+		if strings.Contains(strings.ToLower(msg.Text), lowerQuery) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) drawSidebarThreadRow(tok views.Tokens, thread views.Thread) {
+	tActive := a.m.active == "thread" && a.m.thread.ThreadID == thread.ID
+	tBg := tok.Rail
+	tFg := tok.TextMuted
+	if thread.Archived {
+		tFg = tok.TextFaint
+	}
+	if tActive {
+		tBg = tok.Active
+		tFg = tok.Text
+	}
+	icon := views.IconFileText
+	iconCol := tok.TextFaint
+	if thread.Pinned {
+		icon = views.IconPin
+		iconCol = tok.Accent
+	} else if thread.Archived {
+		icon = views.IconArchive
+	}
+	outKind := a.threadOutputBadge(thread)
+	title := orDefaultStr(thread.Title, "新对话")
+	v.Key("th:" + thread.ID)
+	tRow := v.Row().Background(tBg).Radius(6).PadSides(4, 4, 4, 8).Gap(5).Items(v.Center).Hit(v.ID(), title).Children(func() {
+		v.Icon(icon).Size(12, 12).Color(iconCol)
+		tTxt := v.Text(views.TruncateLabel(title, 14)).FontSize(12).Color(tFg).Grow(1).Shrink(1).Ellipsis()
+		if tActive {
+			tTxt.Bold()
+		}
+		if outKind != "" {
+			v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(4).PadX(4).PadY(1).Children(func() {
+				v.Text(outKind).FontSize(9.5).Color(tok.TextFaint).Bold()
+			})
+		}
+		v.Key("th-more:" + thread.ID)
+		moreBtn := v.Button("").Icon(views.IconMore).IconOnly().XSmall().Ghost().Tooltip("对话操作")
+		if moreBtn.Clicked() {
+			if a.m.threadMenuOpen && a.m.threadMenuID == thread.ID {
+				a.m.threadMenuOpen = false
+				a.m.threadMenuID = ""
+			} else {
+				a.m.threadMenuID = thread.ID
+				a.m.threadMenuOpen = true
+			}
+		}
+		if a.m.threadMenuID == thread.ID {
+			v.Menu(moreBtn, &a.m.threadMenuOpen, func(menu *v.MenuItems) {
+				a.renderThreadContextMenu(menu, thread)
+			})
+		}
+	})
+	if tRow.Clicked() {
+		a.openThreadByID(thread.ID, true)
+	}
+	v.ContextMenu(tRow, func(menu *v.MenuItems) {
+		a.renderThreadContextMenu(menu, thread)
+	})
+}
+
+func (a *App) renderThreadContextMenu(menu *v.MenuItems, th views.Thread) {
+	if menu.Item("重命名").Icon(views.IconEdit).Clicked() {
+		a.openRenameThreadModal(th.ID)
+	}
+	pinLabel := "置顶对话"
+	if th.Pinned {
+		pinLabel = "取消置顶"
+	}
+	if menu.Item(pinLabel).Icon(views.IconPin).Clicked() {
+		a.toggleThreadPinned(th.ID)
+	}
+	archLabel := "归档对话"
+	if th.Archived {
+		archLabel = "取消归档"
+	}
+	if menu.Item(archLabel).Icon(views.IconArchive).Clicked() {
+		a.toggleThreadArchived(th.ID)
+	}
+	if menu.Item("导出 Markdown").Icon(views.IconDownload).Disabled(len(th.Messages) == 0).Clicked() {
+		a.exportThread(th.ID)
+	}
+	menu.Separator()
+	if menu.Item("删除对话").Icon(views.IconTrash).Destructive().Clicked() {
+		a.openDeleteThreadModal(th.ID)
+	}
+}
+
+func (a *App) drawThreadModals(tok views.Tokens) {
+	if a.m.renameThreadOpen {
+		submitRename := func() {
+			title := strings.TrimSpace(a.m.renameThreadInput)
+			if title == "" {
+				return
+			}
+			id := a.m.renameThreadID
+			a.m.renameThreadOpen = false
+			a.renameThread(id, title)
+		}
+		v.Modal(&a.m.renameThreadOpen, "重命名对话", v.ModalSpec{Width: 420}, func() {
+			v.Column().FillWidth().Gap(8).Children(func() {
+				v.Text("输入新的对话标题").FontSize(12).Color(tok.TextMuted)
+				v.Key("rename-thread-input")
+				field := v.TextField(&a.m.renameThreadInput, "对话标题", "例如：柏拉图与亚里士多德理念论对比").FillWidth()
+				if field.Submitted() {
+					submitRename()
+				}
+			})
+		}, func() {
+			if v.Button("取消").Small().Ghost().Clicked() {
+				a.m.renameThreadOpen = false
+			}
+			if v.Button("保存").Icon(views.IconCheck).Small().Disabled(strings.TrimSpace(a.m.renameThreadInput) == "").Clicked() {
+				submitRename()
+			}
+		})
+	}
+	if a.m.deleteThreadOpen {
+		v.Modal(&a.m.deleteThreadOpen, "删除对话", v.ModalSpec{Width: 420}, func() {
+			v.Column().FillWidth().Gap(8).Children(func() {
+				v.Wrap("确认删除对话「" + views.TruncateLabel(orDefaultStr(a.m.deleteThreadTitle, "新对话"), 36) + "」？").FontSize(13.5).Bold().Color(tok.Text)
+				v.Wrap("删除后对话记录无法恢复；已保存为 Wiki 的笔记与已生成的产出文件会保留。").FontSize(12).Color(tok.TextMuted)
+			})
+		}, func() {
+			if v.Button("取消").Small().Ghost().Clicked() {
+				a.m.deleteThreadOpen = false
+			}
+			if v.Button("确认删除").Small().Danger().Clicked() {
+				id := a.m.deleteThreadID
+				a.m.deleteThreadOpen = false
+				a.deleteThread(id)
+			}
+		})
+	}
 }
 
 func orDefaultStr(s, fallback string) string {
@@ -999,6 +1180,18 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnPinCite: func(anchorID string) {
 				a.pinWikiCitation(anchorID)
 			},
+			OnCreatePage: func(title, pageType, body string) {
+				a.createWikiPage(title, pageType, body)
+			},
+			OnRenamePage: func(slug, newTitle string) {
+				a.renameWikiPage(slug, newTitle)
+			},
+			OnDeletePage: func(slug string) {
+				a.deleteWikiPage(slug)
+			},
+			OnExportPage: func(slug string) {
+				a.exportWikiPage(slug)
+			},
 		})
 
 	case "map":
@@ -1051,6 +1244,12 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnSaveMD: func(id, md string) {
 				a.saveOutputMarkdown(id, md)
 			},
+			OnSaveDoc: func(doc views.OutputDoc) {
+				a.saveOutputDoc(doc)
+			},
+			OnRenameDoc: func(id, title string) {
+				a.renameOutput(id, title)
+			},
 			OnExportDoc: func(doc views.OutputDoc) {
 				a.exportOutputDoc(doc)
 			},
@@ -1066,12 +1265,18 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnDeleteDoc: func(id string) {
 				a.deleteOutput(id)
 			},
+			OnRevealPath: func(path string) {
+				a.revealPath(path)
+			},
 		})
 
 	case "health":
 		views.RenderHealth(tok, &a.m.health, views.HealthActions{
 			OnRunBuild: func(mode, budgetUSD string, dryRun bool) {
 				a.runBuildAsync(mode, budgetUSD, dryRun)
+			},
+			OnCancelBuild: func() {
+				a.cancelBuild()
 			},
 			OnReindex: func() {
 				a.runReindexAsync()
@@ -1088,8 +1293,17 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnResolveReview: func(anchorID string, accept bool) {
 				a.resolveReviewAnchor(anchorID, accept)
 			},
+			OnResolveAllReviews: func() {
+				a.resolveAllReviewAnchors()
+			},
 			OnJumpReview: func(anchorID string) {
 				a.jumpToReviewAnchor(anchorID)
+			},
+			OnAddCuration: func(kind, termA, termB string) {
+				a.addCurationRule(kind, termA, termB)
+			},
+			OnDeleteCuration: func(kind, title string) {
+				a.deleteCurationRule(kind, title)
 			},
 		})
 
@@ -1122,8 +1336,8 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			},
 			OnToggleInspector: func() {
 				a.m.inspector.Open = !a.m.inspector.Open
-				if a.m.inspector.Open {
-					a.m.inspector.Tab = "backlinks"
+				if a.m.inspector.Open && a.m.inspector.Tab == "" {
+					a.m.inspector.Tab = "annotations"
 				}
 			},
 			OnSelectPassage: func(index int, selectedText string) {
@@ -1177,6 +1391,28 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnCompareSelectWiki: func(slug string) {
 				a.selectReaderCompareWiki(slug)
 			},
+			OnToggleBookmark: func() {
+				a.toggleBookmark()
+			},
+			OnJumpBookmark: func(bm views.Bookmark) {
+				a.jumpToBookmark(bm)
+			},
+			OnDeleteBookmark: func(id string) {
+				a.deleteBookmark(id)
+			},
+			OnOrganizeBook: func() {
+				if a.m.reader.BookID == "" {
+					return
+				}
+				a.m.library.OrganizeTargetIDs = []string{a.m.reader.BookID}
+				a.m.library.OrganizeTargetLabel = views.FormatBookTitle(views.TruncateLabel(a.m.reader.BookTitle, 24))
+				if a.m.library.OrganizeMode == "" {
+					a.m.library.OrganizeMode = "preview"
+				}
+				a.m.library.OrganizeEstimate = ""
+				a.m.library.OrganizeModalOpen = true
+				a.activateTab("library")
+			},
 		})
 
 	case "thread":
@@ -1211,6 +1447,55 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnClearEvidence: func() {
 				a.clearThreadEvidence()
 			},
+			OnRenameThread: func() {
+				if a.m.thread.ThreadID != "" {
+					a.openRenameThreadModal(a.m.thread.ThreadID)
+				}
+			},
+			OnTogglePin: func() {
+				if a.m.thread.ThreadID != "" {
+					a.toggleThreadPinned(a.m.thread.ThreadID)
+				}
+			},
+			OnToggleArchive: func() {
+				if a.m.thread.ThreadID != "" {
+					a.toggleThreadArchived(a.m.thread.ThreadID)
+				}
+			},
+			OnExportThread: func() {
+				if a.m.thread.ThreadID != "" {
+					a.exportThread(a.m.thread.ThreadID)
+				}
+			},
+			OnDeleteThread: func() {
+				if a.m.thread.ThreadID != "" {
+					a.openDeleteThreadModal(a.m.thread.ThreadID)
+				}
+			},
+			OnCopyMessage: func(msg views.ThreadMessage) {
+				a.copyThreadMessage(msg)
+			},
+			OnRegenerateLast: func() {
+				a.regenerateLastThreadTurn()
+			},
+			OnEditAndRerun: func(msgID, newPrompt string) {
+				a.editAndRerunThreadMessage(msgID, newPrompt)
+			},
+			OnDeleteTurn: func(msgID string) {
+				a.deleteThreadTurn(msgID)
+			},
+			OnDepthChange: func(depth string) {
+				a.persistCurrentThreadContext()
+			},
+			OnModelChange: func(model string) {
+				a.persistCurrentThreadContext()
+			},
+			OnScopeChanged: func() {
+				a.persistCurrentThreadContext()
+			},
+			OnClearFocusScope: func() {
+				a.clearFocusScope()
+			},
 		})
 
 	case "onboarding":
@@ -1223,7 +1508,7 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 					a.applyMagpie(0)
 					a.m.onboarding.HasModels = true
 				} else {
-					a.m.toasts.Show("未找到 Magpie 配置", "请手动前往设置填写", v.ToastInfo)
+					a.m.toasts.Show("未找到本机已有配置", "请前往设置手动填写模型信息", v.ToastInfo)
 				}
 			},
 			OnOpenSettings: func() {
@@ -1247,6 +1532,12 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnSwitchLibrary: func() {
 				a.openLibraryPicker()
 			},
+			OnSelectLibrary: func(dir string) {
+				a.switchLibrary(dir)
+			},
+			OnCreateLibrary: func(name, dir string) {
+				a.createNewLibrary(name, dir)
+			},
 			OnApplyMagpie: func(idx int) {
 				a.applyMagpie(idx)
 			},
@@ -1259,8 +1550,14 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnExportHTML: func() {
 				a.exportKnowledgeAsync("html")
 			},
+			OnRevealPath: func(path string) {
+				a.revealPath(path)
+			},
 			OnOpenHealth: func() {
 				a.activateTab("health")
+			},
+			OnOpenOnboarding: func() {
+				a.activateTab("onboarding")
 			},
 			OnCheckUpdates: func() {
 				a.CheckForUpdatesAsync(false)
@@ -1421,6 +1718,19 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnOpenOCRPlugins: func() {
 				a.openOCRPlugins()
 			},
+			OnOrganizeBooks: func(bookIDs []string, mode string, dryRun bool) {
+				a.runBuildForBooksAsync(bookIDs, mode, a.m.health.BudgetUSD, dryRun)
+			},
+			OnCancelBuild: func() {
+				a.cancelBuild()
+			},
+			OnOpenModelSettings: func() {
+				a.m.settings.Category = "models"
+				a.activateTab("settings")
+			},
+			OnOpenWiki: func() {
+				a.activateTab("wiki")
+			},
 		})
 	}
 }
@@ -1446,32 +1756,56 @@ func (a *App) scopedBookCount() int {
 }
 
 func (a *App) drawStatusBar(tok views.Tokens) {
-	bookSummary := fmt.Sprintf("%d 书", len(a.m.library.Books))
+	bookSummary := fmt.Sprintf("%d 本书", len(a.m.library.Books))
 	if a.m.library.FocusActive {
-		bookSummary = fmt.Sprintf("%d/%d 书（专注：%s）", a.scopedBookCount(), len(a.m.library.Books), views.TruncateLabel(orDefaultStr(a.m.library.FocusLabel, "范围"), 12))
+		bookSummary = fmt.Sprintf("%d/%d 本书（筛选：%s）", a.scopedBookCount(), len(a.m.library.Books), views.TruncateLabel(orDefaultStr(a.m.library.FocusLabel, "范围"), 12))
 	}
-	summary := fmt.Sprintf("%s · %s · %d Wiki · %d 产出",
-		views.TruncateLabel(orDefaultStr(a.m.library.LibraryName, "书库"), 18),
+	summary := fmt.Sprintf("%s · %d 篇 Wiki · %d 份产出",
 		bookSummary,
 		len(a.m.wiki.Items),
 		len(a.m.outputs.Items),
 	)
-	vecDot := tok.Green
-	if !a.m.health.VectorOK {
-		vecDot = tok.Amber
+	if len(a.m.libraries) > 1 {
+		summary = views.TruncateLabel(orDefaultStr(a.m.library.LibraryName, "书库"), 18) + " · " + summary
 	}
 	v.Row().Height(28).Background(tok.Rail).PadX(12).Gap(10).Items(v.Center).Children(func() {
 		v.Text(summary).FontSize(11).Color(tok.TextMuted)
-		v.Row().Width(1).Height(12).Background(tok.Border)
-		v.Key("vec-status")
-		vecRow := v.Row().Gap(5).Items(v.Center).Hit(v.ID(), "VectorSpace").Children(func() {
-			views.StatusDot(vecDot)
-			v.Text("VectorSpace").FontSize(11).Color(tok.TextMuted)
-		})
-		if vecRow.Clicked() {
-			a.activateTab("health")
+		if !a.m.health.VectorOK {
+			v.Row().Width(1).Height(12).Background(tok.Border)
+			v.Key("vec-alert")
+			vecRow := v.Row().Background(tok.WarnBg).Radius(999).PadX(8).PadY(2).Gap(5).Items(v.Center).Hit(v.ID(), "语义索引待更新").Children(func() {
+				views.StatusDot(tok.Amber)
+				v.Text("语义索引待更新").FontSize(10.5).Bold().Color(tok.WarnFg)
+			})
+			if vecRow.Clicked() {
+				a.activateTab("health")
+			}
+		}
+		if len(a.m.health.ReviewItems) > 0 {
+			v.Key("review-alert")
+			revLabel := fmt.Sprintf("%d 处引文待复核", len(a.m.health.ReviewItems))
+			revRow := v.Row().Background(tok.WarnBg).Radius(999).PadX(8).PadY(2).Gap(5).Items(v.Center).Hit(v.ID(), revLabel).Children(func() {
+				views.StatusDot(tok.Amber)
+				v.Text(revLabel).FontSize(10.5).Bold().Color(tok.WarnFg)
+			})
+			if revRow.Clicked() {
+				a.activateTab("health")
+			}
 		}
 		v.Spacer()
+		if a.m.health.Building {
+			v.Key("build-status-progress")
+			pct := int(a.m.health.BuildProgress * 100)
+			if pct < 0 {
+				pct = 0
+			} else if pct > 100 {
+				pct = 100
+			}
+			v.Text(fmt.Sprintf("整理中 %d%% · %s", pct, views.TruncateLabel(orDefaultStr(a.m.health.BuildStage, "处理中"), 24))).FontSize(11).Color(tok.AccentText)
+			if v.Button("停止").XSmall().Ghost().Tooltip("停止 AI 整理").Clicked() {
+				a.cancelBuild()
+			}
+		}
 		if a.m.updater.status == "available" {
 			v.Key("update-pill")
 			uRow := v.Row().Background(tok.AccentSoft).Border(1, tok.Accent).Radius(999).PadX(8).PadY(2).Hit(v.ID(), "更新可用").Children(func() {
@@ -1490,6 +1824,11 @@ func (a *App) drawStatusBar(tok views.Tokens) {
 			}
 		}
 		v.Text(views.TruncateLabel(a.m.status, 42)).FontSize(11).Color(tok.TextMuted)
+		if strings.TrimSpace(a.m.lastExportPath) != "" {
+			if v.Button("打开目录").XSmall().Ghost().Tooltip(a.m.lastExportPath).Clicked() {
+				a.revealPath(a.m.lastExportPath)
+			}
+		}
 		v.Key("cmd-palette-hint")
 		cmdBtn := v.Row().Hit(v.ID(), "命令面板").Children(func() {
 			views.Keycap(tok, views.ShortcutHint(views.ActionCommandPalette))
@@ -1727,6 +2066,69 @@ func (a *App) deleteAnnotation(id string) {
 	a.m.toasts.Show("已删除批注", "", v.ToastSuccess)
 }
 
+func (a *App) editAnnotation(id, note string) {
+	note = strings.TrimSpace(note)
+	if id == "" || note == "" {
+		return
+	}
+	idx := -1
+	for i := range a.m.workspace.Annotations {
+		if a.m.workspace.Annotations[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	next := append([]views.Annotation(nil), a.m.workspace.Annotations...)
+	next[idx].Note = note
+	next[idx].UpdatedAt = views.NowStamp()
+	if err := a.persistBookAnnotations(next[idx].BookID, next); err != nil {
+		a.m.status = "编辑批注失败：" + err.Error()
+		a.m.toasts.Show("编辑批注失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.workspace.Annotations = next
+	a.syncReaderAnnotations()
+	a.m.toasts.Show("已更新批注", "", v.ToastSuccess)
+}
+
+func (a *App) jumpToAnnotation(ann views.Annotation) {
+	blockID := ""
+	if ann.Anchor != nil && ann.Anchor.BlockID != "" {
+		blockID = ann.Anchor.BlockID
+	}
+	a.openReaderAt(ann.BookID, ann.SectionID, ann.Quote, blockID, true)
+}
+
+func (a *App) exportAnnotations(allBooks bool) {
+	if a.svc == nil || a.svc.Lib == nil {
+		a.m.toasts.Show("导出失败", "未打开书库", v.ToastError)
+		return
+	}
+	anns := a.m.inspector.Annotations
+	title := views.FormatBookTitle(orDefaultStr(a.m.reader.BookTitle, a.m.reader.BookID)) + " 批注"
+	fileName := "annotations-" + orDefaultStr(a.m.reader.BookID, "book") + ".md"
+	if allBooks {
+		anns = a.m.workspace.Annotations
+		title = "全书库阅读批注"
+		fileName = "annotations-all.md"
+	}
+	if len(anns) == 0 {
+		return
+	}
+	outPath := filepath.Join(a.svc.Lib.Root, "export", "annotations", fileName)
+	if err := views.ExportAnnotationsFile(title, anns, a.m.inspector.BookTitles, outPath); err != nil {
+		a.m.status = "导出批注失败：" + err.Error()
+		a.m.toasts.Show("导出失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.lastExportPath = outPath
+	a.m.status = "已导出批注：" + outPath
+	a.m.toasts.Show("已导出批注 Markdown", fileName, v.ToastSuccess)
+}
+
 func (a *App) syncReaderAnnotations() {
 	bookID := a.m.reader.BookID
 	sectionID := a.m.reader.SectionID
@@ -1737,6 +2139,102 @@ func (a *App) syncReaderAnnotations() {
 		}
 	}
 	a.m.inspector.Annotations = anns
+	a.m.inspector.AllAnnotations = append([]views.Annotation(nil), a.m.workspace.Annotations...)
+	titles := make(map[string]string, len(a.m.library.Books))
+	for _, b := range a.m.library.Books {
+		titles[b.ID] = b.Title
+	}
+	a.m.inspector.BookTitles = titles
+	a.syncBookmarksView()
+}
+
+func (a *App) syncBookmarksView() {
+	a.m.reader.Bookmarks = append([]views.Bookmark(nil), a.m.bookmarks.Items...)
+	cur := false
+	for _, bm := range a.m.bookmarks.Items {
+		if bm.BookID == a.m.reader.BookID && bm.SectionID == a.m.reader.SectionID {
+			cur = true
+			break
+		}
+	}
+	a.m.reader.CurrentBookmarked = cur
+}
+
+func (a *App) toggleBookmark() {
+	if a.svc == nil || a.svc.Lib == nil || a.m.reader.BookID == "" || a.m.reader.SectionID == "" {
+		return
+	}
+	old := a.m.bookmarks
+	foundIdx := -1
+	for i, bm := range old.Items {
+		if bm.BookID == a.m.reader.BookID && bm.SectionID == a.m.reader.SectionID {
+			foundIdx = i
+			break
+		}
+	}
+	if foundIdx >= 0 {
+		a.m.bookmarks.Items = append(append([]views.Bookmark(nil), old.Items[:foundIdx]...), old.Items[foundIdx+1:]...)
+		a.m.bookmarks.UpdatedAt = views.NowStamp()
+		if err := views.SaveBookmarks(a.svc.Lib.Root, &a.m.bookmarks); err != nil {
+			a.m.bookmarks = old
+			a.m.toasts.Show("更新书签失败", err.Error(), v.ToastError)
+			return
+		}
+		a.syncBookmarksView()
+		a.m.toasts.Show("已取消书签", orDefaultStr(a.m.reader.SectionTitle, a.m.reader.SectionID), v.ToastInfo)
+		return
+	}
+	bm := views.Bookmark{
+		ID:           workspace.NewID("bm"),
+		BookID:       a.m.reader.BookID,
+		BookTitle:    a.m.reader.BookTitle,
+		SectionID:    a.m.reader.SectionID,
+		SectionTitle: a.m.reader.SectionTitle,
+		PassageIdx:   a.m.reader.SelectedPassage,
+		Label:        orDefaultStr(a.m.reader.SectionTitle, a.m.reader.SectionID),
+		CreatedAt:    views.NowStamp(),
+	}
+	a.m.bookmarks.Items = append([]views.Bookmark{bm}, old.Items...)
+	a.m.bookmarks.UpdatedAt = views.NowStamp()
+	if err := views.SaveBookmarks(a.svc.Lib.Root, &a.m.bookmarks); err != nil {
+		a.m.bookmarks = old
+		a.m.toasts.Show("保存书签失败", err.Error(), v.ToastError)
+		return
+	}
+	a.syncBookmarksView()
+	a.m.toasts.Show("已收藏书签", bm.Label, v.ToastSuccess)
+}
+
+func (a *App) jumpToBookmark(bm views.Bookmark) {
+	a.openReaderAt(bm.BookID, bm.SectionID, "", "", true)
+	if bm.PassageIdx > 0 && bm.PassageIdx < len(a.m.reader.Passages) {
+		a.jumpToReaderPassage(bm.PassageIdx)
+	}
+}
+
+func (a *App) deleteBookmark(id string) {
+	if a.svc == nil || a.svc.Lib == nil || id == "" {
+		return
+	}
+	old := a.m.bookmarks
+	next := make([]views.Bookmark, 0, len(old.Items))
+	for _, bm := range old.Items {
+		if bm.ID != id {
+			next = append(next, bm)
+		}
+	}
+	if len(next) == len(old.Items) {
+		return
+	}
+	a.m.bookmarks.Items = next
+	a.m.bookmarks.UpdatedAt = views.NowStamp()
+	if err := views.SaveBookmarks(a.svc.Lib.Root, &a.m.bookmarks); err != nil {
+		a.m.bookmarks = old
+		a.m.toasts.Show("删除书签失败", err.Error(), v.ToastError)
+		return
+	}
+	a.syncBookmarksView()
+	a.m.toasts.Show("已删除书签", "", v.ToastInfo)
 }
 
 func (a *App) selectPassage(index int, selectedText string) {
@@ -1807,6 +2305,7 @@ func (a *App) renderReaderPageAsync(pageIndex int) {
 	go func() {
 		defer done()
 		data, w, h, err := svc.RenderBookPage(ctx, bookID, pageIndex, 200)
+		canceled := ctx.Err() != nil
 		var bmp gfx.Bitmap
 		var decErr error
 		if err == nil {
@@ -1819,7 +2318,7 @@ func (a *App) renderReaderPageAsync(pageIndex int) {
 			pv := views.PagePreviewState{BookID: bookID, PageIndex: pageIndex, Zoom: prevZoom}
 			switch {
 			case err != nil:
-				if ctx.Err() != nil {
+				if canceled {
 					pv.Error = "原页渲染已取消"
 				} else {
 					pv.Error = err.Error()
@@ -1990,6 +2489,7 @@ func (a *App) verifyOutputDoc(doc views.OutputDoc) {
 		return
 	}
 	st.Valid = report.Valid
+	var anchorIDs []string
 	for _, it := range report.Items {
 		st.Items = append(st.Items, views.CitationCheckItem{
 			AnchorID:  it.AnchorID,
@@ -1998,7 +2498,13 @@ func (a *App) verifyOutputDoc(doc views.OutputDoc) {
 			PageLabel: it.PageLabel,
 			Exact:     it.Exact,
 		})
+		anchorIDs = append(anchorIDs, it.AnchorID)
 	}
+	anchorIDs = append(anchorIDs, doc.Cites...)
+	for _, sl := range doc.Slides {
+		anchorIDs = append(anchorIDs, sl.Cites...)
+	}
+	a.m.outputs.AnchorLabels = a.resolveAnchorLabels(context.Background(), anchorIDs)
 	a.m.outputs.Verify = st
 }
 
@@ -3276,6 +3782,197 @@ func (a *App) removeMachinePlugin(id string) {
 	a.m.toasts.Show("已移除解析器", id, v.ToastSuccess)
 }
 
+func (a *App) saveOutputDoc(doc views.OutputDoc) {
+	if a.svc == nil || a.svc.Lib == nil {
+		a.m.toasts.Show("保存产出失败", "未打开书库", v.ToastError)
+		return
+	}
+	for i := range a.m.workspace.Outputs {
+		if a.m.workspace.Outputs[i].ID != doc.ID {
+			continue
+		}
+		updated := doc
+		updated.Version = a.m.workspace.Outputs[i].Version
+		updated.UpdatedAt = views.NowStamp()
+		if err := views.SaveOutput(a.svc.Lib.Root, &updated); err != nil {
+			a.m.status = "保存产出失败：" + err.Error()
+			a.m.toasts.Show("保存产出失败", err.Error(), v.ToastError)
+			return
+		}
+		a.m.workspace.Outputs[i] = updated
+		a.m.outputs.Items = a.m.workspace.Outputs
+		a.rebuildPaletteResults()
+		a.m.toasts.Show("产出已保存", views.TruncateLabel(updated.Title, 24), v.ToastSuccess)
+		return
+	}
+	a.m.toasts.Show("保存产出失败", "未找到产出："+doc.ID, v.ToastError)
+}
+
+func (a *App) renameOutput(id, title string) {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return
+	}
+	for i := range a.m.workspace.Outputs {
+		if a.m.workspace.Outputs[i].ID == id {
+			doc := a.m.workspace.Outputs[i]
+			doc.Title = title
+			a.saveOutputDoc(doc)
+			return
+		}
+	}
+}
+
+func (a *App) createWikiPage(title, pageType, body string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		a.m.toasts.Show("创建失败", "未打开书库", v.ToastError)
+		return
+	}
+	pg, err := a.svc.CreateWikiPage(context.Background(), title, pageType, body)
+	if err != nil {
+		a.m.status = "创建 Wiki 失败：" + err.Error()
+		a.m.toasts.Show("创建 Wiki 失败", err.Error(), v.ToastError)
+		return
+	}
+	a.loadWikiDirectory()
+	a.rebuildPaletteResults()
+	if pg != nil {
+		a.openWikiPage(pg.Slug, true)
+		a.m.toasts.Show("已创建 Wiki 页面", pg.Frontmatter.Title, v.ToastSuccess)
+	}
+}
+
+func (a *App) renameWikiPage(slug, newTitle string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		a.m.toasts.Show("重命名失败", "未打开书库", v.ToastError)
+		return
+	}
+	pg, err := a.svc.RenameWikiPage(context.Background(), slug, newTitle)
+	if err != nil {
+		a.m.status = "重命名 Wiki 失败：" + err.Error()
+		a.m.toasts.Show("重命名失败", err.Error(), v.ToastError)
+		return
+	}
+	a.loadWikiDirectory()
+	a.rebuildPaletteResults()
+	if pg != nil {
+		a.selectWikiPage(pg.Slug)
+		a.m.toasts.Show("已重命名 Wiki 页面", pg.Frontmatter.Title, v.ToastSuccess)
+	}
+}
+
+func (a *App) deleteWikiPage(slug string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		a.m.toasts.Show("删除失败", "未打开书库", v.ToastError)
+		return
+	}
+	if err := a.svc.DeleteWikiPage(context.Background(), slug); err != nil {
+		a.m.status = "删除 Wiki 失败：" + err.Error()
+		a.m.toasts.Show("删除失败", err.Error(), v.ToastError)
+		return
+	}
+	delete(a.m.wikiTabs, "wiki:"+slug)
+	a.m.wiki.Slug = ""
+	a.m.wiki.Title = ""
+	a.m.wiki.Markdown = ""
+	a.m.wiki.EditBody = ""
+	a.m.wiki.Mode = "read"
+	a.m.wiki.Editing = false
+	a.closeTabKey("wiki:" + slug)
+	a.loadWikiDirectory()
+	a.rebuildPaletteResults()
+	a.m.toasts.Show("已删除 Wiki 页面", slug, v.ToastSuccess)
+}
+
+func (a *App) exportWikiPage(slug string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		a.m.toasts.Show("导出失败", "未打开书库", v.ToastError)
+		return
+	}
+	pg := a.m.wikiPages[slug]
+	if pg == nil {
+		pg = a.lookupWikiPage(slug)
+	}
+	if pg == nil {
+		a.m.toasts.Show("导出失败", "未找到页面："+slug, v.ToastError)
+		return
+	}
+	safeName := strings.ReplaceAll(pg.Slug, "/", "-") + ".md"
+	outPath := filepath.Join(a.svc.Lib.Root, "export", "wiki", safeName)
+	if err := views.ExportWikiMarkdownFile(pg.Frontmatter.Title, pg.Slug, pg.Body, outPath); err != nil {
+		a.m.status = "导出 Wiki 失败：" + err.Error()
+		a.m.toasts.Show("导出失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.lastExportPath = outPath
+	a.m.status = "已导出 Wiki：" + outPath
+	a.m.toasts.Show("已导出 Wiki Markdown", safeName, v.ToastSuccess)
+}
+
+func (a *App) resolveAllReviewAnchors() {
+	if a.svc == nil || a.svc.Meta == nil || len(a.m.health.ReviewItems) == 0 {
+		return
+	}
+	ctx := context.Background()
+	resolved := 0
+	for _, item := range a.m.health.ReviewItems {
+		if _, err := a.svc.ResolveNeedsReviewAnchor(ctx, item.AnchorID, true); err == nil {
+			resolved++
+		}
+	}
+	a.refreshAll()
+	a.m.toasts.Show("批量复核完成", fmt.Sprintf("已接受 %d 项待复核锚点", resolved), v.ToastSuccess)
+}
+
+func (a *App) addCurationRule(kind, termA, termB string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		return
+	}
+	ctx := context.Background()
+	var err error
+	switch kind {
+	case "alias":
+		err = a.svc.AddCurationAlias(ctx, termA, termB)
+	case "do_not_merge":
+		err = a.svc.AddCurationDoNotMerge(ctx, termA, termB)
+	default:
+		err = a.svc.AddCurationMerge(ctx, termA, termB)
+	}
+	if err != nil {
+		a.m.health.CurationStatus = "添加失败：" + err.Error()
+		a.m.toasts.Show("添加规则失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.health.NewCurationTermA = ""
+	a.m.health.NewCurationTermB = ""
+	a.m.health.CurationStatus = "已保存规则"
+	a.refreshCurationItems(a.svc.Lib)
+	a.m.toasts.Show("已添加审校规则", termA+" / "+termB, v.ToastSuccess)
+}
+
+func (a *App) deleteCurationRule(kind, title string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		return
+	}
+	if err := a.svc.RemoveCurationRule(context.Background(), kind, title); err != nil {
+		a.m.toasts.Show("删除规则失败", err.Error(), v.ToastError)
+		return
+	}
+	a.refreshCurationItems(a.svc.Lib)
+	a.m.toasts.Show("已删除审校规则", views.TruncateLabel(title, 24), v.ToastInfo)
+}
+
+func (a *App) cancelBuild() {
+	a.mu.Lock()
+	cancel := a.buildCancel
+	a.mu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	a.m.health.BuildStage = "正在停止 AI 整理..."
+}
+
 func (a *App) saveOutputMarkdown(id, md string) {
 	if a.svc == nil || a.svc.Lib == nil {
 		a.m.status = "保存产出失败：未打开书库"
@@ -3456,6 +4153,9 @@ func (a *App) switchLibrary(dir string) {
 	// Clear the previous library's in-memory state before opening the next one.
 	a.m.workspace = views.WorkspaceData{}
 	a.m.pinboard = views.Pinboard{}
+	a.m.bookmarks = views.Bookmarks{}
+	a.m.lastExportPath = ""
+	a.m.settings.ExportLastPath = ""
 	a.m.wiki = views.WikiViewState{TypeFilter: "all"}
 	a.m.wikiPages = map[string]*model.WikiPage{}
 	a.m.readerTabs = map[string]views.ReaderViewState{}
@@ -3477,6 +4177,8 @@ func (a *App) switchLibrary(dir string) {
 	a.m.thread.ThreadID = ""
 	a.m.thread.Title = "新对话"
 	a.m.thread.Messages = nil
+	a.m.thread.Pinned = false
+	a.m.thread.Archived = false
 	a.m.thread.BookNames = nil
 	a.m.thread.SelectedBookID = ""
 	a.m.thread.Busy = false
@@ -3494,6 +4196,19 @@ func (a *App) switchLibrary(dir string) {
 	a.m.thread.ScopeOpen = false
 	a.m.thread.Preflight = nil
 	a.m.thread.QueryRefStatus = map[string]string{}
+	a.m.threadFilterOpen = false
+	a.m.threadFilterQuery = ""
+	a.m.threadMenuID = ""
+	a.m.threadMenuOpen = false
+	a.m.renameThreadOpen = false
+	a.m.renameThreadID = ""
+	a.m.renameThreadInput = ""
+	a.m.deleteThreadOpen = false
+	a.m.deleteThreadID = ""
+	a.m.deleteThreadTitle = ""
+	a.m.settings.ShowNewLib = false
+	a.m.settings.NewLibName = ""
+	a.m.settings.NewLibDir = ""
 	a.m.FocusScope = model.Scope{}
 	a.m.FocusLabel = ""
 	a.m.FocusBookIDs = nil
@@ -3504,6 +4219,9 @@ func (a *App) switchLibrary(dir string) {
 	a.m.library.FocusBookIDs = nil
 	a.m.library.SelectedBookID = ""
 	a.m.library.ClassBookID = ""
+	a.m.library.ClassConfirmDelete = false
+	a.m.library.DeleteBookID = ""
+	a.m.library.DeleteBookTitle = ""
 	a.m.library.ClassTags = nil
 	a.m.library.ClassTagInput = ""
 	a.m.library.ClassProfile = ""
@@ -3584,6 +4302,9 @@ func (a *App) createNewLibrary(name, dir string) {
 	a.m.library.ShowNewLib = false
 	a.m.library.NewLibName = ""
 	a.m.library.NewLibDir = ""
+	a.m.settings.ShowNewLib = false
+	a.m.settings.NewLibName = ""
+	a.m.settings.NewLibDir = ""
 	a.switchLibrary(dir)
 }
 
@@ -3630,12 +4351,13 @@ func (a *App) rebuildWikiPageAsync(slug string) {
 	go func() {
 		defer done()
 		err := eng.RebuildPage(ctx, slug)
+		canceled := ctx.Err() != nil
 		a.post(func() {
 			if a.libGenNow() != gen {
 				return
 			}
 			if err != nil {
-				if ctx.Err() != nil {
+				if canceled {
 					a.m.status = "已取消重编 Wiki"
 					return
 				}
@@ -3677,11 +4399,29 @@ func (a *App) addMergeRule(canonicalSlug, alias string) {
 	}
 	canonical := a.mergeCanonicalName(canonicalSlug)
 	if err := a.svc.AddCurationMerge(context.Background(), canonical, alias); err != nil {
-		a.m.toasts.Show("写入 merges.yaml 失败", err.Error(), v.ToastError)
+		a.m.toasts.Show("保存合并规则失败", err.Error(), v.ToastError)
 		return
 	}
 	a.m.mapState.MergeAlias = ""
-	a.m.toasts.Show("已写入 merges.yaml", fmt.Sprintf("%s → %s", alias, canonical), v.ToastSuccess)
+	a.m.toasts.Show("已添加合并规则", fmt.Sprintf("%s → %s", alias, canonical), v.ToastSuccess)
+}
+
+func (a *App) threadExists(threadID string) bool {
+	for _, th := range a.m.workspace.Threads {
+		if th.ID == threadID {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) findThread(threadID string) (views.Thread, int, bool) {
+	for i, th := range a.m.workspace.Threads {
+		if th.ID == threadID {
+			return th, i, true
+		}
+	}
+	return views.Thread{}, -1, false
 }
 
 func (a *App) saveThreadState(root, threadID, title string, bookIDs []string, messages []views.ThreadMessage) error {
@@ -3692,6 +4432,13 @@ func (a *App) saveThreadState(root, threadID, title string, bookIDs []string, me
 		th := a.m.workspace.Threads[i]
 		th.Title = title
 		th.BookIDs = bookIDs
+		if a.m.thread.ThreadID == threadID {
+			th.Model = strings.TrimSpace(a.m.thread.SelectedModel)
+			th.Depth = strings.TrimSpace(a.m.thread.Depth)
+			th.Scope = cloneModelScope(a.m.thread.Scope)
+			th.ScopeShelfIDs = append([]string(nil), a.m.thread.ScopeShelfIDs...)
+			th.SelectedEvidence = append([]views.QueryRef(nil), a.m.thread.SelectedEvidence...)
+		}
 		th.Messages = append([]views.ThreadMessage(nil), messages...)
 		th.UpdatedAt = views.NowStamp()
 		if root != "" {
@@ -3700,9 +4447,122 @@ func (a *App) saveThreadState(root, threadID, title string, bookIDs []string, me
 			}
 		}
 		a.m.workspace.Threads[i] = th
+		views.SortThreads(a.m.workspace.Threads)
 		return nil
 	}
 	return fmt.Errorf("未找到对话：%s", threadID)
+}
+
+func (a *App) persistCurrentThreadContext() {
+	id := strings.TrimSpace(a.m.thread.ThreadID)
+	if id == "" {
+		return
+	}
+	th, idx, ok := a.findThread(id)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(a.m.thread.SelectedBookID) != "" {
+		th.BookIDs = []string{strings.TrimSpace(a.m.thread.SelectedBookID)}
+	} else {
+		th.BookIDs = nil
+	}
+	th.Model = strings.TrimSpace(a.m.thread.SelectedModel)
+	th.Depth = strings.TrimSpace(a.m.thread.Depth)
+	th.Scope = cloneModelScope(a.m.thread.Scope)
+	th.ScopeShelfIDs = append([]string(nil), a.m.thread.ScopeShelfIDs...)
+	th.SelectedEvidence = append([]views.QueryRef(nil), a.m.thread.SelectedEvidence...)
+	if a.svc != nil && a.svc.Lib != nil {
+		if err := views.SaveThread(a.svc.Lib.Root, &th); err != nil {
+			a.m.toasts.Show("保存会话范围失败", err.Error(), v.ToastError)
+			return
+		}
+	}
+	a.m.workspace.Threads[idx] = th
+	a.saveThreadSnapshot()
+}
+
+func (a *App) editAndRerunThreadMessage(msgID, newPrompt string) {
+	if a.m.thread.Busy || a.m.thread.ThreadID == "" {
+		return
+	}
+	newPrompt = strings.TrimSpace(newPrompt)
+	if newPrompt == "" {
+		return
+	}
+	targetSvc := a.svc
+	if targetSvc == nil || targetSvc.Lib == nil || a.engine == nil {
+		a.m.toasts.Show("无法重跑", "书库或检索引擎未就绪", v.ToastError)
+		return
+	}
+	idx := -1
+	for i, m := range a.m.thread.Messages {
+		if m.ID == msgID && m.Role == "user" {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	bookIDs := []string(nil)
+	if strings.TrimSpace(a.m.thread.SelectedBookID) != "" {
+		bookIDs = []string{strings.TrimSpace(a.m.thread.SelectedBookID)}
+	}
+	scope, scopeSummary, scopeBookIDs := a.threadQueryScope(bookIDs)
+	kept := append([]views.ThreadMessage(nil), a.m.thread.Messages[:idx+1]...)
+	kept[idx].Text = newPrompt
+	kept[idx].ScopeSummary = scopeSummary
+	kept[idx].ScopeBookIDs = append([]string(nil), scopeBookIDs...)
+	kept[idx].CreatedAt = views.NowStamp()
+	if err := a.saveThreadState(targetSvc.Lib.Root, a.m.thread.ThreadID, a.m.thread.Title, bookIDs, kept); err != nil {
+		a.m.status = "保存对话失败：" + err.Error()
+		a.m.toasts.Show("保存对话失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.thread.Messages = kept
+	history := buildAgentHistory(kept[:idx])
+	a.m.thread.RequestTurnJump(countUserTurns(kept) - 1)
+	a.launchThreadTurn(newPrompt, history, a.m.thread.OutputMode, a.m.thread.SelectedModel, bookIDs, scope, scopeSummary, scopeBookIDs)
+}
+
+func (a *App) deleteThreadTurn(msgID string) {
+	if a.m.thread.Busy || a.m.thread.ThreadID == "" || msgID == "" {
+		return
+	}
+	msgs := a.m.thread.Messages
+	idx := -1
+	for i, m := range msgs {
+		if m.ID == msgID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	end := idx + 1
+	if msgs[idx].Role == "user" && end < len(msgs) && msgs[end].Role == "assistant" {
+		end++
+	}
+	next := make([]views.ThreadMessage, 0, len(msgs)-(end-idx))
+	next = append(next, msgs[:idx]...)
+	next = append(next, msgs[end:]...)
+	root := ""
+	if a.svc != nil && a.svc.Lib != nil {
+		root = a.svc.Lib.Root
+	}
+	bookIDs := []string(nil)
+	if strings.TrimSpace(a.m.thread.SelectedBookID) != "" {
+		bookIDs = []string{strings.TrimSpace(a.m.thread.SelectedBookID)}
+	}
+	if err := a.saveThreadState(root, a.m.thread.ThreadID, a.m.thread.Title, bookIDs, next); err != nil {
+		a.m.toasts.Show("删除消息失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.thread.Messages = next
+	a.saveThreadSnapshot()
+	a.m.toasts.Show("已删除该轮对话", "", v.ToastInfo)
 }
 
 func (a *App) appendThreadMessage(root, threadID string, msg views.ThreadMessage) ([]views.ThreadMessage, error) {
@@ -3720,9 +4580,278 @@ func (a *App) appendThreadMessage(root, threadID string, msg views.ThreadMessage
 			}
 		}
 		a.m.workspace.Threads[i] = th
+		views.SortThreads(a.m.workspace.Threads)
 		return msgs, nil
 	}
 	return nil, fmt.Errorf("未找到对话：%s", threadID)
+}
+
+func (a *App) openRenameThreadModal(threadID string) {
+	th, _, ok := a.findThread(threadID)
+	if !ok {
+		return
+	}
+	a.m.renameThreadID = threadID
+	a.m.renameThreadInput = orDefaultStr(th.Title, "新对话")
+	a.m.renameThreadOpen = true
+}
+
+func (a *App) openDeleteThreadModal(threadID string) {
+	th, _, ok := a.findThread(threadID)
+	if !ok {
+		return
+	}
+	a.m.deleteThreadID = threadID
+	a.m.deleteThreadTitle = orDefaultStr(th.Title, "新对话")
+	a.m.deleteThreadOpen = true
+}
+
+func (a *App) renameThread(threadID, newTitle string) {
+	title := strings.TrimSpace(newTitle)
+	if title == "" {
+		return
+	}
+	th, idx, ok := a.findThread(threadID)
+	if !ok {
+		return
+	}
+	th.Title = title
+	th.UpdatedAt = views.NowStamp()
+	if a.svc != nil && a.svc.Lib != nil {
+		if err := views.SaveThread(a.svc.Lib.Root, &th); err != nil {
+			a.m.status = "重命名对话失败：" + err.Error()
+			a.m.toasts.Show("重命名失败", err.Error(), v.ToastError)
+			return
+		}
+	}
+	a.m.workspace.Threads[idx] = th
+	views.SortThreads(a.m.workspace.Threads)
+	a.applyThreadState(threadID, func(st *views.ThreadViewState) {
+		st.Title = title
+	})
+	a.rebuildPaletteResults()
+	a.m.status = "已重命名对话：" + title
+	a.m.toasts.Show("已重命名对话", views.TruncateLabel(title, 24), v.ToastSuccess)
+}
+
+func (a *App) toggleThreadPinned(threadID string) {
+	th, idx, ok := a.findThread(threadID)
+	if !ok {
+		return
+	}
+	th.Pinned = !th.Pinned
+	if th.Pinned {
+		th.Archived = false
+	}
+	th.UpdatedAt = views.NowStamp()
+	if a.svc != nil && a.svc.Lib != nil {
+		if err := views.SaveThread(a.svc.Lib.Root, &th); err != nil {
+			a.m.status = "更新置顶状态失败：" + err.Error()
+			a.m.toasts.Show("操作失败", err.Error(), v.ToastError)
+			return
+		}
+	}
+	a.m.workspace.Threads[idx] = th
+	views.SortThreads(a.m.workspace.Threads)
+	a.applyThreadState(threadID, func(st *views.ThreadViewState) {
+		st.Pinned = th.Pinned
+		st.Archived = th.Archived
+	})
+	a.rebuildPaletteResults()
+	if th.Pinned {
+		a.m.toasts.Show("已置顶对话", views.TruncateLabel(th.Title, 24), v.ToastInfo)
+	} else {
+		a.m.toasts.Show("已取消置顶", views.TruncateLabel(th.Title, 24), v.ToastInfo)
+	}
+}
+
+func (a *App) toggleThreadArchived(threadID string) {
+	th, idx, ok := a.findThread(threadID)
+	if !ok {
+		return
+	}
+	th.Archived = !th.Archived
+	if th.Archived {
+		th.Pinned = false
+	}
+	th.UpdatedAt = views.NowStamp()
+	if a.svc != nil && a.svc.Lib != nil {
+		if err := views.SaveThread(a.svc.Lib.Root, &th); err != nil {
+			a.m.status = "更新归档状态失败：" + err.Error()
+			a.m.toasts.Show("操作失败", err.Error(), v.ToastError)
+			return
+		}
+	}
+	a.m.workspace.Threads[idx] = th
+	views.SortThreads(a.m.workspace.Threads)
+	a.applyThreadState(threadID, func(st *views.ThreadViewState) {
+		st.Archived = th.Archived
+		st.Pinned = th.Pinned
+	})
+	a.rebuildPaletteResults()
+	if th.Archived {
+		a.m.toasts.Show("已归档对话", views.TruncateLabel(th.Title, 24), v.ToastInfo)
+	} else {
+		a.m.toasts.Show("已取消归档", views.TruncateLabel(th.Title, 24), v.ToastInfo)
+	}
+}
+
+func (a *App) deleteThread(threadID string) {
+	th, idx, ok := a.findThread(threadID)
+	if !ok {
+		return
+	}
+	a.stopThreadQuery(threadID)
+	if a.svc != nil && a.svc.Lib != nil {
+		if err := views.DeleteThread(a.svc.Lib.Root, threadID); err != nil {
+			a.m.status = "删除对话失败：" + err.Error()
+			a.m.toasts.Show("删除失败", err.Error(), v.ToastError)
+			return
+		}
+	}
+	a.m.workspace.Threads = append(a.m.workspace.Threads[:idx], a.m.workspace.Threads[idx+1:]...)
+	tabKey := "thread:" + threadID
+	delete(a.m.threadTabs, tabKey)
+
+	if a.m.threadMenuID == threadID {
+		a.m.threadMenuID = ""
+		a.m.threadMenuOpen = false
+	}
+
+	wasActive := a.m.thread.ThreadID == threadID
+	if wasActive {
+		a.m.thread.ThreadID = ""
+		a.m.thread.Title = "新对话"
+		a.m.thread.Messages = nil
+		a.m.thread.Pinned = false
+		a.m.thread.Archived = false
+		a.m.thread.Busy = false
+		a.m.thread.BusyNote = ""
+		a.m.thread.StreamingText = ""
+		a.m.thread.StreamingModel = ""
+		a.m.thread.StreamingTrace = nil
+		a.m.thread.StreamingActiveTool = ""
+		a.m.thread.OutOfScopeHints = nil
+		a.m.thread.SelectedEvidence = nil
+		a.m.thread.Scope = model.Scope{}
+		a.m.thread.ScopeShelfIDs = nil
+		a.m.thread.Preflight = nil
+		a.m.thread.QueryRefStatus = map[string]string{}
+	}
+
+	// Ensure at least one non-deleted tab remains open if closing the active thread tab.
+	filteredTabs := make([]string, 0, len(a.m.openTabs))
+	for _, t := range a.m.openTabs {
+		if t == tabKey || t == "thread" {
+			continue
+		}
+		filteredTabs = append(filteredTabs, t)
+	}
+	if len(filteredTabs) == 0 {
+		filteredTabs = []string{"library"}
+	}
+	a.m.openTabs = filteredTabs
+	if wasActive && a.m.active == "thread" {
+		a.setActiveTabInternal("library", false)
+	}
+	a.rebuildPaletteResults()
+	a.m.status = "已删除对话：" + orDefaultStr(th.Title, threadID)
+	a.m.toasts.Show("已删除对话", views.TruncateLabel(orDefaultStr(th.Title, threadID), 24), v.ToastSuccess)
+}
+
+func (a *App) anchorLookupForExport() views.AnchorLookupFunc {
+	return func(id string) (string, string, string, bool) {
+		if a.svc == nil || a.svc.Meta == nil {
+			return "", "", "", false
+		}
+		ctx := context.Background()
+		anc, err := a.svc.Meta.GetAnchor(ctx, id)
+		if err != nil || anc == nil {
+			return "", "", "", false
+		}
+		var bookTitle, secPath string
+		if bk, bErr := a.svc.Meta.GetBook(ctx, anc.BookID); bErr == nil && bk != nil {
+			bookTitle = bk.Title
+		}
+		if anc.SectionID != "" {
+			if sec, sErr := a.svc.Meta.GetSection(ctx, anc.SectionID); sErr == nil && sec != nil {
+				secPath = strings.Join(sec.HeadingPath, " / ")
+			}
+		}
+		return bookTitle, secPath, anc.Exact, true
+	}
+}
+
+func (a *App) copyThreadMessage(msg views.ThreadMessage) {
+	text := views.FormatMessageMarkdownWithCitations(msg, a.anchorLookupForExport())
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	if a.page != nil {
+		if cb := a.page.Clipboard(); cb != nil {
+			_ = cb.SetClipboardText(text)
+		}
+	}
+	a.m.status = "已复制回答（含原典引文）"
+	a.m.toasts.Show("已复制回答", "含原典引文脚注", v.ToastSuccess)
+}
+
+func safeThreadFileName(th views.Thread) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(th.Title) {
+		switch {
+		case r == '/' || r == '\\' || r == ':' || r == '*' || r == '?' || r == '"' || r == '<' || r == '>' || r == '|' || unicode.IsControl(r):
+			b.WriteRune('_')
+		case unicode.IsSpace(r):
+			b.WriteRune('-')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	base := strings.Trim(b.String(), "-_.")
+	if rs := []rune(base); len(rs) > 40 {
+		base = string(rs[:40])
+	}
+	if base == "" {
+		return th.ID
+	}
+	return base + "-" + th.ID
+}
+
+func (a *App) exportThread(threadID string) {
+	if a.svc == nil || a.svc.Lib == nil {
+		a.m.toasts.Show("导出失败", "未打开书库", v.ToastError)
+		return
+	}
+	th, _, ok := a.findThread(threadID)
+	if !ok {
+		a.m.toasts.Show("导出失败", "未找到对话", v.ToastError)
+		return
+	}
+	outName := safeThreadFileName(th) + ".md"
+	outPath := filepath.Join(a.svc.Lib.Root, "export", "threads", outName)
+	if err := views.ExportThreadFile(th, outPath, a.anchorLookupForExport()); err != nil {
+		a.m.status = "导出对话失败：" + err.Error()
+		a.m.toasts.Show("导出失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.lastExportPath = outPath
+	a.m.status = "已导出对话：" + outPath
+	a.m.toasts.Show("已导出对话 Markdown", outName, v.ToastSuccess)
+}
+
+func buildAgentHistory(messages []views.ThreadMessage) []agent.HistoryTurn {
+	history := make([]agent.HistoryTurn, 0, len(messages))
+	for _, m := range messages {
+		if m.Role != "user" && m.Role != "assistant" {
+			continue
+		}
+		if m.Role == "assistant" && (m.Failed || strings.HasPrefix(strings.TrimSpace(m.Text), "检索或模型调用失败：")) {
+			continue
+		}
+		history = append(history, agent.HistoryTurn{Role: m.Role, Content: m.Text})
+	}
+	return history
 }
 
 func (a *App) startNewThread() bool {
@@ -3745,8 +4874,11 @@ func (a *App) startNewThread() bool {
 		}
 	}
 	a.m.workspace.Threads = append([]views.Thread{th}, a.m.workspace.Threads...)
+	views.SortThreads(a.m.workspace.Threads)
 	a.m.thread.ThreadID = th.ID
 	a.m.thread.Title = th.Title
+	a.m.thread.Pinned = false
+	a.m.thread.Archived = false
 	a.m.thread.BookNames = nil
 	a.m.thread.SelectedBookID = ""
 	a.m.thread.Messages = nil
@@ -3817,30 +4949,20 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 		}
 	}
 	targetSvc := a.svc
-	targetEngine := a.engine
 	if targetSvc == nil || targetSvc.Lib == nil {
 		a.m.toasts.Show("无法发送", "未打开书库", v.ToastError)
 		return
 	}
-	if targetEngine == nil {
+	if a.engine == nil {
 		a.m.thread.Busy = false
 		a.m.toasts.Show("无法发送", "检索引擎未就绪", v.ToastError)
 		return
 	}
-	targetRoot := targetSvc.Lib.Root
-	targetThreadID := a.m.thread.ThreadID
 	bookIDs := []string(nil)
 	if strings.TrimSpace(bookID) != "" {
 		bookIDs = []string{strings.TrimSpace(bookID)}
 	}
 	scope, scopeSummary, scopeBookIDs := a.threadQueryScope(bookIDs)
-	selectedEvidence := append([]views.QueryRef(nil), a.m.thread.SelectedEvidence...)
-	usedModel := strings.TrimSpace(modelName)
-	if usedModel == "" {
-		usedModel = targetSvc.Lib.Config.LLM.StrongModel
-	}
-	hasOutput := outputMode == "md" || outputMode == "ppt" || outputMode == "outline"
-
 	userMsg := views.ThreadMessage{
 		ID:           workspace.NewID("msg"),
 		Role:         "user",
@@ -3850,27 +4972,81 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 		CreatedAt:    views.NowStamp(),
 	}
 	prevMessages := a.m.thread.Messages
-	history := make([]agent.HistoryTurn, 0, len(prevMessages))
-	for _, m := range prevMessages {
-		if m.Role == "user" || m.Role == "assistant" {
-			history = append(history, agent.HistoryTurn{Role: m.Role, Content: m.Text})
-		}
-	}
+	history := buildAgentHistory(prevMessages)
 	title := a.m.thread.Title
 	if title == "新对话" {
 		title = views.TruncateLabel(prompt, 22)
 	}
 	newMessages := append(append([]views.ThreadMessage(nil), prevMessages...), userMsg)
-	if err := a.saveThreadState(targetRoot, targetThreadID, title, bookIDs, newMessages); err != nil {
+	if err := a.saveThreadState(targetSvc.Lib.Root, a.m.thread.ThreadID, title, bookIDs, newMessages); err != nil {
 		a.m.status = "保存对话失败：" + err.Error()
 		a.m.toasts.Show("保存对话失败", err.Error(), v.ToastError)
 		return
 	}
 	a.m.thread.Title = title
 	a.m.thread.Messages = newMessages
-	a.m.thread.OutOfScopeHints = nil
-	a.m.thread.RequestTurnJump(countUserTurns(newMessages) - 1)
 	a.m.thread.Input = ""
+	a.m.thread.RequestTurnJump(countUserTurns(newMessages) - 1)
+	a.launchThreadTurn(prompt, history, outputMode, modelName, bookIDs, scope, scopeSummary, scopeBookIDs)
+}
+
+func (a *App) regenerateLastThreadTurn() {
+	if a.m.thread.Busy || a.m.thread.ThreadID == "" || len(a.m.thread.Messages) == 0 {
+		return
+	}
+	targetSvc := a.svc
+	if targetSvc == nil || targetSvc.Lib == nil {
+		a.m.toasts.Show("无法重试", "未打开书库", v.ToastError)
+		return
+	}
+	if a.engine == nil {
+		a.m.toasts.Show("无法重试", "检索引擎未就绪", v.ToastError)
+		return
+	}
+	lastUserIdx := -1
+	for i := len(a.m.thread.Messages) - 1; i >= 0; i-- {
+		if a.m.thread.Messages[i].Role == "user" {
+			lastUserIdx = i
+			break
+		}
+	}
+	if lastUserIdx < 0 {
+		return
+	}
+	userMsg := a.m.thread.Messages[lastUserIdx]
+	kept := append([]views.ThreadMessage(nil), a.m.thread.Messages[:lastUserIdx+1]...)
+	bookIDs := []string(nil)
+	if strings.TrimSpace(a.m.thread.SelectedBookID) != "" {
+		bookIDs = []string{strings.TrimSpace(a.m.thread.SelectedBookID)}
+	}
+	scope, scopeSummary, scopeBookIDs := a.threadQueryScope(bookIDs)
+	if err := a.saveThreadState(targetSvc.Lib.Root, a.m.thread.ThreadID, a.m.thread.Title, bookIDs, kept); err != nil {
+		a.m.status = "保存对话失败：" + err.Error()
+		a.m.toasts.Show("保存对话失败", err.Error(), v.ToastError)
+		return
+	}
+	a.m.thread.Messages = kept
+	history := buildAgentHistory(kept[:lastUserIdx])
+	a.m.thread.RequestTurnJump(countUserTurns(kept) - 1)
+	a.launchThreadTurn(userMsg.Text, history, a.m.thread.OutputMode, a.m.thread.SelectedModel, bookIDs, scope, scopeSummary, scopeBookIDs)
+}
+
+func (a *App) launchThreadTurn(prompt string, history []agent.HistoryTurn, outputMode, modelName string, bookIDs []string, scope model.Scope, scopeSummary string, scopeBookIDs []string) {
+	targetSvc := a.svc
+	targetEngine := a.engine
+	if targetSvc == nil || targetSvc.Lib == nil || targetEngine == nil {
+		return
+	}
+	targetRoot := targetSvc.Lib.Root
+	targetThreadID := a.m.thread.ThreadID
+	selectedEvidence := append([]views.QueryRef(nil), a.m.thread.SelectedEvidence...)
+	usedModel := strings.TrimSpace(modelName)
+	if usedModel == "" {
+		usedModel = targetSvc.Lib.Config.LLM.StrongModel
+	}
+	hasOutput := outputMode == "md" || outputMode == "ppt" || outputMode == "outline"
+
+	a.m.thread.OutOfScopeHints = nil
 	a.m.thread.StreamingText = ""
 	a.m.thread.StreamingModel = usedModel
 	a.m.thread.StreamingTrace = nil
@@ -3902,10 +5078,13 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 		var lastFlush time.Time
 		var flushTimer *time.Timer
 		var flushScheduled bool
+		var streamSeq uint64
+		var appliedSeq uint64
 
 		flushDelta := func() {
 			streamMu.Lock()
 			txt := streamBuf.String()
+			seq := streamSeq
 			lastFlush = time.Now()
 			flushScheduled = false
 			streamMu.Unlock()
@@ -3913,6 +5092,10 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 				if a.libGenNow() != gen {
 					return
 				}
+				if seq < appliedSeq {
+					return
+				}
+				appliedSeq = seq
 				a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
 					if st.Busy {
 						st.StreamingText = txt
@@ -3921,6 +5104,7 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 			})
 		}
 
+		maxSteps, maxToolCalls, maxEvidenceRunes := threadDepthBudgets(a.m.thread.Depth)
 		runner := agent.NewRunner(targetSvc.Lib, targetSvc.Meta, targetEngine.Lexical, targetEngine.Vector, targetEngine.Provider, targetEngine)
 		res, err := runner.Run(turnCtx, agent.RunRequest{
 			Question:         prompt,
@@ -3929,6 +5113,9 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 			Scope:            scope,
 			SelectedEvidence: selectedEvidence,
 			Model:            modelName,
+			MaxSteps:         maxSteps,
+			MaxToolCalls:     maxToolCalls,
+			MaxEvidenceRunes: maxEvidenceRunes,
 			OnEvent: func(ev agent.Event) {
 				switch ev.Kind {
 				case agent.EventToolStart:
@@ -3973,12 +5160,17 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 							flushScheduled = false
 						}
 						txt := streamBuf.String()
+						seq := streamSeq
 						lastFlush = time.Now()
 						streamMu.Unlock()
 						a.post(func() {
 							if a.libGenNow() != gen {
 								return
 							}
+							if seq < appliedSeq {
+								return
+							}
+							appliedSeq = seq
 							a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
 								if st.Busy {
 									st.StreamingText = txt
@@ -3998,6 +5190,8 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 						flushTimer.Stop()
 						flushScheduled = false
 					}
+					streamSeq++
+					seq := streamSeq
 					streamBuf.Reset()
 					streamBuf.WriteString(ev.Text)
 					txt := ev.Text
@@ -4007,6 +5201,10 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 						if a.libGenNow() != gen {
 							return
 						}
+						if seq < appliedSeq {
+							return
+						}
+						appliedSeq = seq
 						a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
 							if st.Busy {
 								st.StreamingText = txt
@@ -4022,6 +5220,7 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 			flushTimer.Stop()
 			flushScheduled = false
 		}
+		streamSeq++
 		partialText := strings.TrimSpace(streamBuf.String())
 		traceSnap := append([]views.AgentTraceStep(nil), traceBuf...)
 		streamMu.Unlock()
@@ -4048,6 +5247,9 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 			if a.libGenNow() != gen {
 				return
 			}
+			if !a.threadExists(targetThreadID) {
+				return
+			}
 			a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
 				st.Busy = false
 				st.BusyNote = ""
@@ -4060,15 +5262,18 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 			if errors.Is(err, context.Canceled) {
 				a.m.status = "已停止生成"
 				if partialText != "" {
+					sanitized := pipeline.QuarantineInvalidAnchors(anchor.NormalizeCitationTags(partialText), map[string]bool{})
+					sanitized = pipeline.QuarantineInvalidQRefs(sanitized, map[string]workspace.QueryRef{})
 					assistant := views.ThreadMessage{
-						ID:           workspace.NewID("msg"),
-						Role:         "assistant",
-						Text:         partialText + "\n\n（已停止生成）",
-						Model:        usedModel,
-						ScopeSummary: scopeSummary,
-						ScopeBookIDs: append([]string(nil), scopeBookIDs...),
-						Trace:        traceSnap,
-						CreatedAt:    views.NowStamp(),
+						ID:            workspace.NewID("msg"),
+						Role:          "assistant",
+						Text:          sanitized + "\n\n（已停止生成）",
+						Model:         usedModel,
+						PartialReason: "生成已手动停止，内容未完成原典引文核验",
+						ScopeSummary:  scopeSummary,
+						ScopeBookIDs:  append([]string(nil), scopeBookIDs...),
+						Trace:         traceSnap,
+						CreatedAt:     views.NowStamp(),
 					}
 					if msgs, aErr := a.appendThreadMessage(targetRoot, targetThreadID, assistant); aErr == nil {
 						a.applyThreadState(targetThreadID, func(st *views.ThreadViewState) {
@@ -4088,8 +5293,10 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 				CreatedAt:    views.NowStamp(),
 			}
 			if err != nil {
+				assistant.Failed = true
 				assistant.Text = "检索或模型调用失败：" + err.Error()
 			} else if res == nil {
+				assistant.Failed = true
 				a.m.status = "检索失败：空结果"
 				a.m.toasts.Show("检索失败", "模型返回了空结果", v.ToastError)
 				assistant.Text = "检索或模型调用失败：空结果"
@@ -4107,6 +5314,8 @@ func (a *App) sendThreadQueryAsync(prompt, outputMode, modelName, bookID string)
 				assistant.Cites = cites
 				assistant.QueryRefs = append([]views.QueryRef(nil), res.QueryRefs...)
 				assistant.Trace = append([]views.AgentTraceStep(nil), res.Trace...)
+				assistant.PartialReason = res.PartialReason
+				assistant.SpentUSD = res.SpentUSD
 				if a.m.thread.ThreadID == targetThreadID {
 					a.m.thread.OutOfScopeHints = append([]string(nil), res.OutOfScopeHints...)
 				}
@@ -4203,7 +5412,7 @@ func exportCitationWarning(ver *views.OutputVerifyState) string {
 	if bad == 0 {
 		return ""
 	}
-	return fmt.Sprintf("注意：含 %d 条非 active 引文（待复核/缺失），导出文件已生成，建议核对原典。", bad)
+	return fmt.Sprintf("注意：含 %d 条待复核或失效引文，导出文件已生成，建议核对原典。", bad)
 }
 
 func (a *App) exportOutputMarp(doc views.OutputDoc) {
@@ -4214,10 +5423,10 @@ func (a *App) exportOutputMarp(doc views.OutputDoc) {
 	outDir := filepath.Join(a.svc.Lib.Root, "export", "outputs")
 	outPath := filepath.Join(outDir, doc.ID+".md")
 	if err := views.ExportOutputFile(doc, outPath); err != nil {
-		a.m.status = "导出 Marp Markdown 失败：" + err.Error()
+		a.m.status = "导出幻灯片原稿失败：" + err.Error()
 		a.m.outputs.ExportFeedback = &views.OutputExportFeedback{
 			OutputID: doc.ID,
-			Format:   "Marp Markdown",
+			Format:   "幻灯片原稿 (.md)",
 			OK:       false,
 			Error:    err.Error(),
 		}
@@ -4225,10 +5434,11 @@ func (a *App) exportOutputMarp(doc views.OutputDoc) {
 		return
 	}
 	warn := exportCitationWarning(a.m.outputs.Verify)
-	a.m.status = fmt.Sprintf("已导出 Marp Markdown：%s", outPath)
+	a.m.lastExportPath = outPath
+	a.m.status = fmt.Sprintf("已导出幻灯片原稿：%s", outPath)
 	a.m.outputs.ExportFeedback = &views.OutputExportFeedback{
 		OutputID: doc.ID,
-		Format:   "Marp Markdown",
+		Format:   "幻灯片原稿 (.md)",
 		Path:     outPath,
 		OK:       true,
 		Warning:  warn,
@@ -4266,6 +5476,7 @@ func (a *App) exportOutputPPTX(doc views.OutputDoc) {
 		return
 	}
 	warn := exportCitationWarning(a.m.outputs.Verify)
+	a.m.lastExportPath = outPath
 	a.m.status = fmt.Sprintf("已导出 .pptx：%s", outPath)
 	a.m.outputs.ExportFeedback = &views.OutputExportFeedback{
 		OutputID: doc.ID,
@@ -4277,24 +5488,60 @@ func (a *App) exportOutputPPTX(doc views.OutputDoc) {
 	a.m.toasts.Show("已导出 PPTX", views.TruncateLabel(outPath, 38), v.ToastSuccess)
 }
 
+func threadDepthBudgets(depth string) (maxSteps, maxToolCalls, maxEvidenceRunes int) {
+	switch strings.ToLower(strings.TrimSpace(depth)) {
+	case "fast":
+		return 3, 6, 12000
+	case "deep":
+		return 10, 20, 40000
+	default:
+		return 6, 12, 24000
+	}
+}
+
 func (a *App) runBuildAsync(mode, budgetStr string, dryRun bool) {
+	a.runBuildForBooksAsync(nil, mode, budgetStr, dryRun)
+}
+
+func (a *App) runBuildForBooksAsync(bookIDs []string, mode, budgetStr string, dryRun bool) {
 	eng := a.engine
-	if eng == nil {
+	if eng == nil || !a.m.onboarding.HasModels {
+		a.m.library.OrganizeBusy = false
+		msg := "请先在「设置 → AI 模型」配置对话模型与语义向量模型后再进行 AI 整理。"
+		a.m.library.OrganizeEstimate = msg
+		a.m.health.BuildStage = msg
+		a.m.toasts.Show("尚未配置 AI 模型", msg, v.ToastWarning)
 		return
 	}
 	budget, _ := strconv.ParseFloat(strings.TrimSpace(budgetStr), 64)
-	ctx, _, gen, done := a.beginBackground()
-	a.m.health.Building = true
-	a.m.health.BuildProgress = 0.1
-	a.m.health.BuildStage = "正在启动编译流水线..."
+	ctx, cancel, gen, done := a.beginBackground()
+	if !dryRun {
+		a.mu.Lock()
+		a.buildCancel = cancel
+		a.mu.Unlock()
+		a.m.health.Building = true
+		a.m.health.BuildProgress = 0.08
+		a.m.health.BuildStage = "正在准备 AI 整理..."
+		a.syncLibraryBuildMeta()
+	} else {
+		a.m.library.OrganizeBusy = true
+	}
 	go func() {
-		defer done()
+		defer func() {
+			if !dryRun {
+				a.mu.Lock()
+				a.buildCancel = nil
+				a.mu.Unlock()
+			}
+			done()
+		}()
 		res, err := eng.RunBuild(ctx, pipeline.BuildOptions{
 			Mode:      mode,
 			BudgetUSD: budget,
 			DryRun:    dryRun,
+			BookIDs:   append([]string(nil), bookIDs...),
 			ProgressFn: func(stage string, doneN, total int, msg string) {
-				if ctx.Err() != nil {
+				if ctx.Err() != nil || dryRun {
 					return
 				}
 				var frac float32 = 0.25
@@ -4307,28 +5554,56 @@ func (a *App) runBuildAsync(mode, budgetStr string, dryRun bool) {
 					}
 					a.m.health.BuildProgress = frac
 					a.m.health.BuildStage = fmt.Sprintf("%s (%d/%d) %s", stage, doneN, total, msg)
+					a.syncLibraryBuildMeta()
 				})
 			},
 		})
+		canceled := ctx.Err() != nil
 		a.post(func() {
 			if a.libGenNow() != gen {
 				return
 			}
-			a.m.health.Building = false
-			a.m.health.BuildProgress = 1
-			if err != nil {
-				if ctx.Err() != nil {
-					a.m.health.BuildStage = "编译已取消"
+			if dryRun {
+				a.m.library.OrganizeBusy = false
+				if err != nil {
+					msg := "预估费用失败：" + err.Error()
+					a.m.library.OrganizeEstimate = msg
+					a.m.health.BuildStage = msg
+					a.m.toasts.Show("预估失败", err.Error(), v.ToastError)
 					return
 				}
-				a.m.health.BuildStage = "编译失败：" + err.Error()
-				a.m.toasts.Show("编译失败", err.Error(), v.ToastError)
+				if res != nil && res.DryRun != nil {
+					msg := fmt.Sprintf("预计整理 %d 本书（%d 个章节），预估费用约 $%.4f", res.DryRun.Books, res.DryRun.SectionsSelected, res.DryRun.EstimatedUSD)
+					a.m.library.OrganizeEstimate = msg
+					a.m.health.BuildSummary = msg
+					a.m.health.BuildStage = msg
+					a.m.toasts.Show("费用预估完成", msg, v.ToastInfo)
+					return
+				}
+				a.m.library.OrganizeEstimate = "暂无需要整理的章节。"
+				a.m.health.BuildStage = a.m.library.OrganizeEstimate
 				return
 			}
-			a.m.health.BuildSummary = fmt.Sprintf("完成：生成 %d 页 Wiki，提取 %d 个概念，耗时花费 $%.4f", res.PagesWritten, res.ConceptsCount, res.SpentUSD)
+			a.m.health.Building = false
+			a.m.health.BuildProgress = 1
+			a.syncLibraryBuildMeta()
+			if err != nil {
+				if canceled {
+					a.m.health.BuildStage = "已停止整理"
+					a.syncLibraryBuildMeta()
+					return
+				}
+				a.m.health.BuildStage = "整理失败：" + err.Error()
+				a.syncLibraryBuildMeta()
+				a.m.toasts.Show("整理失败", err.Error(), v.ToastError)
+				return
+			}
+			a.m.health.BuildSummary = fmt.Sprintf("整理完成：生成 %d 篇 Wiki，提取 %d 个概念", res.PagesWritten, res.ConceptsCount)
 			a.m.health.BuildStage = a.m.health.BuildSummary
+			a.m.library.OrganizeModalOpen = false
+			a.m.library.OrganizeBannerDismissed = false
 			a.refreshAll()
-			a.m.toasts.Show("编译完成", a.m.health.BuildSummary, v.ToastSuccess)
+			a.m.toasts.Show("AI 整理完成", a.m.health.BuildSummary, v.ToastSuccess)
 		})
 	}()
 }
@@ -4343,12 +5618,16 @@ func (a *App) runReindexAsync() {
 	go func() {
 		defer done()
 		res, err := svc.Reindex(ctx)
+		canceled := ctx.Err() != nil
+		if err != nil && !canceled {
+			log.Printf("ardea-desktop: reindex failed: %v", err)
+		}
 		a.post(func() {
 			if a.libGenNow() != gen {
 				return
 			}
 			if err != nil {
-				if ctx.Err() != nil {
+				if canceled {
 					a.m.status = "已取消重建索引"
 					return
 				}
@@ -4374,13 +5653,14 @@ func (a *App) runLintAsync() {
 	go func() {
 		defer done()
 		rep, err := eng.Lint(ctx, pipeline.LintOptions{})
+		canceled := ctx.Err() != nil
 		a.post(func() {
 			if a.libGenNow() != gen {
 				return
 			}
 			a.m.health.LintRunning = false
 			if err != nil {
-				if ctx.Err() != nil {
+				if canceled {
 					a.m.health.LintSummary = "体检已取消"
 					return
 				}
@@ -4512,7 +5792,7 @@ func (a *App) applyMagpie(idx int) {
 	a.m.settings.EmbedBaseURL = cfg.Embedding.BaseURL
 	a.m.settings.EmbedModel = cfg.Embedding.Model
 	a.m.settings.EmbedAPIKey = cfg.Embedding.APIKey
-	a.m.toasts.Show("已载入 Magpie 配置", "请点击「保存模型与凭据」生效", v.ToastInfo)
+	a.m.toasts.Show("已载入本机模型配置", "请点击「保存配置」生效", v.ToastInfo)
 }
 
 func (a *App) saveSettingsConfig() {
@@ -4593,7 +5873,7 @@ func (a *App) reloadSchemaFromDisk(msg string) {
 		}
 	}
 	a.m.settings.SchemaStatus = msg
-	a.m.toasts.Show("Schema 已更新", msg, v.ToastSuccess)
+	a.m.toasts.Show("Wiki 模板已更新", msg, v.ToastSuccess)
 }
 
 func (a *App) savePageTypeSchema(pt model.PageTypeSchema) {
@@ -4715,12 +5995,13 @@ func (a *App) exportKnowledgeAsync(kind string) {
 		} else {
 			_, err = export.ExportHTML(ctx, svc.Lib, svc.Meta, outDir)
 		}
+		canceled := ctx.Err() != nil
 		a.post(func() {
 			if a.libGenNow() != gen {
 				return
 			}
 			if err != nil {
-				if ctx.Err() != nil {
+				if canceled {
 					a.m.settings.ExportStatus = "导出已取消"
 					return
 				}
@@ -4728,6 +6009,8 @@ func (a *App) exportKnowledgeAsync(kind string) {
 				a.m.toasts.Show("导出失败", err.Error(), v.ToastError)
 				return
 			}
+			a.m.lastExportPath = outDir
+			a.m.settings.ExportLastPath = outDir
 			a.m.settings.ExportStatus = "导出完成：" + outDir
 			a.m.toasts.Show("导出完成", outDir, v.ToastSuccess)
 		})
@@ -4747,6 +6030,8 @@ func (a *App) runPaletteItem(it views.PaletteItem) {
 		a.openWikiPage(it.ID, true)
 	case "output":
 		a.openOutputByID(it.ID, true)
+	case "thread":
+		a.openThreadByID(it.ID, true)
 	case "action":
 		if it.ID == "toggle_theme" {
 			a.m.settings.DarkMode = !a.m.settings.DarkMode

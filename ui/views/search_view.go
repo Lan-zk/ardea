@@ -124,7 +124,7 @@ func RenderSearch(tok Tokens, st *SearchViewState, act SearchActions) {
 
 	scopeText := "全部藏书"
 	if st.ScopeActive {
-		scopeText = "专注范围：" + orDefault(st.ScopeLabel, "当前范围")
+		scopeText = "当前筛选：" + orDefault(st.ScopeLabel, "当前范围")
 	}
 
 	v.Scroll().Grow(1).FillHeight().Background(tok.Bg).Children(func() {

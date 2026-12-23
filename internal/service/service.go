@@ -1299,7 +1299,7 @@ func (s *Service) searchSemantic(ctx context.Context, q storage.SearchQuery) ([]
 	if err != nil {
 		return nil, err
 	}
-	if idxOnlyCount > 0 && len(eligible) == 0 {
+	if retrieval.ShouldSkipSemanticSearch(len(q.BookIDs) > 0, eligible, idxOnlyCount) {
 		return nil, nil
 	}
 	vecs, err := s.Provider.Embed(ctx, []string{q.Query})

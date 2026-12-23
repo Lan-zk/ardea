@@ -1138,6 +1138,44 @@ func TestReindexRebuildsEngine(t *testing.T) {
 	}
 }
 
+func TestReindexFailureReportsRealErrorInsteadOfCanceled(t *testing.T) {
+	a, _ := setupTestDesktopApp(t)
+	if len(a.m.library.Books) == 0 {
+		t.Fatal("expected sample book")
+	}
+	bookID := a.m.library.Books[0].ID
+	secs, err := a.svc.Meta.ListSections(context.Background(), bookID, "")
+	if err != nil || len(secs) == 0 {
+		t.Fatalf("ListSections: %v", err)
+	}
+	bk, err := a.svc.Meta.GetBook(context.Background(), bookID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Write a valid card so Reindex attempts rebuildVectors, which fails when ARDEA_ALLOW_LOCAL_EMBED=0.
+	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "0")
+	cardsPath := a.svc.Lib.CardsPath(bookID)
+	if err := os.MkdirAll(filepath.Dir(cardsPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := fmt.Sprintf(`{"card_id":"c1","book_id":%q,"revision_id":%q,"section_id":%q,"summary":"摘要"}`+"\n", bookID, bk.ActiveRevID, secs[0].SectionID)
+	if err := os.WriteFile(cardsPath, []byte(line), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	a.m.toasts = v.Toaster{}
+	a.runReindexAsync()
+	a.bgWG.Wait()
+	a.onWake()
+
+	if strings.Contains(a.m.status, "已取消") {
+		t.Fatalf("expected real reindex error, got false cancel status: %q", a.m.status)
+	}
+	if !strings.Contains(a.m.status, "重建索引失败：") {
+		t.Fatalf("expected '重建索引失败：...' status, got %q", a.m.status)
+	}
+}
+
 func TestLegacyWorkspaceMigrationAndSaveErrors(t *testing.T) {
 	a, libDir := setupTestDesktopApp(t)
 	bookID := ""
@@ -1876,7 +1914,7 @@ func TestWave4BPluginsSettings(t *testing.T) {
 	a.m.settings.ParserByProfile = "academic=mock-ocr"
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "settings-plugins-loaded")
-	if !hasSnapshotText(d, "mock-ocr") || !hasSnapshotText(d, "解析与文字识别") {
+	if !hasSnapshotText(d, "mock-ocr") || !hasSnapshotText(d, "文档解析与识别") {
 		t.Fatalf("plugins settings page missing plugin card")
 	}
 	if hasSnapshotText(d, "安全提示") || hasSnapshotText(d, "allow_auto") || hasSnapshotText(d, "plugins.toml") {
@@ -2081,7 +2119,7 @@ func TestWave4BReaderAnnotationsAndPDFPreview(t *testing.T) {
 	}
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "inspector-annotations-status")
-	for _, want := range []string{"needs_review", "待复核", "orphaned", "已孤立", "source_removed", "来源已移除", "批注快照仍保留"} {
+	for _, want := range []string{"待复核", "原段落未匹配", "原书已移除", "批注快照仍保留"} {
 		if !hasSnapshotText(d, want) {
 			t.Fatalf("inspector annotations missing status text %q", want)
 		}
@@ -2092,18 +2130,18 @@ func TestWave4BReaderAnnotationsAndPDFPreview(t *testing.T) {
 	a.m.inspector.Tab = "source"
 	a.m.inspector.Status = "needs_review"
 	repaint(t, a, d)
-	if !hasSnapshotText(d, "待复核 · needs_review") {
+	if !hasSnapshotText(d, "待复核") {
 		t.Fatalf("source inspector missing needs_review status")
 	}
 	a.m.inspector.Status = "orphaned"
 	repaint(t, a, d)
-	if !hasSnapshotText(d, "已孤立 · orphaned") || !hasSnapshotText(d, "请复核或重新定位") {
+	if !hasSnapshotText(d, "原段落未匹配") || !hasSnapshotText(d, "请复核或重新定位") {
 		t.Fatalf("source inspector missing orphaned notice")
 	}
 	a.m.inspector.Status = "source_removed"
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "inspector-source-removed")
-	if !hasSnapshotText(d, "来源已移除 · source_removed") || !hasSnapshotText(d, "仅保留引文快照") {
+	if !hasSnapshotText(d, "原书已移除") || !hasSnapshotText(d, "仅保留引文快照") {
 		t.Fatalf("source inspector missing source_removed notice")
 	}
 }
@@ -2137,7 +2175,7 @@ func TestFirstLookOutputsExportFeedback(t *testing.T) {
 	if a.m.outputs.ExportFeedback == nil || !a.m.outputs.ExportFeedback.OK || a.m.outputs.ExportFeedback.Path != wantPPTX {
 		t.Fatalf("unexpected PPTX ExportFeedback: %+v", a.m.outputs.ExportFeedback)
 	}
-	if !strings.Contains(a.m.outputs.ExportFeedback.Warning, "非 active") {
+	if !strings.Contains(a.m.outputs.ExportFeedback.Warning, "待复核或失效引文") {
 		t.Fatalf("expected citation warning in ExportFeedback, got %+v", a.m.outputs.ExportFeedback)
 	}
 	repaint(t, a, d)
@@ -2156,7 +2194,7 @@ func TestFirstLookOutputsExportFeedback(t *testing.T) {
 	}
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "outputs-export-feedback-marp")
-	if !hasSnapshotText(d, "已导出 Marp Markdown") || !hasSnapshotText(d, "out-ppt.md") {
+	if !hasSnapshotText(d, "已导出 幻灯片原稿 (.md)") || !hasSnapshotText(d, "out-ppt.md") {
 		t.Fatalf("expected inline Marp export banner in outputs view")
 	}
 }
@@ -2311,12 +2349,12 @@ func TestFirstLookFocusScopeCountAndLibraryCards(t *testing.T) {
 		t.Fatalf("expected 有建议标签 badge on shelf card")
 	}
 
-	// Clicking 分类 button on shelf card must open classification editor without opening Reader.
-	clickHitLabel(t, d, "分类")
+	// Clicking 编辑 button on shelf card must open classification/edit modal without opening Reader.
+	clickHitLabel(t, d, "编辑")
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "library-class-editor-open")
 	if a.m.active != "library" || a.m.library.ClassBookID == "" {
-		t.Fatalf("clicking 分类 should stay in library and open editor, got active=%q classBook=%q", a.m.active, a.m.library.ClassBookID)
+		t.Fatalf("clicking 编辑 should stay in library and open editor, got active=%q classBook=%q", a.m.active, a.m.library.ClassBookID)
 	}
 
 	// List mode also shows suggested_tags badge cleanly.
@@ -2574,7 +2612,7 @@ func TestPhase4PureUserPluginCenterAndOCRContinuation(t *testing.T) {
 	a.activateTab("settings")
 	a.m.settings.Category = "plugins"
 	repaint(t, a, d)
-	if !hasSnapshotText(d, "解析与文字识别") || !hasHitLabel(d, "安装插件包…") {
+	if !hasSnapshotText(d, "文档解析与识别") || !hasHitLabel(d, "安装插件包…") {
 		t.Fatalf("plugins center missing title or install button")
 	}
 	if a.m.settings.ShowDevPlugins {
@@ -3719,11 +3757,11 @@ func TestNeedsReviewInspectorDiffAndReject(t *testing.T) {
 	if !hasSnapshotText(d, "- 原始旧摘录") || !hasSnapshotText(d, "+ 候选新版摘录") {
 		t.Fatalf("expected red old / green new diff lines")
 	}
-	if !hasHitLabel(d, "确认迁移为 active") || !hasHitLabel(d, "标记失锚 (拒绝)") {
+	if !hasHitLabel(d, "确认新位置") || !hasHitLabel(d, "标记出处失效") {
 		t.Fatalf("missing confirm/reject actions")
 	}
 
-	clickHitLabel(t, d, "标记失锚 (拒绝)")
+	clickHitLabel(t, d, "标记出处失效")
 	repaint(t, a, d)
 	got, err := a.svc.Meta.GetAnchor(ctx, anc.AnchorID)
 	if err != nil {
@@ -4322,7 +4360,7 @@ func TestWaveS2LibraryDossierShelvesAndHealthReview(t *testing.T) {
 	if card == nil || card.Sections != stats[extra.BookID].SectionCount || card.CardCount != stats[extra.BookID].CardCount {
 		t.Fatalf("library card stats mismatch: card=%+v stats=%+v", card, stats[extra.BookID])
 	}
-	cov := fmt.Sprintf("提取 %d/%d 章", card.CardCount, card.Sections)
+	cov := views.FormatBookCoverageText(card.CardCount, card.Sections)
 	if !hasSnapshotText(d, cov) {
 		t.Fatalf("expected real extraction coverage %q on library view", cov)
 	}
@@ -4361,7 +4399,19 @@ func TestWaveS2LibraryDossierShelvesAndHealthReview(t *testing.T) {
 	// Open editor, edit existing shelf, save.
 	scrollToHitLabel(t, a, d, "新建书架")
 	repaint(t, a, d)
-	scrollToHitLabel(t, a, d, "编辑")
+	var shelfEditHit gfx.Hit
+	var foundShelfEdit bool
+	for _, h := range d.Snapshot().Hits {
+		if h.Label == "编辑" && !h.ID.IsZero() {
+			shelfEditHit = h
+			foundShelfEdit = true
+			break
+		}
+	}
+	if !foundShelfEdit {
+		t.Fatalf("shelf 编辑 button not found, hits=%v", hitLabels(d))
+	}
+	_ = d.Click(shelfEditHit.Bounds.X+shelfEditHit.Bounds.Width*0.5, shelfEditHit.Bounds.Y+shelfEditHit.Bounds.Height*0.5)
 	repaint(t, a, d)
 	a.m.library.ShelfName = "德性伦理学"
 	repaint(t, a, d)
@@ -4383,7 +4433,7 @@ func TestWaveS2LibraryDossierShelvesAndHealthReview(t *testing.T) {
 	a.selectLibraryBook(extra.BookID)
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "library-dossier")
-	if !hasSnapshotText(d, "书籍分类与档案") {
+	if !hasSnapshotText(d, "编辑书籍信息") {
 		t.Fatalf("expected book dossier editor")
 	}
 	if a.m.library.ClassTitle == "" || a.m.library.ClassAuthor != "" || a.m.library.ClassWorkID != "" {
@@ -4414,10 +4464,14 @@ func TestWaveS2LibraryDossierShelvesAndHealthReview(t *testing.T) {
 		t.Fatalf("IndexOnly toggle off failed: %+v", card)
 	}
 
-	// Manual reparse button.
+	// Manual reparse button (inside collapsible 更多档案选项 in standard mode).
 	a.selectLibraryBook(extra.BookID)
 	repaint(t, a, d)
-	scrollToHitLabel(t, a, d, "重新解析")
+	if hasHitLabel(d, "▸ 更多档案选项") {
+		scrollToHitLabel(t, a, d, "▸ 更多档案选项")
+		repaint(t, a, d)
+	}
+	scrollToHitLabel(t, a, d, "重新识别章节结构")
 	repaint(t, a, d)
 	if !strings.Contains(a.m.library.ClassStatus, "重新解析") {
 		t.Fatalf("reparse status not updated: %q", a.m.library.ClassStatus)
@@ -4556,7 +4610,7 @@ func TestWaveS2LibraryDossierShelvesAndHealthReview(t *testing.T) {
 	a.refreshCurationItems(a.svc.Lib)
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "health-curation")
-	if !hasSnapshotText(d, "别名与合并审校") || !hasSnapshotText(d, "强制合并为同一概念") || len(a.m.health.CurationItems) == 0 {
+	if !hasSnapshotText(d, "概念别名与合并规则") || !hasSnapshotText(d, "强制合并为同一概念") || len(a.m.health.CurationItems) == 0 {
 		t.Fatalf("expected curation review list with force_merge rule, got %+v", a.m.health.CurationItems)
 	}
 	_ = seedID

@@ -92,3 +92,40 @@ func TestContiguousHeadingSectionsAndArgumentBlocks(t *testing.T) {
 		t.Fatalf("expected 2 complementary argument blocks across split sections, got %+v", picked)
 	}
 }
+
+func TestFilterSemanticEligibleBooksUnknownIDSkipsSemanticSearch(t *testing.T) {
+	ctx := context.Background()
+	st, err := sqlite.Open(filepath.Join(t.TempDir(), "meta.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	doc := &model.CanonicalDocument{
+		Book:     model.Book{BookID: "bk1", Title: "政治哲学", ActiveRevID: "r1"},
+		Revision: model.Revision{RevisionID: "r1", BookID: "bk1"},
+		Sections: []model.Section{{SectionID: "s1", BookID: "bk1", RevisionID: "r1", Seq: 1, Title: "第一章", BlockIDs: []string{"b1"}}},
+		Blocks:   []model.Block{{BlockID: "b1", BookID: "bk1", RevisionID: "r1", SectionID: "s1", Seq: 1, Kind: model.BlockParagraph, RawText: "正文"}},
+	}
+	if err := st.UpsertDocument(ctx, doc); err != nil {
+		t.Fatal(err)
+	}
+
+	elig, idxCnt, err := FilterSemanticEligibleBooks(ctx, st, []string{"b_nonexistent"}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if idxCnt != 0 || len(elig) != 0 {
+		t.Fatalf("expected empty eligible and idxCnt=0, got elig=%v idxCnt=%d", elig, idxCnt)
+	}
+	if !ShouldSkipSemanticSearch(true, elig, idxCnt) {
+		t.Fatal("expected ShouldSkipSemanticSearch=true when restricted scope matches no books")
+	}
+	eligUnres, idxUnres, err := FilterSemanticEligibleBooks(ctx, st, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eligUnres != nil || ShouldSkipSemanticSearch(false, eligUnres, idxUnres) {
+		t.Fatalf("expected unrestricted non-index_only library to allow semantic search, got elig=%v idx=%d", eligUnres, idxUnres)
+	}
+}

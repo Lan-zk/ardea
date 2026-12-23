@@ -60,19 +60,28 @@ type HealthViewState struct {
 	LintIssues         []LintIssueItem
 	ReviewItems        []HealthReviewItem
 	CurationItems      []CurationReviewItem
+	ShowAddCuration    bool
+	NewCurationKind    string // "alias" | "merge" | "do_not_merge"
+	NewCurationTermA   string
+	NewCurationTermB   string
+	CurationStatus     string
 	UnmatchedWorks     []UnmatchedWorkItem
 	UnmatchedCollapsed bool
 }
 
 // HealthActions wires Build, Reindex, and Lint controls to the app controller.
 type HealthActions struct {
-	OnRunBuild      func(mode, budgetUSD string, dryRun bool)
-	OnReindex       func()
-	OnRunLint       func()
-	OnOpenWiki      func(slug string)
-	OnOpenAnchor    func(anchorID string)
-	OnResolveReview func(anchorID string, accept bool)
-	OnJumpReview    func(anchorID string)
+	OnRunBuild          func(mode, budgetUSD string, dryRun bool)
+	OnCancelBuild       func()
+	OnReindex           func()
+	OnRunLint           func()
+	OnOpenWiki          func(slug string)
+	OnOpenAnchor        func(anchorID string)
+	OnResolveReview     func(anchorID string, accept bool)
+	OnResolveAllReviews func()
+	OnJumpReview        func(anchorID string)
+	OnAddCuration       func(kind, termA, termB string)
+	OnDeleteCuration    func(kind, title string)
 }
 
 // RenderHealth renders the Build & Health Diagnostics Center.
@@ -84,28 +93,33 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 	v.Scroll().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
 		v.Column().Gap(14).PadX(28).PadY(22).MaxWidth(840).Children(func() {
 			v.Row().Items(v.Center).Gap(10).Children(func() {
-				v.Text("体检与编译控制台").FontSize(19).Bold().Color(tok.Text).Grow(1)
+				v.Text("校对与维护").FontSize(19).Bold().Color(tok.Text).Grow(1)
 				Pill(fmt.Sprintf("%d 本书 · %d Wiki", st.BookCount, st.WikiCount), tok.CardAlt, tok.TextMuted)
 			})
 
 			v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(18).Gap(10).Children(func() {
 				v.Row().Items(v.Center).Children(func() {
-					v.Text("知识编译").FontSize(14.5).Bold().Color(tok.Text).Grow(1)
+					v.Text("全库 AI 整理").FontSize(14.5).Bold().Color(tok.Text).Grow(1)
 					Pill("支持预算上限", tok.CardAlt, tok.TextMuted)
 				})
-				v.Row().Gap(8).Items(v.Center).Children(func() {
+				v.Flow().Gap(8).Items(v.Center).Children(func() {
 					v.Choice(&st.BuildMode, []string{"preview", "full"}, func(m string) string {
 						if m == "full" {
-							return "全量编译"
+							return "深度精读"
 						}
-						return "快速预览"
+						return "快速概览"
 					})
-					v.TextField(&st.BudgetUSD, "", "预算上限 USD (可选)").Width(160)
+					v.TextField(&st.BudgetUSD, "", "预算上限（美元，可选）").Width(176)
 					if v.Button("预估费用").Small().Outline().Disabled(st.Building).Clicked() && act.OnRunBuild != nil && !st.Building {
 						act.OnRunBuild(st.BuildMode, st.BudgetUSD, true)
 					}
-					if v.Button("开始编译").Small().Disabled(st.Building).Clicked() && act.OnRunBuild != nil && !st.Building {
+					if v.Button("开始整理").Small().Disabled(st.Building).Clicked() && act.OnRunBuild != nil && !st.Building {
 						act.OnRunBuild(st.BuildMode, st.BudgetUSD, false)
+					}
+					if st.Building && act.OnCancelBuild != nil {
+						if v.Button("停止整理").Small().DangerOutline().Clicked() {
+							act.OnCancelBuild()
+						}
 					}
 				})
 				v.Progress(st.BuildProgress)
@@ -113,7 +127,7 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 			})
 
 			vecBadgeBg, vecBadgeFg := tok.DirectBg, tok.DirectFg
-			vecStatus := "向量空间一致"
+			vecStatus := "索引正常"
 			if !st.VectorOK {
 				vecBadgeBg, vecBadgeFg = tok.WarnBg, tok.WarnFg
 				vecStatus = "需要重建索引"
@@ -121,10 +135,10 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 			v.Row().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(18).Gap(12).Items(v.Center).Children(func() {
 				v.Column().Gap(4).Grow(1).Children(func() {
 					v.Row().Gap(8).Items(v.Center).Children(func() {
-						v.Text("向量检索与索引状态").FontSize(14).Bold().Color(tok.Text)
+						v.Text("语义检索索引").FontSize(14).Bold().Color(tok.Text)
 						Pill(vecStatus, vecBadgeBg, vecBadgeFg)
 					})
-					v.Wrap(orDefault(st.VectorMessage, "向量模型维度与本地索引校验正常。")).FontSize(12).Color(tok.TextMuted)
+					v.Wrap(orDefault(st.VectorMessage, "向量模型与本地语义索引一致。")).FontSize(12).Color(tok.TextMuted)
 				})
 				if v.Button("重建索引").Small().Outline().Clicked() && act.OnReindex != nil {
 					act.OnReindex()
@@ -133,9 +147,9 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 
 			v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(18).Gap(10).Children(func() {
 				v.Row().Gap(8).Items(v.Center).Children(func() {
-					v.Text("全库一致性体检").FontSize(14).Bold().Color(tok.Text).Grow(1)
+					v.Text("全库一致性检查").FontSize(14).Bold().Color(tok.Text).Grow(1)
 					Pill(fmt.Sprintf("%d 项待处理", len(st.LintIssues)), tok.CardAlt, tok.TextMuted)
-					if v.Button("运行全库体检").Small().Disabled(st.LintRunning).Clicked() && act.OnRunLint != nil && !st.LintRunning {
+					if v.Button("运行全库检查").Small().Disabled(st.LintRunning).Clicked() && act.OnRunLint != nil && !st.LintRunning {
 						act.OnRunLint()
 					}
 				})
@@ -143,7 +157,7 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 					v.Text(strings.TrimSpace(st.LintSummary)).FontSize(12).Color(tok.TextMuted)
 				}
 				if len(st.LintIssues) == 0 {
-					v.Wrap(orDefault(st.LintSummary, "尚未发现失效引文或孤立页面，点击「运行全库体检」开始检查。")).FontSize(12).Color(tok.TextMuted)
+					v.Wrap(orDefault(st.LintSummary, "尚未发现失效引文或孤立页面，点击「运行全库检查」开始检查。")).FontSize(12).Color(tok.TextMuted)
 					return
 				}
 				for i, is := range st.LintIssues {
@@ -174,15 +188,20 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 			})
 			v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(18).Gap(10).Children(func() {
 				v.Row().Gap(8).Items(v.Center).Children(func() {
-					v.Text("待复核锚点队列").FontSize(14).Bold().Color(tok.Text).Grow(1)
+					v.Text("待复核引文队列").FontSize(14).Bold().Color(tok.Text).Grow(1)
 					rBg, rFg := tok.CardAlt, tok.TextMuted
 					if len(st.ReviewItems) > 0 {
 						rBg, rFg = tok.WarnBg, tok.WarnFg
 					}
 					Pill(fmt.Sprintf("%d 项待复核", len(st.ReviewItems)), rBg, rFg)
+					if len(st.ReviewItems) > 0 && act.OnResolveAllReviews != nil {
+						if v.Button("全部接受").XSmall().Outline().Clicked() {
+							act.OnResolveAllReviews()
+						}
+					}
 				})
 				if len(st.ReviewItems) == 0 {
-					v.Wrap("当前没有 needs_review 锚点。迁移或重解析后可在此批量接受、拒绝或跳转精读。").FontSize(12).Color(tok.TextMuted)
+					v.Wrap("当前没有需要复核的引文。重新识别章节或更换书籍版本后，可在此批量确认、拒绝或跳转精读。").FontSize(12).Color(tok.TextMuted)
 					return
 				}
 				for _, ri := range st.ReviewItems {
@@ -219,11 +238,47 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 
 			v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(18).Gap(10).Children(func() {
 				v.Row().Gap(8).Items(v.Center).Children(func() {
-					v.Text("别名与合并审校").FontSize(14).Bold().Color(tok.Text).Grow(1)
+					v.Text("概念别名与合并规则").FontSize(14).Bold().Color(tok.Text).Grow(1)
 					Pill(fmt.Sprintf("%d 条规则", len(st.CurationItems)), tok.CardAlt, tok.TextMuted)
+					addLbl := "+ 添加规则"
+					if st.ShowAddCuration {
+						addLbl = "收起"
+					}
+					if v.Button(addLbl).XSmall().Outline().Clicked() {
+						st.ShowAddCuration = !st.ShowAddCuration
+						if st.NewCurationKind == "" {
+							st.NewCurationKind = "merge"
+						}
+					}
 				})
+				if st.ShowAddCuration {
+					if st.NewCurationKind == "" {
+						st.NewCurationKind = "merge"
+					}
+					submitRule := func() {
+						if act.OnAddCuration != nil && strings.TrimSpace(st.NewCurationTermA) != "" && strings.TrimSpace(st.NewCurationTermB) != "" {
+							act.OnAddCuration(st.NewCurationKind, st.NewCurationTermA, st.NewCurationTermB)
+						}
+					}
+					v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).Pad(10).Gap(6).Children(func() {
+						v.Flow().Gap(6).Items(v.Center).Children(func() {
+							v.Select(&st.NewCurationKind, []string{"merge", "alias", "do_not_merge"}, curationKindLabel).Width(116)
+							v.TextField(&st.NewCurationTermA, "规范名", "规范词 / 词 A").Width(160)
+							fB := v.TextField(&st.NewCurationTermB, "别名或词B", "别名 / 词 B").Width(160)
+							if fB.Submitted() {
+								submitRule()
+							}
+							if v.Button("添加").Small().Disabled(strings.TrimSpace(st.NewCurationTermA) == "" || strings.TrimSpace(st.NewCurationTermB) == "").Clicked() {
+								submitRule()
+							}
+						})
+						if strings.TrimSpace(st.CurationStatus) != "" {
+							v.Text(st.CurationStatus).FontSize(11).Color(tok.TextMuted)
+						}
+					})
+				}
 				if len(st.CurationItems) == 0 {
-					v.Wrap("尚无 curation 别名或合并规则。可在知识地图节点右键添加合并规则，或维护 curation/aliases.yaml 与 merges.yaml。").FontSize(12).Color(tok.TextMuted)
+					v.Wrap("暂无自定义概念别名或合并规则。可在上方添加，或在知识地图节点右键添加。").FontSize(12).Color(tok.TextMuted)
 					return
 				}
 				for i, ci := range st.CurationItems {
@@ -246,13 +301,18 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 								v.Wrap(item.Detail).FontSize(11).Color(tok.TextMuted)
 							}
 						})
+						if act.OnDeleteCuration != nil {
+							if v.Button("删除").XSmall().Ghost().Clicked() {
+								act.OnDeleteCuration(item.Kind, item.Title)
+							}
+						}
 					})
 				}
 			})
 
 			v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(18).Gap(10).Children(func() {
 				v.Row().Gap(8).Items(v.Center).Children(func() {
-					v.Text("库外高频引用著作").FontSize(14).Bold().Color(tok.Text).Grow(1)
+					v.Text("延伸书单 · 书中常提及").FontSize(14).Bold().Color(tok.Text).Grow(1)
 					Pill(fmt.Sprintf("%d 部未入库", len(st.UnmatchedWorks)), tok.CardAlt, tok.TextMuted)
 					toggle := "收起"
 					if st.UnmatchedCollapsed {

@@ -105,7 +105,7 @@ func TestStdioEndToEnd(t *testing.T) {
 			id := in.Cards[0].Claims[0].AnchorID
 			content = fmt.Sprintf("## %s\n\nGrace is a gift. [^%s]\n\n## %s\n\nGrace is a gift. [^%s]",
 				in.Sections[0], id, in.Sections[1], id)
-		case strings.Contains(prompt, "Query"):
+		case strings.Contains(prompt, "Query") || strings.Contains(prompt, "Answer the reader's question"):
 			id := regexp.MustCompile(`a_[0-9a-f]{8,32}`).FindString(input)
 			if id == "" {
 				t.Errorf("query input has no anchor: %s", input)

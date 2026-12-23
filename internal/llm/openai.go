@@ -507,6 +507,9 @@ func (p *OpenAIProvider) chatWithStream(ctx context.Context, req ChatRequest, js
 		retryReq := req
 		retryReq.BypassCache = true
 		retryReq.MaxTokens = 32768
+		if cb.OnTextReset != nil {
+			cb.OnTextReset()
+		}
 		result, err = p.sendChat(ctx, retryReq, jsonMode, promptEst, cb)
 		if err != nil {
 			return nil, err
@@ -1076,6 +1079,9 @@ func (p *OpenAIProvider) postJSON(ctx context.Context, path string, payload any,
 		}
 
 		lastErr = fmt.Errorf("llm: %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(respBody)))
+		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && p.apiKey != "" && !allowCredentialForBase(p.baseURL, base) {
+			lastErr = fmt.Errorf("%w (cross-origin fallback endpoint did not receive primary API key; update base_url to the active endpoint)", lastErr)
+		}
 		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 		if !retryable || attempt+1 >= attempts {
 			return "", lastErr
@@ -1153,7 +1159,18 @@ func (p *OpenAIProvider) postChatWithStream(ctx context.Context, payload chatCom
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			ct := strings.ToLower(resp.Header.Get("Content-Type"))
 			if strings.Contains(ct, "text/event-stream") {
-				out, sseErr := readSSEChatResponse(resp.Body, sseIdleTimeout, cb)
+				emittedDelta := false
+				wrappedCB := cb
+				if cb.OnTextDelta != nil {
+					origDelta := cb.OnTextDelta
+					wrappedCB.OnTextDelta = func(d string) {
+						if d != "" {
+							emittedDelta = true
+						}
+						origDelta(d)
+					}
+				}
+				out, sseErr := readSSEChatResponse(resp.Body, sseIdleTimeout, wrappedCB)
 				cancelAttempt()
 				if sseErr == nil {
 					return out, true, nil
@@ -1168,6 +1185,9 @@ func (p *OpenAIProvider) postChatWithStream(ctx context.Context, payload chatCom
 				}
 				attempt++
 				if attempt < attempts {
+					if emittedDelta && cb.OnTextReset != nil {
+						cb.OnTextReset()
+					}
 					if err := sleepCtx(ctx, backoff); err != nil {
 						return nil, false, err
 					}
@@ -1220,6 +1240,9 @@ func (p *OpenAIProvider) postChatWithStream(ctx context.Context, payload chatCom
 		cancelAttempt()
 
 		if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && degradations < 3 {
+			if len(payload.Tools) > 0 && isToolsParamRejection(string(respBody)) {
+				return nil, false, fmt.Errorf("llm: /chat/completions returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+			}
 			degraded := false
 			switch {
 			case payload.StreamOptions != nil:
@@ -1254,6 +1277,12 @@ func (p *OpenAIProvider) postChatWithStream(ctx context.Context, payload chatCom
 		backoff = min(backoff*2, maxBackoff)
 	}
 	return nil, false, lastErr
+}
+
+func isToolsParamRejection(body string) bool {
+	low := strings.ToLower(body)
+	return (strings.Contains(low, "tool") || strings.Contains(low, "function")) &&
+		(strings.Contains(low, "unsupported") || strings.Contains(low, "not support") || strings.Contains(low, "invalid") || strings.Contains(low, "unknown"))
 }
 
 type sseToolCallDelta struct {

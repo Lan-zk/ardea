@@ -111,11 +111,12 @@ type MapViewState struct {
 	Physics         MapPhysicsConfig
 
 	// Camera & interaction
-	Zoom       float32
-	PanX       float32
-	PanY       float32
-	MergeAlias string
-	StatusNote string
+	Zoom           float32
+	PanX           float32
+	PanY           float32
+	MergeAlias     string
+	ShowMergeInput bool
+	StatusNote     string
 
 	needFit     bool
 	canvasRect  gfx.Rect
@@ -626,9 +627,9 @@ func RenderMap(tok Tokens, st *MapViewState, act MapActions) {
 
 			v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(7).Pad(2).Gap(2).Shrink(0).Children(func() {
 				for _, m := range []struct{ mode, label string }{
-					{"concept", "概念共现网"},
-					{"taxonomy", "层级主题网 BT/NT"},
-					{"works", "著作与提及对话网"},
+					{"concept", "概念关联"},
+					{"taxonomy", "主题层级"},
+					{"works", "著作关系"},
 				} {
 					m := m
 					if segBtn(tok, m.label, st.Mode == m.mode) {
@@ -662,7 +663,7 @@ func RenderMap(tok Tokens, st *MapViewState, act MapActions) {
 					st.Zoom *= 1.2
 				}
 			}
-			gearBtn := v.Button("显示与物理").Icon(IconSliders).Small()
+			gearBtn := v.Button("图谱显示设置").Icon(IconSliders).Small()
 			if st.ShowSettings {
 				gearBtn = gearBtn.Secondary()
 			} else {
@@ -676,13 +677,13 @@ func RenderMap(tok Tokens, st *MapViewState, act MapActions) {
 			}
 		})
 
-		// Row 2: filters (query, scope, tag, edge threshold) + SKOS relation toggle.
-		v.Row().Gap(6).Items(v.Center).Children(func() {
+		// Row 2: filters (query, scope, tag; pro mode adds edge threshold & relations drawer).
+		v.Flow().Gap(6).Items(v.Center).Children(func() {
 			v.TextField(&st.Query, "", "搜索节点...").Width(132)
 
-			// Scope toggle: 已编译 Wiki | 全部概念
+			// Scope toggle: 已有 Wiki | 全部概念
 			v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(7).Pad(2).Gap(2).Shrink(0).Children(func() {
-				if segBtn(tok, "已编译 Wiki", st.OnlyCompiled) {
+				if segBtn(tok, "已有 Wiki", st.OnlyCompiled) {
 					if !st.OnlyCompiled {
 						st.OnlyCompiled = true
 						st.RebuildVisibleAndLayout()
@@ -727,20 +728,8 @@ func RenderMap(tok Tokens, st *MapViewState, act MapActions) {
 				st.RebuildVisibleAndLayout()
 			}
 
-			v.Text(fmt.Sprintf("边阈值 %.2f", st.EdgeThreshold)).FontSize(11).Color(tok.TextMuted).Shrink(0)
-			if v.Slider(&st.EdgeThresholdSlider).Range(0, 1).Step(0.05).Width(72).Changed() {
-				val := st.EdgeThresholdSlider.Value
-				if val < 0.001 {
-					val = 0
-				}
-				if val != st.EdgeThreshold {
-					st.EdgeThreshold = val
-					st.RebuildVisibleAndLayout()
-				}
-			}
-
 			if st.Mode == "taxonomy" {
-				relBtn := v.Button("SKOS 关系").Small()
+				relBtn := v.Button("主题层级关系").Small()
 				if st.ShowRelations {
 					relBtn = relBtn.Secondary()
 				} else {
@@ -784,7 +773,7 @@ func RenderMap(tok Tokens, st *MapViewState, act MapActions) {
 		if sel := findMapNode(st.Nodes, st.SelectedSlug); sel != nil {
 			badge := WikiTypeLabel(sel.PageType)
 			if !sel.Active {
-				badge += " (未编译)"
+				badge += " (待整理)"
 			}
 			dotCol := obsidianClusterColor(tok, *sel)
 			v.Row().Background(tok.Card).Border(1, tok.Border).Radius(9).PadX(12).PadY(8).Gap(8).Items(v.Center).Children(func() {
@@ -801,12 +790,23 @@ func RenderMap(tok Tokens, st *MapViewState, act MapActions) {
 						act.OnAskNode(sel.Slug, orDefault(sel.Title, sel.Slug))
 					}
 				} else {
-					v.TextField(&st.MergeAlias, "", "别名并入 merges.yaml...").Width(176)
-					if v.Button("合并").Small().Outline().Clicked() && act.OnAddMerge != nil && strings.TrimSpace(st.MergeAlias) != "" {
-						act.OnAddMerge(sel.Slug, st.MergeAlias)
+					if st.ShowMergeInput {
+						v.TextField(&st.MergeAlias, "", "添加同义别名...").Width(164)
+						if v.Button("合并").Small().Outline().Clicked() && act.OnAddMerge != nil && strings.TrimSpace(st.MergeAlias) != "" {
+							act.OnAddMerge(sel.Slug, st.MergeAlias)
+							st.ShowMergeInput = false
+						}
+						if v.Button("取消").XSmall().Ghost().Clicked() {
+							st.ShowMergeInput = false
+							st.MergeAlias = ""
+						}
+					} else {
+						if v.Button("合并别名").Small().Ghost().Clicked() {
+							st.ShowMergeInput = true
+						}
 					}
 					if !sel.Active {
-						if v.Button("按需编译").Icon(IconSparkles).Small().Secondary().Clicked() && act.OnCompileNode != nil {
+						if v.Button("AI 整理此概念").Icon(IconSparkles).Small().Secondary().Clicked() && act.OnCompileNode != nil {
 							act.OnCompileNode(sel.Slug)
 						}
 					}
@@ -829,7 +829,7 @@ func (n MapNode) WikiSlugOrSlug() string {
 func renderMapSettingsDrawer(tok Tokens, st *MapViewState) {
 	v.Column().Width(248).Shrink(0).Background(tok.Rail).Border(1, tok.Border).Radius(10).Pad(12).Gap(10).FillHeight().Children(func() {
 		v.Row().Items(v.Center).Children(func() {
-			v.Text("图谱显示与物理").FontSize(12.5).Bold().Color(tok.Text).Grow(1)
+			v.Text("图谱显示设置").FontSize(12.5).Bold().Color(tok.Text).Grow(1)
 			if v.Button("").Icon(IconClose).IconOnly().XSmall().Ghost().Clicked() {
 				st.ShowSettings = false
 			}
@@ -842,7 +842,7 @@ func renderMapSettingsDrawer(tok Tokens, st *MapViewState) {
 				if v.Switch(&st.HideOrphans, "隐藏孤立节点").Changed() {
 					st.RebuildVisibleAndLayout()
 				}
-				if v.Switch(&st.HideIndex, "隐藏索引页 (index/log)").Changed() {
+				if v.Switch(&st.HideIndex, "隐藏目录与日志页").Changed() {
 					st.RebuildVisibleAndLayout()
 				}
 				if v.Switch(&st.ShowCooccur, "显示概念共现连线").Changed() {
@@ -850,11 +850,22 @@ func renderMapSettingsDrawer(tok Tokens, st *MapViewState) {
 				}
 				if v.Switch(&st.ShowArrows, "显示双向链接箭头").Changed() {
 				}
+				v.Text(fmt.Sprintf("关联阈值 (%.2f)", st.EdgeThreshold)).FontSize(11.5).Color(tok.TextMuted)
+				if v.Slider(&st.EdgeThresholdSlider).Range(0, 1).Step(0.05).Changed() {
+					val := st.EdgeThresholdSlider.Value
+					if val < 0.001 {
+						val = 0
+					}
+					if val != st.EdgeThreshold {
+						st.EdgeThreshold = val
+						st.RebuildVisibleAndLayout()
+					}
+				}
 				if st.LocalMode {
 					v.Row().Items(v.Center).Gap(6).Children(func() {
-						v.Text("局部跳数").FontSize(12).Color(tok.Text).Grow(1)
+						v.Text("关联层数").FontSize(12).Color(tok.Text).Grow(1)
 						if v.Choice(&st.LocalDepth, []int{1, 2}, func(d int) string {
-							return fmt.Sprintf("%d 跳", d)
+							return fmt.Sprintf("%d 层", d)
 						}).Changed() {
 							st.RebuildVisibleAndLayout()
 						}
@@ -866,21 +877,21 @@ func renderMapSettingsDrawer(tok Tokens, st *MapViewState) {
 				v.Text(fmt.Sprintf("节点大小 (%.1fx)", st.NodeScaleSlider.Value)).FontSize(11.5).Color(tok.TextMuted)
 				v.Slider(&st.NodeScaleSlider).Range(0.6, 1.8).Step(0.1)
 
-				v.Text(fmt.Sprintf("标签显示阈值 (%.0f%%)", st.LabelFadeSlider.Value*100)).FontSize(11.5).Color(tok.TextMuted)
+				v.Text(fmt.Sprintf("标签显示密度 (%.0f%%)", st.LabelFadeSlider.Value*100)).FontSize(11.5).Color(tok.TextMuted)
 				v.Slider(&st.LabelFadeSlider).Range(0.0, 1.0).Step(0.05)
 
 				v.Divider()
-				v.Text("力导向物理").FontSize(11).Bold().Color(tok.TextMuted)
-				v.Text(fmt.Sprintf("斥力强度 (%.1f)", st.RepelSlider.Value)).FontSize(11.5).Color(tok.TextMuted)
+				v.Text("节点排布").FontSize(11).Bold().Color(tok.TextMuted)
+				v.Text(fmt.Sprintf("排斥力度 (%.1f)", st.RepelSlider.Value)).FontSize(11.5).Color(tok.TextMuted)
 				if v.Slider(&st.RepelSlider).Range(0.4, 2.5).Step(0.1).Changed() {
 					st.Physics.RepelForce = st.RepelSlider.Value
 				}
-				v.Text(fmt.Sprintf("连线距离 (%.0f)", st.DistSlider.Value)).FontSize(11.5).Color(tok.TextMuted)
+				v.Text(fmt.Sprintf("节点间距 (%.0f)", st.DistSlider.Value)).FontSize(11.5).Color(tok.TextMuted)
 				if v.Slider(&st.DistSlider).Range(35, 140).Step(5).Changed() {
 					st.Physics.LinkDistance = st.DistSlider.Value
 				}
 
-				if v.Button("重新运行力导向排布").Icon(IconRefresh).Small().Outline().FillWidth().Clicked() {
+				if v.Button("重新排布").Icon(IconRefresh).Small().Outline().FillWidth().Clicked() {
 					st.Physics.RepelForce = st.RepelSlider.Value
 					st.Physics.LinkDistance = st.DistSlider.Value
 					RunInitialLayout(st.Nodes, st.Edges, st.Physics, 110)
@@ -894,19 +905,19 @@ func renderMapSettingsDrawer(tok Tokens, st *MapViewState) {
 func renderMapRelationsDrawer(tok Tokens, st *MapViewState, act MapActions) {
 	v.Column().Width(276).Shrink(0).Background(tok.Rail).Border(1, tok.Border).Radius(10).Pad(12).Gap(10).FillHeight().Children(func() {
 		v.Row().Items(v.Center).Children(func() {
-			v.Text("SKOS 关系 (BT/NT)").FontSize(12.5).Bold().Color(tok.Text).Grow(1)
+			v.Text("主题层级关系").FontSize(12.5).Bold().Color(tok.Text).Grow(1)
 			if v.Button("关闭关系面板").Icon(IconClose).IconOnly().XSmall().Ghost().Clicked() {
 				st.ShowRelations = false
 			}
 		})
-		v.Wrap("仅人工确认关系 (source=human) 会参与检索上位/下位词扩展。").FontSize(11).Color(tok.TextMuted)
+		v.Wrap("仅人工确认的上下级与相关关系会用于扩展检索范围。").FontSize(11).Color(tok.TextMuted)
 		v.Divider()
 
 		v.Scroll().Grow(1).Children(func() {
 			v.Column().Gap(10).Children(func() {
 				v.Text(fmt.Sprintf("已确认关系 (%d)", countMapRelationEdges(st.Relations))).FontSize(11).Bold().Color(tok.TextMuted)
 				if len(st.Relations) == 0 || countMapRelationEdges(st.Relations) == 0 {
-					v.Text("暂无人工确认的 SKOS 关系。").FontSize(11.5).Color(tok.TextMuted)
+					v.Text("暂无人工确认的主题层级关系。").FontSize(11.5).Color(tok.TextMuted)
 				}
 				for _, rel := range st.Relations {
 					if len(rel.Broader) == 0 && len(rel.Narrower) == 0 && len(rel.Related) == 0 {
@@ -920,11 +931,11 @@ func renderMapRelationsDrawer(tok Tokens, st *MapViewState, act MapActions) {
 								Pill("人工确认", tok.GreenSoft, tok.Green)
 							}
 						})
-						renderRelationRows := func(kindKey, kindShort, kindLabel string, targets []string) {
+						renderRelationRows := func(kindKey, kindLabel string, targets []string) {
 							for _, target := range targets {
 								t := target
 								v.Row().Items(v.Center).Gap(4).Children(func() {
-									v.Text(fmt.Sprintf("%s %s → %s", kindShort, kindLabel, t)).FontSize(11).Color(tok.TextMuted).Grow(1).Ellipsis()
+									v.Text(fmt.Sprintf("%s → %s", kindLabel, t)).FontSize(11).Color(tok.TextMuted).Grow(1).Ellipsis()
 									if v.Button("删除关系").XSmall().Ghost().Clicked() && act.OnRemoveRelation != nil {
 										act.OnRemoveRelation(rel.Subject, t, kindKey)
 									}
@@ -934,9 +945,9 @@ func renderMapRelationsDrawer(tok Tokens, st *MapViewState, act MapActions) {
 						if strings.TrimSpace(rel.Source) != "" && !strings.EqualFold(strings.TrimSpace(rel.Source), model.TagSourceHuman) {
 							v.Text("来源：" + rel.Source).FontSize(10.5).Color(tok.TextFaint)
 						}
-						renderRelationRows("broader", "BT", "上位", rel.Broader)
-						renderRelationRows("narrower", "NT", "下位", rel.Narrower)
-						renderRelationRows("related", "RT", "关联", rel.Related)
+						renderRelationRows("broader", "上级主题", rel.Broader)
+						renderRelationRows("narrower", "下级主题", rel.Narrower)
+						renderRelationRows("related", "相关主题", rel.Related)
 					})
 				}
 
@@ -945,9 +956,9 @@ func renderMapRelationsDrawer(tok Tokens, st *MapViewState, act MapActions) {
 				v.TextField(&st.RelationSubject, "", "主体概念...").FillWidth()
 				v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(7).Pad(2).Gap(2).Children(func() {
 					for _, opt := range []struct{ key, label string }{
-						{"broader", "BT 上位"},
-						{"narrower", "NT 下位"},
-						{"related", "RT 关联"},
+						{"broader", "上级主题"},
+						{"narrower", "下级主题"},
+						{"related", "相关主题"},
 					} {
 						opt := opt
 						if segBtn(tok, opt.label, st.RelationKind == opt.key) {
@@ -1354,9 +1365,9 @@ func drawMapEdgeLegend(dc *v.DrawContext, tok Tokens, st *MapViewState, w, h flo
 	case "taxonomy":
 		rows = []legendRow{
 			{"主题层级", tok.TextMuted.WithAlpha(0.75), false},
-			{"上位关系 (BT)", tok.Blue.WithAlpha(0.9), false},
-			{"下位关系 (NT)", tok.Green.WithAlpha(0.9), false},
-			{"相关关系 (RT)", tok.Amber.WithAlpha(0.9), true},
+			{"上级主题", tok.Blue.WithAlpha(0.9), false},
+			{"下级主题", tok.Green.WithAlpha(0.9), false},
+			{"相关主题", tok.Amber.WithAlpha(0.9), true},
 		}
 	case "works":
 		rows = []legendRow{
@@ -1525,7 +1536,7 @@ func renderMapContextMenu(target v.Box, st *MapViewState, act MapActions) {
 					act.OnOpenWiki(n.WikiSlugOrSlug())
 				}
 			} else {
-				if menu.Item("按需编译此概念").Clicked() && act.OnCompileNode != nil {
+				if menu.Item("AI 整理此概念").Clicked() && act.OnCompileNode != nil {
 					act.OnCompileNode(n.Slug)
 				}
 			}
@@ -1533,13 +1544,13 @@ func renderMapContextMenu(target v.Box, st *MapViewState, act MapActions) {
 				act.OnAskNode(n.Slug, orDefault(n.Title, n.Slug))
 			}
 			menu.Separator()
-			if menu.Item("局部图谱 (1 跳)").Clicked() {
+			if menu.Item("局部图谱 (1 层)").Clicked() {
 				st.SelectedSlug = n.Slug
 				st.LocalMode = true
 				st.LocalDepth = 1
 				st.RebuildVisibleAndLayout()
 			}
-			if menu.Item("局部图谱 (2 跳)").Clicked() {
+			if menu.Item("局部图谱 (2 层)").Clicked() {
 				st.SelectedSlug = n.Slug
 				st.LocalMode = true
 				st.LocalDepth = 2
@@ -1561,6 +1572,7 @@ func renderMapContextMenu(target v.Box, st *MapViewState, act MapActions) {
 			menu.Separator()
 			if menu.Item("选中以合并别名").Clicked() {
 				st.SelectedSlug = n.Slug
+				st.ShowMergeInput = true
 				if act.OnSelectNode != nil {
 					act.OnSelectNode(n.Slug)
 				}
@@ -1576,12 +1588,12 @@ func renderMapContextMenu(target v.Box, st *MapViewState, act MapActions) {
 				act.OnResetView()
 			}
 		}
-		if menu.Item("重新运行力导向排布").Clicked() {
+		if menu.Item("重新排布").Clicked() {
 			RunInitialLayout(st.Nodes, st.Edges, st.Physics, 110)
 			st.FitToCanvas()
 		}
 		menu.Separator()
-		if menu.Item("仅显示已编译 Wiki").Checked(st.OnlyCompiled).Clicked() {
+		if menu.Item("仅显示已有 Wiki").Checked(st.OnlyCompiled).Clicked() {
 			st.OnlyCompiled = !st.OnlyCompiled
 			st.RebuildVisibleAndLayout()
 		}
@@ -1597,7 +1609,7 @@ func renderMapContextMenu(target v.Box, st *MapViewState, act MapActions) {
 			st.RebuildVisibleAndLayout()
 		}
 		menu.Separator()
-		if menu.Item("显示与物理面板").Checked(st.ShowSettings).Clicked() {
+		if menu.Item("图谱显示设置").Checked(st.ShowSettings).Clicked() {
 			st.ShowSettings = !st.ShowSettings
 		}
 	})

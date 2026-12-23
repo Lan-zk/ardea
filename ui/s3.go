@@ -569,7 +569,24 @@ func (a *App) askPinboard() {
 	}
 	a.m.thread.SelectedEvidence = refs
 	a.m.thread.Preflight = nil
+	a.persistCurrentThreadContext()
 	a.m.status = fmt.Sprintf("已载入证据板 %d 条证据，仅基于所选证据提问", len(refs))
+}
+
+func (a *App) clearPinboard() {
+	if len(a.m.pinboard.Items) == 0 {
+		return
+	}
+	old := a.m.pinboard
+	a.m.pinboard.Items = nil
+	if err := a.savePinboard(); err != nil {
+		a.m.pinboard = old
+		a.syncPinboardView()
+		return
+	}
+	a.m.inspector.PinboardStatus = map[string]string{}
+	a.m.status = "已清空证据板"
+	a.m.toasts.Show("已清空证据板", "", v.ToastInfo)
 }
 
 func (a *App) askAboutPassage(idx int) {
@@ -747,9 +764,28 @@ func formatThreadScopeSummary(scope model.Scope, bookIDs []string, cards []views
 		parts = append(parts, "排除: "+strings.Join(s.ExcludeTags, "、"))
 	}
 	if len(s.Profiles) > 0 {
-		parts = append(parts, "画像: "+strings.Join(s.Profiles, "、"))
+		labels := make([]string, 0, len(s.Profiles))
+		for _, p := range s.Profiles {
+			labels = append(labels, humanProfileName(p))
+		}
+		parts = append(parts, "体裁: "+strings.Join(labels, "、"))
 	}
 	return strings.Join(parts, " · ")
+}
+
+func humanProfileName(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case model.ProfileAcademic:
+		return "学术专论"
+	case model.ProfileFiction:
+		return "文学虚构"
+	case model.ProfileReference:
+		return "工具参考书"
+	case model.ProfilePrimarySource:
+		return "原典史料"
+	default:
+		return "非虚构论著"
+	}
 }
 
 func (a *App) runThreadPreflight() {

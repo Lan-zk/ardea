@@ -54,11 +54,13 @@ type uiState struct {
 	FocusBookIDs   []string
 	focusAnchorMap map[string]string // anchorID -> bookID for scoped Wiki/Map filtering
 
-	libraries   []LibraryEntry
-	workspace   views.WorkspaceData
-	pinboard    views.Pinboard
-	wikiPages   map[string]*model.WikiPage
-	wikiPreview map[string]bool
+	libraries      []LibraryEntry
+	workspace      views.WorkspaceData
+	pinboard       views.Pinboard
+	bookmarks      views.Bookmarks
+	lastExportPath string
+	wikiPages      map[string]*model.WikiPage
+	wikiPreview    map[string]bool
 
 	library        views.LibraryViewState
 	wiki           views.WikiViewState
@@ -77,6 +79,19 @@ type uiState struct {
 	updater        updaterState
 	ocr            *views.BookOCRState
 	lowTextCache   map[string]bool
+
+	// Sidebar thread filtering, context menu, and modals.
+	threadFilterOpen    bool
+	threadFilterQuery   string
+	showArchivedThreads bool
+	threadMenuID        string
+	threadMenuOpen      bool
+	renameThreadOpen    bool
+	renameThreadID      string
+	renameThreadInput   string
+	deleteThreadOpen    bool
+	deleteThreadID      string
+	deleteThreadTitle   string
 
 	// Global back/forward navigation history.
 	navBack      []navSnapshot
@@ -221,6 +236,7 @@ func (st *uiState) applyLibraryConfig(lib *library.Library) {
 	st.onboarding.LibraryDir = lib.Root
 	st.onboarding.HasModels = strings.TrimSpace(lib.Config.LLM.StrongModel) != "" &&
 		strings.TrimSpace(lib.Config.Embedding.Model) != ""
+	st.library.HasModels = st.onboarding.HasModels
 
 	st.settings.LibraryDir = lib.Root
 	st.settings.ChatProvider = lib.Config.LLM.Provider
@@ -312,6 +328,54 @@ func (st *uiState) applyLibraryConfig(lib *library.Library) {
 	if snap, err := configimport.DiscoverMagpie(""); err == nil && snap != nil {
 		st.settings.MagpieSources = snap.Sources
 	}
+	st.onboarding.HasMagpie = len(st.settings.MagpieSources) > 0
+}
+
+func (a *App) syncLibraryBuildMeta() {
+	a.m.library.HasModels = a.m.onboarding.HasModels
+	a.m.library.Building = a.m.health.Building
+	a.m.library.BuildStage = a.m.health.BuildStage
+	a.m.library.BuildProgress = a.m.health.BuildProgress
+	a.m.library.UnmatchedWorks = a.m.health.UnmatchedWorks
+}
+
+func (a *App) resolveAnchorLabels(ctx context.Context, anchorIDs []string) map[string]string {
+	if len(anchorIDs) == 0 || a.svc == nil || a.svc.Meta == nil {
+		return nil
+	}
+	titleByBook := make(map[string]string, len(a.m.library.Books))
+	for _, b := range a.m.library.Books {
+		titleByBook[b.ID] = b.Title
+	}
+	out := make(map[string]string, len(anchorIDs))
+	idx := 0
+	for _, aid := range anchorIDs {
+		aid = strings.TrimSpace(aid)
+		if aid == "" {
+			continue
+		}
+		if _, exists := out[aid]; exists {
+			continue
+		}
+		idx++
+		anc, err := a.svc.Meta.GetAnchor(ctx, aid)
+		if err != nil || anc == nil {
+			out[aid] = fmt.Sprintf("[引文 %d]", idx)
+			continue
+		}
+		bookTitle := strings.TrimSpace(titleByBook[anc.BookID])
+		if bookTitle == "" {
+			out[aid] = fmt.Sprintf("[引文 %d]", idx)
+			continue
+		}
+		shortTitle := views.TruncateLabel(bookTitle, 10)
+		if anc.PageLabel != "" {
+			out[aid] = fmt.Sprintf("[%d] 《%s》 p.%s", idx, shortTitle, anc.PageLabel)
+		} else {
+			out[aid] = fmt.Sprintf("[%d] 《%s》", idx, shortTitle)
+		}
+	}
+	return out
 }
 
 func (a *App) refreshTheme() {
@@ -377,6 +441,13 @@ func (a *App) refreshAll() {
 	}
 	a.syncPinboardView()
 	a.verifyPinboardStatuses()
+	if bm, bmErr := views.LoadBookmarks(lib.Root); bmErr != nil {
+		a.m.bookmarks = views.Bookmarks{}
+		a.m.toasts.Show("加载书签失败", bmErr.Error(), v.ToastError)
+	} else {
+		a.m.bookmarks = bm
+	}
+	a.syncBookmarksView()
 
 	// Load libraries list for the Codex-style sidebar, filtering stale or temp-dir entries.
 	ds, _ := library.LoadDesktopState(a.m.statePath)
@@ -418,6 +489,7 @@ func (a *App) refreshAll() {
 		})
 	}
 	a.m.library.RecentLibraries = recentOpts
+	a.m.settings.RecentLibraries = recentOpts
 
 	// Load books with bulk stats (avoids per-book ListSections/ListAnchorsByBook N+1).
 	books, _ := a.svc.Meta.ListBooks(ctx)
@@ -514,14 +586,38 @@ func (a *App) refreshAll() {
 			}
 		}
 		if cur == nil {
+			for i := range a.m.workspace.Threads {
+				if !a.m.workspace.Threads[i].Archived {
+					cur = &a.m.workspace.Threads[i]
+					break
+				}
+			}
+		}
+		if cur == nil {
 			cur = &a.m.workspace.Threads[0]
 		}
 		a.m.thread.ThreadID = cur.ID
 		a.m.thread.Title = cur.Title
 		a.m.thread.Messages = cur.Messages
+		a.m.thread.Pinned = cur.Pinned
+		a.m.thread.Archived = cur.Archived
+		a.m.thread.SelectedModel = cur.Model
+		if cur.Depth != "" {
+			a.m.thread.Depth = cur.Depth
+		} else if a.m.thread.Depth == "" {
+			a.m.thread.Depth = "standard"
+		}
+		a.m.thread.Scope = cloneModelScope(cur.Scope)
+		a.m.thread.ScopeShelfIDs = append([]string(nil), cur.ScopeShelfIDs...)
+		a.m.thread.SelectedEvidence = append([]views.QueryRef(nil), cur.SelectedEvidence...)
 		if a.m.thread.OutputMode == "" {
 			a.m.thread.OutputMode = "chat"
 		}
+		var citeIDs []string
+		for _, m := range cur.Messages {
+			citeIDs = append(citeIDs, m.Cites...)
+		}
+		a.m.thread.AnchorLabels = a.resolveAnchorLabels(ctx, citeIDs)
 		a.saveThreadSnapshot()
 	}
 
@@ -537,6 +633,10 @@ func (a *App) refreshAll() {
 
 	// Refresh plugin/parser settings state.
 	a.refreshPluginsState()
+
+	// Refresh unmatched works & review queue counts for the library and status bar.
+	a.refreshUnmatchedWorks(ctx)
+	a.syncLibraryBuildMeta()
 
 	// Refresh Command Palette index.
 	a.rebuildPaletteResults()
@@ -858,6 +958,12 @@ func (a *App) selectWikiPage(slug string) {
 	a.m.wiki.Preview = a.m.wikiPreview[pg.Slug]
 	a.m.wiki.Markdown = pg.Body
 	a.m.wiki.AnchorMap = pg.Frontmatter.Anchors
+	var wikiAnchorIDs []string
+	for _, aid := range pg.Frontmatter.Anchors {
+		wikiAnchorIDs = append(wikiAnchorIDs, aid)
+	}
+	wikiAnchorIDs = append(wikiAnchorIDs, wiki.ExtractAnchorIDs(pg.Body)...)
+	a.m.wiki.AnchorLabels = a.resolveAnchorLabels(context.Background(), wikiAnchorIDs)
 	a.m.wiki.EditBody = pg.Body
 	a.m.wiki.Editing = false
 	a.m.wiki.Mode = "read"
@@ -1387,6 +1493,13 @@ func (a *App) loadReaderBookCore(bookID, sectionID, highlight, targetBlockID str
 	}
 	a.m.reader.BookID = bk.BookID
 	a.m.reader.BookTitle = bk.Title
+	a.m.reader.BookOrganized = false
+	for _, card := range a.m.library.Books {
+		if card.ID == bk.BookID {
+			a.m.reader.BookOrganized = card.CardCount > 0
+			break
+		}
+	}
 	a.m.reader.RevisionID = bk.ActiveRevID
 	a.m.reader.SectionID = sectionID
 	a.m.reader.SectionTitle = secTitle
@@ -1681,8 +1794,8 @@ func (a *App) rebuildPaletteResults() {
 		{Kind: "view", ID: "library", Title: "书库 (Library Shelf)", Subtitle: "浏览与导入藏书"},
 		{Kind: "view", ID: "wiki", Title: "Wiki 知识库", Subtitle: "多类型概念与条目"},
 		{Kind: "view", ID: "map", Title: "知识地图", Subtitle: "2D 向量图谱与别名合并"},
-		{Kind: "view", ID: "outputs", Title: "产出工作台", Subtitle: "MD / PPT / 对比大纲"},
-		{Kind: "view", ID: "health", Title: "体检与编译", Subtitle: "S1-S4 / Reindex / Lint"},
+		{Kind: "view", ID: "outputs", Title: "产出工作台", Subtitle: "长文报告 / PPT / 对比大纲"},
+		{Kind: "view", ID: "health", Title: "校对与维护", Subtitle: "AI 整理 / 索引 / 一致性检查"},
 		{Kind: "view", ID: "reader", Title: "原典精读器", Subtitle: "沉浸式分章阅读"},
 		{Kind: "view", ID: "thread", Title: "问答与综合", Subtitle: "跨书检索与生成"},
 		{Kind: "view", ID: "settings", Title: "设置中心", Subtitle: "外观 / 模型 / 导出"},
@@ -1712,6 +1825,20 @@ func (a *App) rebuildPaletteResults() {
 			ID:       o.ID,
 			Title:    o.Title,
 			Subtitle: o.Kind,
+		})
+	}
+	for _, th := range a.m.workspace.Threads {
+		sub := "对话"
+		if th.Archived {
+			sub = "已归档"
+		} else if th.Pinned {
+			sub = "已置顶"
+		}
+		items = append(items, views.PaletteItem{
+			Kind:     "thread",
+			ID:       th.ID,
+			Title:    orDefaultStr(th.Title, "新对话"),
+			Subtitle: sub,
 		})
 	}
 	a.m.palette.Results = items
@@ -2125,8 +2252,19 @@ func (a *App) saveBookClassification(bookID string, c model.BookClassification) 
 		Tags:       model.NormalizeTags(c.Tags),
 		ParserHint: strings.TrimSpace(c.ParserHint),
 	}
+	var existing *views.BookCard
+	for i := range a.m.library.Books {
+		if a.m.library.Books[i].ID == bookID {
+			existing = &a.m.library.Books[i]
+			break
+		}
+	}
+	if updated.Title == "" && existing != nil {
+		updated.Title = strings.TrimSpace(existing.Title)
+	}
+	metaChanged := existing != nil && (existing.Title != updated.Title || existing.Author != updated.Author || existing.WorkID != updated.WorkID || existing.IndexOnly != updated.IndexOnly)
 	ctx := context.Background()
-	if updated.Title != "" || updated.Author != "" || updated.WorkID != "" || updated.IndexOnly {
+	if updated.Title != "" || updated.Author != "" || updated.WorkID != "" || updated.IndexOnly || metaChanged {
 		if err := a.svc.UpdateBookMetadata(ctx, bookID, updated.Title, updated.Author, updated.WorkID, updated.IndexOnly); err != nil {
 			a.m.library.ClassStatus = "保存档案失败：" + err.Error()
 			a.m.status = "保存档案失败：" + err.Error()
@@ -2152,11 +2290,13 @@ func (a *App) saveBookClassification(bookID string, c model.BookClassification) 
 		a.m.library.ClassProfile = model.ProfileNonfiction
 	}
 	a.m.library.ClassTagSource = model.TagSourceHuman
+	a.m.library.ClassSuggestedTags = model.NormalizeTags(updated.SuggestedTags)
+	a.m.library.ClassSuggestedProfile = model.NormalizeProfile(updated.SuggestedProfile)
 	a.m.library.ClassTagInput = ""
 	a.m.library.ClassConfirmDelete = false
-	a.m.library.ClassStatus = "已保存分类（人工确认 · human）"
-	a.m.status = "书籍分类已保存（人工标签受保护）"
-	a.m.toasts.Show("分类已保存", views.TruncateLabel(bookID, 24), v.ToastSuccess)
+	a.m.library.ClassStatus = "已保存书籍信息"
+	a.m.status = "已保存书籍信息"
+	a.m.toasts.Show("已保存书籍信息", views.TruncateLabel(updated.Title, 24), v.ToastSuccess)
 }
 
 func (a *App) refreshPluginsState() {
@@ -2661,16 +2801,29 @@ func (a *App) openThreadByID(threadID string, recordHistory bool) {
 		a.m.thread.ThreadID = th.ID
 		a.m.thread.Title = th.Title
 		a.m.thread.Messages = th.Messages
+		a.m.thread.Pinned = th.Pinned
+		a.m.thread.Archived = th.Archived
 		a.m.thread.Input = ""
 		a.m.thread.SelectedBookID = ""
+		a.m.thread.SelectedModel = th.Model
+		if th.Depth != "" {
+			a.m.thread.Depth = th.Depth
+		} else {
+			a.m.thread.Depth = "standard"
+		}
 		a.m.thread.Busy = false
 		a.m.thread.BusyNote = ""
 		a.m.thread.OutOfScopeHints = nil
-		a.m.thread.SelectedEvidence = nil
-		a.m.thread.Scope = model.Scope{}
-		a.m.thread.ScopeShelfIDs = nil
+		a.m.thread.SelectedEvidence = append([]views.QueryRef(nil), th.SelectedEvidence...)
+		a.m.thread.Scope = cloneModelScope(th.Scope)
+		a.m.thread.ScopeShelfIDs = append([]string(nil), th.ScopeShelfIDs...)
 		a.m.thread.Preflight = nil
 		a.m.thread.ScopeOpen = false
+		var citeIDs []string
+		for _, m := range th.Messages {
+			citeIDs = append(citeIDs, m.Cites...)
+		}
+		a.m.thread.AnchorLabels = a.resolveAnchorLabels(context.Background(), citeIDs)
 		if len(th.BookIDs) > 0 {
 			a.m.thread.SelectedBookID = th.BookIDs[0]
 		}
@@ -2949,7 +3102,7 @@ func (a *App) runSearch(query string) {
 			ID:       b.ID,
 			Title:    b.Title,
 			Subtitle: "书目 · " + subtitle,
-			Snippet:  fmt.Sprintf("提取 %d/%d 章", b.CardCount, b.Sections),
+			Snippet:  views.FormatBookCoverageText(b.CardCount, b.Sections),
 			BookID:   b.ID,
 		})
 	}
@@ -2977,11 +3130,15 @@ func (a *App) runSearch(query string) {
 		if !strings.Contains(strings.ToLower(sb.String()), lower) {
 			continue
 		}
+		sub := fmt.Sprintf("问答 · %d 条消息", len(th.Messages))
+		if th.Archived {
+			sub = "已归档 · " + sub
+		}
 		add(views.SearchHitItem{
 			Kind:     "thread",
 			ID:       th.ID,
 			Title:    orDefaultStr(th.Title, "问答"),
-			Subtitle: fmt.Sprintf("问答 · %d 条消息", len(th.Messages)),
+			Subtitle: sub,
 			Snippet:  localMatchSnippet(sb.String(), lower),
 			ThreadID: th.ID,
 		})
@@ -3178,6 +3335,11 @@ func (a *App) deleteLibraryBook(bookID string) {
 	}
 	if a.m.library.ClassBookID == bookID {
 		a.m.library.ClassBookID = ""
+		a.m.library.ClassConfirmDelete = false
+	}
+	if a.m.library.DeleteBookID == bookID {
+		a.m.library.DeleteBookID = ""
+		a.m.library.DeleteBookTitle = ""
 	}
 	if a.m.library.SelectedBookID == bookID {
 		a.m.library.SelectedBookID = ""
@@ -3185,6 +3347,7 @@ func (a *App) deleteLibraryBook(bookID string) {
 	if a.m.reader.BookID == bookID {
 		a.m.reader.BookID = ""
 	}
+	a.closeTabKey("reader:" + bookID)
 	a.refreshAll()
 	title := bookID
 	if res != nil && strings.TrimSpace(res.Title) != "" {

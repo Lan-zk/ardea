@@ -115,7 +115,7 @@ func TestWaveS3InspectorClaimsAndUnmatchedWorks(t *testing.T) {
 	a.m.inspector.Tab = "claims"
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "claims-concept-collapsed")
-	if !hasHitLabel(d, "观点") || !hasHitLabel(d, "显示同节非直接命题 (1)") {
+	if !hasHitLabel(d, "观点") || !hasHitLabel(d, "显示同章相关论述 (1)") {
 		t.Fatalf("missing claims tab/toggle; labels=%v", hitLabels(d))
 	}
 	if !hasSnapshotText(d, "直接命题：知识处理必须逐字溯源。") {
@@ -124,14 +124,14 @@ func TestWaveS3InspectorClaimsAndUnmatchedWorks(t *testing.T) {
 	if hasSnapshotText(d, "同节命题：译者补充说明。") {
 		t.Fatalf("same-section claim should be collapsed by default")
 	}
-	if !hasSnapshotText(d, "提出者：作者甲") || !hasSnapshotText(d, "支持 · endorse") {
+	if !hasSnapshotText(d, "提出者：作者甲") || !hasSnapshotText(d, "作者支持") {
 		t.Fatalf("missing proposer/stance metadata")
 	}
 
-	clickHitLabel(t, d, "显示同节非直接命题 (1)")
+	clickHitLabel(t, d, "显示同章相关论述 (1)")
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "claims-concept-expanded")
-	if !hasSnapshotText(d, "同节命题：译者补充说明。") || !hasSnapshotText(d, "贡献者：译者乙") || !hasSnapshotText(d, "转述 · report") {
+	if !hasSnapshotText(d, "同节命题：译者补充说明。") || !hasSnapshotText(d, "贡献者：译者乙") || !hasSnapshotText(d, "转述他人") {
 		t.Fatalf("expanded same-section claim missing contributor/stance")
 	}
 
@@ -155,7 +155,7 @@ func TestWaveS3InspectorClaimsAndUnmatchedWorks(t *testing.T) {
 	if len(a.m.health.UnmatchedWorks) == 0 || a.m.health.UnmatchedWorks[0].Surface != "《外部著作》" {
 		t.Fatalf("unmatched works not loaded: %+v", a.m.health.UnmatchedWorks)
 	}
-	if !hasSnapshotText(d, "库外高频引用著作") || !hasSnapshotText(d, "《外部著作》") || !hasSnapshotText(d, "1 本书 · 1 次提及") {
+	if !hasSnapshotText(d, "延伸书单 · 书中常提及") || !hasSnapshotText(d, "《外部著作》") || !hasSnapshotText(d, "1 本书 · 1 次提及") {
 		t.Fatalf("unmatched works section not rendered")
 	}
 	clickHitLabel(t, d, "收起")
@@ -266,7 +266,7 @@ func TestWaveS3PinboardReaderWikiSearchAndAsk(t *testing.T) {
 	a.onInspectorTab("pinboard")
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "inspector-pinboard")
-	if !hasSnapshotText(d, "active · 已验证") || !hasHitLabel(d, "仅基于证据板提问") {
+	if !hasSnapshotText(d, "已核验") || !hasHitLabel(d, "仅基于证据板提问") {
 		t.Fatalf("pinboard inspector missing status/ask action")
 	}
 
@@ -401,16 +401,16 @@ func TestWaveS3ThreadScopePreflightEvidenceRefsAndNoteSave(t *testing.T) {
 	}
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "thread-empty")
-	if !hasHitLabel(d, "多选范围") || !hasHitLabel(d, "范围预检") {
-		t.Fatalf("thread scope/preflight actions missing")
+	if !hasHitLabel(d, "提问范围") || hasHitLabel(d, "范围预检") {
+		t.Fatalf("default thread composer should show 提问范围 and keep 范围预检 inside it")
 	}
 
-	// Multi-select scope picker: select tag and book.
-	clickHitLabel(t, d, "多选范围")
+	// Multi-select scope picker: select tag, check preflight inside the same panel.
+	clickHitLabel(t, d, "提问范围")
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "thread-scope-picker")
-	if !a.m.thread.ScopeOpen || !hasHitLabel(d, "哲学") {
-		t.Fatalf("scope picker did not open or show tag; choices=%v", a.m.thread.TagChoices)
+	if !a.m.thread.ScopeOpen || !hasHitLabel(d, "哲学") || !hasHitLabel(d, "范围预检") {
+		t.Fatalf("scope picker did not open or show tag/preflight; choices=%v hits=%v", a.m.thread.TagChoices, hitLabels(d))
 	}
 	clickHitLabel(t, d, "哲学")
 	repaint(t, a, d)
@@ -420,7 +420,7 @@ func TestWaveS3ThreadScopePreflightEvidenceRefsAndNoteSave(t *testing.T) {
 	if len(a.m.thread.ProfileChoices) == 0 || a.m.thread.ProfileChoices[0] != model.ProfileNonfiction {
 		t.Fatalf("profile choices not populated: %v", a.m.thread.ProfileChoices)
 	}
-	if !hasHitLabel(d, "多选范围 (1)") {
+	if !hasHitLabel(d, "提问范围 (1)") {
 		t.Fatalf("scope count not reflected on button")
 	}
 

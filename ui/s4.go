@@ -176,6 +176,16 @@ func (a *App) ensureOpenTab(key string) {
 	a.m.openTabs = append(a.m.openTabs, key)
 }
 
+func cloneModelScope(in model.Scope) model.Scope {
+	return model.Scope{
+		BookIDs:     append([]string(nil), in.BookIDs...),
+		TagsAll:     append([]string(nil), in.TagsAll...),
+		TagsAny:     append([]string(nil), in.TagsAny...),
+		ExcludeTags: append([]string(nil), in.ExcludeTags...),
+		Profiles:    append([]string(nil), in.Profiles...),
+	}
+}
+
 func cloneReaderViewState(in views.ReaderViewState) views.ReaderViewState {
 	out := in
 	out.Chapters = append([]views.ReaderChapter(nil), in.Chapters...)
@@ -183,6 +193,7 @@ func cloneReaderViewState(in views.ReaderViewState) views.ReaderViewState {
 	out.PassageBlocks = append([]views.ReaderPassage(nil), in.PassageBlocks...)
 	out.PassageMDs = append([]views.MarkdownBlockState(nil), in.PassageMDs...)
 	out.Footnotes = append([]views.ReaderFootnote(nil), in.Footnotes...)
+	out.Bookmarks = append([]views.Bookmark(nil), in.Bookmarks...)
 	out.CompareChapters = append([]views.ReaderChapter(nil), in.CompareChapters...)
 	out.ComparePassages = append([]string(nil), in.ComparePassages...)
 	out.ComparePassageBlocks = append([]views.ReaderPassage(nil), in.ComparePassageBlocks...)
@@ -215,6 +226,7 @@ func cloneThreadViewState(in views.ThreadViewState) views.ThreadViewState {
 	out := in
 	out.BookNames = append([]string(nil), in.BookNames...)
 	out.OutOfScopeHints = append([]string(nil), in.OutOfScopeHints...)
+	out.Scope = cloneModelScope(in.Scope)
 	out.ScopeShelfIDs = append([]string(nil), in.ScopeShelfIDs...)
 	out.TagChoices = append([]string(nil), in.TagChoices...)
 	out.ProfileChoices = append([]string(nil), in.ProfileChoices...)
@@ -303,13 +315,21 @@ func (a *App) loadThreadFromWorkspace(threadID string) bool {
 		a.m.thread.ThreadID = th.ID
 		a.m.thread.Title = th.Title
 		a.m.thread.Messages = th.Messages
+		a.m.thread.Pinned = th.Pinned
+		a.m.thread.Archived = th.Archived
 		a.m.thread.SelectedBookID = ""
+		a.m.thread.SelectedModel = th.Model
+		if th.Depth != "" {
+			a.m.thread.Depth = th.Depth
+		} else {
+			a.m.thread.Depth = "standard"
+		}
 		a.m.thread.Busy = false
 		a.m.thread.BusyNote = ""
 		a.m.thread.OutOfScopeHints = nil
-		a.m.thread.SelectedEvidence = nil
-		a.m.thread.Scope = model.Scope{}
-		a.m.thread.ScopeShelfIDs = nil
+		a.m.thread.SelectedEvidence = append([]views.QueryRef(nil), th.SelectedEvidence...)
+		a.m.thread.Scope = cloneModelScope(th.Scope)
+		a.m.thread.ScopeShelfIDs = append([]string(nil), th.ScopeShelfIDs...)
 		a.m.thread.Preflight = nil
 		a.m.thread.ScopeOpen = false
 		if len(th.BookIDs) > 0 {
@@ -1330,7 +1350,7 @@ func (a *App) addConceptRelation(subject, target, kind string) {
 	a.rebuildTaxonomyDataset()
 	a.m.mapState.RelationSubject = ""
 	a.m.mapState.RelationTarget = ""
-	a.m.mapState.RelationMessage = "已保存人工确认关系（source=human）"
+	a.m.mapState.RelationMessage = "已保存人工确认关系"
 	a.m.toasts.Show("已保存关系", subject+" → "+target, v.ToastSuccess)
 	a.rebuildPaletteResults()
 }

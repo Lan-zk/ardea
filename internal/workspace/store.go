@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/Lan-zk/ardea/internal/library"
@@ -130,27 +131,56 @@ type AgentTraceStep struct {
 
 // ThreadMessage represents one turn in a library Q&A conversation.
 type ThreadMessage struct {
-	ID           string           `json:"id"`
-	Role         string           `json:"role"` // "user" | "assistant"
-	Text         string           `json:"text"`
-	Model        string           `json:"model,omitempty"`
-	Cites        []string         `json:"cites,omitempty"`
-	QueryRefs    []QueryRef       `json:"query_refs,omitempty"`
-	Trace        []AgentTraceStep `json:"trace,omitempty"`
-	ScopeSummary string           `json:"scope_summary,omitempty"`
-	ScopeBookIDs []string         `json:"scope_book_ids,omitempty"`
-	OutputID     string           `json:"output_id,omitempty"`
-	CreatedAt    string           `json:"created_at"`
+	ID            string           `json:"id"`
+	Role          string           `json:"role"` // "user" | "assistant"
+	Text          string           `json:"text"`
+	Model         string           `json:"model,omitempty"`
+	Cites         []string         `json:"cites,omitempty"`
+	QueryRefs     []QueryRef       `json:"query_refs,omitempty"`
+	Trace         []AgentTraceStep `json:"trace,omitempty"`
+	PartialReason string           `json:"partial_reason,omitempty"`
+	ScopeSummary  string           `json:"scope_summary,omitempty"`
+	ScopeBookIDs  []string         `json:"scope_book_ids,omitempty"`
+	OutputID      string           `json:"output_id,omitempty"`
+	Failed        bool             `json:"failed,omitempty"`
+	SpentUSD      float64          `json:"spent_usd,omitempty"`
+	CreatedAt     string           `json:"created_at"`
 }
 
 // Thread represents a multi-turn Q&A session scoped to a library (and optional book subset).
 type Thread struct {
-	ID        string          `json:"id"`
-	Title     string          `json:"title"`
-	BookIDs   []string        `json:"book_ids,omitempty"`
-	Messages  []ThreadMessage `json:"messages"`
-	Version   int64           `json:"version"`
-	UpdatedAt string          `json:"updated_at"`
+	ID               string          `json:"id"`
+	Title            string          `json:"title"`
+	BookIDs          []string        `json:"book_ids,omitempty"`
+	Model            string          `json:"model,omitempty"`
+	Depth            string          `json:"depth,omitempty"` // "" | "fast" | "standard" | "deep"
+	Scope            model.Scope     `json:"scope,omitempty"`
+	ScopeShelfIDs    []string        `json:"scope_shelf_ids,omitempty"`
+	SelectedEvidence []QueryRef      `json:"selected_evidence,omitempty"`
+	Messages         []ThreadMessage `json:"messages"`
+	Archived         bool            `json:"archived,omitempty"`
+	Pinned           bool            `json:"pinned,omitempty"`
+	Version          int64           `json:"version"`
+	UpdatedAt        string          `json:"updated_at"`
+}
+
+// SortThreads orders threads with pinned threads first, then UpdatedAt descending.
+// When timestamps match (or are empty), existing relative order is preserved unless
+// both timestamps are empty, in which case ID ascending breaks ties deterministically.
+func SortThreads(threads []Thread) {
+	sort.SliceStable(threads, func(i, j int) bool {
+		a, b := threads[i], threads[j]
+		if a.Pinned != b.Pinned {
+			return a.Pinned
+		}
+		if a.UpdatedAt != b.UpdatedAt {
+			return a.UpdatedAt > b.UpdatedAt
+		}
+		if a.UpdatedAt == "" && b.UpdatedAt == "" {
+			return a.ID < b.ID
+		}
+		return false
+	})
 }
 
 // WorkspaceData aggregates threads, outputs, and annotations for a library.
@@ -554,6 +584,7 @@ func LoadWorkspaceData(libRoot string) (WorkspaceData, error) {
 	if err != nil {
 		return WorkspaceData{}, err
 	}
+	SortThreads(threads)
 	data.Threads = threads
 	data.Outputs = outputs
 	data.Annotations = anns
@@ -670,5 +701,82 @@ func SavePinboard(libRoot string, pb *Pinboard) error {
 		return err
 	}
 	pb.Version = next
+	return nil
+}
+
+// Bookmark represents an explicit user reading bookmark stored in workspace/bookmarks.json.
+type Bookmark struct {
+	ID           string `json:"id"`
+	BookID       string `json:"book_id"`
+	BookTitle    string `json:"book_title,omitempty"`
+	SectionID    string `json:"section_id"`
+	SectionTitle string `json:"section_title,omitempty"`
+	PassageIdx   int    `json:"passage_idx,omitempty"`
+	Label        string `json:"label,omitempty"`
+	CreatedAt    string `json:"created_at"`
+}
+
+// Bookmarks persists user-saved reader bookmarks outside rebuildable caches.
+type Bookmarks struct {
+	Items     []Bookmark `json:"items"`
+	Version   int64      `json:"version"`
+	UpdatedAt string     `json:"updated_at"`
+}
+
+func bookmarksPath(libRoot string) string {
+	return filepath.Join(workspaceDir(libRoot), "bookmarks.json")
+}
+
+// LoadBookmarks loads workspace/bookmarks.json. Missing file returns empty Bookmarks.
+func LoadBookmarks(libRoot string) (Bookmarks, error) {
+	var bm Bookmarks
+	if err := validateRoot(libRoot); err != nil {
+		return bm, err
+	}
+	raw, err := os.ReadFile(bookmarksPath(libRoot))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return bm, nil
+		}
+		return bm, fmt.Errorf("workspace: read bookmarks: %w", err)
+	}
+	if err := json.Unmarshal(raw, &bm); err != nil {
+		return Bookmarks{}, fmt.Errorf("workspace: decode bookmarks: %w", err)
+	}
+	return bm, nil
+}
+
+// SaveBookmarks atomically persists workspace/bookmarks.json with optimistic concurrency under a workspace lock.
+func SaveBookmarks(libRoot string, bm *Bookmarks) error {
+	if bm == nil {
+		return fmt.Errorf("workspace: nil bookmarks")
+	}
+	if err := validateRoot(libRoot); err != nil {
+		return err
+	}
+	unlock, err := library.AcquireLockPath(context.Background(), filepath.Join(libRoot, workspaceDirName, ".bookmarks.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	p := bookmarksPath(libRoot)
+	diskVer, exists, err := existingVersion(p)
+	if err != nil {
+		return err
+	}
+	if exists && diskVer > bm.Version {
+		return &VersionConflictError{Kind: "bookmarks", ID: "bookmarks", LocalVersion: bm.Version, DiskVersion: diskVer}
+	}
+	next := bm.Version + 1
+	if exists && diskVer >= next {
+		next = diskVer + 1
+	}
+	out := *bm
+	out.Version = next
+	if err := writeJSONAtomic(p, &out); err != nil {
+		return err
+	}
+	bm.Version = next
 	return nil
 }

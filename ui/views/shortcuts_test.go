@@ -47,4 +47,12 @@ func TestShortcutRegistryComplete(t *testing.T) {
 			t.Fatalf("empty hint for %s", s.Label)
 		}
 	}
+	for _, action := range []ShortcutAction{
+		ActionNavBack, ActionNavForward, ActionReaderFind,
+		ActionReaderPrevChapter, ActionReaderNextChapter, ActionSaveWiki, ActionSendThread,
+	} {
+		if FormatChordForOS(ShortcutChord(action), true) == "" || FormatChordForOS(ShortcutChord(action), false) == "" {
+			t.Fatalf("missing OS formatting for shortcut action %v", action)
+		}
+	}
 }

@@ -341,3 +341,101 @@ func TestOpenAIStreamTextAndToolCalls(t *testing.T) {
 		t.Fatalf("unexpected r3=%+v deltas3=%v", r3, deltas3)
 	}
 }
+
+func TestOpenAIProviderSSEPartialRetryResetsTextAndTools400ShortCircuits(t *testing.T) {
+	// 1. SSE partial drop resets streamed buffer before retry.
+	var sseCalls int
+	srvSSE := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sseCalls++
+		w.Header().Set("Content-Type", "text/event-stream")
+		if sseCalls == 1 {
+			_, _ = w.Write([]byte("data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"前半句\"},\"finish_reason\":\"\"}]}\n\n"))
+			return // drop without [DONE]
+		}
+		_, _ = w.Write([]byte("data: {\"model\":\"m1\",\"choices\":[{\"delta\":{\"content\":\"完整回答\"},\"finish_reason\":\"stop\"}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srvSSE.Close()
+
+	pSSE := NewOpenAIProvider(OpenAIConfig{
+		BaseURL:        srvSSE.URL,
+		APIKey:         "k",
+		ChatModel:      "m1",
+		MaxRetries:     1,
+		RetryBaseDelay: time.Millisecond,
+	})
+	var buf strings.Builder
+	resets := 0
+	resp, err := pSSE.ChatStream(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+	}, StreamCallbacks{
+		OnTextDelta: func(d string) { buf.WriteString(d) },
+		OnTextReset: func() { resets++; buf.Reset() },
+	})
+	if err != nil {
+		t.Fatalf("ChatStream retry: %v", err)
+	}
+	if resets != 1 || buf.String() != "完整回答" || resp.Content != "完整回答" {
+		t.Fatalf("expected 1 reset and clean '完整回答', got resets=%d buf=%q resp=%q", resets, buf.String(), resp.Content)
+	}
+
+	// 2. HTTP 400 rejecting tools must fail immediately on 1st attempt without stripping stream_options/stream.
+	var toolCalls int
+	srvTools := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		toolCalls++
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"tools parameter is not supported by this model"}}`))
+	}))
+	defer srvTools.Close()
+
+	pTools := NewOpenAIProvider(OpenAIConfig{
+		BaseURL:    srvTools.URL,
+		APIKey:     "k",
+		ChatModel:  "m1",
+		MaxRetries: 2,
+	})
+	_, err = pTools.ChatStream(context.Background(), ChatRequest{
+		Messages: []Message{{Role: "user", Content: "hi"}},
+		Tools:    []ToolDefinition{{Name: "search_passages"}},
+	}, StreamCallbacks{})
+	if err == nil {
+		t.Fatal("expected error when tools unsupported")
+	}
+	if toolCalls != 1 {
+		t.Fatalf("expected immediate failure on 1st request, got %d requests", toolCalls)
+	}
+}
+
+func TestOpenAIProviderCrossOriginFallback401Hint(t *testing.T) {
+	var sawAuth bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/health") || r.URL.Path == "/v1/models" {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Header.Get("Authorization") != "" {
+			sawAuth = true
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"Invalid API Key"}}`))
+	}))
+	defer srv.Close()
+
+	p := NewOpenAIProvider(OpenAIConfig{
+		BaseURL:          "http://127.0.0.1:1/v1",
+		FallbackBaseURLs: []string{srv.URL + "/v1"},
+		APIKey:           "secret-key",
+		EmbeddingModel:   "m1",
+		HTTPClient:       &http.Client{Timeout: 2 * time.Second},
+	})
+	_, err := p.Embed(context.Background(), []string{"hello"})
+	if err == nil {
+		t.Fatal("expected error from cross-origin 401 fallback")
+	}
+	if sawAuth {
+		t.Fatal("expected cross-origin fallback not to receive primary Authorization header")
+	}
+	if !strings.Contains(err.Error(), "cross-origin fallback endpoint did not receive primary API key") {
+		t.Fatalf("expected cross-origin hint in error, got: %v", err)
+	}
+}

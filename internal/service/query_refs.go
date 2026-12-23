@@ -197,5 +197,12 @@ func (s *Service) PromoteQueryRefsAndSaveNote(ctx context.Context, threadID, msg
 	if err != nil {
 		return nil, err
 	}
-	return s.writeWikiPage(ctx, rel, rendered)
+	page, err := s.writeWikiPage(ctx, rel, rendered)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.indexAndLogThreadNote(fm.Slug, fm.Title); err != nil {
+		return nil, err
+	}
+	return page, nil
 }

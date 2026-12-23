@@ -53,6 +53,7 @@ type ChatResponse struct {
 // StreamCallbacks receives incremental output deltas during streaming chat calls.
 type StreamCallbacks struct {
 	OnTextDelta func(delta string)
+	OnTextReset func()
 }
 
 // StreamProvider is an optional extension of ModelProvider supporting token streaming and tool calls.

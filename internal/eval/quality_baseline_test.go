@@ -338,7 +338,10 @@ func TestPreviewCoverage(t *testing.T) {
 	if !strings.Contains(f.p.question, "礼物第4条。") {
 		t.Fatal("missing raw passage in attribution windows")
 	}
-	if !strings.Contains(f.p.question, "已抽取 5/6 节") || !strings.Contains(f.p.system, "严禁") || !strings.Contains(f.p.system, "抽样未覆盖部分") || !strings.Contains(f.p.system, "库中空白") {
+	if !strings.Contains(f.p.question, "已抽取 5/6 节") ||
+		!strings.Contains(f.p.question, "Card extraction progress") ||
+		!strings.Contains(f.p.question, "do not establish absence across the library") ||
+		!strings.Contains(f.p.system, "evidence is limited") {
 		t.Fatal(f.p.system, f.p.question)
 	}
 }

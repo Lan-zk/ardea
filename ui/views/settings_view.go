@@ -346,13 +346,17 @@ type PluginDoctorResult struct {
 type SettingsViewState struct {
 	Category string // "general" | "models" | "build" | "schema" | "plugins" | "outputs" | "api"
 
-	LibraryDir  string
-	DarkMode    bool
-	Density     string // "comfortable" | "compact"
-	FontSize    v.SliderState
-	UIFont      string
-	ReadingFont string
-	MonoFont    string
+	LibraryDir      string
+	RecentLibraries []LibrarySwitchOption
+	ShowNewLib      bool
+	NewLibName      string
+	NewLibDir       string
+	DarkMode        bool
+	Density         string // "comfortable" | "compact"
+	FontSize        v.SliderState
+	UIFont          string
+	ReadingFont     string
+	MonoFont        string
 
 	ChatProvider   string
 	ChatBaseURL    string
@@ -377,6 +381,7 @@ type SettingsViewState struct {
 	SelectedMagpie int
 	ExportDir      string
 	ExportStatus   string
+	ExportLastPath string
 	SaveStatus     string
 
 	AppVersion        string
@@ -445,11 +450,15 @@ type SettingsViewState struct {
 type SettingsActions struct {
 	OnThemeOrLayoutChanged func()
 	OnSwitchLibrary        func()
+	OnSelectLibrary        func(dir string)
+	OnCreateLibrary        func(name, dir string)
 	OnApplyMagpie          func(idx int)
 	OnSaveConfig           func()
 	OnExportObsidian       func()
 	OnExportHTML           func()
+	OnRevealPath           func(path string)
 	OnOpenHealth           func()
+	OnOpenOnboarding       func()
 	OnCheckUpdates         func()
 	OnInstallUpdate        func()
 
@@ -485,20 +494,21 @@ type SettingsActions struct {
 }
 
 var settingsCategories = []struct {
-	Key   string
-	Label string
-	Icon  gfx.Icon
+	Key     string
+	Label   string
+	Icon    gfx.Icon
+	ProOnly bool
 }{
-	{"general", "通用与外观", IconSliders},
-	{"models", "模型与向量", IconCpu},
-	{"build", "构建与检索", IconHealth},
-	{"schema", "Schema 与提示词", IconLayers},
-	{"plugins", "解析与文字识别", IconPlug},
-	{"outputs", "产出与导出", IconDownload},
-	{"api", "API 与 MCP", IconTerminal},
+	{"general", "通用与外观", IconSliders, false},
+	{"models", "AI 模型", IconCpu, false},
+	{"build", "整理与维护", IconHealth, false},
+	{"plugins", "文档解析与识别", IconPlug, false},
+	{"outputs", "导出与备份", IconDownload, false},
+	{"schema", "Wiki 模板与提示词", IconLayers, true},
+	{"api", "外部接入与命令行", IconTerminal, true},
 }
 
-// RenderSettings renders the seamless 7-category Settings Center.
+// RenderSettings renders the Settings Center with core and advanced groups.
 func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 	if st.Category == "" {
 		st.Category = "general"
@@ -513,7 +523,15 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 	v.Row().Grow(1).FillHeight().Children(func() {
 		// Left category rail (204px, hairline right border).
 		v.Column().Width(204).Shrink(0).Background(tok.Bg).Pad(12).Gap(2).FillHeight().Children(func() {
+			drawnAdvHeader := false
 			for _, cat := range settingsCategories {
+				if cat.ProOnly && !drawnAdvHeader {
+					drawnAdvHeader = true
+					v.Row().PadSides(8, 0, 4, 0).Children(func() {
+						v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+					})
+					v.Text("进阶配置").FontSize(10.5).Color(tok.TextFaint).PadX(10).PadY(2)
+				}
 				item := cat
 				active := st.Category == item.Key
 				bg, fg := tok.Bg, tok.TextMuted
@@ -536,210 +554,272 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 
 		v.Row().Width(1).FillHeight().Background(tok.Border)
 
-		// Right form surface.
-		v.Scroll().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
-			v.Column().PadX(32).PadY(22).Gap(12).MaxWidth(760).Children(func() {
-				v.Row().Items(v.Center).Children(func() {
-					v.Text(settingsCategoryTitle(st.Category)).FontSize(18).Bold().Color(tok.Text).Grow(1)
-					if st.Category == "general" || st.Category == "models" || st.Category == "build" {
-						if v.Button("保存配置").Icon(IconCheck).Small().Clicked() && act.OnSaveConfig != nil {
-							act.OnSaveConfig()
+		// Right form surface (pinned header + scrollable body keeps Save visible and separates clipped scroll lines from top tabs).
+		v.Column().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
+			v.Column().FillWidth().PadSides(18, 32, 0, 32).Children(func() {
+				v.Column().MaxWidth(760).FillWidth().Gap(8).PadBottom(12).Children(func() {
+					v.Row().Items(v.Center).Children(func() {
+						v.Text(settingsCategoryTitle(st.Category)).FontSize(18).Bold().Color(tok.Text).Grow(1)
+						if st.Category == "general" || st.Category == "models" || st.Category == "build" {
+							if v.Button("保存配置").Icon(IconCheck).Small().Clicked() && act.OnSaveConfig != nil {
+								act.OnSaveConfig()
+							}
 						}
+					})
+					if strings.TrimSpace(st.SaveStatus) != "" {
+						v.Text(st.SaveStatus).FontSize(12).Color(tok.Green)
 					}
+					v.Row().Height(1).FillWidth().Background(tok.BorderSub)
 				})
-				if strings.TrimSpace(st.SaveStatus) != "" {
-					v.Text(st.SaveStatus).FontSize(12).Color(tok.Green)
-				}
-				v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+			})
+			v.Scroll().Grow(1).FillWidth().Background(tok.Bg).Children(func() {
+				v.Column().PadX(32).PadY(16).Gap(12).MaxWidth(760).Children(func() {
 
-				switch st.Category {
-				case "models":
-					v.Text("从本机配置快捷导入").FontSize(12).Color(tok.TextMuted)
-					if len(st.MagpieSources) > 0 {
-						settingRow(tok, "已发现的模型配置", "点击一键填入下方端点与密钥", func() {
-							v.Flow().Gap(6).Children(func() {
-								for i, src := range st.MagpieSources {
-									idx := i
-									v.KeyInt(i)
-									if v.Button(TruncateLabel(src.Name, 26)).Small().Outline().Clicked() && act.OnApplyMagpie != nil {
-										act.OnApplyMagpie(idx)
+					switch st.Category {
+					case "models":
+						v.Text("从本机配置快捷导入").FontSize(12).Color(tok.TextMuted)
+						if len(st.MagpieSources) > 0 {
+							settingRow(tok, "已发现的模型配置", "点击一键填入下方端点与密钥", func() {
+								v.Flow().Gap(6).Children(func() {
+									for i, src := range st.MagpieSources {
+										idx := i
+										v.KeyInt(i)
+										if v.Button(TruncateLabel(src.Name, 26)).Small().Outline().Clicked() && act.OnApplyMagpie != nil {
+											act.OnApplyMagpie(idx)
+										}
+									}
+								})
+							})
+						} else {
+							settingRow(tok, "已发现的模型配置", "未检测到本机快捷配置", func() {
+								v.Text("请直接在下方填写接口与模型").FontSize(12).Color(tok.TextMuted)
+							})
+						}
+
+						v.Text("对话与推理模型").FontSize(12).Bold().Color(tok.TextMuted)
+						settingRow(tok, "接口地址", "OpenAI 兼容接口地址", func() {
+							v.TextField(&st.ChatBaseURL, "", "https://api.openai.com/v1").Width(300)
+						})
+						settingRow(tok, "API 密钥", "独立保存在本地密钥文件", func() {
+							v.TextField(&st.ChatAPIKey, "", "留空保持现有凭据").Width(300)
+						})
+						settingRow(tok, "主力模型", "用于知识编译与深度问答", func() {
+							v.TextField(&st.ChatModel, "", "gpt-4o / deepseek-v4-pro").Width(300)
+						})
+						settingRow(tok, "快速模型", "用于快速抽取与轻任务", func() {
+							v.TextField(&st.FastModel, "", "留空复用主力模型").Width(300)
+						})
+						settingRow(tok, "独立审计模型", "可选，留空沿用主力模型", func() {
+							v.TextField(&st.AuditModel, "", "留空沿用主力模型").Width(300)
+						})
+						settingRow(tok, "缓存与采样温度", "减少重复请求与费用", func() {
+							v.Switch(&st.CacheEnabled, "启用本地响应缓存（节省重复费用）")
+						})
+
+						v.Text("向量嵌入模型").FontSize(12).Bold().Color(tok.TextMuted)
+						settingRow(tok, "服务商", "向量服务商", func() {
+							v.TextField(&st.EmbedProvider, "", "openai").Width(300)
+						})
+						settingRow(tok, "向量模型", "用于语义检索的向量模型", func() {
+							v.TextField(&st.EmbedModel, "", "text-embedding-3-small").Width(300)
+						})
+						settingRow(tok, "向量接口地址", "留空复用对话接口地址", func() {
+							v.TextField(&st.EmbedBaseURL, "", "留空复用对话接口地址").Width(300)
+						})
+
+					case "build":
+						settingRow(tok, "默认整理深度", "书库 AI 整理的默认方式", func() {
+							v.Choice(&st.DefaultMode, []string{"preview", "full"}, func(m string) string {
+								if m == "full" {
+									return "深度精读"
+								}
+								return "快速概览"
+							})
+						})
+						settingRow(tok, "单节切分长度上限", "长章节切分时的最大字符数", func() {
+							v.TextField(&st.MaxPageTokens, "", "4500").Width(240)
+						})
+						settingRow(tok, "单次整理预算上限（美元）", "超过上限时自动停止整理", func() {
+							v.TextField(&st.BudgetUSD, "", "2.00").Width(240)
+						})
+						settingRow(tok, "校对与维护", "引文复核、索引重建与一致性检查", func() {
+							if v.Button("打开校对与维护").Small().Outline().Clicked() && act.OnOpenHealth != nil {
+								act.OnOpenHealth()
+							}
+						})
+
+					case "schema":
+						renderSettingsSchema(tok, st, act)
+
+					case "plugins":
+						renderSettingsPlugins(tok, st, act)
+
+					case "outputs":
+						settingRow(tok, "导出目标目录", "默认导出路径", func() {
+							v.TextField(&st.ExportDir, "", "<书库>/export").Mono().Width(300)
+						})
+						settingRow(tok, "导出格式操作", "一键导出知识库", func() {
+							v.Row().Gap(8).Children(func() {
+								if v.Button("导出为 Obsidian 笔记库").Small().Clicked() && act.OnExportObsidian != nil {
+									act.OnExportObsidian()
+								}
+								if v.Button("导出为离线网页").Small().Outline().Clicked() && act.OnExportHTML != nil {
+									act.OnExportHTML()
+								}
+							})
+						})
+						if strings.TrimSpace(st.ExportStatus) != "" {
+							v.Row().Gap(8).Items(v.Center).Children(func() {
+								v.Text(strings.TrimSpace(st.ExportStatus)).FontSize(12).Color(tok.Green).Grow(1).Ellipsis()
+								if strings.TrimSpace(st.ExportLastPath) != "" && act.OnRevealPath != nil {
+									if v.Button("打开目录").XSmall().Outline().Clicked() {
+										act.OnRevealPath(st.ExportLastPath)
+									}
+								}
+							})
+						}
+
+					case "api":
+						v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(14).Gap(6).Children(func() {
+							v.Text("CLI 与本地 MCP 服务等价命令").FontSize(13).Bold().Color(tok.Text)
+							v.Wrap("• ardea build --mode preview\n• ardea query \"跨书核心概念对比\"\n• ardea lint\n• ardea export obsidian ./vault").FontSize(12).Mono().Color(tok.TextMuted)
+						})
+
+					default: // "general"
+						verText := orDefault(st.AppDisplayVersion, "dev")
+						if st.AppVersion != "" && st.AppVersion != "0.0.0" {
+							verText = fmt.Sprintf("%s (%s)", verText, st.AppVersion)
+						}
+						// About Ardea + in-app update card.
+						v.Row().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(16).Gap(14).Items(v.Center).Children(func() {
+							v.Image(BrandBitmap()).Size(40, 40).Radius(9)
+							v.Column().Gap(3).Grow(1).Children(func() {
+								v.Row().Gap(8).Items(v.Center).Children(func() {
+									v.Text("Ardea Desktop").FontSize(14.5).Bold().Color(tok.Text)
+									Pill(verText, tok.AccentSoft, tok.AccentText)
+								})
+								v.Text(orDefault(st.UpdateMessage, "检查并安装应用更新")).FontSize(12).Color(tok.TextMuted)
+								if st.UpdateStatus == "downloading" {
+									v.Progress(st.UpdateProgress).Width(220)
+								}
+							})
+							v.Row().Gap(8).Items(v.Center).Children(func() {
+								checking := st.UpdateStatus == "checking" || st.UpdateStatus == "downloading" || st.UpdateStatus == "installing"
+								if v.Button("检查更新").Small().Outline().Disabled(checking).Clicked() && act.OnCheckUpdates != nil {
+									act.OnCheckUpdates()
+								}
+								if st.UpdateStatus == "available" {
+									if v.Button("安装 "+st.UpdateLatest).Small().Clicked() && act.OnInstallUpdate != nil {
+										act.OnInstallUpdate()
 									}
 								}
 							})
 						})
-					} else {
-						settingRow(tok, "已发现的模型配置", "未检测到本机快捷配置", func() {
-							v.Text("请直接在下方填写接口与模型").FontSize(12).Color(tok.TextMuted)
-						})
-					}
 
-					v.Text("对话与推理模型").FontSize(12).Bold().Color(tok.TextMuted)
-					settingRow(tok, "接口地址", "OpenAI 兼容接口地址", func() {
-						v.TextField(&st.ChatBaseURL, "", "https://api.openai.com/v1").Width(300)
-					})
-					settingRow(tok, "API 密钥", "独立保存在本地密钥文件", func() {
-						v.TextField(&st.ChatAPIKey, "", "留空保持现有凭据").Width(300)
-					})
-					settingRow(tok, "主力模型", "用于知识编译与深度问答", func() {
-						v.TextField(&st.ChatModel, "", "gpt-4o / deepseek-v4-pro").Width(300)
-					})
-					settingRow(tok, "快速模型", "用于快速抽取与轻任务", func() {
-						v.TextField(&st.FastModel, "", "留空复用主力模型").Width(300)
-					})
-					settingRow(tok, "独立审计模型", "可选，留空沿用主力模型", func() {
-						v.TextField(&st.AuditModel, "", "留空沿用主力模型").Width(300)
-					})
-					settingRow(tok, "缓存与采样温度", "减少重复请求与费用", func() {
-						v.Switch(&st.CacheEnabled, "启用本地 LLM 响应缓存")
-					})
-
-					v.Text("向量嵌入模型").FontSize(12).Bold().Color(tok.TextMuted)
-					settingRow(tok, "服务商", "向量服务商", func() {
-						v.TextField(&st.EmbedProvider, "", "openai").Width(300)
-					})
-					settingRow(tok, "向量模型", "用于语义检索的向量模型", func() {
-						v.TextField(&st.EmbedModel, "", "text-embedding-3-small").Width(300)
-					})
-					settingRow(tok, "向量接口地址", "留空复用对话接口地址", func() {
-						v.TextField(&st.EmbedBaseURL, "", "留空复用对话接口地址").Width(300)
-					})
-
-				case "build":
-					settingRow(tok, "默认编译模式", "默认构建范围", func() {
-						v.Choice(&st.DefaultMode, []string{"preview", "full"}, func(m string) string {
-							if m == "full" {
-								return "全量编译 (Full)"
-							}
-							return "快速预览 (Preview)"
-						})
-					})
-					settingRow(tok, "单节切分长度上限", "单节最大字符数", func() {
-						v.TextField(&st.MaxPageTokens, "", "4500").Width(240)
-					})
-					settingRow(tok, "单次编译预算上限 (USD)", "单次编译费用上限", func() {
-						v.TextField(&st.BudgetUSD, "", "2.00").Width(240)
-					})
-					settingRow(tok, "体检与索引管理", "索引维护与一致性检查", func() {
-						if v.Button("前往体检控制台").Small().Outline().Clicked() && act.OnOpenHealth != nil {
-							act.OnOpenHealth()
-						}
-					})
-
-				case "schema":
-					renderSettingsSchema(tok, st, act)
-
-				case "plugins":
-					renderSettingsPlugins(tok, st, act)
-
-				case "outputs":
-					settingRow(tok, "导出目标目录", "默认导出路径", func() {
-						v.TextField(&st.ExportDir, "", "<书库>/export").Mono().Width(300)
-					})
-					settingRow(tok, "导出格式操作", "一键导出知识库", func() {
-						v.Row().Gap(8).Children(func() {
-							if v.Button("导出 Obsidian Vault").Small().Clicked() && act.OnExportObsidian != nil {
-								act.OnExportObsidian()
-							}
-							if v.Button("导出静态 HTML 站").Small().Outline().Clicked() && act.OnExportHTML != nil {
-								act.OnExportHTML()
+						settingRow(tok, "新手引导", "重新浏览书房初始化与使用介绍", func() {
+							if v.Button("重新打开新手向导").Small().Outline().Clicked() && act.OnOpenOnboarding != nil {
+								act.OnOpenOnboarding()
 							}
 						})
-					})
-					if strings.TrimSpace(st.ExportStatus) != "" {
-						v.Text(strings.TrimSpace(st.ExportStatus)).FontSize(12).Color(tok.Green)
-					}
-
-				case "api":
-					v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(14).Gap(6).Children(func() {
-						v.Text("CLI 与本地 MCP 服务等价命令").FontSize(13).Bold().Color(tok.Text)
-						v.Wrap("• ardea build --mode preview\n• ardea query \"跨书核心概念对比\"\n• ardea lint\n• ardea export obsidian ./vault").FontSize(12).Mono().Color(tok.TextMuted)
-					})
-
-				default: // "general"
-					verText := orDefault(st.AppDisplayVersion, "dev")
-					if st.AppVersion != "" && st.AppVersion != "0.0.0" {
-						verText = fmt.Sprintf("%s (%s)", verText, st.AppVersion)
-					}
-					// About Ardea + in-app update card.
-					v.Row().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(16).Gap(14).Items(v.Center).Children(func() {
-						v.Image(BrandBitmap()).Size(40, 40).Radius(9)
-						v.Column().Gap(3).Grow(1).Children(func() {
-							v.Row().Gap(8).Items(v.Center).Children(func() {
-								v.Text("Ardea Desktop").FontSize(14.5).Bold().Color(tok.Text)
-								Pill(verText, tok.AccentSoft, tok.AccentText)
-							})
-							v.Text(orDefault(st.UpdateMessage, "检查并安装应用更新")).FontSize(12).Color(tok.TextMuted)
-							if st.UpdateStatus == "downloading" {
-								v.Progress(st.UpdateProgress).Width(220)
+						settingRow(tok, "深色护眼主题", "适合夜间与低光环境长时间精读", func() {
+							if v.Switch(&st.DarkMode, "").Changed() && act.OnThemeOrLayoutChanged != nil {
+								act.OnThemeOrLayoutChanged()
 							}
 						})
-						v.Row().Gap(8).Items(v.Center).Children(func() {
-							checking := st.UpdateStatus == "checking" || st.UpdateStatus == "downloading" || st.UpdateStatus == "installing"
-							if v.Button("检查更新").Small().Outline().Disabled(checking).Clicked() && act.OnCheckUpdates != nil {
-								act.OnCheckUpdates()
-							}
-							if st.UpdateStatus == "available" {
-								if v.Button("安装 "+st.UpdateLatest).Small().Clicked() && act.OnInstallUpdate != nil {
-									act.OnInstallUpdate()
+						settingRow(tok, "界面排版密度", "调整工作台行高、内边距与控件紧凑度", func() {
+							if v.Choice(&st.Density, []string{"comfortable", "compact"}, func(d string) string {
+								if d == "compact" {
+									return "紧凑"
 								}
+								return "舒适"
+							}).Changed() && act.OnThemeOrLayoutChanged != nil {
+								act.OnThemeOrLayoutChanged()
 							}
 						})
-					})
-
-					settingRow(tok, "深色 Charcoal Ink 主题", "适合夜间与低光环境长时间精读", func() {
-						if v.Switch(&st.DarkMode, "").Changed() && act.OnThemeOrLayoutChanged != nil {
-							act.OnThemeOrLayoutChanged()
-						}
-					})
-					settingRow(tok, "界面排版密度", "调整工作台行高、内边距与控件紧凑度", func() {
-						if v.Choice(&st.Density, []string{"comfortable", "compact"}, func(d string) string {
-							if d == "compact" {
-								return "紧凑 (Compact)"
+						settingRow(tok, fmt.Sprintf("正文字号 (%.0f px)", st.FontSize.Value), "全局阅读与工作台基准字号", func() {
+							if v.Slider(&st.FontSize).Range(11, 16).Step(1).Width(220).Changed() && act.OnThemeOrLayoutChanged != nil {
+								act.OnThemeOrLayoutChanged()
 							}
-							return "舒适 (Comfortable)"
-						}).Changed() && act.OnThemeOrLayoutChanged != nil {
-							act.OnThemeOrLayoutChanged()
-						}
-					})
-					settingRow(tok, fmt.Sprintf("正文字号 (%.0f px)", st.FontSize.Value), "全局阅读与工作台基准字号", func() {
-						if v.Slider(&st.FontSize).Range(11, 16).Step(1).Width(220).Changed() && act.OnThemeOrLayoutChanged != nil {
-							act.OnThemeOrLayoutChanged()
-						}
-					})
-					settingRow(tok, "界面字体", "侧栏、标签与按钮文字", func() {
-						if fontSelect(&st.UIFont, UIFontOptions()) && act.OnThemeOrLayoutChanged != nil {
-							act.OnThemeOrLayoutChanged()
-						}
-					})
-					settingRow(tok, "阅读与 Wiki 字体", "Wiki / 原典 / 问答正文", func() {
-						if fontSelect(&st.ReadingFont, ReadingFontOptions()) && act.OnThemeOrLayoutChanged != nil {
-							act.OnThemeOrLayoutChanged()
-						}
-					})
-					settingRow(tok, "代码与等宽字体", "Markdown 代码块 / 源码编辑", func() {
-						if fontSelect(&st.MonoFont, MonoFontOptions()) && act.OnThemeOrLayoutChanged != nil {
-							act.OnThemeOrLayoutChanged()
-						}
-					})
-					RenderMarkdownBlock(tok, &st.FontPreview, "字体预览", fontPreviewMD, MarkdownBlockOpts{})
-					settingRow(tok, "当前书库目录", truncatePathMiddle(st.LibraryDir, 42), func() {
-						if v.Button("切换书库目录").Small().Outline().Clicked() && act.OnSwitchLibrary != nil {
-							act.OnSwitchLibrary()
-						}
-					})
-
-					// Cross-platform keyboard shortcuts reference.
-					v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(10).Pad(14).Gap(8).Children(func() {
-						v.Text("常用快捷键（已按当前系统自动适配）").FontSize(13).Bold().Color(tok.Text)
-						for _, sc := range AllShortcuts() {
-							v.Key("sc:" + sc.Label)
-							v.Row().PadY(3).Items(v.Center).Children(func() {
-								v.Text(sc.Label).FontSize(12).Color(tok.TextMuted).Grow(1)
-								Keycap(tok, ShortcutHint(sc.Action))
+						})
+						settingRow(tok, "界面字体", "侧栏、标签与按钮文字", func() {
+							if fontSelect(&st.UIFont, UIFontOptions()) && act.OnThemeOrLayoutChanged != nil {
+								act.OnThemeOrLayoutChanged()
+							}
+						})
+						settingRow(tok, "阅读与 Wiki 字体", "Wiki / 原典 / 问答正文", func() {
+							if fontSelect(&st.ReadingFont, ReadingFontOptions()) && act.OnThemeOrLayoutChanged != nil {
+								act.OnThemeOrLayoutChanged()
+							}
+						})
+						settingRow(tok, "代码与等宽字体", "Markdown 代码块 / 源码编辑", func() {
+							if fontSelect(&st.MonoFont, MonoFontOptions()) && act.OnThemeOrLayoutChanged != nil {
+								act.OnThemeOrLayoutChanged()
+							}
+						})
+						RenderMarkdownBlock(tok, &st.FontPreview, "字体预览", fontPreviewMD, MarkdownBlockOpts{})
+						settingRow(tok, "当前书库目录", truncatePathMiddle(st.LibraryDir, 42), func() {
+							v.Row().Gap(6).Items(v.Center).Children(func() {
+								if v.Button("打开其他目录…").Small().Outline().Clicked() && act.OnSwitchLibrary != nil {
+									act.OnSwitchLibrary()
+								}
+								if v.Button("新建书库…").Small().Ghost().Clicked() {
+									st.ShowNewLib = !st.ShowNewLib
+								}
+							})
+						})
+						if len(st.RecentLibraries) > 1 {
+							settingRow(tok, "最近书库", "切换物理隔离书库（高级用法）", func() {
+								v.Flow().Gap(6).Children(func() {
+									for i, libOpt := range st.RecentLibraries {
+										opt := libOpt
+										v.Key("recent-lib:" + strconv.Itoa(i))
+										btn := v.Button(TruncateLabel(orDefault(opt.Name, opt.Dir), 22)).XSmall()
+										if opt.Active {
+											btn = btn.Secondary()
+										} else {
+											btn = btn.Outline()
+										}
+										if btn.Clicked() && !opt.Active && act.OnSelectLibrary != nil {
+											act.OnSelectLibrary(opt.Dir)
+										}
+									}
+								})
 							})
 						}
-					})
-				}
+						if st.ShowNewLib {
+							v.Column().Background(tok.Surface).Border(1, tok.Border).Radius(8).PadX(12).PadY(10).Gap(8).Children(func() {
+								v.Text("新建独立书库").FontSize(12).Bold().Color(tok.Text)
+								v.Row().Gap(8).Items(v.Center).Children(func() {
+									v.TextField(&st.NewLibName, "", "书库名称（如：哲学与科学史）").Grow(1)
+									v.TextField(&st.NewLibDir, "", "目录路径（留空则自动选择）").Grow(1)
+								})
+								v.Row().Gap(8).Items(v.Center).Children(func() {
+									v.Spacer()
+									if v.Button("取消").Small().Ghost().Clicked() {
+										st.ShowNewLib = false
+										st.NewLibName = ""
+										st.NewLibDir = ""
+									}
+									if v.Button("创建并切换").Small().Clicked() && act.OnCreateLibrary != nil {
+										act.OnCreateLibrary(st.NewLibName, st.NewLibDir)
+									}
+								})
+							})
+						}
+
+						// Cross-platform keyboard shortcuts reference.
+						v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(10).Pad(14).Gap(8).Children(func() {
+							v.Text("常用快捷键（已按当前系统自动适配）").FontSize(13).Bold().Color(tok.Text)
+							for _, sc := range AllShortcuts() {
+								v.Key("sc:" + sc.Label)
+								v.Row().PadY(3).Items(v.Center).Children(func() {
+									v.Text(sc.Label).FontSize(12).Color(tok.TextMuted).Grow(1)
+									Keycap(tok, ShortcutHint(sc.Action))
+								})
+							}
+						})
+					}
+				})
 			})
 		})
 	})
@@ -848,17 +928,17 @@ func renderSettingsSchema(tok Tokens, st *SettingsViewState, act SettingsActions
 
 	case "wiki_rules":
 		v.Column().Background(tok.Surface).Border(1, tok.BorderSub).Radius(10).Pad(16).Gap(4).Children(func() {
-			settingRow(tok, "声明强制附带原典锚点", "require_anchor_in_claim", func() {
+			settingRow(tok, "观点强制附带原典引文", "保证每条提炼观点都可回溯至原书段落", func() {
 				v.Switch(&st.WikiRequireAnchor, "")
 			})
-			settingRow(tok, "单页最大卡片数上限", "max_cards_per_page", func() {
-				v.TextField(&st.WikiMaxCards, "", "24").Mono().Width(140)
+			settingRow(tok, "单页最大条目卡片上限", "超过上限时自动拆分主题页避免有损压缩", func() {
+				v.TextField(&st.WikiMaxCards, "", "24").Width(140)
 			})
-			settingRow(tok, "认识论标签 (逗号分隔)", "epistemic_labels", func() {
+			settingRow(tok, "证据可信度标签（逗号分隔）", "用于区分原文明示、跨书归纳与库中空白", func() {
 				v.TextField(&st.WikiEpistemicLabels, "", "原文明示, 跨书归纳, 库中空白").Width(320)
 			})
-			settingRow(tok, "立场枚举值 (逗号分隔)", "stance_values", func() {
-				v.TextField(&st.WikiStanceValues, "", "endorse, report, refute, ironic, uncertain").Mono().Width(320)
+			settingRow(tok, "作者立场标签（逗号分隔）", "用于标示支持、反驳、转述等态度类型", func() {
+				v.TextField(&st.WikiStanceValues, "", "endorse, report, refute, ironic, uncertain").Width(320)
 			})
 			v.Row().PadTop(10).Gap(8).Children(func() {
 				v.Spacer()
@@ -1023,7 +1103,7 @@ func settingRow(tok Tokens, label, sub string, right func()) {
 		v.Row().PadY(10).Gap(16).Items(v.Center).Children(func() {
 			v.Column().Gap(2).Grow(1).Shrink(1).Width(0).Children(func() {
 				v.Text(label).FontSize(13).Bold().Color(tok.Text)
-				v.Text(sub).FontSize(11).Mono().Color(tok.TextFaint)
+				v.Text(sub).FontSize(11).Color(tok.TextFaint)
 			})
 			v.Row().Shrink(0).Items(v.Center).Children(func() {
 				right()

@@ -1,6 +1,13 @@
 package ui
 
 import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+
 	"github.com/vivaui/viva/app"
 	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
@@ -50,5 +57,45 @@ func (a *App) WindowBorderColor() app.Color {
 		Green: float64(c.Green),
 		Blue:  float64(c.Blue),
 		Alpha: 1,
+	}
+}
+
+func revealPathInFileManager(target string) error {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return fmt.Errorf("empty path")
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return err
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		if info.IsDir() {
+			return exec.Command("open", target).Start()
+		}
+		return exec.Command("open", "-R", target).Start()
+	case "windows":
+		if info.IsDir() {
+			return exec.Command("explorer", target).Start()
+		}
+		return exec.Command("explorer", "/select,"+target).Start()
+	default:
+		dir := target
+		if !info.IsDir() {
+			dir = filepath.Dir(target)
+		}
+		return exec.Command("xdg-open", dir).Start()
+	}
+}
+
+func (a *App) revealPath(target string) {
+	fn := a.revealPathFn
+	if fn == nil {
+		fn = revealPathInFileManager
+	}
+	if err := fn(target); err != nil {
+		a.m.status = "打开目录失败：" + err.Error()
+		a.m.toasts.Show("打开目录失败", err.Error(), v.ToastError)
 	}
 }

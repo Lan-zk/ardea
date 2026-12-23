@@ -76,7 +76,7 @@ func (m *m5MockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		content = `{"stance_inversion":true,"message":"作者实际反驳该观点","coverage_gaps":["缺少对立传统专论"]}`
-	case strings.Contains(prompt, "Query"):
+	case strings.Contains(prompt, "Query") || strings.Contains(prompt, "Answer the reader's question"):
 		m.queryCalls.Add(1)
 		id := regexp.MustCompile(`a_[0-9a-f]{8,32}`).FindString(input)
 		if id == "" {

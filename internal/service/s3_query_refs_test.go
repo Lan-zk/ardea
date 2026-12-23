@@ -131,6 +131,14 @@ func TestS3PreflightVerifyPromoteAndReindexCards(t *testing.T) {
 	if !page.Frontmatter.Locked || strings.Contains(page.RawMarkdown, "qref_test01") || !strings.Contains(page.RawMarkdown, "a_") {
 		t.Fatalf("expected promoted locked note without qref_*, got %s", page.RawMarkdown)
 	}
+	idxBytes, idxErr := os.ReadFile(filepath.Join(svc.Lib.WikiDir(), "index.md"))
+	if idxErr != nil || !strings.Contains(string(idxBytes), "[[thread-msg1]]") {
+		t.Fatalf("expected promoted note linked in wiki/index.md, err=%v content=%s", idxErr, string(idxBytes))
+	}
+	logBytes, logErr := os.ReadFile(filepath.Join(svc.Lib.WikiDir(), "log.md"))
+	if logErr != nil || !strings.Contains(string(logBytes), "[[thread-msg1]]") {
+		t.Fatalf("expected promoted note logged in wiki/log.md, err=%v content=%s", logErr, string(logBytes))
+	}
 
 	// Verify Reindex restores cards + card_concepts DirectMatch from cards/*.jsonl and map.json.
 	card := model.SectionCard{

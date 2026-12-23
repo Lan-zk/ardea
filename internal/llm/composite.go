@@ -72,6 +72,14 @@ func (p *CompositeProvider) ChatText(ctx context.Context, req ChatRequest) (*Cha
 	return p.Chat.ChatText(ctx, req)
 }
 
+func (p *CompositeProvider) SupportsStream() bool {
+	if p == nil || p.Chat == nil {
+		return false
+	}
+	_, ok := p.Chat.(StreamProvider)
+	return ok
+}
+
 func (p *CompositeProvider) ChatStream(ctx context.Context, req ChatRequest, cb StreamCallbacks) (*ChatResponse, error) {
 	if sp, ok := p.Chat.(StreamProvider); ok {
 		return sp.ChatStream(ctx, req, cb)

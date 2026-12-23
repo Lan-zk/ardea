@@ -62,6 +62,13 @@ type InspectorState struct {
 	PinboardStatus        map[string]string
 	Backlinks             []BacklinkItem
 	Annotations           []Annotation
+	AllAnnotations        []Annotation
+	BookTitles            map[string]string
+	ShowAllAnnotations    bool
+	EditAnnID             string
+	EditAnnNote           string
+	ConfirmDeleteAnnID    string
+	ConfirmClearPinboard  bool
 	NewNote               string
 	SelectedPassageNum    int
 	SelectedQuote         string
@@ -69,22 +76,28 @@ type InspectorState struct {
 
 // InspectorActions wires Companion Inspector interactions to the app controller.
 type InspectorActions struct {
-	OnClose            func()
-	OnSelectTab        func(tab string)
-	OnConfirmAnchor    func(anchorID string)
-	OnRejectAnchor     func(anchorID string)
-	OnJumpReader       func(anchorID string)
-	OnOpenWiki         func(slug string)
-	OnAddAnnotation    func(note string)
-	OnDeleteAnnotation func(id string)
-	OnClearQuote       func()
-	OnJumpClaim        func(claim ClaimItem)
-	OnPinboardRemove   func(id string)
-	OnPinboardMove     func(id string, delta int)
-	OnPinboardNote     func(id, note string)
-	OnPinboardVerify   func(id string)
-	OnPinboardJump     func(ref QueryRef)
-	OnPinboardAsk      func()
+	OnClose             func()
+	OnSelectTab         func(tab string)
+	OnConfirmAnchor     func(anchorID string)
+	OnRejectAnchor      func(anchorID string)
+	OnJumpReader        func(anchorID string)
+	OnOpenWiki          func(slug string)
+	OnAddAnnotation     func(note string)
+	OnEditAnnotation    func(id, note string)
+	OnDeleteAnnotation  func(id string)
+	OnJumpAnnotation    func(ann Annotation)
+	OnExportAnnotations func(allBooks bool)
+	OnClearQuote        func()
+	OnJumpClaim         func(claim ClaimItem)
+	OnPinboardRemove    func(id string)
+	OnPinboardMove      func(id string, delta int)
+	OnPinboardNote      func(id, note string)
+	OnPinboardVerify    func(id string)
+	OnPinboardJump      func(ref QueryRef)
+	OnPinboardAsk       func()
+	OnPinboardClear     func()
+	OnPinboardGenerate  func(kind string)
+	OnPinAnchor         func(anchorID string)
 }
 
 // RenderInspector renders the seamless Right Companion Inspector.
@@ -96,11 +109,11 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 			v.Row().PadX(12).PadY(8).Gap(6).Items(v.Center).Children(func() {
 				v.Row().Background(tok.CardAlt).Radius(7).Pad(2).Gap(2).Grow(1).Children(func() {
 					if isReader {
-						if st.Tab != "backlinks" && st.Tab != "annotations" && st.Tab != "claims" && st.Tab != "pinboard" {
-							st.Tab = "backlinks"
+						if st.Tab != "annotations" && st.Tab != "pinboard" && st.Tab != "backlinks" && st.Tab != "claims" {
+							st.Tab = "annotations"
 						}
 						for _, tab := range []struct{ key, label string }{
-							{"backlinks", "反链"}, {"annotations", "批注"}, {"claims", "观点"}, {"pinboard", "证据板"},
+							{"annotations", "批注"}, {"pinboard", "证据板"}, {"backlinks", "反链"}, {"claims", "观点"},
 						} {
 							t := tab
 							if segBtnGrow(tok, t.label, st.Tab == t.key) {
@@ -175,24 +188,49 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 					})
 
 				case "annotations":
+					annsList := st.Annotations
+					if st.ShowAllAnnotations {
+						annsList = st.AllAnnotations
+					}
+					v.Row().Gap(6).Items(v.Center).Children(func() {
+						v.Text(fmt.Sprintf("批注 (%d)", len(annsList))).FontSize(12).Bold().Color(tok.Text).Grow(1)
+						scopeLbl := "全部"
+						if st.ShowAllAnnotations {
+							scopeLbl = "本章"
+						}
+						if v.Button(scopeLbl).XSmall().Outline().Clicked() {
+							st.ShowAllAnnotations = !st.ShowAllAnnotations
+						}
+						if v.Button("").Icon(IconDownload).IconOnly().XSmall().Ghost().Disabled(len(annsList) == 0).Tooltip("导出批注 Markdown").Clicked() && act.OnExportAnnotations != nil {
+							act.OnExportAnnotations(st.ShowAllAnnotations)
+						}
+					})
 					v.Scroll().Grow(1).Children(func() {
 						v.Column().Gap(8).Children(func() {
-							if len(st.Annotations) == 0 {
-								v.Wrap("暂无批注，在下方输入阅读心得并保存。").FontSize(12).Color(tok.TextMuted)
+							if len(annsList) == 0 {
+								msg := "暂无批注，在下方输入阅读心得并保存。"
+								if st.ShowAllAnnotations {
+									msg = "全书库暂无批注。"
+								}
+								v.Wrap(msg).FontSize(12).Color(tok.TextMuted)
 								return
 							}
-							for i, a := range st.Annotations {
+							for i, a := range annsList {
 								ann := a
-								v.KeyInt(i)
+								v.Key("ann:" + orDefault(ann.ID, fmt.Sprintf("%d", i)))
 								v.Column().Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(10).PadY(8).Gap(4).Children(func() {
-									v.Row().Gap(6).Items(v.Center).Children(func() {
+									v.Flow().Gap(4).Items(v.Center).Children(func() {
+										if st.ShowAllAnnotations {
+											bName := ann.BookID
+											if st.BookTitles != nil && strings.TrimSpace(st.BookTitles[ann.BookID]) != "" {
+												bName = st.BookTitles[ann.BookID]
+											}
+											Pill(TruncateLabel(bName, 12), tok.CardAlt, tok.TextMuted)
+										}
 										if label, bg, fg, ok := annotationStatusBadge(tok, ann); ok {
 											Pill(label, bg, fg)
 										}
-										v.Text(ann.CreatedAt).FontSize(10).Color(tok.TextFaint).Grow(1)
-										if v.Button("删除").XSmall().Ghost().Clicked() && act.OnDeleteAnnotation != nil {
-											act.OnDeleteAnnotation(ann.ID)
-										}
+										v.Text(ann.CreatedAt).FontSize(10).Color(tok.TextFaint)
 									})
 									quote := strings.TrimSpace(ann.Quote)
 									if quote == "" && ann.Original != nil {
@@ -206,10 +244,65 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 											v.Wrap("“" + TruncateLabel(quote, 120) + "”").FontSize(11.5).Color(tok.TextMuted)
 										})
 									}
-									v.Wrap(ann.Note).FontSize(12).Color(tok.Text)
-									if ann.SourceRemoved {
-										v.Wrap("来源已移除（source_removed）：原典书目已不在当前书库，批注快照仍保留。").FontSize(11).Color(tok.DangerFg)
+									if st.EditAnnID == ann.ID {
+										saveAnn := func() {
+											trimmed := strings.TrimSpace(st.EditAnnNote)
+											if trimmed == "" {
+												return
+											}
+											id := ann.ID
+											st.EditAnnID = ""
+											if act.OnEditAnnotation != nil {
+												act.OnEditAnnotation(id, trimmed)
+											}
+										}
+										editField := v.TextField(&st.EditAnnNote, "编辑批注", "修改批注内容...").FillWidth()
+										if editField.Submitted() {
+											saveAnn()
+										}
+										v.Row().Gap(4).Children(func() {
+											v.Spacer()
+											if v.Button("取消").XSmall().Ghost().Clicked() {
+												st.EditAnnID = ""
+											}
+											if v.Button("保存").XSmall().Secondary().Disabled(strings.TrimSpace(st.EditAnnNote) == "").Clicked() {
+												saveAnn()
+											}
+										})
+									} else {
+										v.Wrap(ann.Note).FontSize(12).Color(tok.Text)
 									}
+									if ann.SourceRemoved {
+										v.Wrap("原书已移除：该书目已不在当前书库，批注快照仍保留。").FontSize(11).Color(tok.DangerFg)
+									}
+									v.Flow().Gap(4).Items(v.Center).Children(func() {
+										if st.ShowAllAnnotations && act.OnJumpAnnotation != nil {
+											if v.Button("定位").XSmall().Ghost().Clicked() {
+												act.OnJumpAnnotation(ann)
+											}
+										}
+										if st.EditAnnID != ann.ID {
+											if v.Button("编辑").XSmall().Ghost().Clicked() {
+												st.EditAnnID = ann.ID
+												st.EditAnnNote = ann.Note
+												st.ConfirmDeleteAnnID = ""
+											}
+										}
+										if st.ConfirmDeleteAnnID == ann.ID {
+											if v.Button("确认删除").XSmall().Danger().Clicked() {
+												st.ConfirmDeleteAnnID = ""
+												if act.OnDeleteAnnotation != nil {
+													act.OnDeleteAnnotation(ann.ID)
+												}
+											}
+											if v.Button("取消").XSmall().Ghost().Clicked() {
+												st.ConfirmDeleteAnnID = ""
+											}
+										} else if v.Button("删除").XSmall().Ghost().Clicked() {
+											st.ConfirmDeleteAnnID = ann.ID
+											st.EditAnnID = ""
+										}
+									})
 								})
 							}
 						})
@@ -232,8 +325,9 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 					} else {
 						v.Wrap("当前为章节级批注（点击正文段落即可锚定到原典）").FontSize(11).Color(tok.TextFaint)
 					}
-					v.TextField(&st.NewNote, "", "记下批注或疑问...")
-					if v.Button("保存批注").Small().FillWidth().Clicked() && act.OnAddAnnotation != nil && strings.TrimSpace(st.NewNote) != "" {
+					noteField := v.TextField(&st.NewNote, "", "记下批注或疑问...")
+					noteSubmit := noteField.Submitted()
+					if (noteSubmit || v.Button("保存批注").Small().FillWidth().Clicked()) && act.OnAddAnnotation != nil && strings.TrimSpace(st.NewNote) != "" {
 						act.OnAddAnnotation(st.NewNote)
 					}
 
@@ -244,17 +338,17 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 						})
 						return
 					}
-					statusLabel, sBg, sFg := "已验证 · active", tok.DirectBg, tok.DirectFg
+					statusLabel, sBg, sFg := "已核验", tok.DirectBg, tok.DirectFg
 					switch st.Status {
 					case "", "active":
 					case "needs_review":
-						statusLabel, sBg, sFg = "待复核 · needs_review", tok.WarnBg, tok.WarnFg
+						statusLabel, sBg, sFg = "待复核", tok.WarnBg, tok.WarnFg
 					case "orphaned":
-						statusLabel, sBg, sFg = "已孤立 · orphaned", tok.DangerBg, tok.DangerFg
+						statusLabel, sBg, sFg = "原段落未匹配", tok.DangerBg, tok.DangerFg
 					case "source_removed":
-						statusLabel, sBg, sFg = "来源已移除 · source_removed", tok.DangerBg, tok.DangerFg
+						statusLabel, sBg, sFg = "原书已移除", tok.DangerBg, tok.DangerFg
 					case "missing":
-						statusLabel, sBg, sFg = "原文缺失 · missing", tok.DangerBg, tok.DangerFg
+						statusLabel, sBg, sFg = "原文缺失", tok.DangerBg, tok.DangerFg
 					default:
 						statusLabel, sBg, sFg = "未知状态 · "+st.Status, tok.WarnBg, tok.WarnFg
 					}
@@ -263,7 +357,7 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 							v.Row().Items(v.Center).Children(func() {
 								Pill(statusLabel, sBg, sFg)
 								v.Spacer()
-								v.Text(TruncateLabel(st.AnchorID, 14)).FontSize(11).Mono().Color(tok.TextFaint)
+								v.Text(TruncateLabel(st.AnchorID, 14)).FontSize(10.5).Color(tok.TextFaint)
 							})
 							v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(14).Gap(6).Children(func() {
 								v.Text(TruncateLabel(orDefault(st.BookTitle, "原典书目"), 24) + " · " + TruncateLabel(st.SectionTitle, 14)).FontSize(11.5).Bold().Color(tok.TextMuted)
@@ -282,22 +376,29 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 										})
 									})
 								}
-								if v.Button("确认迁移为 active").Icon(IconCheck).Small().FillWidth().Clicked() && act.OnConfirmAnchor != nil {
+								if v.Button("确认新位置").Icon(IconCheck).Small().FillWidth().Clicked() && act.OnConfirmAnchor != nil {
 									act.OnConfirmAnchor(st.AnchorID)
 								}
-								if v.Button("标记失锚 (拒绝)").Small().DangerOutline().FillWidth().Clicked() && act.OnRejectAnchor != nil {
+								if v.Button("标记出处失效").Small().DangerOutline().FillWidth().Clicked() && act.OnRejectAnchor != nil {
 									act.OnRejectAnchor(st.AnchorID)
 								}
 							}
 							if st.Status == "orphaned" {
-								v.Wrap("锚点对应原典段落已不存在（orphaned），请复核或重新定位。").FontSize(11.5).Color(tok.DangerFg)
+								v.Wrap("引文对应的原典段落已不存在，请复核或重新定位。").FontSize(11.5).Color(tok.DangerFg)
 							}
 							if st.Status == "source_removed" {
-								v.Wrap("原典书目已移除（source_removed），仅保留引文快照。").FontSize(11.5).Color(tok.DangerFg)
+								v.Wrap("原典书目已从书库移除，仅保留引文快照。").FontSize(11.5).Color(tok.DangerFg)
 							}
-							if v.Button("在精读器打开").Small().Outline().FillWidth().Clicked() && act.OnJumpReader != nil {
-								act.OnJumpReader(st.AnchorID)
-							}
+							v.Flow().Gap(6).FillWidth().Children(func() {
+								if v.Button("在精读器打开").Small().Outline().Grow(1).Clicked() && act.OnJumpReader != nil {
+									act.OnJumpReader(st.AnchorID)
+								}
+								if act.OnPinAnchor != nil && st.Status != "missing" && st.Status != "source_removed" {
+									if v.Button("钉入证据板").Small().Ghost().Clicked() {
+										act.OnPinAnchor(st.AnchorID)
+									}
+								}
+							})
 						})
 					})
 				}
@@ -327,13 +428,13 @@ func segBtnGrow(tok Tokens, label string, active bool) bool {
 func qrefStatusBadge(tok Tokens, status string) (label string, bg, fg gfx.Color, show bool) {
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "active":
-		return "active · 已验证", tok.DirectBg, tok.DirectFg, true
+		return "已核验", tok.DirectBg, tok.DirectFg, true
 	case "needs_review":
-		return "needs_review · 待复核", tok.WarnBg, tok.WarnFg, true
+		return "待复核", tok.WarnBg, tok.WarnFg, true
 	case "source_removed":
-		return "source_removed · 来源已移除", tok.DangerBg, tok.DangerFg, true
+		return "原书已移除", tok.DangerBg, tok.DangerFg, true
 	case "orphaned":
-		return "orphaned · 已孤立", tok.DangerBg, tok.DangerFg, true
+		return "原段落未匹配", tok.DangerBg, tok.DangerFg, true
 	case "":
 		return "未校验", tok.CardAlt, tok.TextMuted, false
 	default:
@@ -344,15 +445,15 @@ func qrefStatusBadge(tok Tokens, status string) (label string, bg, fg gfx.Color,
 func stanceBadge(tok Tokens, stance string) (label string, bg, fg gfx.Color) {
 	switch strings.ToLower(strings.TrimSpace(stance)) {
 	case "endorse":
-		return "支持 · endorse", tok.DirectBg, tok.DirectFg
+		return "作者支持", tok.DirectBg, tok.DirectFg
 	case "refute":
-		return "反驳 · refute", tok.DangerBg, tok.DangerFg
+		return "作者反驳", tok.DangerBg, tok.DangerFg
 	case "ironic":
-		return "反讽 · ironic", tok.WarnBg, tok.WarnFg
+		return "反讽语气", tok.WarnBg, tok.WarnFg
 	case "uncertain":
-		return "存疑 · uncertain", tok.WarnBg, tok.WarnFg
+		return "存疑保留", tok.WarnBg, tok.WarnFg
 	case "report", "":
-		return "转述 · report", tok.CardAlt, tok.TextMuted
+		return "转述他人", tok.CardAlt, tok.TextMuted
 	default:
 		return strings.TrimSpace(stance), tok.CardAlt, tok.TextMuted
 	}
@@ -360,9 +461,9 @@ func stanceBadge(tok Tokens, stance string) (label string, bg, fg gfx.Color) {
 
 func renderInspectorClaims(tok Tokens, st *InspectorState, act InspectorActions) {
 	if len(st.Claims) == 0 {
-		msg := "当前页面暂无已抽取的命题观点。运行全量编译后可在此核对提出者、立场与原文依据。"
+		msg := "当前页面暂无已抽取的观点。在书库对本书运行「AI 整理（深度精读）」后，可在此核对提出者、立场与原文依据。"
 		if st.ClaimsForSection {
-			msg = "当前章节暂无已抽取的命题观点。运行全量编译后可在此核对提出者、立场与原文依据。"
+			msg = "当前章节暂无已抽取的观点。在书库对本书运行「AI 整理（深度精读）」后，可在此核对提出者、立场与原文依据。"
 		}
 		v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(12).Children(func() {
 			v.Wrap(msg).FontSize(12).Color(tok.TextMuted)
@@ -380,15 +481,15 @@ func renderInspectorClaims(tok Tokens, st *InspectorState, act InspectorActions)
 	v.Scroll().Grow(1).Children(func() {
 		v.Column().Gap(8).Children(func() {
 			if len(direct) == 0 {
-				v.Wrap("当前页面暂无直接命题；下方同节非直接命题可作为语境参考。").FontSize(11.5).Color(tok.TextMuted)
+				v.Wrap("当前页面暂无直接关联观点；下方同章相关论述可作为语境参考。").FontSize(11.5).Color(tok.TextMuted)
 			}
 			for i, c := range direct {
 				renderClaimCard(tok, i, c, act)
 			}
 			if len(same) > 0 {
-				label := fmt.Sprintf("显示同节非直接命题 (%d)", len(same))
+				label := fmt.Sprintf("显示同章相关论述 (%d)", len(same))
 				if st.ClaimsShowSameSection {
-					label = fmt.Sprintf("收起同节非直接命题 (%d)", len(same))
+					label = fmt.Sprintf("收起同章相关论述 (%d)", len(same))
 				}
 				v.Key("claims-toggle")
 				if v.Button(label).XSmall().Outline().FillWidth().Clicked() {
@@ -429,7 +530,7 @@ func renderClaimCard(tok Tokens, idx int, item ClaimItem, act InspectorActions) 
 		}
 		v.Row().Gap(6).Items(v.Center).Children(func() {
 			if item.Modality != "" {
-				v.Text("模态：" + item.Modality).FontSize(10.5).Color(tok.TextFaint).Grow(1)
+				v.Text("语气：" + item.Modality).FontSize(10.5).Color(tok.TextFaint).Grow(1)
 			} else {
 				v.Spacer()
 			}
@@ -442,15 +543,28 @@ func renderClaimCard(tok Tokens, idx int, item ClaimItem, act InspectorActions) 
 
 func renderInspectorPinboard(tok Tokens, st *InspectorState, act InspectorActions) {
 	total := len(st.Pinboard)
-	v.Row().Gap(6).Items(v.Center).Children(func() {
+	v.Row().Gap(4).Items(v.Center).Children(func() {
 		v.Text(fmt.Sprintf("证据板 (%d)", total)).FontSize(12).Bold().Color(tok.Text).Grow(1)
-		if v.Button("校验全部").XSmall().Ghost().Disabled(total == 0).Clicked() && act.OnPinboardVerify != nil {
+		if v.Button("校验").XSmall().Ghost().Disabled(total == 0).Clicked() && act.OnPinboardVerify != nil {
 			act.OnPinboardVerify("")
+		}
+		if st.ConfirmClearPinboard {
+			if v.Button("确认清空").XSmall().Danger().Clicked() {
+				st.ConfirmClearPinboard = false
+				if act.OnPinboardClear != nil {
+					act.OnPinboardClear()
+				}
+			}
+			if v.Button("取消").XSmall().Ghost().Clicked() {
+				st.ConfirmClearPinboard = false
+			}
+		} else if v.Button("清空").XSmall().Ghost().Disabled(total == 0).Clicked() {
+			st.ConfirmClearPinboard = true
 		}
 	})
 	if total == 0 {
 		v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(12).Children(func() {
-			v.Wrap("尚无钉入证据。在精读器段落、Wiki 引文或搜索结果中点击「钉入证据板」，即可在此校验、备注并限定范围提问。").FontSize(12).Color(tok.TextMuted)
+			v.Wrap("把跨书挑出的关键段落钉到这里，排序补注后可直接限定提问或一键生成综述、大纲与 PPT。").FontSize(12).Color(tok.TextMuted)
 		})
 		return
 	}
@@ -514,24 +628,35 @@ func renderInspectorPinboard(tok Tokens, st *InspectorState, act InspectorAction
 	if v.Button("仅基于证据板提问").Small().Secondary().FillWidth().Disabled(total == 0).Clicked() && act.OnPinboardAsk != nil {
 		act.OnPinboardAsk()
 	}
+	v.Flow().Gap(6).Children(func() {
+		if v.Button("生成综述").XSmall().Outline().Grow(1).Disabled(total == 0).Clicked() && act.OnPinboardGenerate != nil {
+			act.OnPinboardGenerate("md")
+		}
+		if v.Button("生成大纲").XSmall().Outline().Grow(1).Disabled(total == 0).Clicked() && act.OnPinboardGenerate != nil {
+			act.OnPinboardGenerate("outline")
+		}
+		if v.Button("生成 PPT").XSmall().Outline().Grow(1).Disabled(total == 0).Clicked() && act.OnPinboardGenerate != nil {
+			act.OnPinboardGenerate("ppt")
+		}
+	})
 }
 
 func annotationStatusBadge(tok Tokens, ann Annotation) (label string, bg, fg gfx.Color, show bool) {
 	if ann.SourceRemoved {
-		return "source_removed · 来源已移除", tok.DangerBg, tok.DangerFg, true
+		return "原书已移除", tok.DangerBg, tok.DangerFg, true
 	}
 	if ann.Anchor == nil {
 		return "", gfx.Color{}, gfx.Color{}, false
 	}
 	switch strings.ToLower(strings.TrimSpace(string(ann.Anchor.Status))) {
 	case "needs_review":
-		return "needs_review · 待复核", tok.WarnBg, tok.WarnFg, true
+		return "待复核", tok.WarnBg, tok.WarnFg, true
 	case "orphaned":
-		return "orphaned · 已孤立", tok.DangerBg, tok.DangerFg, true
+		return "原段落未匹配", tok.DangerBg, tok.DangerFg, true
 	case "source_removed":
-		return "source_removed · 来源已移除", tok.DangerBg, tok.DangerFg, true
+		return "原书已移除", tok.DangerBg, tok.DangerFg, true
 	case "active", "":
-		return "active · 已验证", tok.DirectBg, tok.DirectFg, true
+		return "已核验", tok.DirectBg, tok.DirectFg, true
 	default:
 		s := strings.TrimSpace(string(ann.Anchor.Status))
 		return s, tok.CardAlt, tok.TextMuted, true

@@ -32,6 +32,7 @@ type BookChoice struct {
 
 // ThreadViewState holds state for the Codex-style Q&A Thread workspace.
 type ThreadViewState struct {
+	AnchorLabels    map[string]string
 	ThreadID        string
 	Title           string
 	BookNames       []string
@@ -70,20 +71,54 @@ type ThreadViewState struct {
 	StreamingTrace      []AgentTraceStep
 	StreamingActiveTool string
 	TraceExpanded       map[string]bool
+
+	Pinned         bool
+	Archived       bool
+	headerMenuOpen bool
+
+	Depth        string // "" | "standard" | "fast" | "deep"
+	EditingMsgID string
+	EditMsgText  string
 }
 
 // ThreadActions wires Q&A Thread interactions to the app controller.
 type ThreadActions struct {
-	OnSend           func(prompt, outputMode, model, bookID string)
-	OnStop           func()
-	OnNewThread      func()
-	OnSelectCite     func(anchorID string)
-	OnOpenWikiLink   func(slug string)
-	OnOpenOutput     func(outputID string)
-	OnSaveToWiki     func(msg ThreadMessage)
-	OnSelectQueryRef func(ref QueryRef)
-	OnPreflight      func()
-	OnClearEvidence  func()
+	OnSend            func(prompt, outputMode, model, bookID string)
+	OnStop            func()
+	OnNewThread       func()
+	OnSelectCite      func(anchorID string)
+	OnOpenWikiLink    func(slug string)
+	OnOpenOutput      func(outputID string)
+	OnSaveToWiki      func(msg ThreadMessage)
+	OnSelectQueryRef  func(ref QueryRef)
+	OnPreflight       func()
+	OnClearEvidence   func()
+	OnRenameThread    func()
+	OnTogglePin       func()
+	OnToggleArchive   func()
+	OnExportThread    func()
+	OnDeleteThread    func()
+	OnCopyMessage     func(msg ThreadMessage)
+	OnRegenerateLast  func()
+	OnEditAndRerun    func(msgID, newPrompt string)
+	OnDeleteTurn      func(msgID string)
+	OnDepthChange     func(depth string)
+	OnModelChange     func(model string)
+	OnScopeChanged    func()
+	OnClearFocusScope func()
+}
+
+var threadDepthOptions = []string{"standard", "fast", "deep"}
+
+func threadDepthLabel(d string) string {
+	switch d {
+	case "fast":
+		return "快速检索"
+	case "deep":
+		return "深度编研"
+	default:
+		return "标准检索"
+	}
 }
 
 var threadOutputModes = []struct {
@@ -91,7 +126,7 @@ var threadOutputModes = []struct {
 	Label string
 }{
 	{"chat", "原典问答"},
-	{"md", "生成 MD 报告"},
+	{"md", "生成长文报告"},
 	{"ppt", "制作 PPT 幻灯片"},
 	{"outline", "整理对比大纲"},
 }
@@ -152,7 +187,13 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 	}
 
 	modelIDs, modelLabelFn := modelSelectArgs(st.ModelOptions, &st.SelectedModel)
-	bookIDs, bookLabelFn := bookSelectArgs(st.BookChoices, &st.SelectedBookID)
+	_, bookLabelFn := bookSelectArgs(st.BookChoices, &st.SelectedBookID)
+	lastAssistantIdx := -1
+	for i, m := range st.Messages {
+		if m.Role == "assistant" {
+			lastAssistantIdx = i
+		}
+	}
 
 	v.Row().Background(tok.Bg).Grow(1).FillHeight().Children(func() {
 		// Left Codex-style vertical turn rhythm bar (appears progressively once >= 2 user turns exist).
@@ -189,6 +230,63 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 
 		// Centered conversation stream + floating rounded composer.
 		v.Column().Background(tok.Bg).Grow(1).FillHeight().Children(func() {
+			// Compact Thread header bar with status pills and management actions.
+			var totalUSD float64
+			for _, m := range st.Messages {
+				totalUSD += m.SpentUSD
+			}
+			v.Row().FillWidth().PadX(20).PadY(8).Gap(8).Items(v.Center).Children(func() {
+				v.Text(TruncateLabel(orDefault(st.Title, "新对话"), 34)).FontSize(13.5).Bold().Color(tok.Text).Grow(1).Shrink(1).Ellipsis()
+				if st.Pinned {
+					Pill("置顶", tok.AccentSoft, tok.AccentText)
+				}
+				if st.Archived {
+					Pill("已归档", tok.WarnBg, tok.WarnFg)
+					if v.Button("取消归档").XSmall().Outline().Clicked() && act.OnToggleArchive != nil {
+						act.OnToggleArchive()
+					}
+				}
+				if v.Button("导出文章").Icon(IconDownload).XSmall().Ghost().Disabled(len(st.Messages) == 0).Tooltip("导出整段对话为 Markdown").Clicked() && act.OnExportThread != nil {
+					act.OnExportThread()
+				}
+				v.Key("thread-header-more")
+				hdrMenuBtn := v.Button("").Icon(IconMore).IconOnly().XSmall().Ghost().Tooltip("对话操作")
+				if hdrMenuBtn.Clicked() {
+					st.headerMenuOpen = !st.headerMenuOpen
+				}
+				v.Menu(hdrMenuBtn, &st.headerMenuOpen, func(menu *v.MenuItems) {
+					if menu.Item("重命名").Icon(IconEdit).Clicked() && act.OnRenameThread != nil {
+						act.OnRenameThread()
+					}
+					pinLabel := "置顶对话"
+					if st.Pinned {
+						pinLabel = "取消置顶"
+					}
+					if menu.Item(pinLabel).Icon(IconPin).Clicked() && act.OnTogglePin != nil {
+						act.OnTogglePin()
+					}
+					archLabel := "归档对话"
+					if st.Archived {
+						archLabel = "取消归档"
+					}
+					if menu.Item(archLabel).Icon(IconArchive).Clicked() && act.OnToggleArchive != nil {
+						act.OnToggleArchive()
+					}
+					if menu.Item("导出 Markdown").Icon(IconDownload).Disabled(len(st.Messages) == 0).Clicked() && act.OnExportThread != nil {
+						act.OnExportThread()
+					}
+					menu.Separator()
+					if menu.Item("删除对话").Icon(IconTrash).Destructive().Clicked() && act.OnDeleteThread != nil {
+						act.OnDeleteThread()
+					}
+					if totalUSD > 0 {
+						menu.Separator()
+						menu.Label(fmt.Sprintf("累计花费约 $%.4f", totalUSD))
+					}
+				})
+			})
+			v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+
 			scrollBox := v.Scroll().Grow(1).FillWidth()
 			ss := scrollBox.ScrollState()
 			if st.hasPendingScroll {
@@ -251,10 +349,47 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 									v.KeyInt(i)
 									tb := v.Row().FillWidth().Children(func() {
 										v.Spacer()
-										v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(14).PadX(16).PadY(11).MaxWidth(560).Gap(4).Children(func() {
-											v.Wrap(msg.Text).FontSize(13.5).Color(tok.Text)
-											if line := threadScopeSummaryLine(msg); line != "" {
-												v.Text(line).FontSize(10.5).Color(tok.TextFaint).Ellipsis()
+										v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(14).PadX(16).PadY(11).MaxWidth(560).Gap(5).Children(func() {
+											if st.EditingMsgID == msg.ID {
+												v.TextArea(&st.EditMsgText, "编辑提问", "修改提问内容...").Height(64).FillWidth()
+												v.Row().Gap(6).Children(func() {
+													v.Spacer()
+													if v.Button("取消").XSmall().Ghost().Clicked() {
+														st.EditingMsgID = ""
+														st.EditMsgText = ""
+													}
+													if v.Button("保存并重跑").XSmall().Secondary().Disabled(strings.TrimSpace(st.EditMsgText) == "").Clicked() {
+														edited := st.EditMsgText
+														st.EditingMsgID = ""
+														st.EditMsgText = ""
+														if act.OnEditAndRerun != nil {
+															act.OnEditAndRerun(msg.ID, edited)
+														}
+													}
+												})
+											} else {
+												v.Wrap(msg.Text).FontSize(13.5).Color(tok.Text)
+												if line := threadScopeSummaryLine(msg); line != "" {
+													v.Text(line).FontSize(10.5).Color(tok.TextFaint).Ellipsis()
+												}
+												if !st.Busy {
+													v.Row().Gap(4).Items(v.Center).Children(func() {
+														v.Spacer()
+														if act.OnEditAndRerun != nil {
+															v.Key("msg-edit:" + orDefault(msg.ID, strconv.Itoa(i)))
+															if v.Button("编辑重跑").Icon(IconEdit).XSmall().Ghost().Clicked() {
+																st.EditingMsgID = msg.ID
+																st.EditMsgText = msg.Text
+															}
+														}
+														if act.OnDeleteTurn != nil {
+															v.Key("msg-del:" + orDefault(msg.ID, strconv.Itoa(i)))
+															if v.Button("删除本轮").Icon(IconTrash).XSmall().Ghost().Clicked() {
+																act.OnDeleteTurn(msg.ID)
+															}
+														}
+													})
+												}
 											}
 										})
 									})
@@ -338,7 +473,13 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 											for ci, cid := range msg.Cites {
 												anchorID := cid
 												active := st.ActiveCite == anchorID
-												if CiteChip(tok, "tcite:"+msg.ID+":"+anchorID+strconv.Itoa(ci), anchorID, active) {
+												lbl := fmt.Sprintf("[引文 %d]", ci+1)
+												if st.AnchorLabels != nil {
+													if custom := strings.TrimSpace(st.AnchorLabels[anchorID]); custom != "" {
+														lbl = custom
+													}
+												}
+												if CiteChipLabeled(tok, "tcite:"+msg.ID+":"+anchorID+strconv.Itoa(ci), anchorID, lbl, active, anchorID) {
 													st.ActiveCite = anchorID
 													if act.OnSelectCite != nil {
 														act.OnSelectCite(anchorID)
@@ -348,7 +489,8 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 											for qi, ref := range msg.QueryRefs {
 												qref := ref
 												active := st.ActiveCite == qref.QRefID
-												if CiteChip(tok, "tqref:"+msg.ID+":"+orDefault(qref.QRefID, "q")+strconv.Itoa(qi), qref.QRefID, active) {
+												lbl := threadQueryRefLabel(st.BookChoices, qref, qi)
+												if CiteChipLabeled(tok, "tqref:"+msg.ID+":"+orDefault(qref.QRefID, "q")+strconv.Itoa(qi), qref.QRefID, lbl, active, qref.QRefID) {
 													st.ActiveCite = qref.QRefID
 													if act.OnSelectQueryRef != nil {
 														act.OnSelectQueryRef(qref)
@@ -373,11 +515,48 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 										})
 									}
 
-									v.Row().Items(v.Center).Children(func() {
-										v.Text("已锚定原典引文").FontSize(11).Color(tok.TextFaint)
+									if strings.TrimSpace(msg.PartialReason) != "" {
+										v.Column().Background(tok.WarnBg).Border(1, tok.WarnFg).Radius(8).PadX(10).PadY(6).FillWidth().Children(func() {
+											v.Wrap("核验提示：" + msg.PartialReason).FontSize(11.5).Color(tok.WarnFg)
+										})
+									}
+
+									v.Row().Gap(6).Items(v.Center).Children(func() {
+										footer := "已附原书引文"
+										footerCol := tok.TextFaint
+										if msg.Failed {
+											footer = "调用失败"
+											footerCol = tok.DangerFg
+										} else if strings.TrimSpace(msg.PartialReason) != "" {
+											footer = "未充分核验（存在缺口）"
+										} else if len(msg.Cites) == 0 && len(msg.QueryRefs) == 0 {
+											footer = "未附原典引文"
+										}
+										v.Text(footer).FontSize(11).Color(footerCol)
 										v.Spacer()
-										if v.Button("保存为笔记").Icon(IconSparkles).Small().Outline().Clicked() && act.OnSaveToWiki != nil {
-											act.OnSaveToWiki(msg)
+										if strings.TrimSpace(msg.Text) != "" {
+											v.Key("msg-copy:" + orDefault(msg.ID, strconv.Itoa(i)))
+											if v.Button("复制").Icon(IconCopy).XSmall().Ghost().Tooltip("复制回答 Markdown（含原典引文）").Clicked() && act.OnCopyMessage != nil {
+												act.OnCopyMessage(msg)
+											}
+										}
+										if i == lastAssistantIdx && !st.Busy {
+											v.Key("msg-regen:" + orDefault(msg.ID, strconv.Itoa(i)))
+											if msg.Failed {
+												if v.Button("重试").Icon(IconRefresh).XSmall().Outline().Clicked() && act.OnRegenerateLast != nil {
+													act.OnRegenerateLast()
+												}
+											} else {
+												if v.Button("重新生成").Icon(IconRefresh).XSmall().Ghost().Clicked() && act.OnRegenerateLast != nil {
+													act.OnRegenerateLast()
+												}
+											}
+										}
+										if !msg.Failed {
+											v.Key("msg-save:" + orDefault(msg.ID, strconv.Itoa(i)))
+											if v.Button("保存为笔记").Icon(IconSparkles).Small().Outline().Clicked() && act.OnSaveToWiki != nil {
+												act.OnSaveToWiki(msg)
+											}
 										}
 									})
 								})
@@ -467,9 +646,14 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 				v.Column().MaxWidth(760).FillWidth().Gap(8).Children(func() {
 					if strings.TrimSpace(st.ScopeLabel) != "" {
 						v.Key("thread-scope-banner")
-						v.Row().Gap(6).Items(v.Center).Children(func() {
-							Pill("专注范围："+st.ScopeLabel, tok.AccentSoft, tok.AccentText)
-							v.Text("问答复用书库专注范围，命中不足时提示范围外结果").FontSize(11).Color(tok.TextFaint).Grow(1).Ellipsis()
+						v.Flow().Gap(6).Items(v.Center).Children(func() {
+							Pill("当前沿用书库筛选："+st.ScopeLabel, tok.AccentSoft, tok.AccentText)
+							v.Text("命中不足时会提示范围外结果").FontSize(11).Color(tok.TextFaint).Grow(1)
+							if act.OnClearFocusScope != nil {
+								if v.Button("切换为全部藏书").XSmall().Ghost().Clicked() {
+									act.OnClearFocusScope()
+								}
+							}
 						})
 					}
 					if len(st.SelectedEvidence) > 0 {
@@ -486,7 +670,7 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 						renderThreadPreflight(tok, st.Preflight)
 					}
 					if st.ScopeOpen {
-						renderThreadScopePicker(tok, st)
+						renderThreadScopePicker(tok, st, act)
 					}
 					v.Key("thread-output-modes")
 					v.Row().Gap(6).Children(func() {
@@ -514,22 +698,23 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 					v.Column().Background(tok.Card).Border(1, tok.Border).Radius(16).PadX(14).PadY(10).Gap(8).Children(func() {
 						v.Key("thread-composer-input")
 						v.TextArea(&st.Input, "对话输入框", fmt.Sprintf("向当前书库提问，或生成结构化产出（%s）...", outputModeLabel(st.OutputMode))).Height(58).FillWidth()
-						scopeLbl := "多选范围"
-						if n := threadScopeCount(st); n > 0 {
-							scopeLbl = fmt.Sprintf("多选范围 (%d)", n)
+						scopeLbl := threadScopeButtonLabel(st, bookLabelFn)
+						if strings.TrimSpace(st.Depth) == "" {
+							st.Depth = "standard"
 						}
-						v.Row().Gap(6).Items(v.Center).Children(func() {
-							if v.Button(scopeLbl).XSmall().Outline().Clicked() {
+						v.Flow().Gap(6).Items(v.Center).Children(func() {
+							scopeBtn := v.Button(scopeLbl).XSmall()
+							if st.ScopeOpen || threadScopeTotalCount(st) > 0 {
+								scopeBtn = scopeBtn.Secondary()
+							} else {
+								scopeBtn = scopeBtn.Outline()
+							}
+							if scopeBtn.Clicked() {
 								st.ScopeOpen = !st.ScopeOpen
 							}
-							if v.Button("范围预检").XSmall().Outline().Clicked() && act.OnPreflight != nil {
-								act.OnPreflight()
+							if v.Select(&st.SelectedModel, modelIDs, modelLabelFn).Width(160).Changed() && act.OnModelChange != nil {
+								act.OnModelChange(st.SelectedModel)
 							}
-							v.Text(threadScopeSelectionSummary(st)).FontSize(10.5).Color(tok.TextFaint).Grow(1).Ellipsis()
-						})
-						v.Row().Gap(8).Items(v.Center).Children(func() {
-							v.Select(&st.SelectedModel, modelIDs, modelLabelFn).Width(172)
-							v.Select(&st.SelectedBookID, bookIDs, bookLabelFn).Width(156)
 							v.Spacer()
 							if st.Busy && act.OnStop != nil {
 								if v.Button("停止").Small().Outline().Clicked() {
@@ -572,15 +757,43 @@ func threadScopeSummaryLine(msg ThreadMessage) string {
 	return ""
 }
 
+func threadQueryRefLabel(books []BookChoice, ref QueryRef, idx int) string {
+	for _, b := range books {
+		if b.ID != "" && b.ID == ref.BookID && strings.TrimSpace(b.Title) != "" {
+			return TruncateLabel(b.Title, 14)
+		}
+	}
+	return fmt.Sprintf("证据 %d", idx+1)
+}
+
+func threadScopeTotalCount(st *ThreadViewState) int {
+	n := threadScopeCount(st)
+	if strings.TrimSpace(st.SelectedBookID) != "" && !containsString(st.Scope.BookIDs, st.SelectedBookID) {
+		n++
+	}
+	return n
+}
+
+func threadScopeButtonLabel(st *ThreadViewState, bookLabelFn func(string) string) string {
+	n := threadScopeTotalCount(st)
+	if n == 0 {
+		return "提问范围"
+	}
+	if n == 1 && strings.TrimSpace(st.SelectedBookID) != "" && threadScopeCount(st) == 0 {
+		return "提问范围：" + TruncateLabel(bookLabelFn(st.SelectedBookID), 10)
+	}
+	return fmt.Sprintf("提问范围 (%d)", n)
+}
+
 func threadScopeCount(st *ThreadViewState) int {
 	return len(st.Scope.BookIDs) + len(st.Scope.TagsAny) + len(st.Scope.TagsAll) + len(st.Scope.ExcludeTags) + len(st.Scope.Profiles) + len(st.ScopeShelfIDs)
 }
 
 func threadScopeSelectionSummary(st *ThreadViewState) string {
 	if threadScopeCount(st) == 0 {
-		return "可多选叠加书籍 / 标签 / 画像 / 书架"
+		return "可叠加书籍 / 标签 / 书架"
 	}
-	return fmt.Sprintf("已选：书籍 %d · 标签 %d · 画像 %d · 书架 %d",
+	return fmt.Sprintf("已选：书籍 %d · 标签 %d · 体裁 %d · 书架 %d",
 		len(st.Scope.BookIDs), len(st.Scope.TagsAny), len(st.Scope.Profiles), len(st.ScopeShelfIDs))
 }
 
@@ -618,16 +831,24 @@ func scopeChip(tok Tokens, key, label string, active bool) bool {
 	return chip.Clicked()
 }
 
-func renderThreadScopePicker(tok Tokens, st *ThreadViewState) {
+func renderThreadScopePicker(tok Tokens, st *ThreadViewState, act ThreadActions) {
+	onChanged := act.OnScopeChanged
 	v.Key("thread-scope-picker")
 	v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).PadX(12).PadY(10).Gap(8).Children(func() {
 		v.Row().Gap(6).Items(v.Center).Children(func() {
-			v.Text("多选范围（书籍 / 标签 / 画像 / 书架，可叠加）").FontSize(11.5).Bold().Color(tok.TextMuted).Grow(1)
-			if threadScopeCount(st) > 0 {
-				if v.Button("清空范围").XSmall().Ghost().Clicked() {
+			v.Text("提问范围（可叠加筛选）").FontSize(11.5).Bold().Color(tok.TextMuted).Grow(1)
+			if threadScopeTotalCount(st) > 0 {
+				if v.Button("全部藏书").XSmall().Ghost().Clicked() {
+					st.SelectedBookID = ""
 					st.Scope = model.Scope{}
 					st.ScopeShelfIDs = nil
+					if onChanged != nil {
+						onChanged()
+					}
 				}
+			}
+			if v.Button("收起").XSmall().Ghost().Clicked() {
+				st.ScopeOpen = false
 			}
 		})
 		hasBooks := false
@@ -649,6 +870,9 @@ func renderThreadScopePicker(tok Tokens, st *ThreadViewState) {
 						active := containsString(st.Scope.BookIDs, choice.ID)
 						if scopeChip(tok, "scope-book:"+choice.ID, TruncateLabel(choice.Title, 16), active) {
 							st.Scope.BookIDs = toggleString(st.Scope.BookIDs, choice.ID)
+							if onChanged != nil {
+								onChanged()
+							}
 						}
 					}
 				})
@@ -663,6 +887,9 @@ func renderThreadScopePicker(tok Tokens, st *ThreadViewState) {
 						active := containsString(st.Scope.TagsAny, tg)
 						if scopeChip(tok, "scope-tag:"+tg, TruncateLabel(tg, 16), active) {
 							st.Scope.TagsAny = toggleString(st.Scope.TagsAny, tg)
+							if onChanged != nil {
+								onChanged()
+							}
 						}
 					}
 				})
@@ -670,13 +897,16 @@ func renderThreadScopePicker(tok Tokens, st *ThreadViewState) {
 		}
 		if len(st.ProfileChoices) > 0 {
 			v.Column().Gap(3).Children(func() {
-				v.Text("画像").FontSize(10.5).Bold().Color(tok.TextFaint)
+				v.Text("书籍体裁").FontSize(10.5).Bold().Color(tok.TextFaint)
 				v.Flow().Gap(4).Children(func() {
 					for _, profile := range st.ProfileChoices {
 						pf := profile
 						active := containsString(st.Scope.Profiles, pf)
-						if scopeChip(tok, "scope-profile:"+pf, TruncateLabel(pf, 16), active) {
+						if scopeChip(tok, "scope-profile:"+pf, TruncateLabel(libraryProfileLabel(pf), 16), active) {
 							st.Scope.Profiles = toggleString(st.Scope.Profiles, pf)
+							if onChanged != nil {
+								onChanged()
+							}
 						}
 					}
 				})
@@ -694,14 +924,30 @@ func renderThreadScopePicker(tok Tokens, st *ThreadViewState) {
 						active := containsString(st.ScopeShelfIDs, shelf.ID)
 						if scopeChip(tok, "scope-shelf:"+shelf.ID, TruncateLabel(orDefault(shelf.Name, shelf.ID), 16), active) {
 							st.ScopeShelfIDs = toggleString(st.ScopeShelfIDs, shelf.ID)
+							if onChanged != nil {
+								onChanged()
+							}
 						}
 					}
 				})
 			})
 		}
 		if !hasBooks && len(st.TagChoices) == 0 && len(st.ProfileChoices) == 0 && len(st.ShelfChoices) == 0 {
-			v.Text("当前书库尚未设置标签、画像或书架。").FontSize(11).Color(tok.TextMuted)
+			v.Text("当前书库尚未设置标签或书架。").FontSize(11).Color(tok.TextMuted)
 		}
+		v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+		v.Flow().Gap(6).Items(v.Center).Children(func() {
+			v.Text("检索深度").FontSize(11).Color(tok.TextMuted)
+			if v.Select(&st.Depth, threadDepthOptions, threadDepthLabel).Width(104).Changed() && act.OnDepthChange != nil {
+				act.OnDepthChange(st.Depth)
+			}
+			v.Spacer()
+			if act.OnPreflight != nil {
+				if v.Button("范围预检").XSmall().Outline().Clicked() {
+					act.OnPreflight()
+				}
+			}
+		})
 	})
 }
 

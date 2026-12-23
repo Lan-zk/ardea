@@ -163,14 +163,23 @@ func Sectionize(d *model.CanonicalDocument, minRunes, maxRunes int) {
 	}
 }
 
-// ClassifySectionZone deterministically classifies a section into a TEI-inspired
-// document zone and optional contributor role from its heading path and book metadata.
+func isExplicitBodyChapterHeading(raw string) bool {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" {
+		return false
+	}
+	return reExplicitBodyChapter.MatchString(norm)
+}
+
 // ClassifySectionZone classifies a section into a structural zone and optional paratext contributor
 // using the normalized standalone heading title (avoiding false positives from body-chapter substrings).
 func ClassifySectionZone(headingPath []string, title string, contributors []model.Contributor) (zone, contributor, role string) {
 	cand := strings.TrimSpace(title)
 	if cand == "" && len(headingPath) > 0 {
 		cand = strings.TrimSpace(headingPath[len(headingPath)-1])
+	}
+	if isExplicitBodyChapterHeading(cand) {
+		return "body", "", ""
 	}
 	zone, contributor, role = classifySingleHeading(cand, contributors)
 	if zone != "body" && zone != "unknown" {
@@ -193,7 +202,10 @@ func classifySingleHeading(raw string, contributors []model.Contributor) (zone, 
 	if norm == "" {
 		return "unknown", "", ""
 	}
-	// Strip optional leading numbering like "1. ", "I. ", "第1章 " for exact heading checks.
+	if isExplicitBodyChapterHeading(norm) {
+		return "body", "", ""
+	}
+	// Strip optional leading numbering like "1. ", "I. ", "第1节 " for exact heading checks.
 	trimmed := strings.TrimSpace(reLeadingSectionNum.ReplaceAllString(norm, ""))
 	if trimmed == "" {
 		trimmed = norm
@@ -227,13 +239,19 @@ func classifySingleHeading(raw string, contributors []model.Contributor) (zone, 
 		strings.HasPrefix(trimmed, "index of ") {
 		return "index", "", ""
 	}
-	if matchesExact("译序", "译者序", "译者前言", "译后记", "译注", "translator's preface", "translator’s preface", "translator's introduction", "translator’s introduction", "translator's note", "translator’s note", "translators' preface") {
+	if matchesExact("译序", "译者序", "译者前言", "译注", "translator's preface", "translator’s preface", "translator's introduction", "translator’s introduction", "translator's note", "translator’s note", "translators' preface") {
 		return "front_paratext", findUniqueRole("translator"), "translator"
+	}
+	if matchesExact("译后记") {
+		return "back_matter", findUniqueRole("translator"), "translator"
 	}
 	if matchesExact("编者序", "编者导言", "编者按", "编者前言", "editor's preface", "editor’s preface", "editor's introduction", "editor’s introduction", "editors' preface") {
 		return "front_paratext", findUniqueRole("editor"), "editor"
 	}
-	if matchesExact("前言", "序言", "自序", "导言", "引言", "序", "代序", "封面", "扉页", "版权", "版权页", "目录", "致谢", "谢辞",
+	if matchesExact("自序") {
+		return "front_paratext", "", "author"
+	}
+	if matchesExact("前言", "序言", "导言", "引言", "序", "代序", "封面", "扉页", "版权", "版权页", "目录", "致谢", "谢辞",
 		"preface", "foreword", "introduction", "table of contents", "contents", "copyright", "copyright page", "acknowledgments", "acknowledgements") {
 		if strings.Contains(trimmed, "序") || trimmed == "foreword" || trimmed == "preface" {
 			return "front_paratext", findUniqueRole("preface_author"), "preface_author"
@@ -247,4 +265,7 @@ func classifySingleHeading(raw string, contributors []model.Contributor) (zone, 
 	return "body", "", ""
 }
 
-var reLeadingSectionNum = regexp.MustCompile(`^(?:第\s*[0-9一二三四五六七八九十百千]+\s*[章节篇卷部分]\s*|(?:chapter|section|part|appendix)\s+[0-9ivxlcdm]+\s*[:：.\-—]*\s*|\d+(?:\.\d+)*\s*[:：.\-、]\s*)`)
+var (
+	reExplicitBodyChapter = regexp.MustCompile(`^(?:第\s*[0-9一二三四五六七八九十百千]+\s*[章节篇卷部]|(?:chapter|part|book|volume)\s+[0-9ivxlcdm]+(?:\b|[:：.\-—\s]))`)
+	reLeadingSectionNum   = regexp.MustCompile(`^(?:第\s*[0-9一二三四五六七八九十百千]+\s*[章节篇卷部分]\s*|(?:chapter|section|part|appendix)\s+[0-9ivxlcdm]+\s*[:：.\-—]*\s*|\d+(?:\.\d+)*\s*[:：.\-、]\s*)`)
+)

@@ -513,7 +513,7 @@ func (m *taxAIMockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	prompt, input := req.Messages[0].Content, req.Messages[1].Content
 	var content string
 	switch {
-	case strings.Contains(prompt, "Query"):
+	case strings.Contains(prompt, "Query") || strings.Contains(prompt, "Answer the reader's question"):
 		m.mu.Lock()
 		m.queryInput = input
 		m.queryAll = append(m.queryAll, input)

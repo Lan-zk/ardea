@@ -812,10 +812,9 @@ func (ix *Index) Search(ctx context.Context, q storage.SearchQuery) ([]storage.S
 			phrase.SetBoost(3.0)
 			disjuncts = append(disjuncts, phrase)
 
-			bigramPhrase := bq.NewMatchPhraseQuery(clean)
-			bigramPhrase.SetField(fieldTextBi)
-			bigramPhrase.SetBoost(1.5)
-			disjuncts = append(disjuncts, bigramPhrase)
+			if biQuery := exactBigramConjunction(clean); biQuery != nil {
+				disjuncts = append(disjuncts, biQuery)
+			}
 		}
 	} else {
 		clean = sanitizeQuery(q.Query)
@@ -892,10 +891,19 @@ func (ix *Index) Search(ctx context.Context, q storage.SearchQuery) ([]storage.S
 		limit = 20
 	}
 	fetch := limit
+	if q.ExactPhrase {
+		fetch = max(fetch, limit*6)
+		if fetch > 1000 {
+			fetch = 1000
+		}
+	}
 	if q.MaxPerBook > 0 {
-		fetch = limit * q.MaxPerBook
-		if fetch < limit*4 {
-			fetch = limit * 4
+		perCap := limit * q.MaxPerBook
+		if perCap < limit*4 {
+			perCap = limit * 4
+		}
+		if perCap > fetch {
+			fetch = perCap
 		}
 		if fetch > 1000 {
 			fetch = 1000
@@ -916,6 +924,9 @@ func (ix *Index) Search(ctx context.Context, q storage.SearchQuery) ([]storage.S
 	hits := make([]storage.SearchHit, 0, minInt(limit, len(sr.Hits)))
 	perBook := make(map[string]int)
 	for _, match := range sr.Hits {
+		if q.ExactPhrase && !containsExactPhrase(fieldString(match.Fields[fieldTextSeg]), clean) {
+			continue
+		}
 		hit := ix.toSearchHit(match, clean)
 		if q.MaxPerBook > 0 && hit.BookID != "" {
 			if perBook[hit.BookID] >= q.MaxPerBook {
@@ -964,6 +975,45 @@ func (ix *Index) toSearchHit(match *search.DocumentMatch, cleanQuery string) sto
 	}
 	hit.Snippet = snippet
 	return hit
+}
+
+func exactBigramConjunction(clean string) bq.Query {
+	tokens := (bigramTokenizer{}).Tokenize([]byte(clean))
+	if len(tokens) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(tokens))
+	var terms []bq.Query
+	for _, tk := range tokens {
+		s := string(tk.Term)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		tq := bq.NewTermQuery(s)
+		tq.SetField(fieldTextBi)
+		tq.SetBoost(1.5)
+		terms = append(terms, tq)
+	}
+	switch len(terms) {
+	case 0:
+		return nil
+	case 1:
+		return terms[0]
+	default:
+		q := bq.NewConjunctionQuery(terms)
+		q.SetBoost(1.5)
+		return q
+	}
+}
+
+func containsExactPhrase(text, phrase string) bool {
+	normText := strings.ToLower(strings.Join(strings.Fields(text), " "))
+	normPhrase := strings.ToLower(strings.Join(strings.Fields(phrase), " "))
+	if normPhrase == "" {
+		return false
+	}
+	return strings.Contains(normText, normPhrase)
 }
 
 func cleanHighlight(s string) string {

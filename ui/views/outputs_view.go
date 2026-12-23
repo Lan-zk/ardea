@@ -39,17 +39,29 @@ type OutputExportFeedback struct {
 
 // OutputsViewState holds state for the Outputs Studio (MD / PPT / Outline).
 type OutputsViewState struct {
+	AnchorLabels   map[string]string
 	FilterKind     string // "all" | "md" | "ppt" | "outline"
+	FilterQuery    string
 	Items          []OutputDoc
 	SelectedID     string
 	SlideIndex     int
 	EditingMD      bool
+	EditingStruct  bool
 	EditBody       string
+	EditSlideTitle string
+	EditSlideLines string
+	EditSlideNotes string
+	EditRows       []OutlineRow
 	ActiveCite     string
 	DocMD          MarkdownBlockState
 	Verify         *OutputVerifyState
 	ExportFeedback *OutputExportFeedback
 	PinboardCount  int
+
+	RenameOpen  bool
+	RenameTitle string
+	DeleteID    string
+	DeleteTitle string
 }
 
 // OutputsActions wires Outputs Studio interactions to the app controller.
@@ -58,11 +70,14 @@ type OutputsActions struct {
 	OnSelectDoc            func(id string)
 	OnSelectCite           func(anchorID string)
 	OnSaveMD               func(id, markdown string)
+	OnSaveDoc              func(doc OutputDoc)
+	OnRenameDoc            func(id, title string)
 	OnExportDoc            func(doc OutputDoc)
 	OnExportPPTX           func(doc OutputDoc)
 	OnExportMarp           func(doc OutputDoc)
 	OnVerifyDoc            func(doc OutputDoc)
 	OnDeleteDoc            func(id string)
+	OnRevealPath           func(path string)
 	OnGenerateFromPinboard func(kind string)
 }
 
@@ -93,6 +108,7 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 	v.Row().Grow(1).FillHeight().Children(func() {
 		// Left list (236px, hairline right border).
 		v.Column().Width(236).Shrink(0).Background(tok.Bg).Pad(12).Gap(8).FillHeight().Children(func() {
+			v.TextField(&st.FilterQuery, "筛选产出", "筛选产出标题...").FillWidth()
 			v.Flow().Gap(4).Children(func() {
 				for _, kf := range outputKindFilters {
 					item := kf
@@ -129,10 +145,14 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 
 			v.Scroll().Grow(1).Children(func() {
 				v.Column().Gap(2).Children(func() {
+					fq := strings.ToLower(strings.TrimSpace(st.FilterQuery))
 					count := 0
 					for i := range st.Items {
 						doc := st.Items[i]
 						if st.FilterKind != "all" && doc.Kind != st.FilterKind {
+							continue
+						}
+						if fq != "" && !strings.Contains(strings.ToLower(doc.Title), fq) && !strings.Contains(strings.ToLower(doc.Summary), fq) {
 							continue
 						}
 						count++
@@ -154,6 +174,7 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 							st.SelectedID = doc.ID
 							st.SlideIndex = 0
 							st.EditingMD = false
+							st.EditingStruct = false
 							if act.OnSelectDoc != nil {
 								act.OnSelectDoc(doc.ID)
 							}
@@ -173,7 +194,7 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 			v.Column().PadX(32).PadY(24).Gap(16).MaxWidth(780).Children(func() {
 				if selected == nil {
 					EmptyState(tok, IconOutputs, "选择左侧产出查看或导出",
-						"支持 Markdown 综述、可翻页 PPT 幻灯片（导出为 Marp Markdown）与多书对比大纲，均保留原典引文溯源。", func() {
+						"支持长文报告、可翻页 PPT 幻灯片（可导出 .pptx 或幻灯片原稿）与多书对比大纲，均保留原典引文溯源。", func() {
 							if act.OnNewThread != nil {
 								if v.Button("新建问答").Icon(IconPlus).Clicked() {
 									act.OnNewThread()
@@ -203,6 +224,21 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 									st.EditBody = docCopy.Markdown
 								}
 							}
+						} else {
+							editLabel := "编辑"
+							if st.EditingStruct {
+								editLabel = "预览"
+							}
+							if v.Button(editLabel).Small().Outline().Clicked() {
+								st.EditingStruct = !st.EditingStruct
+								if st.EditingStruct {
+									loadOutputStructEditor(st, docCopy)
+								}
+							}
+						}
+						if v.Button("重命名").Icon(IconEdit).Small().Outline().Clicked() {
+							st.RenameTitle = docCopy.Title
+							st.RenameOpen = true
 						}
 						if v.Button("核验引文").Small().Outline().Clicked() && act.OnVerifyDoc != nil {
 							act.OnVerifyDoc(docCopy)
@@ -211,20 +247,21 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 							if v.Button("导出 .pptx").Icon(IconDownload).Small().Clicked() && act.OnExportPPTX != nil {
 								act.OnExportPPTX(docCopy)
 							}
-							if v.Button("导出 Marp Markdown").Small().Outline().Clicked() && act.OnExportMarp != nil {
+							if v.Button("导出幻灯片原稿 (.md)").Small().Outline().Clicked() && act.OnExportMarp != nil {
 								act.OnExportMarp(docCopy)
 							}
 						} else if v.Button("导出文件").Icon(IconDownload).Small().Clicked() && act.OnExportDoc != nil {
 							act.OnExportDoc(docCopy)
 						}
-						if v.Button("删除").Small().Ghost().Clicked() && act.OnDeleteDoc != nil {
-							act.OnDeleteDoc(docCopy.ID)
+						if v.Button("删除").Small().DangerOutline().Clicked() {
+							st.DeleteID = docCopy.ID
+							st.DeleteTitle = docCopy.Title
 						}
 					})
 				})
 
 				if fb := st.ExportFeedback; fb != nil && fb.OutputID == docCopy.ID {
-					renderOutputExportFeedback(tok, fb)
+					renderOutputExportFeedback(tok, fb, act.OnRevealPath)
 				}
 
 				if ver := st.Verify; ver != nil && ver.Checked && ver.OutputID == docCopy.ID {
@@ -233,6 +270,10 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 
 				switch docCopy.Kind {
 				case "ppt":
+					if st.EditingStruct {
+						renderPPTEditor(tok, st, docCopy, act)
+						return
+					}
 					if len(docCopy.Slides) == 0 {
 						v.Text("此幻灯片暂无页面。").FontSize(13).Color(tok.TextMuted)
 						return
@@ -272,7 +313,8 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 							v.Flow().Gap(6).Children(func() {
 								for ci, cid := range sl.Cites {
 									anchorID := cid
-									if CiteChip(tok, "scite:"+anchorID+strconv.Itoa(ci), anchorID, st.ActiveCite == anchorID) {
+									lbl := outputCiteLabel(st.AnchorLabels, anchorID, ci)
+									if CiteChipLabeled(tok, "scite:"+anchorID+strconv.Itoa(ci), anchorID, lbl, st.ActiveCite == anchorID, anchorID) {
 										st.ActiveCite = anchorID
 										if act.OnSelectCite != nil {
 											act.OnSelectCite(anchorID)
@@ -301,6 +343,10 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 					})
 
 				case "outline":
+					if st.EditingStruct {
+						renderOutlineEditor(tok, st, docCopy, act)
+						return
+					}
 					if len(docCopy.Rows) == 0 {
 						v.Wrap(docCopy.Summary).FontSize(13).Color(tok.Text)
 						return
@@ -346,7 +392,8 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 							v.Flow().Gap(6).Children(func() {
 								for ci, cid := range docCopy.Cites {
 									anchorID := cid
-									if CiteChip(tok, "mcite:"+anchorID+strconv.Itoa(ci), anchorID, st.ActiveCite == anchorID) {
+									lbl := outputCiteLabel(st.AnchorLabels, anchorID, ci)
+									if CiteChipLabeled(tok, "mcite:"+anchorID+strconv.Itoa(ci), anchorID, lbl, st.ActiveCite == anchorID, anchorID) {
 										st.ActiveCite = anchorID
 										if act.OnSelectCite != nil {
 											act.OnSelectCite(anchorID)
@@ -360,6 +407,203 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 			})
 		})
 	})
+	renderOutputModals(tok, st, selected, act)
+}
+
+func loadOutputStructEditor(st *OutputsViewState, doc OutputDoc) {
+	if doc.Kind == "ppt" {
+		if len(doc.Slides) == 0 {
+			st.EditSlideTitle = ""
+			st.EditSlideLines = ""
+			st.EditSlideNotes = ""
+			return
+		}
+		if st.SlideIndex < 0 {
+			st.SlideIndex = 0
+		}
+		if st.SlideIndex >= len(doc.Slides) {
+			st.SlideIndex = len(doc.Slides) - 1
+		}
+		sl := doc.Slides[st.SlideIndex]
+		st.EditSlideTitle = sl.Title
+		st.EditSlideLines = strings.Join(sl.Bullets, "\n")
+		st.EditSlideNotes = sl.Notes
+		return
+	}
+	st.EditRows = append([]OutlineRow(nil), doc.Rows...)
+}
+
+func renderPPTEditor(tok Tokens, st *OutputsViewState, doc OutputDoc, act OutputsActions) {
+	slides := append([]OutputSlide(nil), doc.Slides...)
+	if len(slides) == 0 {
+		slides = []OutputSlide{{Title: "新幻灯片", Bullets: []string{"要点"}}}
+		st.SlideIndex = 0
+		st.EditSlideTitle = slides[0].Title
+		st.EditSlideLines = "要点"
+		st.EditSlideNotes = ""
+	}
+	if st.SlideIndex >= len(slides) {
+		st.SlideIndex = len(slides) - 1
+	}
+	v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(18).Gap(10).Children(func() {
+		v.Row().Gap(6).Items(v.Center).Children(func() {
+			v.Text(fmt.Sprintf("编辑幻灯片 %d / %d", st.SlideIndex+1, len(slides))).FontSize(12.5).Bold().Color(tok.Text).Grow(1)
+			if v.Button("上一页").XSmall().Outline().Disabled(st.SlideIndex == 0).Clicked() {
+				st.SlideIndex--
+				loadOutputStructEditor(st, doc)
+			}
+			if v.Button("下一页").XSmall().Outline().Disabled(st.SlideIndex >= len(slides)-1).Clicked() {
+				st.SlideIndex++
+				loadOutputStructEditor(st, doc)
+			}
+			if v.Button("+ 新增页").XSmall().Outline().Clicked() {
+				next := doc
+				next.Slides = append(append([]OutputSlide(nil), slides...), OutputSlide{Title: fmt.Sprintf("第 %d 页", len(slides)+1), Bullets: []string{}})
+				st.SlideIndex = len(next.Slides) - 1
+				loadOutputStructEditor(st, next)
+				if act.OnSaveDoc != nil {
+					act.OnSaveDoc(next)
+				}
+			}
+			if v.Button("删除当前页").XSmall().DangerOutline().Disabled(len(slides) <= 1).Clicked() {
+				next := doc
+				next.Slides = append(append([]OutputSlide(nil), slides[:st.SlideIndex]...), slides[st.SlideIndex+1:]...)
+				if st.SlideIndex >= len(next.Slides) {
+					st.SlideIndex = len(next.Slides) - 1
+				}
+				loadOutputStructEditor(st, next)
+				if act.OnSaveDoc != nil {
+					act.OnSaveDoc(next)
+				}
+			}
+		})
+		v.Text("页面标题").FontSize(11).Color(tok.TextMuted)
+		v.TextField(&st.EditSlideTitle, "幻灯片标题", "输入页面标题...").FillWidth()
+		v.Text("要点列表（每行一条）").FontSize(11).Color(tok.TextMuted)
+		v.TextArea(&st.EditSlideLines, "幻灯片要点", "每行输入一条要点...").Height(150).FillWidth()
+		v.Text("演讲备注").FontSize(11).Color(tok.TextMuted)
+		v.TextArea(&st.EditSlideNotes, "演讲备注", "可选备注...").Height(80).FillWidth()
+		v.Row().Children(func() {
+			v.Spacer()
+			if v.Button("保存幻灯片").Icon(IconCheck).Small().Clicked() {
+				var bullets []string
+				for _, line := range strings.Split(st.EditSlideLines, "\n") {
+					if t := strings.TrimSpace(line); t != "" {
+						bullets = append(bullets, t)
+					}
+				}
+				nextSlides := append([]OutputSlide(nil), slides...)
+				nextSlides[st.SlideIndex].Title = strings.TrimSpace(st.EditSlideTitle)
+				nextSlides[st.SlideIndex].Bullets = bullets
+				nextSlides[st.SlideIndex].Notes = st.EditSlideNotes
+				next := doc
+				next.Slides = nextSlides
+				st.EditingStruct = false
+				if act.OnSaveDoc != nil {
+					act.OnSaveDoc(next)
+				}
+			}
+		})
+	})
+}
+
+func renderOutlineEditor(tok Tokens, st *OutputsViewState, doc OutputDoc, act OutputsActions) {
+	if st.EditRows == nil {
+		st.EditRows = append([]OutlineRow(nil), doc.Rows...)
+	}
+	v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(18).Gap(10).Children(func() {
+		v.Row().Gap(8).Items(v.Center).Children(func() {
+			v.Text(fmt.Sprintf("编辑对比大纲（%d 行）", len(st.EditRows))).FontSize(12.5).Bold().Color(tok.Text).Grow(1)
+			if v.Button("+ 新增行").XSmall().Outline().Clicked() {
+				st.EditRows = append(st.EditRows, OutlineRow{})
+			}
+		})
+		for ri := range st.EditRows {
+			idx := ri
+			v.Key("out-row-edit:" + strconv.Itoa(idx))
+			v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).Pad(10).Gap(6).Children(func() {
+				v.Row().Gap(6).Items(v.Center).Children(func() {
+					v.TextField(&st.EditRows[idx].Section, "章节/维度", "章节/维度").Grow(1)
+					v.TextField(&st.EditRows[idx].Source, "来源", "原典来源").Grow(1)
+					if v.Button("删除行").XSmall().Ghost().Clicked() {
+						st.EditRows = append(append([]OutlineRow(nil), st.EditRows[:idx]...), st.EditRows[idx+1:]...)
+					}
+				})
+				v.TextField(&st.EditRows[idx].Claim, "核心主张", "核心主张").FillWidth()
+				v.TextField(&st.EditRows[idx].Support, "支撑依据", "支撑依据").FillWidth()
+			})
+		}
+		v.Row().Children(func() {
+			v.Spacer()
+			if v.Button("保存大纲").Icon(IconCheck).Small().Clicked() {
+				next := doc
+				next.Rows = append([]OutlineRow(nil), st.EditRows...)
+				st.EditingStruct = false
+				if act.OnSaveDoc != nil {
+					act.OnSaveDoc(next)
+				}
+			}
+		})
+	})
+}
+
+func renderOutputModals(tok Tokens, st *OutputsViewState, selected *OutputDoc, act OutputsActions) {
+	if st.RenameOpen && selected != nil {
+		submitRename := func() {
+			title := strings.TrimSpace(st.RenameTitle)
+			if title == "" {
+				return
+			}
+			id := selected.ID
+			st.RenameOpen = false
+			if act.OnRenameDoc != nil {
+				act.OnRenameDoc(id, title)
+			}
+		}
+		v.Modal(&st.RenameOpen, "重命名产出", v.ModalSpec{Width: 420}, func() {
+			v.Column().FillWidth().Gap(8).Children(func() {
+				v.Text("输入新的产出标题").FontSize(12).Color(tok.TextMuted)
+				field := v.TextField(&st.RenameTitle, "产出标题", "输入标题...").FillWidth()
+				if field.Submitted() {
+					submitRename()
+				}
+			})
+		}, func() {
+			if v.Button("取消").Small().Ghost().Clicked() {
+				st.RenameOpen = false
+			}
+			if v.Button("保存").Icon(IconCheck).Small().Disabled(strings.TrimSpace(st.RenameTitle) == "").Clicked() {
+				submitRename()
+			}
+		})
+	}
+	if strings.TrimSpace(st.DeleteID) != "" {
+		open := true
+		title := orDefault(st.DeleteTitle, st.DeleteID)
+		v.Modal(&open, "删除产出", v.ModalSpec{Width: 420}, func() {
+			v.Column().FillWidth().Gap(8).Children(func() {
+				v.Wrap("确认删除产出「" + TruncateLabel(title, 36) + "」？").FontSize(13.5).Bold().Color(tok.Text)
+				v.Wrap("删除后该产出文件无法恢复；原典书籍与对话记录会保留。").FontSize(12).Color(tok.TextMuted)
+			})
+		}, func() {
+			if v.Button("取消").Small().Ghost().Clicked() {
+				open = false
+			}
+			if v.Button("确认删除").Small().Danger().Clicked() {
+				targetID := st.DeleteID
+				st.DeleteID = ""
+				st.DeleteTitle = ""
+				open = false
+				if act.OnDeleteDoc != nil {
+					act.OnDeleteDoc(targetID)
+				}
+			}
+		})
+		if !open {
+			st.DeleteID = ""
+			st.DeleteTitle = ""
+		}
+	}
 }
 
 func outputKindShort(kind string) string {
@@ -384,28 +628,37 @@ func outputKindBadgeColors(tok Tokens, kind string) (bg, fg gfx.Color) {
 	}
 }
 
+func outputCiteLabel(labels map[string]string, anchorID string, idx int) string {
+	if labels != nil {
+		if lbl := strings.TrimSpace(labels[anchorID]); lbl != "" {
+			return lbl
+		}
+	}
+	return fmt.Sprintf("[引文 %d]", idx+1)
+}
+
 func citationStatusBadge(tok Tokens, status string) (label string, bg, fg gfx.Color) {
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "active":
-		return "active · 已核验", tok.DirectBg, tok.DirectFg
+		return "已核验", tok.DirectBg, tok.DirectFg
 	case "needs_review":
-		return "needs_review · 待复核", tok.WarnBg, tok.WarnFg
+		return "待复核", tok.WarnBg, tok.WarnFg
 	case "orphaned":
-		return "orphaned · 已孤立", tok.DangerBg, tok.DangerFg
+		return "原段落未匹配", tok.DangerBg, tok.DangerFg
 	case "source_removed":
-		return "source_removed · 来源已移除", tok.DangerBg, tok.DangerFg
+		return "原书已移除", tok.DangerBg, tok.DangerFg
 	case "missing":
-		return "missing · 未找到锚点", tok.DangerBg, tok.DangerFg
+		return "未找到原文", tok.DangerBg, tok.DangerFg
 	default:
 		s := strings.TrimSpace(status)
 		if s == "" {
-			s = "unknown"
+			s = "未核验"
 		}
 		return s, tok.CardAlt, tok.TextMuted
 	}
 }
 
-func renderOutputExportFeedback(tok Tokens, fb *OutputExportFeedback) {
+func renderOutputExportFeedback(tok Tokens, fb *OutputExportFeedback, onReveal func(string)) {
 	v.Key("out-export-feedback")
 	if !fb.OK {
 		v.Column().Background(tok.DangerBg).Border(1, tok.DangerFg).Radius(8).PadX(12).PadY(9).Gap(4).Children(func() {
@@ -416,7 +669,12 @@ func renderOutputExportFeedback(tok Tokens, fb *OutputExportFeedback) {
 	v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).PadX(12).PadY(9).Gap(5).Children(func() {
 		v.Row().Gap(6).Items(v.Center).Children(func() {
 			Pill("已导出 "+orDefault(fb.Format, "文件"), tok.DirectBg, tok.DirectFg)
-			v.Text("文件已写入本地导出目录").FontSize(11.5).Color(tok.TextMuted)
+			v.Text("文件已写入本地导出目录").FontSize(11.5).Color(tok.TextMuted).Grow(1)
+			if strings.TrimSpace(fb.Path) != "" && onReveal != nil {
+				if v.Button("打开目录").XSmall().Outline().Clicked() {
+					onReveal(fb.Path)
+				}
+			}
 		})
 		if strings.TrimSpace(fb.Path) != "" {
 			v.Wrap(fb.Path).FontSize(11.5).Mono().Color(tok.Text)
@@ -443,13 +701,13 @@ func renderOutputVerification(tok Tokens, ver *OutputVerifyState) {
 		}
 		if ver.Valid {
 			v.Row().Gap(6).Items(v.Center).Children(func() {
-				Pill("引文核验通过 · 全部 active", tok.DirectBg, tok.DirectFg)
+				Pill("引文全部核验通过", tok.DirectBg, tok.DirectFg)
 				v.Text(fmt.Sprintf("共 %d 条原典引文", len(ver.Items))).FontSize(11.5).Color(tok.TextMuted)
 			})
 		} else {
 			v.Row().Gap(6).Items(v.Center).Children(func() {
-				Pill("引文需复核", tok.WarnBg, tok.WarnFg)
-				v.Text(fmt.Sprintf("共 %d 条引文，存在非 active 状态", len(ver.Items))).FontSize(11.5).Color(tok.TextMuted)
+				Pill("部分引文需复核", tok.WarnBg, tok.WarnFg)
+				v.Text(fmt.Sprintf("共 %d 条引文，存在待核对项", len(ver.Items))).FontSize(11.5).Color(tok.TextMuted)
 			})
 		}
 		v.Column().Gap(4).Children(func() {

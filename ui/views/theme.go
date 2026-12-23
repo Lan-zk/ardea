@@ -251,13 +251,26 @@ func Keycap(tok Tokens, text string) v.Box {
 
 // CiteChip renders Ardea's signature provenance citation badge ([^n]).
 func CiteChip(tok Tokens, key, anchorID string, active bool) bool {
+	return CiteChipLabeled(tok, key, anchorID, "[^"+TruncateLabel(anchorID, 12)+"]", active, "")
+}
+
+// CiteChipLabeled renders a provenance citation badge with a human-readable label
+// while keeping anchorID as the hit label for stable lookups and tooltip provenance.
+func CiteChipLabeled(tok Tokens, key, anchorID, label string, active bool, tooltip string) bool {
 	cBg, cFg, cBd := tok.AccentSoft, tok.AccentText, tok.Border
 	if active {
 		cBg, cFg, cBd = tok.WarnBg, tok.WarnFg, tok.WarnFg
 	}
+	if strings.TrimSpace(label) == "" {
+		label = "[^" + TruncateLabel(anchorID, 12) + "]"
+	}
 	v.Key(key)
-	chip := v.Row().Background(cBg).Border(1, cBd).Radius(5).PadX(7).PadY(2).Items(v.Center).Hit(v.ID(), anchorID).Children(func() {
-		v.Text("[^" + TruncateLabel(anchorID, 12) + "]").FontSize(11).Mono().Bold().Color(cFg)
+	chip := v.Row().Background(cBg).Border(1, cBd).Radius(5).PadX(7).PadY(2).Items(v.Center).Hit(v.ID(), anchorID)
+	if strings.TrimSpace(tooltip) != "" {
+		chip = chip.Tooltip(tooltip)
+	}
+	chip.Children(func() {
+		v.Text(label).FontSize(11).Bold().Color(cFg)
 	})
 	return chip.Clicked()
 }

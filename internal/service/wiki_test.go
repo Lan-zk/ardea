@@ -89,3 +89,41 @@ func TestAddCurationMerge(t *testing.T) {
 		t.Fatal("accepted self merge")
 	}
 }
+
+func TestWikiManualLifecycleAndCurationCRUD(t *testing.T) {
+	ctx := t.Context()
+	s := phaseOpen(t, phaseRoot(t))
+
+	// Create, rename, delete Wiki page.
+	created, err := s.CreateWikiPage(ctx, "Justice and Virtue", "concept", "## 核心\n\n[[wisdom]]")
+	phaseCheck(t, err)
+	if created.Frontmatter.Title != "Justice and Virtue" || created.Frontmatter.PageType != "concept" || !created.Frontmatter.Locked {
+		t.Fatalf("unexpected created page: %+v", created)
+	}
+	renamed, err := s.RenameWikiPage(ctx, created.Slug, "正义与德性")
+	phaseCheck(t, err)
+	if renamed.Frontmatter.Title != "正义与德性" || renamed.Slug != created.Slug {
+		t.Fatalf("unexpected renamed page: %+v", renamed)
+	}
+	if err := s.DeleteWikiPage(ctx, "index"); err == nil {
+		t.Fatal("expected deleting system page index to fail")
+	}
+	if err := s.DeleteWikiPage(ctx, "log"); err == nil {
+		t.Fatal("expected deleting system page log to fail")
+	}
+	phaseCheck(t, s.DeleteWikiPage(ctx, created.Slug))
+	if _, err := pipeline.ReadWikiPage(s.Lib, created.Slug); err == nil {
+		t.Fatal("deleted wiki page still readable")
+	}
+
+	// Curation alias, do_not_merge, merge add/remove.
+	phaseCheck(t, s.AddCurationAlias(ctx, "正义", "公义"))
+	phaseCheck(t, s.AddCurationDoNotMerge(ctx, "状态", "国家"))
+	phaseCheck(t, s.AddCurationMerge(ctx, "恩典", "恩赐"))
+	phaseCheck(t, s.RemoveCurationRule(ctx, "alias", "正义"))
+	phaseCheck(t, s.RemoveCurationRule(ctx, "do_not_merge", "状态 ≠ 国家"))
+	phaseCheck(t, s.RemoveCurationRule(ctx, "merge", "恩典 → 恩赐"))
+	if len(s.Lib.Aliases.Aliases) != 0 || len(s.Lib.Merges.DoNotMerge) != 0 || len(s.Lib.Merges.ForceMerge) != 0 {
+		t.Fatalf("expected all curation rules removed, aliases=%+v merges=%+v", s.Lib.Aliases, s.Lib.Merges)
+	}
+}

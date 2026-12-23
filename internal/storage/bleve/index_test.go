@@ -643,3 +643,35 @@ func TestScopeTagHierarchyProfileFilters(t *testing.T) {
 		})
 	}
 }
+
+func TestExactPhraseSearchCJKBigramAndContiguity(t *testing.T) {
+	ctx := context.Background()
+	idx, err := Open(filepath.Join(t.TempDir(), "bleve"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+
+	// Doc 1: contiguous CJK rare 4-char phrase + hyphenated English + Greek.
+	d1 := simpleDocument("b1", "哲学", "philosophy", "s1", "blk_match", "此段专门探讨非域治道与 non-domination 以及 λόγος 秩序。")
+	// Doc 2: contains all bigrams/words ("非域", "域治", "治道", "non", "domination") scattered non-contiguously.
+	d2 := simpleDocument("b2", "散落", "philosophy", "s2", "blk_scatter", "前文说非域之事，后文才提治道，至于 non 与 domination 也分开出现。")
+	for _, d := range []*model.CanonicalDocument{d1, d2} {
+		if err := idx.IndexDocument(ctx, d, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, phrase := range []string{"非域治道", "non-domination", "λόγος"} {
+		hits, err := idx.Search(ctx, storage.SearchQuery{Query: phrase, ExactPhrase: true, Limit: 5})
+		if err != nil {
+			t.Fatalf("ExactPhrase %q: %v", phrase, err)
+		}
+		if findHit(hits, "blk_match") == nil {
+			t.Fatalf("ExactPhrase %q: expected blk_match in %+v", phrase, hits)
+		}
+		if findHit(hits, "blk_scatter") != nil {
+			t.Fatalf("ExactPhrase %q: scattered blk_scatter must be rejected, got %+v", phrase, hits)
+		}
+	}
+}

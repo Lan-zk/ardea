@@ -287,6 +287,7 @@ func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]se
 		}
 		// Reindex rebuilds anchors but discards job history. Validate the persisted evidence directly.
 		active := map[string]bool{}
+		knownRevAnchor := map[string]bool{}
 		if len(cards) > 0 {
 			anchors, err := b.Meta.ListAnchorsByBook(ctx, doc.Book.BookID)
 			if err != nil {
@@ -295,6 +296,9 @@ func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]se
 			for _, a := range anchors {
 				if a.Status == model.AnchorActive {
 					active[a.AnchorID] = true
+				}
+				if a.RevisionID == doc.Revision.RevisionID {
+					knownRevAnchor[a.AnchorID] = true
 				}
 			}
 		}
@@ -320,7 +324,18 @@ func (b *build) plan(ctx context.Context, docs []*model.CanonicalDocument) ([]se
 			t.done = exists && nonEmpty && modelMatch && promptMatch
 			if t.done {
 				for _, cl := range existingCard.Claims {
-					if cl.AnchorID == "" || !active[cl.AnchorID] {
+					if cl.AnchorID == "" {
+						t.done = false
+						break
+					}
+					if cl.VerificationStatus == model.ClaimNeedsHumanReview {
+						if !knownRevAnchor[cl.AnchorID] {
+							t.done = false
+							break
+						}
+						continue
+					}
+					if !active[cl.AnchorID] {
 						t.done = false
 						break
 					}
@@ -616,6 +631,7 @@ func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCar
 			c.Mentions = response.Mentions
 		}
 		var rejected []model.Claim
+		var ambiguous []model.Claim
 		allowedStances := b.Lib.WikiRules.StanceValues
 		for _, claim := range response.Claims {
 			a, matchCount, err := anchor.MintAnchorChecked(t.doc, t.sec.SectionID, claim.EvidenceQuote)
@@ -627,11 +643,19 @@ func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCar
 				rejected = append(rejected, claim)
 				continue
 			}
+			if matchCount > 1 && attempt == 0 {
+				ambiguous = append(ambiguous, claim)
+				continue
+			}
 			claim.AnchorID = a.AnchorID
 			if matchCount > 1 {
 				claim.VerificationStatus = model.ClaimNeedsHumanReview
 				a.Status = model.AnchorNeedsReview
 				a.MigrationNote = fmt.Sprintf("ambiguous verbatim quote: %d occurrences in section %s", matchCount, t.sec.SectionID)
+				a.CandidateBlockID = a.BlockID
+				a.CandidateExact = a.Exact
+				a.CandidatePrefix = a.Prefix
+				a.CandidateSuffix = a.Suffix
 			} else {
 				claim.VerificationStatus = model.ClaimVerified
 			}
@@ -640,11 +664,17 @@ func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCar
 				anchors = append(anchors, *a)
 			}
 		}
-		if len(rejected) == 0 {
+		if len(rejected) == 0 && len(ambiguous) == 0 {
 			break
 		}
-		bad, _ := json.Marshal(rejected)
-		input += "\n仅修正以下无效 claims，使用本节逐字原文和合法 author_stance，无法核实则删除。\n" + string(bad)
+		if len(rejected) > 0 {
+			bad, _ := json.Marshal(rejected)
+			input += "\n仅修正以下无效 claims，使用本节逐字原文和合法 author_stance，无法核实则删除。\n" + string(bad)
+		}
+		if len(ambiguous) > 0 {
+			ambJSON, _ := json.Marshal(ambiguous)
+			input += "\n以下 claims 的原文片段在本节出现多次，请扩长 evidence_quote（包含紧邻前后文子句）以实现本节唯一定位；若确实无法唯一区分再原样返回。\n" + string(ambJSON)
+		}
 	}
 	embedInput := model.BuildSectionEmbedInput(t.doc.Book.Title, t.sec.HeadingPath, c.Summary, c.Claims, t.text)
 	vectors, err := b.embed(ctx, []string{embedInput})

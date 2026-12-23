@@ -25,6 +25,13 @@ const (
 	ActionTabMap
 	ActionTabOutputs
 	ActionTabHealth
+	ActionNavBack
+	ActionNavForward
+	ActionReaderFind
+	ActionReaderPrevChapter
+	ActionReaderNextChapter
+	ActionSaveWiki
+	ActionSendThread
 )
 
 // ShortcutSpec describes one cross-platform shortcut action for menus, tooltips,
@@ -48,7 +55,14 @@ var shortcutSpecs = []ShortcutSpec{
 	{ActionTabWiki, "切换到「Wiki」", keymap.Chord{Modifiers: keymap.Primary, Char: '2'}},
 	{ActionTabMap, "切换到「知识地图」", keymap.Chord{Modifiers: keymap.Primary, Char: '3'}},
 	{ActionTabOutputs, "切换到「产出」", keymap.Chord{Modifiers: keymap.Primary, Char: '4'}},
-	{ActionTabHealth, "切换到「体检」", keymap.Chord{Modifiers: keymap.Primary, Char: '5'}},
+	{ActionTabHealth, "切换到「校对与维护」", keymap.Chord{Modifiers: keymap.Primary, Char: '5'}},
+	{ActionNavBack, "后退", keymap.Chord{Modifiers: keymap.Primary, Char: '['}},
+	{ActionNavForward, "前进", keymap.Chord{Modifiers: keymap.Primary, Char: ']'}},
+	{ActionReaderFind, "精读器章节内查找", keymap.Chord{Modifiers: keymap.Primary, Char: 'f'}},
+	{ActionReaderPrevChapter, "精读器上一章", keymap.Chord{Modifiers: gfx.ModifierAlt, Key: gfx.KeyUp}},
+	{ActionReaderNextChapter, "精读器下一章", keymap.Chord{Modifiers: gfx.ModifierAlt, Key: gfx.KeyDown}},
+	{ActionSaveWiki, "保存 Wiki 编辑", keymap.Chord{Modifiers: keymap.Primary, Char: 's'}},
+	{ActionSendThread, "发送问答", keymap.Chord{Modifiers: keymap.Primary, Key: gfx.KeyEnter}},
 }
 
 // AllShortcuts returns the ordered list of global shortcuts.

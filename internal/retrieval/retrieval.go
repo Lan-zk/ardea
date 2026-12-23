@@ -99,7 +99,9 @@ func resolveExpectedVectorSpace(ctx context.Context, prov llm.ModelProvider) (st
 }
 
 // FilterSemanticEligibleBooks excludes index_only books from automatic semantic recall.
-// If indexOnlyCount > 0 and len(eligible) == 0, callers must skip semantic search.
+// It returns eligible=nil only when !restricted and no index_only books exist (meaning unfiltered
+// search). Callers must check ShouldSkipSemanticSearch before calling VectorIndex.Search so a
+// non-nil empty slice (e.g. when restricted bookIDs match nothing) never degrades to unfiltered search.
 func FilterSemanticEligibleBooks(ctx context.Context, meta storage.MetaStore, bookIDs []string, restricted bool) (eligible []string, indexOnlyCount int, err error) {
 	if meta == nil {
 		if restricted {
@@ -134,6 +136,15 @@ func FilterSemanticEligibleBooks(ctx context.Context, meta storage.MetaStore, bo
 		return nil, 0, nil
 	}
 	return eligible, indexOnlyCount, nil
+}
+
+// ShouldSkipSemanticSearch returns true when semantic recall must be skipped because a restricted
+// scope matched no eligible books or all eligible books were excluded as index_only.
+func ShouldSkipSemanticSearch(restricted bool, eligible []string, indexOnlyCount int) bool {
+	if restricted && len(eligible) == 0 {
+		return true
+	}
+	return indexOnlyCount > 0 && len(eligible) == 0
 }
 
 func isCJKRun(r rune) bool {

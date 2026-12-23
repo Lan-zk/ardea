@@ -14,6 +14,7 @@ import (
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/pipeline"
+	"github.com/Lan-zk/ardea/internal/retrieval"
 	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/wiki"
 	"github.com/Lan-zk/ardea/internal/workspace"
@@ -41,24 +42,25 @@ func NewRunner(lib *library.Library, meta storage.MetaStore, lex storage.Lexical
 	}
 }
 
-func (r *Runner) resolveScope(ctx context.Context, req RunRequest) ([]string, bool, error) {
-	bookIDs := make([]string, 0, len(req.BookIDs))
+func (r *Runner) resolveScope(ctx context.Context, req RunRequest) ([]string, bool, []string, []string, error) {
+	reqBooks := make([]string, 0, len(req.BookIDs))
 	seen := map[string]bool{}
 	for _, id := range req.BookIDs {
 		if id = strings.TrimSpace(id); id != "" && !seen[id] {
 			seen[id] = true
-			bookIDs = append(bookIDs, id)
+			reqBooks = append(reqBooks, id)
 		}
 	}
+	bookIDs := append([]string(nil), reqBooks...)
 	restricted := len(bookIDs) > 0
 	if !req.Scope.IsEmpty() {
 		restricted = true
 		if r.Meta == nil {
-			return nil, false, errors.New("agent: metadata store unavailable for scope")
+			return nil, false, nil, nil, errors.New("agent: metadata store unavailable for scope")
 		}
 		scopeIDs, err := r.Meta.ResolveBookIDsByScope(ctx, model.NormalizeScope(req.Scope))
 		if err != nil {
-			return nil, false, err
+			return nil, false, nil, nil, err
 		}
 		if len(bookIDs) == 0 {
 			bookIDs = append([]string(nil), scopeIDs...)
@@ -76,7 +78,21 @@ func (r *Runner) resolveScope(ctx context.Context, req RunRequest) ([]string, bo
 			bookIDs = merged
 		}
 	}
-	return bookIDs, restricted, nil
+	var explicitTargets, excludedTargets []string
+	if len(reqBooks) >= 2 {
+		effectiveSet := make(map[string]bool, len(bookIDs))
+		for _, id := range bookIDs {
+			effectiveSet[id] = true
+		}
+		for _, id := range reqBooks {
+			if effectiveSet[id] {
+				explicitTargets = append(explicitTargets, id)
+			} else {
+				excludedTargets = append(excludedTargets, id)
+			}
+		}
+	}
+	return bookIDs, restricted, explicitTargets, excludedTargets, nil
 }
 
 // Run executes the research conversation turn, emitting streaming events and enforcing
@@ -98,7 +114,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 	emit(Event{Kind: EventTurnStart})
 
-	bookIDs, restricted, err := r.resolveScope(ctx, req)
+	bookIDs, restricted, explicitTargets, excludedTargets, err := r.resolveScope(ctx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -132,13 +148,28 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	if len(req.SelectedEvidence) > 0 {
 		return r.runSelectedEvidence(ctx, question, req, bookIDs, restricted, maxWindow, modelName, temp, emit)
 	}
-	if _, ok := r.Provider.(llm.StreamProvider); !ok && r.Fallback != nil {
+	if !supportsStreaming(r.Provider) && r.Fallback != nil {
 		return r.runFallbackQuery(ctx, question, req, bookIDs, emit)
 	}
 
 	maxSteps := req.MaxSteps
 	if maxSteps <= 0 {
 		maxSteps = 6
+	}
+	if maxSteps == 1 {
+		if r.Fallback != nil {
+			return r.runFallbackQuery(ctx, question, req, bookIDs, emit)
+		}
+		ans := "本轮步数上限不足以调用书库工具，无法据此确认原典内容。"
+		emit(Event{Kind: EventTextDelta, Delta: ans})
+		res := &RunResult{
+			Question:      question,
+			Answer:        ans,
+			Model:         modelName,
+			PartialReason: "未调用检索工具核验原典（零原典依据）",
+		}
+		emit(Event{Kind: EventTurnEnd, Result: res})
+		return res, nil
 	}
 	maxToolCalls := req.MaxToolCalls
 	if maxToolCalls <= 0 {
@@ -150,7 +181,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 
 	ledger := newTurnLedger(r.Lib, r.Meta, r.Lexical, r.Vector, r.Provider, bookIDs, restricted, maxWindow)
-	sysPrompt := r.systemPrompt(restricted, len(bookIDs))
+	sysPrompt, preOutOfScopeHints, err := r.systemPrompt(ctx, question, bookIDs, restricted, explicitTargets, excludedTargets)
+	if err != nil {
+		return nil, err
+	}
 	messages := make([]llm.Message, 0, 2+len(req.History))
 	messages = append(messages, llm.Message{Role: "system", Content: sysPrompt})
 	messages = append(messages, trimHistoryMessages(req.History)...)
@@ -179,14 +213,24 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		}
 		if step < maxSteps-1 && !budgetExhausted && toolCallsUsed < maxToolCalls && evidenceRunesUsed < maxEvidenceRunes {
 			chatReq.Tools = tools
+		} else if len(trace) > 0 {
+			chatReq.Tools = tools
+			chatReq.ToolChoice = "none"
 		}
 
 		resp, callErr := r.streamStep(ctx, chatReq, func(delta string) {
 			streamedRaw.WriteString(delta)
 			emit(Event{Kind: EventTextDelta, Delta: delta})
+		}, func() {
+			streamedRaw.Reset()
+			emit(Event{Kind: EventTextReset, Text: ""})
 		})
 		if callErr != nil {
 			if step == 0 && r.Fallback != nil && isToolsUnsupportedError(callErr) {
+				if streamedRaw.Len() > 0 {
+					emit(Event{Kind: EventTextReset, Text: ""})
+					streamedRaw.Reset()
+				}
 				return r.runFallbackQuery(ctx, question, req, bookIDs, emit)
 			}
 			return nil, callErr
@@ -196,15 +240,15 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			modelName = resp.Model
 		}
 		if len(resp.ToolCalls) == 0 {
-			if len(trace) == 0 && len(req.History) == 0 && !remindedNoTools && step < maxSteps-1 {
+			if len(trace) == 0 && !remindedNoTools && step+1 < maxSteps-1 && !budgetExhausted && toolCallsUsed < maxToolCalls && evidenceRunesUsed < maxEvidenceRunes {
 				remindedNoTools = true
 				if streamedRaw.Len() > 0 {
 					emit(Event{Kind: EventTextReset, Text: ""})
 					streamedRaw.Reset()
 				}
 				messages = append(messages,
-					llm.Message{Role: "assistant", Content: resp.Content},
-					llm.Message{Role: "user", Content: "请先调用检索或精读工具查证原典后再作答；若库中确无相关书籍或证据不足，请先通过工具确认后再明确说明缺口。"},
+					llm.Message{Role: "assistant", Content: "[Draft withheld before tool verification]"},
+					llm.Message{Role: "user", Content: "No library tools have been called yet in this turn. Use the available tools to verify the relevant books or wiki pages before answering."},
 				)
 				continue
 			}
@@ -212,6 +256,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			break
 		}
 
+		if streamedRaw.Len() > 0 {
+			emit(Event{Kind: EventTextReset, Text: ""})
+			streamedRaw.Reset()
+		}
 		messages = append(messages, llm.Message{
 			Role:      "assistant",
 			Content:   resp.Content,
@@ -220,7 +268,10 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		for _, tc := range resp.ToolCalls {
 			if toolCallsUsed >= maxToolCalls || evidenceRunesUsed >= maxEvidenceRunes {
 				budgetExhausted = true
-				out := "工具调用或证据上下文预算已达上限，请基于已读原典证据作答并明确说明未核实缺口。"
+				out := "Skipped: evidence context budget reached for this turn. Answer from verified evidence gathered so far and note any unverified gaps."
+				if toolCallsUsed >= maxToolCalls {
+					out = "Skipped: tool-call budget reached for this turn. Answer from verified evidence gathered so far and note any unverified gaps."
+				}
 				messages = append(messages, llm.Message{
 					Role:       "tool",
 					ToolCallID: tc.ID,
@@ -232,6 +283,9 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 			toolCallsUsed++
 			emit(Event{Kind: EventToolStart, Tool: tc.Name})
 			out, summary, tErr := ledger.executeTool(ctx, tc)
+			if tErr != nil && ledger.fatalGateErr != nil {
+				return nil, ledger.fatalGateErr
+			}
 			stepRec := workspace.AgentTraceStep{Tool: tc.Name, Summary: summary}
 			if tErr != nil {
 				stepRec.Error = tErr.Error()
@@ -250,10 +304,6 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 				Content:    out,
 			})
 		}
-		if streamedRaw.Len() > 0 {
-			emit(Event{Kind: EventTextReset, Text: ""})
-		}
-		streamedRaw.Reset()
 	}
 
 	if strings.TrimSpace(rawAnswer) == "" {
@@ -261,19 +311,25 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	}
 
 	filled, citedQRefs, outHints := r.finalizeAnswer(ctx, rawAnswer, question, ledger, bookIDs, restricted)
+	if len(outHints) == 0 && len(preOutOfScopeHints) > 0 {
+		outHints = preOutOfScopeHints
+	}
 	var partialReasons []string
-	if len(trace) == 0 && ledger.evidenceCount == 0 && len(req.History) == 0 {
+	if len(trace) == 0 && ledger.evidenceCount == 0 {
 		partialReasons = append(partialReasons, "未调用检索工具核验原典（零原典依据）")
 	}
 	if budgetExhausted {
 		partialReasons = append(partialReasons, "检索预算达到上限，部分线索未继续展开")
 	}
-	if len(req.BookIDs) >= 2 {
-		missingBooks := ledger.missingReadBooks(req.BookIDs)
+	if len(explicitTargets) > 0 {
+		missingBooks := ledger.missingReadBooks(explicitTargets)
 		if len(missingBooks) > 0 {
 			partialReasons = append(partialReasons, fmt.Sprintf("显式对照书目中仍有 %d 本未取得已读原典证据（%s）", len(missingBooks), strings.Join(missingBooks, ", ")))
-			filled = strings.TrimRight(filled, "\n") + fmt.Sprintf("\n\n> **对照覆盖提示**：本次显式指定的对照书目中，以下书目未读取到有效原典证据，暂不对其立场作推断：%s。\n", strings.Join(missingBooks, ", "))
+			filled = strings.TrimRight(filled, "\n") + fmt.Sprintf("\n\n> **对照覆盖提示**：本次显式指定的对照书目中，以下书目未读取到有效原典证据：%s。\n", strings.Join(missingBooks, ", "))
 		}
+	}
+	if len(excludedTargets) > 0 {
+		partialReasons = append(partialReasons, fmt.Sprintf("部分显式指定书目已被当前筛选范围排除（%s）", strings.Join(excludedTargets, ", ")))
 	}
 	partialReason := strings.Join(partialReasons, "；")
 	if filled != streamedRaw.String() {
@@ -294,9 +350,20 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	return res, nil
 }
 
-func (r *Runner) streamStep(ctx context.Context, req llm.ChatRequest, onDelta func(string)) (*llm.ChatResponse, error) {
-	if sp, ok := r.Provider.(llm.StreamProvider); ok {
-		return sp.ChatStream(ctx, req, llm.StreamCallbacks{OnTextDelta: onDelta})
+func supportsStreaming(p llm.ModelProvider) bool {
+	if p == nil {
+		return false
+	}
+	if ss, ok := p.(interface{ SupportsStream() bool }); ok {
+		return ss.SupportsStream()
+	}
+	_, ok := p.(llm.StreamProvider)
+	return ok
+}
+
+func (r *Runner) streamStep(ctx context.Context, req llm.ChatRequest, onDelta func(string), onReset func()) (*llm.ChatResponse, error) {
+	if sp, ok := r.Provider.(llm.StreamProvider); ok && supportsStreaming(r.Provider) {
+		return sp.ChatStream(ctx, req, llm.StreamCallbacks{OnTextDelta: onDelta, OnTextReset: onReset})
 	}
 	resp, err := r.Provider.ChatText(ctx, req)
 	if err != nil {
@@ -308,19 +375,208 @@ func (r *Runner) streamStep(ctx context.Context, req llm.ChatRequest, onDelta fu
 	return resp, nil
 }
 
-func (r *Runner) systemPrompt(restricted bool, bookCount int) string {
-	var b strings.Builder
-	b.WriteString("你是 Ardea 原典编研助手，通过工具自主检索、精读并核验个人书库原典后作答。\n")
-	b.WriteString("核心规则：\n")
-	b.WriteString("1. 先使用工具查证（list_books / search_passages / read_section / get_attribution_window / read_wiki / list_claims），严禁凭记忆编造书名、观点或引文。\n")
-	b.WriteString("2. 缺口追踪与证据重估：每轮检索前后在心中显式盘点「待核关系 / 已读依据 / 反证或限定 / 仍缺书目与线索」；若后读到的段落（如反驳或转折段）推翻或限定了先前的理解，必须重新修正早期段落的论证角色，并保留原始出处与修正依据。\n")
-	b.WriteString("3. 多词交错与短语检索：当需要追查多个专名、术语、著作名或原语词形时，可在 search_passages 中使用 `terms`（逐词独立检索并轮询交错，配合 `exclude_read=true` 避免重复）或 `exact_phrase=true`。\n")
-	b.WriteString("4. 每条关键事实陈述必须附带工具返回的真实引用标记 `[^a_xxxx]` 或 `[^qref_xxxx]`；不要编造未在工具输出中出现过的引用 ID，也不要自己伪造文末脚注定义。\n")
-	b.WriteString("5. 显式区分原典正文（body）与副文本/译者序（front_paratext / contributor）、同源多译本（work_id）与独立著作、跨书归纳与当前藏书空白；若工具返回了只读线索提示，需自行判断是否值得主动检索核实。\n")
-	if restricted {
-		fmt.Fprintf(&b, "6. 当前已限定检索范围（%d 本书）；若范围内证据不足，请明确区分“当前筛选范围内未见充分依据”与“全库空白”。\n", bookCount)
+func defaultAgentPromptText() (string, error) {
+	data, err := library.DefaultTemplate("schema/prompts/agent.md")
+	if err != nil {
+		return "", fmt.Errorf("agent: load default agent.md template: %w", err)
 	}
-	return b.String()
+	txt := strings.TrimSpace(string(data))
+	if txt == "" {
+		return "", errors.New("agent: default agent.md template is empty")
+	}
+	return txt, nil
+}
+
+func sanitizeInlineLabel(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	return strings.TrimSpace(s)
+}
+
+func (r *Runner) systemPrompt(ctx context.Context, question string, bookIDs []string, restricted bool, explicitTargets, excludedTargets []string) (string, []string, error) {
+	var b strings.Builder
+	base := ""
+	if r.Lib != nil {
+		base = strings.TrimSpace(r.Lib.Prompts["agent.md"])
+	}
+	if base == "" {
+		var err error
+		base, err = defaultAgentPromptText()
+		if err != nil {
+			return "", nil, err
+		}
+	}
+	b.WriteString(base)
+	b.WriteByte('\n')
+
+	if r.Meta != nil {
+		if books, err := r.Meta.ListBooks(ctx); err == nil && len(books) > 0 {
+			stats, _ := r.Meta.ListBookStats(ctx)
+			wanted := map[string]bool{}
+			for _, id := range bookIDs {
+				wanted[id] = true
+			}
+			explicitSet := map[string]bool{}
+			for _, id := range explicitTargets {
+				explicitSet[id] = true
+			}
+			orderedBooks := make([]model.Book, 0, len(books))
+			booksByID := make(map[string]model.Book, len(books))
+			for _, bk := range books {
+				booksByID[bk.BookID] = bk
+				if restricted && !wanted[bk.BookID] {
+					continue
+				}
+				if explicitSet[bk.BookID] {
+					orderedBooks = append(orderedBooks, bk)
+				}
+			}
+			for _, bk := range books {
+				if restricted && !wanted[bk.BookID] {
+					continue
+				}
+				if !explicitSet[bk.BookID] {
+					orderedBooks = append(orderedBooks, bk)
+				}
+			}
+			var covLines []string
+			sawWorkID := false
+			totalInScope := len(orderedBooks)
+			for _, bk := range orderedBooks {
+				if len(covLines) >= 20 {
+					break
+				}
+				st := stats[bk.BookID]
+				var ch string
+				switch {
+				case bk.IndexOnly:
+					ch = "lexical only (index_only)"
+				case st.CardCount == 0:
+					ch = "lexical only (no cards)"
+				case st.SectionCount > 0 && st.CardCount < st.SectionCount:
+					ch = "partial semantic + full lexical"
+				default:
+					ch = "semantic + lexical"
+				}
+				secTotal := "未知"
+				if st.SectionCount > 0 {
+					secTotal = fmt.Sprintf("%d", st.SectionCount)
+				}
+				line := fmt.Sprintf("- 《%s》 book_id=%s", sanitizeInlineLabel(bk.Title), bk.BookID)
+				if wid := strings.TrimSpace(bk.WorkID); wid != "" {
+					sawWorkID = true
+					line += " work_id=" + sanitizeInlineLabel(wid)
+				}
+				line += fmt.Sprintf(" | cards %d/%s | %s", st.CardCount, secTotal, ch)
+				covLines = append(covLines, line)
+			}
+			if len(covLines) > 0 {
+				scopeLabel := "full library"
+				if restricted {
+					scopeLabel = "filtered scope"
+				}
+				b.WriteString("\n## 检索覆盖范围（Coverage）\n")
+				fmt.Fprintf(&b, "Scope: %s (%d books). Card extraction counts reflect indexing progress only—unextracted sections remain searchable in full text. Unfound items reflect only what was checked in this scope.\n", scopeLabel, totalInScope)
+				b.WriteString(strings.Join(covLines, "\n"))
+				b.WriteByte('\n')
+				if sawWorkID {
+					b.WriteString("Books sharing the same non-empty work_id are editions/translations of the same work: compare editions, and count them as one independent source.\n")
+				}
+				if totalInScope > len(covLines) {
+					fmt.Fprintf(&b, "(%d more books omitted; call list_books for the full catalog.)\n", totalInScope-len(covLines))
+				}
+			}
+			if len(explicitTargets)+len(excludedTargets) >= 2 {
+				if len(explicitTargets) > 0 {
+					var labels []string
+					for _, id := range explicitTargets {
+						if bk, ok := booksByID[id]; ok {
+							labels = append(labels, fmt.Sprintf("《%s》(%s)", sanitizeInlineLabel(bk.Title), id))
+						} else {
+							labels = append(labels, id)
+						}
+					}
+					fmt.Fprintf(&b, "Explicit target books: %s — if comparing these books, verify relevant primary passages for each and reserve judgment on any without evidence.\n", strings.Join(labels, ", "))
+				}
+				if len(excludedTargets) > 0 {
+					var labels []string
+					for _, id := range excludedTargets {
+						if bk, ok := booksByID[id]; ok {
+							labels = append(labels, fmt.Sprintf("《%s》(%s)", sanitizeInlineLabel(bk.Title), id))
+						} else {
+							labels = append(labels, id)
+						}
+					}
+					fmt.Fprintf(&b, "Excluded by active scope filters: %s.\n", strings.Join(labels, ", "))
+				}
+			}
+		}
+	}
+
+	if r.Lib != nil {
+		if pages, err := pipeline.ListWikiPages(r.Lib); err == nil && len(pages) > 0 {
+			qTerms := retrieval.ExtractUnicodeTerms(question)
+			wanted := map[string]bool{}
+			for _, id := range bookIDs {
+				wanted[id] = true
+			}
+			var wikiHints []string
+			for _, p := range pages {
+				if strings.HasSuffix(p.RelPath, "index.md") || strings.HasSuffix(p.RelPath, "log.md") {
+					continue
+				}
+				if restricted && (p.Frontmatter.PageType != "source" || !wanted[p.Slug]) {
+					continue
+				}
+				hay := strings.ToLower(p.Slug + " " + p.Frontmatter.Title + " " + p.Body)
+				matched := false
+				for _, t := range qTerms {
+					if strings.Contains(hay, t) {
+						matched = true
+						break
+					}
+				}
+				if matched {
+					wikiHints = append(wikiHints, fmt.Sprintf("- [[%s]] %s (type=%s)", p.Slug, sanitizeInlineLabel(p.Frontmatter.Title), p.Frontmatter.PageType))
+					if len(wikiHints) >= 5 {
+						break
+					}
+				}
+			}
+			if len(wikiHints) > 0 {
+				b.WriteString("\n## Wiki 入口\n")
+				b.WriteString(strings.Join(wikiHints, "\n"))
+				b.WriteByte('\n')
+			}
+		}
+	}
+
+	var preOutHints []string
+	if restricted && r.Lexical != nil && r.Meta != nil && len(bookIDs) > 0 {
+		inHits, errIn := r.Lexical.Search(ctx, storage.SearchQuery{Query: question, BookIDs: bookIDs, Limit: 2})
+		if errIn == nil && len(inHits) == 0 {
+			if allHits, errAll := r.Lexical.Search(ctx, storage.SearchQuery{Query: question, Limit: 8}); errAll == nil {
+				wanted := map[string]bool{}
+				for _, id := range bookIDs {
+					wanted[id] = true
+				}
+				seen := map[string]bool{}
+				for _, h := range allHits {
+					if wanted[h.BookID] || seen[h.BookID] {
+						continue
+					}
+					seen[h.BookID] = true
+					preOutHints = append(preOutHints, fmt.Sprintf("全库范围外命中：《%s》(%s)", h.BookTitle, h.BookID))
+				}
+			}
+			if len(preOutHints) > 0 {
+				b.WriteString("\n## Out-of-Scope Clue\nInitial lexical probe found matches outside the current filter scope; distinguish scope absence from library-wide absence.\n")
+			}
+		}
+	}
+
+	return b.String(), preOutHints, nil
 }
 
 var reFootnoteDefBlock = regexp.MustCompile(`(?m)^\[\^[\w-]+\]:[^\n]*(?:\n    [^\n]*)*(?:\n|$)`)
@@ -443,6 +699,7 @@ func (r *Runner) runSelectedEvidence(ctx context.Context, question string, req R
 	verified := map[string]workspace.QueryRef{}
 	titles := map[string]string{}
 	var ctxBuf strings.Builder
+	var itemsBuf strings.Builder
 	ctxBuf.WriteString("## 用户指定证据片段（Selected Evidence Only）\n")
 	verifiedCount := 0
 	for _, ref := range req.SelectedEvidence {
@@ -490,31 +747,31 @@ func (r *Runner) runSelectedEvidence(ctx context.Context, question string, req R
 		titles[norm.QRefID] = w.Book.Title
 		verifiedCount++
 
-		fmt.Fprintf(&ctxBuf, "\n### 证据 [^%s] | 《%s》 — %s（%s）\n", norm.QRefID, w.Book.Title, strings.Join(norm.SectionPath, " / "), pipeline.FormatSectionAttribution(w.Section))
+		fmt.Fprintf(&itemsBuf, "\n### 证据 [^%s] | 《%s》 — %s（%s）\n", norm.QRefID, w.Book.Title, strings.Join(norm.SectionPath, " / "), pipeline.FormatSectionAttribution(w.Section))
 		if norm.PageLabel != "" {
-			fmt.Fprintf(&ctxBuf, "页码：%s\n", norm.PageLabel)
+			fmt.Fprintf(&itemsBuf, "页码：%s\n", norm.PageLabel)
 		}
-		fmt.Fprintf(&ctxBuf, "引用原文：%q\n", norm.Exact)
+		fmt.Fprintf(&itemsBuf, "引用原文：%q\n", norm.Exact)
 		for _, blk := range w.Before {
 			blkSec := w.SectionFor(blk)
 			if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
-				fmt.Fprintf(&ctxBuf, "前文[跨节归属 %s]：%s\n", pipeline.FormatSectionAttribution(blkSec), blk.RawText)
+				fmt.Fprintf(&itemsBuf, "前文[跨节归属 %s]：%s\n", pipeline.FormatSectionAttribution(blkSec), blk.RawText)
 			} else {
-				fmt.Fprintf(&ctxBuf, "前文：%s\n", blk.RawText)
+				fmt.Fprintf(&itemsBuf, "前文：%s\n", blk.RawText)
 			}
 		}
-		fmt.Fprintf(&ctxBuf, "所在段：%s\n", w.Target.RawText)
+		fmt.Fprintf(&itemsBuf, "所在段：%s\n", w.Target.RawText)
 		for _, blk := range w.After {
 			blkSec := w.SectionFor(blk)
 			if blkSec.SectionID != "" && blkSec.SectionID != w.Section.SectionID {
-				fmt.Fprintf(&ctxBuf, "后文[跨节归属 %s]：%s\n", pipeline.FormatSectionAttribution(blkSec), blk.RawText)
+				fmt.Fprintf(&itemsBuf, "后文[跨节归属 %s]：%s\n", pipeline.FormatSectionAttribution(blkSec), blk.RawText)
 			} else {
-				fmt.Fprintf(&ctxBuf, "后文：%s\n", blk.RawText)
+				fmt.Fprintf(&itemsBuf, "后文：%s\n", blk.RawText)
 			}
 		}
 		for _, blk := range w.Footnotes {
 			fnSec := w.SectionFor(blk)
-			fmt.Fprintf(&ctxBuf, "脚注（独立作者未确认，关联节 %s）：%s\n", pipeline.FormatSectionAttribution(fnSec), blk.RawText)
+			fmt.Fprintf(&itemsBuf, "脚注（独立作者未确认，关联节 %s）：%s\n", pipeline.FormatSectionAttribution(fnSec), blk.RawText)
 		}
 	}
 	if verifiedCount == 0 {
@@ -524,16 +781,20 @@ func (r *Runner) runSelectedEvidence(ctx context.Context, question string, req R
 		emit(Event{Kind: EventTurnEnd, Result: res})
 		return res, nil
 	}
+	if verifiedCount < len(req.SelectedEvidence) {
+		fmt.Fprintf(&ctxBuf, "Verified selected excerpts available: %d/%d\n", verifiedCount, len(req.SelectedEvidence))
+	}
+	ctxBuf.WriteString(itemsBuf.String())
 
 	messages := make([]llm.Message, 0, 2+len(req.History))
 	messages = append(messages, llm.Message{
 		Role:    "system",
-		Content: "你是 Ardea 证据限定问答助手。严禁引入未提供的全库知识或脑补；仅基于用户指定的证据片段作答，若证据不足以回答，必须明确指出缺口。引用必须使用 [^qref_...] 标记，不要自己编写脚注定义。",
+		Content: pipeline.SelectedEvidenceSystemPrompt,
 	})
 	messages = append(messages, trimHistoryMessages(req.History)...)
 	messages = append(messages, llm.Message{
 		Role:    "user",
-		Content: fmt.Sprintf("问题：%s\n\n%s", question, ctxBuf.String()),
+		Content: fmt.Sprintf("Question: %s\n\n%s", question, ctxBuf.String()),
 	})
 
 	var streamed strings.Builder
@@ -546,6 +807,9 @@ func (r *Runner) runSelectedEvidence(ctx context.Context, question string, req R
 	}, func(delta string) {
 		streamed.WriteString(delta)
 		emit(Event{Kind: EventTextDelta, Delta: delta})
+	}, func() {
+		streamed.Reset()
+		emit(Event{Kind: EventTextReset, Text: ""})
 	})
 	if err != nil {
 		return nil, err
@@ -604,9 +868,8 @@ func isToolsUnsupportedError(err error) bool {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "http 400") ||
-		strings.Contains(msg, "http 422") ||
-		(strings.Contains(msg, "tool") && (strings.Contains(msg, "unsupported") || strings.Contains(msg, "not support") || strings.Contains(msg, "invalid") || strings.Contains(msg, "unknown")))
+	return (strings.Contains(msg, "tool") || strings.Contains(msg, "function")) &&
+		(strings.Contains(msg, "unsupported") || strings.Contains(msg, "not support") || strings.Contains(msg, "invalid") || strings.Contains(msg, "unknown"))
 }
 
 var _ = os.ErrNotExist
