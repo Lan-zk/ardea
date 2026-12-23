@@ -155,15 +155,17 @@ func Open(path string) (*Store, error) {
 		}
 		actualGraphHash := sha256Hex(graphBytes)
 		raw, err := os.ReadFile(manifestPath(path))
-		if err != nil {
-			return nil, fmt.Errorf("hnsw: read manifest, run ardea reindex: %w", err)
-		}
+		hasManifest := err == nil
 		var mf storeManifest
-		if err = json.Unmarshal(raw, &mf); err != nil {
-			return nil, fmt.Errorf("hnsw: decode manifest: %w", err)
-		}
-		if mf.DataSHA256 != actualGraphHash {
-			return nil, errors.New("hnsw: graph digest mismatch, run ardea reindex")
+		if hasManifest {
+			if err = json.Unmarshal(raw, &mf); err != nil {
+				return nil, fmt.Errorf("hnsw: decode manifest: %w", err)
+			}
+			if mf.DataSHA256 != actualGraphHash {
+				return nil, errors.New("hnsw: graph digest mismatch, run ardea reindex")
+			}
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("hnsw: read manifest: %w", err)
 		}
 		if importErr := s.graph.Import(bytes.NewReader(graphBytes)); importErr != nil {
 			return nil, fmt.Errorf("hnsw: import graph: %w", importErr)
@@ -205,6 +207,12 @@ func Open(path string) (*Store, error) {
 			}
 		} else if spErr != nil && !errors.Is(spErr, os.ErrNotExist) {
 			return nil, fmt.Errorf("hnsw: read vector space provenance: %w", spErr)
+		}
+		// Eager Open also supports inspecting legacy indexes. Without a
+		// descriptor, leave provenance incomplete so semantic use is rejected.
+		if !hasManifest {
+			s.prov = storage.VectorSpaceMeta{Dim: s.graph.Dims()}
+			return s, nil
 		}
 		if mf.Count != s.graph.Len() || mf.Count != len(s.meta) {
 			return nil, fmt.Errorf("hnsw: manifest count mismatch (manifest=%d graph=%d meta=%d): run 'ardea reindex'", mf.Count, s.graph.Len(), len(s.meta))
