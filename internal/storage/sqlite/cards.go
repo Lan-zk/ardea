@@ -37,8 +37,17 @@ func upsertCardTx(ctx context.Context, tx *sql.Tx, card model.SectionCard, contr
 	if _, err := tx.ExecContext(ctx, `DELETE FROM claims WHERE card_id=?`, card.CardID); err != nil {
 		return err
 	}
-	for i, cl := range card.Claims {
-		claimID := fmt.Sprintf("%s#%d", card.CardID, i)
+	duplicates := make(map[string]int)
+	for _, cl := range card.Claims {
+		claimID := cl.ClaimID
+		if claimID == "" {
+			base := model.MintPersistentID("cl", card.BookID, card.SectionID, cl.AnchorID, cl.Proposer, cl.Proposition)
+			claimID = base
+			if n := duplicates[base]; n > 0 {
+				claimID = model.MintPersistentID("cl", base, fmt.Sprint(n))
+			}
+			duplicates[base]++
+		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO claims (claim_id, card_id, book_id, section_id, anchor_id, proposer, contributor, author_stance, modality, proposition, evidence_quote)
  VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
 			claimID, card.CardID, card.BookID, card.SectionID, cl.AnchorID, cl.Proposer, contributor,

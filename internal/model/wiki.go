@@ -54,6 +54,7 @@ type Link struct {
 
 // Backlink records which Wiki page cites a given anchor/block.
 type Backlink struct {
+	Role      string `json:"role,omitempty"` // Empty means citation.
 	AnchorID  string `json:"anchor_id"`
 	BlockID   string `json:"block_id"`
 	BookID    string `json:"book_id"`

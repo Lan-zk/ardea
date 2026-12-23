@@ -3,6 +3,7 @@ package export
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,7 +18,7 @@ import (
 type testStore struct{ storage.MetaStore }
 
 func (testStore) GetAnchor(_ context.Context, id string) (*model.Anchor, error) {
-	return &model.Anchor{AnchorID: id, BookID: "book", Exact: "Verbatim passage\nsecond line <script>", PageLabel: "42"}, nil
+	return &model.Anchor{AnchorID: id, Status: model.AnchorActive, BookID: "book", Exact: "Verbatim passage\nsecond line <script>", PageLabel: "42"}, nil
 }
 func (testStore) GetBook(_ context.Context, id string) (*model.Book, error) {
 	return &model.Book{BookID: id, Title: "Evidence", Author: "Ada"}, nil
@@ -143,7 +144,7 @@ func TestExportObsidianSurvivesRemovedBookAnchor(t *testing.T) {
 		t.Fatalf("expected all pages exported, got %+v", res)
 	}
 	data := readOutput(t, filepath.Join(out, "concepts", "removed_ref.md"))
-	if !strings.Contains(data, "[原典引用缺失]") {
+	if !strings.Contains(data, "[引用缺失]") {
 		t.Fatalf("expected missing anchor marker in exported page:\n%s", data)
 	}
 }
@@ -168,7 +169,7 @@ func (s scopedStore) GetAnchor(_ context.Context, id string) (*model.Anchor, err
 	if !ok {
 		return nil, sql.ErrNoRows
 	}
-	return &model.Anchor{AnchorID: id, BookID: bookID, Exact: "Quote " + bookID, PageLabel: "p.1"}, nil
+	return &model.Anchor{AnchorID: id, Status: model.AnchorActive, BookID: bookID, Exact: "Quote " + bookID, PageLabel: "p.1"}, nil
 }
 
 func (s scopedStore) GetBook(_ context.Context, id string) (*model.Book, error) {
@@ -291,4 +292,127 @@ func TestScopedExportFiltersByScopeAndBookIDs(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(outEmpty, "index.md")); err != nil {
 		t.Fatalf("index.md should remain: %v", err)
 	}
+}
+
+type reviewStore struct{ testStore }
+
+func (reviewStore) GetAnchor(ctx context.Context, id string) (*model.Anchor, error) {
+	a, err := testStore{}.GetAnchor(ctx, id)
+	switch id {
+	case "a_12345678":
+		a.AttributionDrift = true
+		a.AttributionDriftNote = "译者变化"
+	case "a_23456789":
+		a.Status = model.AnchorNeedsReview
+		a.CandidateExact = "校订文"
+	case "a_deadbeef":
+		return nil, sql.ErrNoRows
+	}
+	return a, err
+}
+
+func TestExportReviewAndMissingCitations(t *testing.T) {
+	lib := fixture(t)
+	path := filepath.Join(lib.WikiDir(), "review.md")
+	if err := os.WriteFile(path, []byte("{{quote:a_12345678}} [^a_23456789] [^a_deadbeef]"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	if _, err := ExportHTML(t.Context(), lib, reviewStore{}, out); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ExportObsidian(t.Context(), lib, reviewStore{}, out); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"review.md", "pages/review.html"} {
+		body := readOutput(t, filepath.Join(out, file))
+		containsAll(t, body, "[待核对]", "译者变化", "校订文", "[引用缺失]")
+		if strings.Contains(body, "移除") || strings.Contains(body, "删除") || strings.Count(body, "[待核对]") < 2 {
+			t.Fatal(body)
+		}
+	}
+}
+
+func TestReaderDisplayAndConjunctiveSupport(t *testing.T) {
+	s := model.FiveDimStatus{Anchor: model.AnchorActive, Support: model.SupportAndAttributionStatus{Status: "supported", LogicMode: "all", MissingRequiredEvidence: []string{"a_missing"}}}
+	ctx := model.ScopeDisplayContext{}
+	if got := model.SynthesizeReaderDisplay(s, ctx); got.Group != "needs_review" {
+		t.Fatal(got)
+	}
+	s.Support.LogicMode = "any"
+	if got := model.SynthesizeReaderDisplay(s, ctx); got.Group != "verified_evidence" {
+		t.Fatal(got)
+	}
+	s.Support.AttributionDrift = true
+	if got := model.SynthesizeReaderDisplay(s, ctx); got.Group != "needs_review" {
+		t.Fatal(got)
+	}
+	s.Support.AttributionDrift = false
+	s.Coverage.LexicalIndexed = true
+	if got := model.SynthesizeReaderDisplay(s, ctx); got.Group != "unexamined_or_lexical_only" {
+		t.Fatal(got)
+	}
+	s.Anchor = model.AnchorOrphaned
+	if got := model.SynthesizeReaderDisplay(s, ctx); got.Group != "citation_missing" || got.Label != "引用缺失" {
+		t.Fatal(got)
+	}
+}
+
+func TestMindmapExports(t *testing.T) {
+	published := model.FiveDimStatus{Anchor: model.AnchorActive, Support: model.SupportAndAttributionStatus{Status: "supported"}, Publication: model.PublicationStatus{Published: true, HubSlug: "book"}}
+	m := model.BookMindmap{Title: "目录", Nodes: []model.MindmapNode{
+		{ID: "a", Title: "第一章", NodeKind: "structural_group"},
+		{ID: "b", Title: "第二章", NodeKind: "structural_group"},
+		{ID: "p", ParentID: "a", Title: "问题", NodeKind: "content", UnitIDs: []string{"u1", "u2"}, AnchorIDs: []string{"a1", "a2"}, Status: published},
+		{ID: "q", ParentID: "b", Title: "结论", NodeKind: "content", WikiSlug: "draft"},
+		{ID: "r", ParentID: "b", Title: "例外", NodeKind: "content", WikiSlug: "book_d3", Status: published, AnchorIDs: []string{"a3"}},
+	}, Edges: []model.MindmapEdge{{ID: "x", FromID: "p", ToID: "q", Relation: "cross_ref", AnchorIDs: []string{"a4"}}}}
+	data, err := ExportMindmapCanvas(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var canvas struct {
+		Nodes []canvasNode
+		Edges []canvasEdge
+	}
+	if err := json.Unmarshal(data, &canvas); err != nil {
+		t.Fatal(err)
+	}
+	if len(canvas.Nodes) != 5 || len(canvas.Edges) != 4 || canvas.Edges[3].From != "p" || canvas.Edges[3].To != "q" {
+		t.Fatal(string(data))
+	}
+	containsAll(t, string(data), "[[book]]", "[[book_d3]]", "未发布 / 不可跳转", "cross_ref", "a4")
+	outline := ExportMindmapMarkmap(m)
+	containsAll(t, outline, "- 第一章\n  - 问题", "- 第二章\n  - 结论", "u1、u2", "a1、a2", "sources/book.md", "sources/book_d3.md", "未发布 / 不可跳转")
+	if strings.Contains(outline, "draft") || strings.Contains(string(data), "draft") {
+		t.Fatal("unpublished link")
+	}
+	m.Edges[0].FromID = "unknown"
+	if _, err := ExportMindmapCanvas(m); err == nil {
+		t.Fatal("dangling edge")
+	}
+	m.Nodes[0].ParentID = "p"
+	if _, err := ExportMindmapCanvas(m); err == nil {
+		t.Fatal("parent cycle")
+	}
+}
+
+func TestMatrixExportsSixGroupsAndSparseCells(t *testing.T) {
+	m := model.BookMatrix{Title: "<题>", RevisionID: "v2", Rows: []string{"章|一", "章二"}, Columns: []string{"立论", "限制", "出处", "未读", "查核", "适用性"}, Cells: []model.MatrixCell{
+		{RowKey: "章|一", ColKey: "立论", Text: "<script> | 立论", UnitIDs: []string{"u1"}, AnchorIDs: []string{"a1", "a2"}, Status: model.FiveDimStatus{Anchor: model.AnchorActive, Support: model.SupportAndAttributionStatus{Status: "supported"}, Publication: model.PublicationStatus{Published: true, HubSlug: "book"}}},
+		{RowKey: "章|一", ColKey: "限制", Status: model.FiveDimStatus{Anchor: model.AnchorActive, Support: model.SupportAndAttributionStatus{Status: "supported", LogicMode: "all", MissingRequiredEvidence: []string{"missing"}}}, Display: model.ReaderDisplayBadge{Group: "verified_evidence", Label: "过期待删除"}},
+		{RowKey: "章|一", ColKey: "出处", Status: model.FiveDimStatus{Anchor: model.AnchorOrphaned}},
+		{RowKey: "章|一", ColKey: "未读", Status: model.FiveDimStatus{Coverage: model.CoverageAndChannelStatus{IndexOnly: true}}},
+		{RowKey: "章|一", ColKey: "查核", ScopeNote: model.ScopeDisplayContext{Question: "是否成立", Scope: "前三节", UncoveredItems: []string{"附录"}}, Status: model.FiveDimStatus{Coverage: model.CoverageAndChannelStatus{Interpreted: true}}},
+		{RowKey: "章|一", ColKey: "适用性", Status: model.FiveDimStatus{Applicability: model.ApplicabilityAndComparabilityStatus{State: "incommensurable", Reason: "版本不同"}}},
+	}}
+	md, web := ExportMatrixMarkdown(m), ExportMatrixHTML(m)
+	for _, body := range []string{md, web} {
+		containsAll(t, body, "可核验依据", "待核对", "引用缺失", "尚未深读 / 仅词法", "本次已核范围未找到直接依据", "是否成立", "v2", "前三节", "附录", "不适用 / 不可通约", "版本不同", "a1、a2")
+		if strings.Count(body, "—") != 6 || strings.Contains(body, "<script>") || strings.Contains(body, "过期待删除") || strings.Count(body, "原据") != 1 {
+			t.Fatal(body)
+		}
+	}
+	containsAll(t, md, `章\|一`, "[[book]]")
+	containsAll(t, web, `href="pages/book.html"`, "&lt;script&gt;")
 }

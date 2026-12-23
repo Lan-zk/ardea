@@ -151,7 +151,7 @@ func TestAttributionWindowAndAnchors(t *testing.T) {
 	got, err := s.GetAnchor(ctx, "2")
 	check(t, err)
 	equal(t, got, &b)
-	refs := []model.Backlink{{AnchorID: "2", BookID: "b", BlockID: "c", WikiSlug: "page", WikiTitle: "词条"}}
+	refs := []model.Backlink{{AnchorID: "2", BookID: "b", BlockID: "c", WikiSlug: "page", WikiTitle: "词条", Role: "citation"}}
 	check(t, s.ReplaceWikiLinks(ctx, "page", nil, refs))
 
 	w, err := s.GetAttributionWindow(ctx, "c", 1)
@@ -200,7 +200,7 @@ func TestReplaceWikiLinks(t *testing.T) {
 	ctx := t.Context()
 	s := openTest(t, ":memory:")
 	link := model.Link{SourceSlug: "one", TargetSlug: "two", Kind: "wikilink", Weight: 0.25}
-	ref := model.Backlink{AnchorID: "a", BlockID: "b", BookID: "book", WikiSlug: "one", WikiTitle: "One"}
+	ref := model.Backlink{AnchorID: "a", BlockID: "b", BookID: "book", WikiSlug: "one", WikiTitle: "One", Role: "citation"}
 	check(t, s.ReplaceWikiLinks(ctx, "one", []model.Link{link}, []model.Backlink{ref}))
 	check(t, s.ReplaceWikiLinks(ctx, "two", []model.Link{{TargetSlug: "one"}}, []model.Backlink{{AnchorID: "a", BlockID: "b"}}))
 	if err := s.ReplaceWikiLinks(ctx, "one", nil, []model.Backlink{ref, ref}); err == nil {

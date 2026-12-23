@@ -316,3 +316,45 @@ func TestMigrateAmbiguousExactMatches(t *testing.T) {
 		t.Fatalf("unique best context: %+v %+v", got, stats)
 	}
 }
+
+func TestAttributionDriftPreservesVerbatimNavigation(t *testing.T) {
+	const quote = "原文不变，归属可能变化。"
+	doc := makeDoc("book", "old", "章", quote)
+	sec := &doc.Sections[0]
+	sec.Zone, sec.Contributor, sec.ContributorRole = "body", "甲", "author"
+	a, err := anchor.MintAnchor(doc, sec.SectionID, quote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := anchor.MintAnchorAt(doc, doc.Blocks[0].BlockID, 0, len(quote))
+	if err != nil || selected.Attribution == nil || a.Attribution == nil || !a.Attribution.Equal(*selected.Attribution) || a.Attribution.Contributor != "甲" {
+		t.Fatalf("snapshot: %+v %+v %v", a, selected, err)
+	}
+	for name, change := range map[string]func(*model.CanonicalDocument){
+		"zone":        func(d *model.CanonicalDocument) { d.Sections[0].Zone = "front_paratext" },
+		"contributor": func(d *model.CanonicalDocument) { d.Sections[0].Contributor = "乙" },
+		"role":        func(d *model.CanonicalDocument) { d.Sections[0].ContributorRole = "translator" },
+		"kind": func(d *model.CanonicalDocument) {
+			d.Blocks[0].Kind = model.BlockFootnote
+			d.Footnotes, d.Blocks = d.Blocks, nil
+		},
+		"backref": func(d *model.CanonicalDocument) { d.Blocks[0].RefByBlockID = "another" },
+		"same":    func(d *model.CanonicalDocument) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := makeDoc("book", "new", "章", quote)
+			d.Sections[0].Zone, d.Sections[0].Contributor, d.Sections[0].ContributorRole = sec.Zone, sec.Contributor, sec.ContributorRole
+			change(d)
+			got, stats := anchor.MigrateAnchors([]model.Anchor{*a}, d)
+			want := name != "same"
+			g := got[0]
+			if stats.ReboundTier1 != 1 || g.Status != model.AnchorActive || !anchor.VerifyQuoteInBlock(d, g) || g.AttributionDrift != want || (g.AttributionDriftNote != "") != want || g.Attribution.Equal(*a.Attribution) == want {
+				t.Fatalf("migration: %+v", g)
+			}
+			again, _ := anchor.MigrateAnchors(got, d)
+			if again[0].AttributionDrift != want {
+				t.Fatal("replay lost review")
+			}
+		})
+	}
+}

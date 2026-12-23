@@ -1565,6 +1565,7 @@ func applyReviewCandidate(doc *model.CanonicalDocument, a *model.Anchor) error {
 			}
 			if (a.Prefix == "" || strings.HasSuffix(loc.Prefix, a.Prefix)) && (a.Suffix == "" || strings.HasPrefix(loc.Suffix, a.Suffix)) {
 				a.SectionID, a.SectionPath, a.PageLabel, a.NormOffsetHint = loc.SectionID, loc.SectionPath, loc.PageLabel, loc.NormOffsetHint
+				a.Attribution = loc.Attribution
 				return nil
 			}
 			from = pos + 1
