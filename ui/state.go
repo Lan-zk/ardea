@@ -30,7 +30,7 @@ type LibraryEntry struct {
 }
 
 type uiState struct {
-	active      string // "library" | "wiki" | "map" | "outputs" | "health" | "reader" | "thread" | "onboarding" | "settings"
+	active      string // "library" | "wiki" | "map" | "book_mindmap" | "outputs" | "health" | "reader" | "thread" | "onboarding" | "settings"
 	sidebarOpen bool
 	openTabs    []string
 	status      string
@@ -66,6 +66,7 @@ type uiState struct {
 	wiki           views.WikiViewState
 	search         views.SearchViewState
 	mapState       views.MapViewState
+	bookMindmap    views.BookMindmapViewState
 	outputs        views.OutputsViewState
 	health         views.HealthViewState
 	reader         views.ReaderViewState
@@ -629,6 +630,11 @@ func (a *App) refreshAll() {
 		a.m.health.VectorOK = true
 		exp := a.svc.ExpectedVectorSpace()
 		a.m.health.VectorMessage = fmt.Sprintf("向量模型一致：%s (%s)", exp.Model, exp.Provider)
+	}
+	if pending, pErr := pipeline.ListPendingAlignments(a.svc.Lib); pErr == nil && pending != nil {
+		a.m.health.PendingAlignments = append([]string(nil), pending.BookIDs...)
+	} else {
+		a.m.health.PendingAlignments = nil
 	}
 
 	// Refresh plugin/parser settings state.

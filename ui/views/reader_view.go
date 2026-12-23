@@ -222,6 +222,7 @@ type ReaderActions struct {
 	OnJumpBookmark         func(bm Bookmark)
 	OnDeleteBookmark       func(id string)
 	OnOrganizeBook         func()
+	OnOpenMindmap          func(bookID string)
 }
 
 // RenderReader renders the seamless chapter sidebar + passage stream.
@@ -483,6 +484,11 @@ func renderReaderPrimary(tok Tokens, st *ReaderViewState, act ReaderActions, com
 			}
 			if v.Button("下一章").XSmall().Outline().Disabled(!hasNext || act.OnNextChapter == nil).Clicked() && hasNext && act.OnNextChapter != nil {
 				act.OnNextChapter()
+			}
+			if act.OnOpenMindmap != nil && st.BookID != "" {
+				if v.Button("导图与矩阵").Icon(IconMap).XSmall().Outline().Clicked() {
+					act.OnOpenMindmap(st.BookID)
+				}
 			}
 			bmLabel := "收藏书签"
 			bmBtn := v.Button(bmLabel).Icon(IconPin).XSmall()

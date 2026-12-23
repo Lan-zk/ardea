@@ -19,12 +19,16 @@
 
 ---
 
-## 2. 向量空间与缓存契约（Vector Space & Cache Provenance）
+## 2. 向量空间、离线重放与缓存契约（Vector Space, Offline Replay & Cache Provenance）
 
-1. **VectorSpaceMeta 血缘与快照提交**：
+1. **VectorSpaceMeta 血缘、二进制分片与离线零调用 `reindex`**：
    - `storage.VectorIndex` 记录 `VectorSpaceMeta{Provider, BaseURL, Model, InputVersion, Dim}`（当前 `EmbedInputVersion = "v2"`）。
-   - `hnsw.Store` 在 Unix 与 Windows 实现中均持久化 `.space.json` 与提交清单 `.manifest.json`（校验 `Count`、`Dim`、`IDsSHA256`、`DataSHA256`、`MetaSHA256`、`SpaceSHA256` 及非空 `Provenance` 跨文件一致性），且在持锁状态下完成原子提交；Windows 端在加载、写入与检索阶段均严格校验向量维度。
-   - 共享函数 `storage.VerifyVectorSpace` 在 `Search`、`Query`、`S1` 与 `RebuildPage` 统一执行：非空索引缺少**完整**血缘（`Provider`、`BaseURL`、`Model`、`InputVersion`、`Dim`）或模型/维度/端点不匹配时快速失败并提示执行 `ardea reindex`，禁止在生成向量前提前写入血缘或为未知旧索引直接补贴当前模型身份。
+   - `build/embeddings/<book_id>/<rev_id>/<kind>/<space_id>/` 保存跨平台统一的小端 `float32` 二进制分片 `vectors.bin`、行索引 `rows.jsonl` 与 SHA-256 清单 `manifest.json`（严格拒绝重复 ID、非有限值 `NaN`/`Inf` 与零范数向量）；独立于分片文件的 `build/embeddings/expected.json` 记录应存在的分片承诺集合。
+   - **默认 `ardea reindex` 严格离线、零模型调用、零联网**：严禁调用探网的 `ResolveEmbedIdentity` 或 `Provider.Embed`；仅校验本地配置指纹、`expected.json` 与分片完整性后流式重放恢复 `.ardea/`；空库/仅词法/零承诺行正常通过；缺失分片、分片损坏或空间不匹配时拒绝交换并返回明确错误码（`ErrReplayMissingShards` / `ErrReplayCorruptShard` / `ErrVectorSpaceMismatch`）。
+   - **唯一显式付费重嵌入口为 `ardea reindex --reembed`（API `reembed: true`）**：仅重嵌入已有规范输入（若缺失卡片或 `Doc-IR` 输入则返回 `ErrMissingEmbedInputs` 指引回 `ardea build`，严禁暗跑 Chat）；重嵌入失败时保留旧代分片与旧 `.ardea/`。
+   - 双写与崩溃恢复基于 `.ardea/generation.json` 同代清单、墓碑与提交日志判定，**不得再以可丢 `.ardea/meta.sqlite` 是否存在作为恢复判据**。
+   - Windows 端彻底淘汰整表 JSON 落盘，与跨平台共用二进制分片及有界堆精确余弦流扫（不导入 Unix-only `coder/hnsw`）；非 Windows 端延迟加载 ANN 并在过滤查询中保证最优候选不漏召。
+   - 共享函数 `storage.VerifyVectorSpace` 在 `Search`、`Query`、`S1` 与 `RebuildPage` 统一执行：首次在线语义检索核验实际端点与维度一致性。
 2. **真实模型强制门禁与凭据隔离**：
    - 正式构建、语义检索、`query` 语义召回、单页重编 `RebuildPage` 与 `Reindex` 向量重建（当存在待向量化卡片时）禁止静默回退到本地确定性哈希向量（仅当显式设置 `ARDEA_ALLOW_LOCAL_EMBED=1` 或离线单元测试时允许）。
    - API 切换 `provider` 或 `base_url` 且未显式提供 `api_key` 时**同时清除旧密钥及其环境变量绑定（`APIKeyEnv`）**，禁止跨服务继承或经 `ReloadConfig` 重新加载；`allowCredentialForBase` 严格要求同源（相同 `scheme`、`hostname` 与有效端口），跨端口或跨主机备用地址不得携带主端点密钥。
@@ -114,6 +118,30 @@
 3. **S1 重复引文歧义降级**：
    - `anchor.MintAnchorChecked` 统计同一节正文与脚注内的非重叠匹配次数；`matchCount > 1` 且无法唯一确定位置时，S1 必须将声明标为 `needs_human_review` 并将锚点置为 `needs_review`，禁止静默标为 `verified` + `active`。
 4. **词法/语义分流、节落段与 `index_only` 退出语义召回**：
-   - 别名与 1-hop SKOS 扩展仅用于词法检索，原始问题单独送入 `Embed()` 与节内落段；HNSW 节向量携带的 `firstBodyBlockID` 仅作导航线索，`Query` 与 `Agent` 必须走通用 Unicode 节内落段解析（无字面重合时显式标明章节级语义命中）。
-   - `index_only: true` 书籍退出 `Search` / `Query` / `Agent` 自动语义召回与 `Reindex` 向量重建，保留历史锚点与人工笔记并在 Coverage 中如实标明仅词法渠道。
+   - 别名与 1-hop SKOS 扩展仅用于词法检索，原始问题单独送入 `Embed()` 与节内落段；HNSW 节向量携带的 `firstBodyBlockID` 仅作导航线索，`Query` 与 `Agent` 必须走通用 Unicode 节内落段解析（`MatchKindBlock` vs `MatchKindSectionNav`），`Query` 不得丢弃匹配布尔值或将零字面重合的 `body[0]` 误融为普通正文段。
+   - `index_only: true` 书籍退出 `Search` / `Query` / `Agent` 自动语义召回与 `Reindex` 向量重建，保留历史锚点与人工笔记并在 Coverage 中如实标明仅词法渠道；覆盖率分母排除书目、索引与非正文节。
+
+---
+
+## 10. 深度阅读、覆盖透明、多视图编研与实验隔离契约
+
+1. **三类诚实保真承诺与视觉派生隔离**：
+   - 系统仅承诺：① 原文件字节可核（`sources/sha256/`）；② 引文对当前 `Doc-IR` 逐字可核（定位有效不等于 OCR 必对或语义必对）；③ 合格原文区间去向可追踪（`Doc-IR.Coverage` 全块登记，`NavAssets` 解析书后索引与参考文献且不将参引视作赞同或馆藏）。
+   - 严禁生成式多模态模型改写正文文本；`VisualCompanion` 仅面向非文本视觉块独立派生存储，绝不覆写 `Doc-IR` 或铸造 `a_*` 锚点。
+2. **统一证据图元、独立持久 ID 与五维正交状态**：
+   - 淘汰基于数组下标的 `card_id#i` 主键；`Claim.ClaimID`、`EvidenceUnit`、`EvidenceEdge` 一律采用 `model.MintPersistentID` 确定性持久 ID。
+   - 严禁将正交事实揉进单一枚举；底层严格拆为 `AnchorStatus`、`SupportAndAttributionStatus`（含 `AttributionSnapshot`；Tier 1 逐字未变但责任归属漂移仍置 `AttributionDrift=true` 冻结依赖判断）、`CoverageAndChannelStatus`、`ApplicabilityAndComparabilityStatus`、`PublicationStatus`，统一由 `model.SynthesizeReaderDisplay` 合成六组读者展示文案。
+   - `backlinks` 主键升级为 `(anchor_id, wiki_slug, role)`，`SyncWikiPage`、`Reindex` 与导出共用 `wiki.EvaluateFormalBacklinks`（仅 `active && !AttributionDrift` 建正式判断回链）；缺索引导出仅标 `[引用缺失]`，不得无依据断言删书。
+   - `RemoveBook` 遇到 `parseErr != nil` 格式异常页面默认保护不归档；清链为独立幂等步骤；子页匹配严格限定 `^<bookID>_d\d+\.md$`。
+3. **三档运行模式解耦与稳定子页分配**：
+   - `build` 受理 `inspect` / `full` / `deep`（兼容 `"preview"` 别名映射为 `"inspect"`）。`inspect` 严禁清理、归档或降级已有 `full`/`deep` 页面；`partialBookBuild` 跳过 `S2`/`S3` 时须写入 `build/pending-alignment.json` 并由 `lint` 告警。
+   - `deep` 依次运行 `Pass 1 BookXRay`（仅待验证假设）、`Pass 2A/2B` 有界关联判读（默认 `2000 tokens` 可调上限，绝不截断原据；文集按篇重置，手册跳过顺序滚动，小说分离叙述序与故事时间；细粒度输入指纹含未命中键）、`Pass 3` 追加式反向收束（不覆盖旧观察）、`Pass 4` 全量结构核验与定向差异报告（禁无原据盲改），以及 `BookMindmap` / `BookMatrix` 投影。
+   - 单书子页通过 `PagePartitionManifest` 使用持久 `partition_id -> 单调不复用 _dN`，原子发布顺序为暂存子页 → Hub → 提交清单。
+4. **跨书临时中立标尺、只读影响报告与在线核验**：
+   - `SyntopicalMatrix` 以 `issue × work_id` 去重多译本并支持译本下钻；中立比较词仅限本次结果临时使用，严禁写回 `curation/aliases.yaml` 或 `curation/taxonomy.yaml`。
+   - `ComputeBookImpact` 输出只读差异报告，未经确认不得静默改写旧页。
+   - 在线 `PostAnswerVerifier` 按风险选择性触发，仅可依据本轮可见证据执行有界重读、降级或隔离，严禁无原据盲改或强造反方。
+5. **Phase 2 条件实验默认关闭与盲评准入**：
+   - `model.ExperimentsConfig` 中 `PassageWindowVectors`、`PassagePrefixMode`（`"none"`）、`PropositionVectors`、`SubgraphPPR`、`RerankEnabled` 默认全部关闭，零额外开销；LLM 上下文前缀严禁进入逐字检索、锚点白名单或引文；PPR 严格限定于 `Scope`、活跃修订、白名单边与 `MaxNodes` 且仅输出 `graph_navigation_only` 导航线索。
+   - 盲评准入采用预注册目标组 `NetChangePP = (Rescued - Regressed) / TotalPairedInTargetGroup * 100`（无总体净正旁路）、`work_id` 聚类不确定性区间、统一共享 `BudgetTracker`（未知定价暂停、耗尽标 `incomplete`）与严重错引/越界/归属倒置新增为 `0` 的一票否决红线。
 

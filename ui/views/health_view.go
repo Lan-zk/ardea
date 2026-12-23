@@ -47,7 +47,8 @@ type UnmatchedWorkItem struct {
 type HealthViewState struct {
 	BookCount          int
 	WikiCount          int
-	BuildMode          string // "preview" | "full"
+	BuildMode          string // "inspect" | "full" | "deep" (accepts "preview" alias)
+	PendingAlignments  []string
 	BudgetUSD          string
 	Building           bool
 	BuildStage         string
@@ -74,6 +75,7 @@ type HealthActions struct {
 	OnRunBuild          func(mode, budgetUSD string, dryRun bool)
 	OnCancelBuild       func()
 	OnReindex           func()
+	OnReembed           func()
 	OnRunLint           func()
 	OnOpenWiki          func(slug string)
 	OnOpenAnchor        func(anchorID string)
@@ -86,8 +88,8 @@ type HealthActions struct {
 
 // RenderHealth renders the Build & Health Diagnostics Center.
 func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
-	if st.BuildMode == "" {
-		st.BuildMode = "preview"
+	if st.BuildMode == "" || st.BuildMode == "preview" {
+		st.BuildMode = "inspect"
 	}
 
 	v.Scroll().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
@@ -103,11 +105,15 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 					Pill("支持预算上限", tok.CardAlt, tok.TextMuted)
 				})
 				v.Flow().Gap(8).Items(v.Center).Children(func() {
-					v.Choice(&st.BuildMode, []string{"preview", "full"}, func(m string) string {
-						if m == "full" {
+					v.Choice(&st.BuildMode, []string{"inspect", "full", "deep"}, func(m string) string {
+						switch m {
+						case "full":
+							return "全量整理"
+						case "deep":
 							return "深度精读"
+						default:
+							return "检视概览"
 						}
-						return "快速概览"
 					})
 					v.TextField(&st.BudgetUSD, "", "预算上限（美元，可选）").Width(176)
 					if v.Button("预估费用").Small().Outline().Disabled(st.Building).Clicked() && act.OnRunBuild != nil && !st.Building {
@@ -140,10 +146,21 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 					})
 					v.Wrap(orDefault(st.VectorMessage, "向量模型与本地语义索引一致。")).FontSize(12).Color(tok.TextMuted)
 				})
-				if v.Button("重建索引").Small().Outline().Clicked() && act.OnReindex != nil {
-					act.OnReindex()
-				}
+				v.Row().Gap(6).Items(v.Center).Children(func() {
+					if v.Button("重建索引（离线）").Small().Outline().Clicked() && act.OnReindex != nil {
+						act.OnReindex()
+					}
+					if v.Button("显式补建向量").Small().Ghost().Clicked() && act.OnReembed != nil {
+						act.OnReembed()
+					}
+				})
 			})
+			if len(st.PendingAlignments) > 0 {
+				v.Row().Background(tok.GapBg).Border(1, tok.Border).Radius(10).Pad(14).Gap(10).Items(v.Center).Children(func() {
+					Pill("待全库对齐", tok.WarnBg, tok.WarnFg)
+					v.Wrap(fmt.Sprintf("以下 %d 本书曾执行局部构建并跳过跨书 S2/S3 对齐：%s。建议运行一次全量或深度整理。", len(st.PendingAlignments), strings.Join(st.PendingAlignments, "、"))).FontSize(12).Color(tok.Text).Grow(1)
+				})
+			}
 
 			v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(18).Gap(10).Children(func() {
 				v.Row().Gap(8).Items(v.Center).Children(func() {

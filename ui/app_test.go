@@ -1120,7 +1120,7 @@ func TestReindexRebuildsEngine(t *testing.T) {
 		t.Fatal("expected engine before reindex")
 	}
 	a.m.toasts = v.Toaster{}
-	a.runReindexAsync()
+	a.runReindexAsync(false)
 	a.bgWG.Wait()
 	a.onWake()
 
@@ -1164,7 +1164,7 @@ func TestReindexFailureReportsRealErrorInsteadOfCanceled(t *testing.T) {
 	}
 
 	a.m.toasts = v.Toaster{}
-	a.runReindexAsync()
+	a.runReindexAsync(false)
 	a.bgWG.Wait()
 	a.onWake()
 

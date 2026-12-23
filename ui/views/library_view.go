@@ -140,6 +140,7 @@ type LibraryActions struct {
 	OnOpenDir            func()
 	OnSelectLibrary      func(dir string)
 	OnReadBook           func(bookID string)
+	OnOpenMindmap        func(bookID string)
 	OnAskBook            func(bookID string)
 	OnToggleView         func(mode string)
 	OnSortChange         func(sortBy string)
@@ -360,6 +361,9 @@ func RenderLibrary(tok Tokens, st *LibraryViewState, act LibraryActions) {
 							if v.Button("精读").Small().Secondary().Clicked() && act.OnReadBook != nil {
 								act.OnReadBook(book.ID)
 							}
+							if v.Button("导图").Small().Ghost().Clicked() && act.OnOpenMindmap != nil {
+								act.OnOpenMindmap(book.ID)
+							}
 							v.Key("list-edit:" + strconv.Itoa(i))
 							if v.Button("编辑").Small().Outline().Clicked() && act.OnSelectBook != nil {
 								act.OnSelectBook(book.ID)
@@ -540,6 +544,9 @@ func renderBookActionMenu(menu *v.MenuItems, st *LibraryViewState, book BookCard
 	menu.Label(TruncateLabel(orDefault(book.Title, book.ID), 24))
 	if menu.Item("精读原文").Icon(IconBook).Clicked() && act.OnReadBook != nil {
 		act.OnReadBook(book.ID)
+	}
+	if menu.Item("导图与矩阵").Icon(IconMap).Clicked() && act.OnOpenMindmap != nil {
+		act.OnOpenMindmap(book.ID)
 	}
 	if menu.Item("编辑书目与分类").Icon(IconEdit).Clicked() && act.OnSelectBook != nil {
 		act.OnSelectBook(book.ID)
