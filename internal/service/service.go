@@ -1823,7 +1823,16 @@ func (s *Service) reindexLocked(ctx context.Context, opts ReindexOptions) (*Rein
 		_ = stageSvc.Close()
 		return nil, fmt.Errorf("reindex wiki links: %w", err)
 	}
-	exp, err := s.stageVectors(ctx, stageVec, latestByBook, allActiveCards, opts)
+	exp, stagedShardDirs, err := s.stageVectors(ctx, stageVec, latestByBook, allActiveCards, opts)
+	expectedCommitted := false
+	cleanupStagedShards := func() {
+		if opts.Reembed && !expectedCommitted {
+			for _, dir := range stagedShardDirs {
+				_ = os.RemoveAll(dir)
+			}
+		}
+	}
+	defer cleanupStagedShards()
 	if err == nil {
 		err = writeGeneration(stagingDir, state, exp)
 	}
@@ -1888,6 +1897,7 @@ func (s *Service) reindexLocked(ctx context.Context, opts ReindexOptions) (*Rein
 			rollbackSwap()
 			return nil, err
 		}
+		expectedCommitted = true
 		if err = embeddings.SyncDir(embeddingsRoot(s.Lib)); err != nil {
 			return nil, fmt.Errorf("generation committed, sync expected.json: %w", err)
 		}
@@ -2465,11 +2475,11 @@ func inputRows(inputs []sectionInput) []embeddings.Row {
 	return rows
 }
 
-func publishShard(lib *library.Library, exp embeddings.Expected, inputs []sectionInput, vecs [][]float32, space storage.VectorSpaceMeta) error {
+func publishShard(lib *library.Library, exp embeddings.Expected, inputs []sectionInput, vecs [][]float32, space storage.VectorSpaceMeta) (string, error) {
 	rows := inputRows(inputs)
 	first := rows[0]
 	if len(vecs) != len(rows) || len(vecs[0]) == 0 {
-		return errors.New("embedding count or dimension mismatch")
+		return "", errors.New("embedding count or dimension mismatch")
 	}
 	if space.Dim == 0 {
 		space.Dim = len(vecs[0])
@@ -2481,16 +2491,16 @@ func publishShard(lib *library.Library, exp embeddings.Expected, inputs []sectio
 	m := embeddings.Manifest{Generation: entry.Generation, BookID: entry.BookID, RevisionID: entry.RevisionID, Kind: entry.Kind, SpaceID: entry.SpaceID, SpaceMeta: space, Dim: space.Dim}
 	dir := filepath.Join(embeddingsRoot(lib), filepath.FromSlash(entry.Key()))
 	if err := embeddings.WriteShardAtomic(dir, m, rows, vecs); err != nil {
-		return fmt.Errorf("%w: %w", ErrReplayCorruptShard, err)
+		return "", fmt.Errorf("%w: %w", ErrReplayCorruptShard, err)
 	}
 	exp.Entries[entry.Key()] = entry
-	return nil
+	return dir, nil
 }
 
-func (s *Service) stageVectors(ctx context.Context, idx *hnsw.Store, docs map[string]*model.CanonicalDocument, cards []model.SectionCard, opts ReindexOptions) (embeddings.Expected, error) {
+func (s *Service) stageVectors(ctx context.Context, idx *hnsw.Store, docs map[string]*model.CanonicalDocument, cards []model.SectionCard, opts ReindexOptions) (embeddings.Expected, []string, error) {
 	exp, err := readExpected(s.Lib)
 	if err != nil && !opts.Reembed {
-		return exp, err
+		return exp, nil, err
 	}
 	byBook := map[string][]model.SectionCard{}
 	for _, c := range cards {
@@ -2503,7 +2513,7 @@ func (s *Service) stageVectors(ctx context.Context, idx *hnsw.Store, docs map[st
 		}
 		in, err := sectionInputs(doc, byBook[id])
 		if err != nil {
-			return exp, err
+			return exp, nil, err
 		}
 		if len(in) > 0 {
 			if !opts.Reembed {
@@ -2514,20 +2524,27 @@ func (s *Service) stageVectors(ctx context.Context, idx *hnsw.Store, docs map[st
 			inputs[id] = in
 		}
 	}
+	var stagedDirs []string
+	cleanupStaged := func() {
+		for _, dir := range stagedDirs {
+			_ = os.RemoveAll(dir)
+		}
+		stagedDirs = nil
+	}
 	if opts.Reembed {
 		if len(inputs) == 0 {
-			return exp, ErrMissingEmbedInputs
+			return exp, nil, ErrMissingEmbedInputs
 		}
 		for _, e := range exp.Entries {
 			if doc := docs[e.BookID]; doc != nil && !doc.Book.IndexOnly && (e.Kind != "section" || len(inputs[e.BookID]) < e.ExpectedCount) {
-				return exp, ErrMissingEmbedInputs
+				return exp, nil, ErrMissingEmbedInputs
 			}
 		}
 		if s.Provider == nil {
-			return exp, errors.New("configure an embedding provider before re-embedding")
+			return exp, nil, errors.New("configure an embedding provider before re-embedding")
 		}
 		if cp, ok := s.Provider.(*llm.CompositeProvider); ok && cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
-			return exp, errors.New("re-embedding requires a real embedding model")
+			return exp, nil, errors.New("re-embedding requires a real embedding model")
 		}
 		exp = embeddings.Expected{Generation: rand.Text(), Entries: map[string]embeddings.ExpectedShardEntry{}}
 		for _, id := range slices.Sorted(maps.Keys(inputs)) {
@@ -2538,35 +2555,55 @@ func (s *Service) stageVectors(ctx context.Context, idx *hnsw.Store, docs map[st
 			}
 			vecs, err := s.Provider.Embed(ctx, texts)
 			if err != nil {
-				return exp, fmt.Errorf("re-embed %s: %w", id, err)
+				cleanupStaged()
+				return exp, nil, fmt.Errorf("re-embed %s: %w", id, err)
 			}
 			space, err := s.resolveExpectedVectorSpace(ctx)
 			if err != nil {
-				return exp, err
+				cleanupStaged()
+				return exp, nil, err
 			}
-			if err = publishShard(s.Lib, exp, in, vecs, space); err != nil {
-				return exp, err
+			dir, err := publishShard(s.Lib, exp, in, vecs, space)
+			if err != nil {
+				cleanupStaged()
+				return exp, nil, err
 			}
+			stagedDirs = append(stagedDirs, dir)
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(exp.Entries)) {
 		e := exp.Entries[key]
 		doc := docs[e.BookID]
 		if doc == nil || doc.Revision.RevisionID != e.RevisionID {
-			return exp, fmt.Errorf("%w: inactive or unsupported shard %s", ErrReplayCorruptShard, key)
+			if opts.Reembed {
+				cleanupStaged()
+			}
+			return exp, nil, fmt.Errorf("%w: inactive or unsupported shard %s", ErrReplayCorruptShard, key)
 		}
 		dir, m, err := e.Open(embeddingsRoot(s.Lib))
 		if err != nil {
-			return exp, shardError(err)
+			if opts.Reembed {
+				cleanupStaged()
+			}
+			return exp, nil, shardError(err)
 		}
 		if e.Kind != "section" {
-			return exp, fmt.Errorf("%w: unsupported shard kind %s", ErrReplayCorruptShard, e.Kind)
+			if opts.Reembed {
+				cleanupStaged()
+			}
+			return exp, nil, fmt.Errorf("%w: unsupported shard kind %s", ErrReplayCorruptShard, e.Kind)
 		}
 		if e.ConfigHash != configHash(s.Lib) || m.SpaceMeta.InputVersion != model.EmbedInputVersion {
-			return exp, ErrVectorSpaceMismatch
+			if opts.Reembed {
+				cleanupStaged()
+			}
+			return exp, nil, ErrVectorSpaceMismatch
 		}
 		if e.SpaceID != digest(m.SpaceMeta)+"-"+e.Generation {
-			return exp, ErrReplayCorruptShard
+			if opts.Reembed {
+				cleanupStaged()
+			}
+			return exp, nil, ErrReplayCorruptShard
 		}
 		if id, ok := s.Provider.(interface {
 			ConfiguredEmbedIdentity() (string, string, string)
@@ -2574,28 +2611,46 @@ func (s *Service) stageVectors(ctx context.Context, idx *hnsw.Store, docs map[st
 			provider, base, modelName := id.ConfiguredEmbedIdentity()
 			actual := m.SpaceMeta
 			if provider != "" && actual.Provider != "" && (provider != actual.Provider || modelName != actual.Model || (base != actual.BaseURL && !slices.Contains(s.Lib.Config.Embedding.FallbackBaseURLs, actual.BaseURL))) {
-				return exp, ErrVectorSpaceMismatch
+				if opts.Reembed {
+					cleanupStaged()
+				}
+				return exp, nil, ErrVectorSpaceMismatch
 			}
 		}
 		if doc.Book.IndexOnly {
 			if err = embeddings.Stream(dir, m, nil); err != nil {
-				return exp, shardError(err)
+				if opts.Reembed {
+					cleanupStaged()
+				}
+				return exp, nil, shardError(err)
 			}
 			continue
 		}
 		rows := inputRows(inputs[e.BookID])
 		if len(rows) < e.ExpectedCount {
-			return exp, fmt.Errorf("%w: missing cards for %s", ErrMissingEmbedInputs, e.BookID)
+			if opts.Reembed {
+				cleanupStaged()
+			}
+			return exp, nil, fmt.Errorf("%w: missing cards for %s", ErrMissingEmbedInputs, e.BookID)
 		}
 		if len(rows) != e.ExpectedCount || digest(rows) != e.InputHash {
-			return exp, fmt.Errorf("%w: input mismatch for %s", ErrReplayCorruptShard, e.BookID)
+			if opts.Reembed {
+				cleanupStaged()
+			}
+			return exp, nil, fmt.Errorf("%w: input mismatch for %s", ErrReplayCorruptShard, e.BookID)
 		}
 		delete(inputs, e.BookID)
 		if idx.Len() > 0 && idx.Provenance() != m.SpaceMeta {
-			return exp, ErrVectorSpaceMismatch
+			if opts.Reembed {
+				cleanupStaged()
+			}
+			return exp, nil, ErrVectorSpaceMismatch
 		}
 		if err = idx.SetProvenance(m.SpaceMeta); err != nil {
-			return exp, fmt.Errorf("%w: %w", ErrVectorSpaceMismatch, err)
+			if opts.Reembed {
+				cleanupStaged()
+			}
+			return exp, nil, fmt.Errorf("%w: %w", ErrVectorSpaceMismatch, err)
 		}
 		batch := make([]hnsw.BatchItem, 0, 128)
 		flush := func() error {
@@ -2617,19 +2672,34 @@ func (s *Service) stageVectors(ctx context.Context, idx *hnsw.Store, docs map[st
 			return nil
 		})
 		if err != nil {
-			return exp, shardError(err)
+			if opts.Reembed {
+				cleanupStaged()
+			}
+			return exp, nil, shardError(err)
 		}
 		if err = flush(); err != nil {
-			return exp, shardError(err)
+			if opts.Reembed {
+				cleanupStaged()
+			}
+			return exp, nil, shardError(err)
 		}
 	}
 	if len(inputs) > 0 {
-		return exp, ErrReplayMissingShards
+		if opts.Reembed {
+			cleanupStaged()
+		}
+		return exp, nil, ErrReplayMissingShards
 	}
 	if idx.Len() > 0 {
 		err = idx.Save()
 	}
-	return exp, err
+	if err != nil {
+		if opts.Reembed {
+			cleanupStaged()
+		}
+		return exp, nil, err
+	}
+	return exp, stagedDirs, nil
 }
 
 func shardError(err error) error {
@@ -2739,7 +2809,7 @@ func (v *checkpointIndex) Save() error {
 				delete(exp.Entries, key)
 			}
 		}
-		if err = publishShard(v.lib, exp, in, vecs, v.Store.Provenance()); err != nil {
+		if _, err = publishShard(v.lib, exp, in, vecs, v.Store.Provenance()); err != nil {
 			return err
 		}
 	}

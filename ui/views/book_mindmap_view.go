@@ -181,8 +181,13 @@ func renderBookMindmapSubView(tok Tokens, st *BookMindmapViewState, act BookMind
 	}
 	var ordered []positionedNode
 	posByID := map[string]positionedNode{}
+	visited := map[string]bool{}
 	var visit func(n model.MindmapNode, depth int)
 	visit = func(n model.MindmapNode, depth int) {
+		if visited[n.ID] {
+			return
+		}
+		visited[n.ID] = true
 		pn := positionedNode{
 			node:  n,
 			depth: depth,

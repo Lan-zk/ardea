@@ -85,6 +85,13 @@ func readingModelHash(lib *library.Library) string {
 // is hypotheses only; it never records "already read" state and never touches
 // full/deep reading progress.
 func (e *Engine) RunBookInspectXRay(ctx context.Context, doc *model.CanonicalDocument, mode string) (*model.BookXRay, error) {
+	if e == nil || e.Lib == nil {
+		return nil, errors.New("inspect xray: missing library")
+	}
+	return e.runBookInspectXRayWithBuild(ctx, e.newBuild(BuildOptions{Mode: mode}), doc)
+}
+
+func (e *Engine) runBookInspectXRayWithBuild(ctx context.Context, b *build, doc *model.CanonicalDocument) (*model.BookXRay, error) {
 	if doc == nil {
 		return nil, errors.New("inspect xray: nil document")
 	}
@@ -96,7 +103,9 @@ func (e *Engine) RunBookInspectXRay(ctx context.Context, doc *model.CanonicalDoc
 	if bookID == "" || revID == "" {
 		return nil, errors.New("inspect xray: missing book or revision id")
 	}
-	b := e.newBuild(BuildOptions{Mode: mode})
+	if b == nil {
+		b = e.newBuild(BuildOptions{Mode: "inspect"})
+	}
 	input := buildXRayInput(doc)
 	var response struct {
 		SuggestedPrimaryLens     string   `json:"suggested_primary_lens"`

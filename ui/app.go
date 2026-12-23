@@ -1306,7 +1306,7 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 				}
 			},
 			OnRunDeepBuild: func(bookID string) {
-				a.runBuildAsync("deep", "", false)
+				a.triggerBookDeepBuild(bookID)
 			},
 			OnExport: func(format string) {
 				a.exportBookMindmap(format)
@@ -1455,8 +1455,8 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 				}
 				a.m.library.OrganizeTargetIDs = []string{a.m.reader.BookID}
 				a.m.library.OrganizeTargetLabel = views.FormatBookTitle(views.TruncateLabel(a.m.reader.BookTitle, 24))
-				if a.m.library.OrganizeMode == "" {
-					a.m.library.OrganizeMode = "preview"
+				if a.m.library.OrganizeMode == "" || a.m.library.OrganizeMode == "preview" {
+					a.m.library.OrganizeMode = "inspect"
 				}
 				a.m.library.OrganizeEstimate = ""
 				a.m.library.OrganizeModalOpen = true
@@ -5717,11 +5717,29 @@ func lenOrZeroCols(mx *model.BookMatrix) int {
 	return len(mx.Columns)
 }
 
+func (a *App) triggerBookDeepBuild(bookID string) {
+	bookID = strings.TrimSpace(bookID)
+	budget := strings.TrimSpace(a.m.health.BudgetUSD)
+	if bookID == "" {
+		a.runBuildAsync("deep", budget, false)
+		return
+	}
+	a.runBuildForBooksAsync([]string{bookID}, "deep", budget, false)
+}
+
 func (a *App) exportBookMindmap(format string) {
 	if a.svc == nil || a.svc.Lib == nil || a.m.bookMindmap.Mindmap == nil {
 		return
 	}
 	mm := *a.m.bookMindmap.Mindmap
+	bookID := strings.TrimSpace(a.m.bookMindmap.BookID)
+	if bookID == "" {
+		bookID = strings.TrimSpace(mm.BookID)
+	}
+	if bookID == "" || bookID == "." || bookID == ".." || strings.ContainsAny(bookID, "/\\") || filepath.Base(bookID) != bookID {
+		a.m.toasts.Show("导出失败", "无效的书籍标识，已拒绝导出", v.ToastError)
+		return
+	}
 	outDir := filepath.Join(a.svc.Lib.Root, "outputs", "mindmaps")
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		a.m.toasts.Show("导出失败", err.Error(), v.ToastError)
@@ -5732,10 +5750,10 @@ func (a *App) exportBookMindmap(format string) {
 	var err error
 	switch format {
 	case "canvas":
-		dst = filepath.Join(outDir, mm.BookID+".canvas")
+		dst = filepath.Join(outDir, bookID+".canvas")
 		data, err = export.ExportMindmapCanvas(mm)
 	case "markmap":
-		dst = filepath.Join(outDir, mm.BookID+".markmap.md")
+		dst = filepath.Join(outDir, bookID+".markmap.md")
 		data = []byte(export.ExportMindmapMarkmap(mm))
 	default:
 		return

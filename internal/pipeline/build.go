@@ -189,7 +189,6 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	if opts.Mode == "" {
 		opts.Mode = "full"
 	}
-	explicitInspect := strings.EqualFold(strings.TrimSpace(opts.Mode), "inspect")
 	mode, err := normalizeBuildMode(opts.Mode)
 	if err != nil {
 		return nil, err
@@ -278,12 +277,12 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	if err = b.extract(ctx, tasks); err != nil {
 		return b.result, fmt.Errorf("S1: %w", err)
 	}
-	if explicitInspect {
+	if b.mode == "inspect" {
 		for _, doc := range docs {
 			if doc == nil || doc.Book.IndexOnly {
 				continue
 			}
-			if _, err = e.RunBookInspectXRay(ctx, doc, "inspect"); err != nil {
+			if _, err = e.runBookInspectXRayWithBuild(ctx, b, doc); err != nil {
 				return b.result, fmt.Errorf("inspect xray %s: %w", doc.Book.BookID, err)
 			}
 		}
@@ -293,7 +292,7 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 			if err = e.DeepReadingHook(ctx, docs); err != nil {
 				return b.result, fmt.Errorf("deep reading: %w", err)
 			}
-		} else if err = e.RunDeepReading(ctx, docs, 0); err != nil {
+		} else if err = e.runDeepReadingWithBuild(ctx, b, docs, 0); err != nil {
 			return b.result, fmt.Errorf("deep reading: %w", err)
 		}
 	}

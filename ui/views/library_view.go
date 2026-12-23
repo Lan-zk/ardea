@@ -587,8 +587,8 @@ func renderBookModals(tok Tokens, st *LibraryViewState, act LibraryActions) {
 func openOrganizeModal(st *LibraryViewState, bookIDs []string, label string) {
 	st.OrganizeTargetIDs = append([]string(nil), bookIDs...)
 	st.OrganizeTargetLabel = label
-	if st.OrganizeMode == "" {
-		st.OrganizeMode = "preview"
+	if st.OrganizeMode == "" || st.OrganizeMode == "preview" {
+		st.OrganizeMode = "inspect"
 	}
 	st.OrganizeEstimate = ""
 	st.OrganizeModalOpen = true
@@ -652,8 +652,8 @@ func renderLibraryOrganizeBanner(tok Tokens, st *LibraryViewState, act LibraryAc
 
 func renderOrganizeModal(tok Tokens, st *LibraryViewState, act LibraryActions) {
 	open := true
-	if st.OrganizeMode == "" {
-		st.OrganizeMode = "preview"
+	if st.OrganizeMode == "" || st.OrganizeMode == "preview" {
+		st.OrganizeMode = "inspect"
 	}
 	targetLabel := orDefault(st.OrganizeTargetLabel, "所选书籍")
 	v.Modal(&open, "AI 整理书籍", v.ModalSpec{Width: 480}, func() {
@@ -673,16 +673,23 @@ func renderOrganizeModal(tok Tokens, st *LibraryViewState, act LibraryActions) {
 			}
 			v.Column().Gap(6).Children(func() {
 				v.Text("整理深度").FontSize(12).Bold().Color(tok.TextMuted)
-				v.Choice(&st.OrganizeMode, []string{"preview", "full"}, func(m string) string {
-					if m == "full" {
+				v.Choice(&st.OrganizeMode, []string{"inspect", "full", "deep"}, func(m string) string {
+					switch m {
+					case "full":
+						return "全文建库"
+					case "deep":
 						return "深度精读"
+					default:
+						return "快速检视"
 					}
-					return "快速概览"
 				})
-				if st.OrganizeMode == "full" {
+				switch st.OrganizeMode {
+				case "deep":
+					v.Wrap("执行 Pass 1 检视、Pass 2A/2B 有界精读、跨章核对与审计，并生成单书导图与矩阵。").FontSize(11.5).Color(tok.TextMuted)
+				case "full":
 					v.Wrap("逐章抽取核心概念、观点立场与原典引文，生成完整的 Wiki 与知识地图。").FontSize(11.5).Color(tok.TextMuted)
-				} else {
-					v.Wrap("先抽样梳理全书主线与核心主题，耗时更少、费用更低，适合快速了解全貌。").FontSize(11.5).Color(tok.TextMuted)
+				default:
+					v.Wrap("先抽样梳理全书主线并生成待验证 X-Ray 假设，耗时更少、费用更低，不会覆盖已有精读页面。").FontSize(11.5).Color(tok.TextMuted)
 				}
 			})
 			if strings.TrimSpace(st.OrganizeEstimate) != "" {

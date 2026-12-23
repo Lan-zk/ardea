@@ -657,7 +657,7 @@ func (b *build) publishS1Shards(staged map[string]stagedS1Vector, space storage.
 	if errors.Is(err, os.ErrNotExist) {
 		exp = embeddings.Expected{Entries: map[string]embeddings.ExpectedShardEntry{}}
 	} else if err != nil {
-		return nil
+		return fmt.Errorf("read embeddings expected manifest: %w", err)
 	}
 	if exp.Entries == nil {
 		exp.Entries = map[string]embeddings.ExpectedShardEntry{}
@@ -677,7 +677,10 @@ func (b *build) publishS1Shards(staged map[string]stagedS1Vector, space storage.
 		doc := byBook[bookID]
 		revID := doc.Revision.RevisionID
 		rows, err := s1SectionRows(doc, b.Lib.CardsPath(bookID))
-		if err != nil || len(rows) == 0 {
+		if err != nil {
+			return fmt.Errorf("s1 shard rows %s: %w", bookID, err)
+		}
+		if len(rows) == 0 {
 			continue
 		}
 		vecs := make([][]float32, len(rows))
@@ -704,22 +707,17 @@ func (b *build) publishS1Shards(staged map[string]stagedS1Vector, space storage.
 			break
 		}
 		if !complete || len(vecs[0]) == 0 {
-			continue
+			return fmt.Errorf("s1 shard incomplete vectors for book %s", bookID)
 		}
 		sp := space
 		sp.InputVersion = model.EmbedInputVersion
 		if sp.Dim == 0 {
 			sp.Dim = len(vecs[0])
 		}
-		valid := true
-		for _, v := range vecs {
-			if embeddings.ValidateVector(v, sp.Dim) != nil {
-				valid = false
-				break
+		for i, v := range vecs {
+			if err := embeddings.ValidateVector(v, sp.Dim); err != nil {
+				return fmt.Errorf("s1 shard invalid vector for book %s row %s: %w", bookID, rows[i].RowID, err)
 			}
-		}
-		if !valid {
-			continue
 		}
 		rows = cloneRows(rows)
 		entry := embeddings.ExpectedShardEntry{
@@ -951,6 +949,14 @@ func (b *build) extractOne(ctx context.Context, t sectionTask) (model.SectionCar
 				claim.VerificationStatus = model.ClaimVerified
 			}
 			if !slices.Contains(c.Claims, claim) {
+				if slices.ContainsFunc(c.Claims, func(existing model.Claim) bool { return existing.ClaimID == claim.ClaimID }) {
+					base := claim.ClaimID
+					n := 1
+					for slices.ContainsFunc(c.Claims, func(existing model.Claim) bool { return existing.ClaimID == claim.ClaimID }) {
+						claim.ClaimID = model.MintPersistentID("cl", base, fmt.Sprint(n))
+						n++
+					}
+				}
 				c.Claims = append(c.Claims, claim)
 				anchors = append(anchors, *a)
 			}

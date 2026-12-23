@@ -411,15 +411,8 @@ func (s *Server) Handler() http.Handler {
 			overrides = append(overrides, ov)
 		}
 		bookID := r.PathValue("id")
-		bk, err := svc.Meta.GetBook(r.Context(), bookID)
+		cls, err := svc.SetBookLens(r.Context(), bookID, primary, secondary, overrides)
 		if err != nil {
-			return nil, err
-		}
-		cls := svc.Lib.Classification(bookID, bk.Genre)
-		cls.PrimaryLens = primary
-		cls.SecondaryLenses = secondary
-		cls.SectionLensOverrides = overrides
-		if err := svc.SetBookClassification(r.Context(), bookID, cls); err != nil {
 			return nil, err
 		}
 		return cls, nil

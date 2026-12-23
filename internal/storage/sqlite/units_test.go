@@ -35,6 +35,26 @@ func TestPersistentClaimsSurviveReordering(t *testing.T) {
 	if model.MintPersistentID("u", "a|b", "c") == model.MintPersistentID("u", "a", "b|c") {
 		t.Fatal("ambiguous framing")
 	}
+
+	// Duplicate pre-minted non-empty ClaimIDs must receive deterministic suffixes instead of PK failure.
+	dupCard := model.SectionCard{
+		BookID: "book", SectionID: "s-dup", CardID: "card-dup",
+		Claims: []model.Claim{
+			{ClaimID: "cl_same", Proposer: "甲", Proposition: "主张", AnchorID: "a1", EvidenceQuote: "引文一"},
+			{ClaimID: "cl_same", Proposer: "甲", Proposition: "主张", AnchorID: "a1", EvidenceQuote: "引文二"},
+		},
+	}
+	check(t, s.UpsertCard(ctx, dupCard, ""))
+	dupRows, err := s.ListClaimsBySection(ctx, "s-dup")
+	check(t, err)
+	equal(t, len(dupRows), 2)
+	gotDupIDs := map[string]bool{}
+	for _, r := range dupRows {
+		gotDupIDs[r.ClaimID] = true
+	}
+	if !gotDupIDs["cl_same"] || !gotDupIDs[model.MintPersistentID("cl", "cl_same", "1")] {
+		t.Fatalf("unexpected disambiguated ClaimIDs: %+v", dupRows)
+	}
 }
 
 func TestReadingGraphAtomicReplacementAndCleanup(t *testing.T) {

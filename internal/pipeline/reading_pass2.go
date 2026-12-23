@@ -1533,6 +1533,16 @@ func (e *Engine) RunDeepReading(ctx context.Context, docs []*model.CanonicalDocu
 	if e == nil || e.Lib == nil {
 		return errors.New("deep reading: missing library")
 	}
+	return e.runDeepReadingWithBuild(ctx, e.newBuild(BuildOptions{Mode: "deep"}), docs, stateBudgetTokens)
+}
+
+func (e *Engine) runDeepReadingWithBuild(ctx context.Context, b *build, docs []*model.CanonicalDocument, stateBudgetTokens int) error {
+	if e == nil || e.Lib == nil {
+		return errors.New("deep reading: missing library")
+	}
+	if b == nil {
+		b = e.newBuild(BuildOptions{Mode: "deep"})
+	}
 	if stateBudgetTokens <= 0 {
 		stateBudgetTokens = defaultStateBudgetTokens
 	}
@@ -1540,14 +1550,14 @@ func (e *Engine) RunDeepReading(ctx context.Context, docs []*model.CanonicalDocu
 		if doc == nil {
 			continue
 		}
-		if err := e.runBookDeepReading(ctx, doc, stateBudgetTokens); err != nil {
+		if err := e.runBookDeepReadingWithBuild(ctx, b, doc, stateBudgetTokens); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (e *Engine) runBookDeepReading(ctx context.Context, doc *model.CanonicalDocument, stateBudget int) error {
+func (e *Engine) runBookDeepReadingWithBuild(ctx context.Context, b *build, doc *model.CanonicalDocument, stateBudget int) error {
 	if doc.Book.IndexOnly {
 		return nil
 	}
@@ -1556,7 +1566,9 @@ func (e *Engine) runBookDeepReading(ctx context.Context, doc *model.CanonicalDoc
 	if bookID == "" || revID == "" {
 		return errors.New("deep reading: missing book or revision id")
 	}
-	b := e.newBuild(BuildOptions{Mode: "deep"})
+	if b == nil {
+		b = e.newBuild(BuildOptions{Mode: "deep"})
+	}
 	dir := readingDir(e.Lib, bookID, revID)
 	for _, sub := range []string{"pass2a", "pass2b", "snapshots", "audit-sections"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
@@ -1565,7 +1577,7 @@ func (e *Engine) runBookDeepReading(ctx context.Context, doc *model.CanonicalDoc
 	}
 	xray, err := LoadBookXRay(e.Lib, bookID, revID)
 	if err != nil {
-		xray, err = e.RunBookInspectXRay(ctx, doc, "deep")
+		xray, err = e.runBookInspectXRayWithBuild(ctx, b, doc)
 		if err != nil {
 			return err
 		}

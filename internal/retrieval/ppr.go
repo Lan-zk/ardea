@@ -124,9 +124,7 @@ func RunBoundedPPR(cfg PPRConfig, units []model.EvidenceUnit, edges []model.Evid
 		}
 	}
 
-	hasActiveFilter := len(cfg.ActiveRevisionByBook) > 0
-
-	// Eligible node set under book/revision filters.
+	// Eligible node set under strict book and active-revision filters.
 	nodes := make(map[string]model.EvidenceUnit, len(units))
 	for _, u := range units {
 		if u.ID == "" {
@@ -138,11 +136,9 @@ func RunBoundedPPR(cfg PPRConfig, units []model.EvidenceUnit, edges []model.Evid
 		if !allowedBooks[u.BookID] {
 			continue
 		}
-		if hasActiveFilter {
-			active, ok := cfg.ActiveRevisionByBook[u.BookID]
-			if !ok || u.RevisionID != active {
-				continue
-			}
+		active, ok := cfg.ActiveRevisionByBook[u.BookID]
+		if !ok || active == "" || u.RevisionID != active {
+			continue
 		}
 		nodes[u.ID] = u
 	}
@@ -198,15 +194,13 @@ func RunBoundedPPR(cfg PPRConfig, units []model.EvidenceUnit, edges []model.Evid
 		if e.RevisionID != "" && (e.RevisionID != from.RevisionID || e.RevisionID != to.RevisionID) {
 			continue
 		}
-		if hasActiveFilter {
-			book := e.BookID
-			if book == "" {
-				book = from.BookID
-			}
-			active, ok := cfg.ActiveRevisionByBook[book]
-			if !ok || (e.RevisionID != "" && e.RevisionID != active) {
-				continue
-			}
+		book := e.BookID
+		if book == "" {
+			book = from.BookID
+		}
+		active, ok := cfg.ActiveRevisionByBook[book]
+		if !ok || active == "" || (e.RevisionID != "" && e.RevisionID != active) {
+			continue
 		}
 		if err := model.ValidateEdge(from.Kind, e.Relation, to.Kind); err != nil {
 			continue

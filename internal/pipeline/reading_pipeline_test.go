@@ -1615,3 +1615,105 @@ func TestReadingDeterminismReplayAndTargetedInvalidation(t *testing.T) {
 		t.Fatalf("Pass 3 should resolve SECTION-B unresolved chronon note from new definition, edges=%+v", edges)
 	}
 }
+
+type budgetedReadingProvider struct {
+	tracker *llm.BudgetTracker
+	cost    float64
+	mu      sync.Mutex
+	calls   int
+}
+
+func (p *budgetedReadingProvider) WithBudget(t *llm.BudgetTracker) llm.ModelProvider {
+	return &budgetedReadingProvider{tracker: t, cost: p.cost}
+}
+
+func (p *budgetedReadingProvider) charge(model string) error {
+	p.mu.Lock()
+	p.calls++
+	p.mu.Unlock()
+	if p.tracker != nil {
+		id, err := p.tracker.Reserve(p.cost)
+		if err != nil {
+			return err
+		}
+		return p.tracker.RecordReservation(id, p.cost)
+	}
+	return nil
+}
+
+func (p *budgetedReadingProvider) ChatText(ctx context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
+	if err := p.charge(req.Model); err != nil {
+		return nil, err
+	}
+	return &llm.ChatResponse{Content: defaultReadingResponse(readingKindFromPrompt(req.Messages[0].Content)), Model: req.Model}, nil
+}
+
+func (p *budgetedReadingProvider) ChatJSON(ctx context.Context, req llm.ChatRequest, target any) (*llm.ChatResponse, error) {
+	if err := p.charge(req.Model); err != nil {
+		return nil, err
+	}
+	raw := defaultReadingResponse(readingKindFromPrompt(req.Messages[0].Content))
+	if req.Messages != nil && len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "section card") {
+		raw = `{"summary":"摘要","mentions":[],"claims":[]}`
+	}
+	if err := json.Unmarshal([]byte(raw), target); err != nil {
+		return nil, err
+	}
+	return &llm.ChatResponse{Content: raw, Model: req.Model}, nil
+}
+
+func (p *budgetedReadingProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i := range texts {
+		out[i] = []float32{1, 0}
+	}
+	return out, nil
+}
+
+func (p *budgetedReadingProvider) EstimateCost(string, int, int) float64 { return p.cost }
+
+func TestReadingDeepBuildSharesOuterBudgetAndSpentUSD(t *testing.T) {
+	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
+	root := t.TempDir()
+	if _, err := library.Init(root); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := service.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	src := filepath.Join(t.TempDir(), "budget.md")
+	if err := os.WriteFile(src, []byte("# 第一章 预算\n\n这是一段用于验证嵌套深度精读共享预算的测试文本。\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddBook(context.Background(), src, service.AddOptions{Title: "预算测试"}); err != nil {
+		t.Fatal(err)
+	}
+	// Configure real-looking chat model fields so requireRealModels passes.
+	svc.Lib.Config.LLM.Provider = "openai"
+	svc.Lib.Config.LLM.FastModel = "fast-test"
+	svc.Lib.Config.LLM.StrongModel = "strong-test"
+	svc.Lib.Config.Embedding.Model = "embed-test"
+
+	// 1. Tight budget must halt deep reading / X-Ray instead of resetting to a fresh ledger.
+	tightEng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, &budgetedReadingProvider{cost: 1.0}, llm.NewBudgetTracker(1.5))
+	resTight, errTight := tightEng.RunBuild(context.Background(), BuildOptions{Mode: "deep", BudgetUSD: 1.5, Concurrency: 1})
+	if errTight == nil {
+		t.Fatalf("expected budget exhaustion error under shared outer budget, got result=%+v", resTight)
+	}
+	if resTight == nil || resTight.SpentUSD <= 0 {
+		t.Fatalf("expected non-zero SpentUSD on partial budgeted run, got %+v", resTight)
+	}
+
+	// 2. Ample budget aggregates S1 + X-Ray + Pass 2/3/4 spend into outer SpentUSD.
+	ampleEng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, &budgetedReadingProvider{cost: 0.25}, llm.NewBudgetTracker(10.0))
+	resAmple, errAmple := ampleEng.RunBuild(context.Background(), BuildOptions{Mode: "deep", BudgetUSD: 10.0, Concurrency: 1})
+	if errAmple != nil {
+		t.Fatalf("ample deep build failed: %v", errAmple)
+	}
+	// At minimum X-Ray + Pass 2A + Pass 2B + Pass 3 (>= 4 calls @ 0.25 = 1.00; S1 is cached or charged too).
+	if resAmple.SpentUSD < 0.75 {
+		t.Fatalf("expected outer SpentUSD to include nested X-Ray/deep reading spend, got %.2f", resAmple.SpentUSD)
+	}
+}

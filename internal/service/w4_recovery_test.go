@@ -233,3 +233,69 @@ func TestW4ConfigOnlyMismatch(t *testing.T) {
 		t.Fatal(p, err)
 	}
 }
+
+func TestW4ReembedMidFailureCleansOrphanShards(t *testing.T) {
+	p := &offlineProbe{}
+	s := phaseOpen(t, phaseRoot(t), WithProvider(p))
+	b1 := w4Book(t, s, "Alpha")
+	b2 := w4Book(t, s, "Beta")
+	_, err := s.ReindexWithOptions(t.Context(), ReindexOptions{Reembed: true})
+	phaseCheck(t, err)
+	root := embeddingsRoot(s.Lib)
+	expBefore, err := readExpected(s.Lib)
+	phaseCheck(t, err)
+	if len(expBefore.Entries) != 2 {
+		t.Fatalf("expected 2 initial shards for %s and %s, got %+v", b1.BookID, b2.BookID, expBefore.Entries)
+	}
+	listShardDirs := func() map[string]bool {
+		out := map[string]bool{}
+		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+			if err != nil || !d.IsDir() {
+				return nil
+			}
+			if _, statErr := os.Stat(filepath.Join(path, "vectors.bin")); statErr == nil {
+				rel, _ := filepath.Rel(root, path)
+				out[filepath.ToSlash(rel)] = true
+			}
+			return nil
+		})
+		return out
+	}
+	dirsBefore := listShardDirs()
+	rawExpectedBefore, err := os.ReadFile(filepath.Join(root, "expected.json"))
+	phaseCheck(t, err)
+	// Fail on the second embed call (second book in sorted order).
+	failOnce := &failOnNthEmbed{buildMock: p.buildMock, failAt: 2}
+	s.Provider = failOnce
+	if _, err := s.ReindexWithOptions(t.Context(), ReindexOptions{Reembed: true}); err == nil {
+		t.Fatal("expected mid-reembed failure")
+	}
+	rawExpectedAfter, err := os.ReadFile(filepath.Join(root, "expected.json"))
+	phaseCheck(t, err)
+	if !bytes.Equal(rawExpectedBefore, rawExpectedAfter) {
+		t.Fatal("expected.json changed on failed reembed")
+	}
+	dirsAfter := listShardDirs()
+	if len(dirsAfter) != len(dirsBefore) {
+		t.Fatalf("orphan shard directories left behind: before=%v after=%v", dirsBefore, dirsAfter)
+	}
+	for k := range dirsBefore {
+		if !dirsAfter[k] {
+			t.Fatalf("old shard missing after failed reembed: %s", k)
+		}
+	}
+}
+
+type failOnNthEmbed struct {
+	buildMock
+	calls  int
+	failAt int
+}
+
+func (f *failOnNthEmbed) Embed(ctx context.Context, text []string) ([][]float32, error) {
+	f.calls++
+	if f.calls == f.failAt {
+		return nil, errors.New("injected embed failure")
+	}
+	return f.buildMock.Embed(ctx, text)
+}

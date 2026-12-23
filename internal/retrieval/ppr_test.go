@@ -114,6 +114,11 @@ func TestRunBoundedPPRBookAndRevisionFilters(t *testing.T) {
 	if hits, err := RunBoundedPPR(PPRConfig{Enabled: true, AllowedBookIDs: []string{"book-a"}, ActiveRevisionByBook: map[string]string{"book-a": "rev-1"}}, units, edges, []string{"b1"}, 10); err != nil || hits != nil {
 		t.Fatalf("out-of-scope seed = (%v, %v), want (nil, nil)", hits, err)
 	}
+
+	// Empty ActiveRevisionByBook must fail closed (admit no nodes).
+	if hits, err := RunBoundedPPR(PPRConfig{Enabled: true, AllowedBookIDs: []string{"book-a"}}, units, edges, []string{"a1"}, 10); err != nil || hits != nil {
+		t.Fatalf("empty ActiveRevisionByBook = (%v, %v), want (nil, nil)", hits, err)
+	}
 }
 
 func TestRunBoundedPPPRelationWhitelist(t *testing.T) {
@@ -131,7 +136,7 @@ func TestRunBoundedPPPRelationWhitelist(t *testing.T) {
 		{ID: "e-inactive", BookID: "book-a", RevisionID: "rev-1", FromID: "u1", Relation: "supports", ToID: "u-inactive", Status: "proposed"},
 		{ID: "e-invalid", BookID: "book-a", RevisionID: "rev-1", FromID: "u1", Relation: "answers", ToID: "u-invalid", Status: "active"},
 	}
-	cfg := PPRConfig{Enabled: true, AllowedBookIDs: []string{"book-a"}}
+	cfg := PPRConfig{Enabled: true, AllowedBookIDs: []string{"book-a"}, ActiveRevisionByBook: map[string]string{"book-a": "rev-1"}}
 
 	hits, err := RunBoundedPPR(cfg, units, edges, []string{"u1"}, 0)
 	if err != nil {
@@ -166,7 +171,7 @@ func TestRunBoundedPPPRelationWhitelist(t *testing.T) {
 	}
 
 	// Narrowing to a subset of explicit evidence relations works.
-	narrow := PPRConfig{Enabled: true, AllowedBookIDs: []string{"book-a"}, AllowedRelations: []string{"cross_ref"}}
+	narrow := PPRConfig{Enabled: true, AllowedBookIDs: []string{"book-a"}, ActiveRevisionByBook: map[string]string{"book-a": "rev-1"}, AllowedRelations: []string{"cross_ref"}}
 	narrowHits, err := RunBoundedPPR(narrow, units, edges, []string{"u1"}, 0)
 	if err != nil {
 		t.Fatalf("narrow AllowedRelations: %v", err)
@@ -192,9 +197,10 @@ func TestRunBoundedPPRMaxNodesAndDeterministicTieBreak(t *testing.T) {
 		edges = append(edges, pprEdge("book-a", "rev-1", "seed", "cross_ref", id))
 	}
 	cfg := PPRConfig{
-		Enabled:        true,
-		AllowedBookIDs: []string{"book-a"},
-		MaxNodes:       4,
+		Enabled:              true,
+		AllowedBookIDs:       []string{"book-a"},
+		ActiveRevisionByBook: map[string]string{"book-a": "rev-1"},
+		MaxNodes:             4,
 	}
 	hits, err := RunBoundedPPR(cfg, units, edges, []string{"seed"}, 0)
 	if err != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -360,11 +361,13 @@ func syntopicalLoadBooks(ctx context.Context, e *Engine) ([]syntopicalBook, erro
 		}
 		var units []model.EvidenceUnit
 		if e.Meta != nil {
-			if us, err := safeMeta(func() ([]model.EvidenceUnit, error) {
+			us, err := safeMeta(func() ([]model.EvidenceUnit, error) {
 				return e.Meta.ListUnitsByBook(ctx, bk.BookID)
-			}); err == nil {
-				units = us
+			})
+			if err != nil {
+				return nil, fmt.Errorf("syntopical list units %s: %w", bk.BookID, err)
 			}
+			units = us
 		}
 		out = append(out, syntopicalBook{book: bk, work: work, cards: cards, units: units})
 	}
@@ -683,28 +686,27 @@ func (e *Engine) SyntopicalMatrix(ctx context.Context, opts SyntopicalOptions) (
 			allowedBooks[id] = true
 		}
 	}
-	if !opts.Scope.IsEmpty() && e.Meta != nil {
-		if scopeIDs, sErr := safeMeta(func() ([]string, error) {
+	if !opts.Scope.IsEmpty() {
+		if e.Meta == nil {
+			return nil, errors.New("syntopical: metadata store unavailable for scope")
+		}
+		scopeIDs, sErr := safeMeta(func() ([]string, error) {
 			return e.Meta.ResolveBookIDsByScope(ctx, model.NormalizeScope(opts.Scope))
-		}); sErr == nil {
-			scopeSet := map[string]bool{}
-			for _, id := range scopeIDs {
-				scopeSet[id] = true
-				if len(allowedBooks) > 0 && !allowedBooks[id] {
-					continue
-				}
-				allowedBooks[id] = true
-			}
-			if len(opts.BookIDs) == 0 {
-				var filtered []syntopicalBook
-				for _, bk := range books {
-					if scopeSet[bk.book.BookID] {
-						filtered = append(filtered, bk)
-					}
-				}
-				books = filtered
+		})
+		if sErr != nil {
+			return nil, fmt.Errorf("syntopical resolve scope: %w", sErr)
+		}
+		scopeSet := map[string]bool{}
+		for _, id := range scopeIDs {
+			scopeSet[id] = true
+		}
+		var scoped []syntopicalBook
+		for _, bk := range books {
+			if scopeSet[bk.book.BookID] {
+				scoped = append(scoped, bk)
 			}
 		}
+		books = scoped
 	}
 	var filteredBooks []syntopicalBook
 	allowedWorks := map[string]bool{}
@@ -741,8 +743,13 @@ func (e *Engine) SyntopicalMatrix(ctx context.Context, opts SyntopicalOptions) (
 			scopeNoteText = string(raw)
 		}
 	}
+	scopeBooks := make([]string, 0, len(books))
+	for _, bk := range books {
+		scopeBooks = append(scopeBooks, bk.book.BookID)
+	}
 	report := &SyntopicalReport{
 		Question:     strings.TrimSpace(opts.Question),
+		ScopeBooks:   scopeBooks,
 		Issues:       make([]SyntopicalIssue, 0, len(issues)),
 		Matrix:       map[string]map[string]SyntopicalCell{},
 		NeutralTerms: make([]NeutralTermMap, 0, len(issues)),

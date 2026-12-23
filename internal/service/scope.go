@@ -143,6 +143,15 @@ func (s *Service) setBookClassification(ctx context.Context, bookID string, c *m
 		if c.IndexOnly {
 			rec.IndexOnly = true
 		}
+		if lens := strings.ToLower(strings.TrimSpace(c.PrimaryLens)); lens != "" {
+			rec.PrimaryLens = lens
+		}
+		if len(c.SecondaryLenses) > 0 {
+			rec.SecondaryLenses = normalizeLensList(c.SecondaryLenses)
+		}
+		if len(c.SectionLensOverrides) > 0 {
+			rec.SectionLensOverrides = normalizeLensOverrides(c.SectionLensOverrides)
+		}
 	}
 	if s.Meta != nil {
 		if _, err := s.Meta.GetBook(ctx, bookID); err != nil {
@@ -159,6 +168,79 @@ func (s *Service) setBookClassification(ctx context.Context, bookID string, c *m
 		cb = loaded
 	}
 	return s.syncBookClassification(ctx, bookID, cb.Books[bookID])
+}
+
+func normalizeLensList(lenses []string) []string {
+	if len(lenses) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(lenses))
+	out := make([]string, 0, len(lenses))
+	for _, raw := range lenses {
+		l := strings.ToLower(strings.TrimSpace(raw))
+		if l == "" || seen[l] {
+			continue
+		}
+		seen[l] = true
+		out = append(out, l)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func normalizeLensOverrides(overrides []model.SectionLensOverride) []model.SectionLensOverride {
+	if len(overrides) == 0 {
+		return nil
+	}
+	out := make([]model.SectionLensOverride, 0, len(overrides))
+	for _, ov := range overrides {
+		ov.Lens = strings.ToLower(strings.TrimSpace(ov.Lens))
+		out = append(out, ov)
+	}
+	return out
+}
+
+// SetBookLens explicitly updates (or clears when empty) a book's reading lens
+// configuration in curation/books.yaml without overwriting other fields.
+func (s *Service) SetBookLens(ctx context.Context, bookID string, primary string, secondary []string, overrides []model.SectionLensOverride) (model.BookClassification, error) {
+	bookID = strings.TrimSpace(bookID)
+	if bookID == "" {
+		return model.BookClassification{}, errors.New("empty book_id")
+	}
+	unlock, err := library.AcquireLock(ctx, s.Lib.Root)
+	if err != nil {
+		return model.BookClassification{}, err
+	}
+	defer unlock()
+
+	cb, err := s.refreshCurationBooksLocked()
+	if err != nil {
+		return model.BookClassification{}, err
+	}
+	if s.Meta != nil {
+		if _, err := s.Meta.GetBook(ctx, bookID); err != nil {
+			return model.BookClassification{}, err
+		}
+	}
+	rec := cb.Books[bookID]
+	rec.PrimaryLens = strings.ToLower(strings.TrimSpace(primary))
+	rec.SecondaryLenses = normalizeLensList(secondary)
+	rec.SectionLensOverrides = normalizeLensOverrides(overrides)
+	cb.Books[bookID] = rec
+	if err := library.SaveCurationBooks(s.Lib.Root, cb); err != nil {
+		return model.BookClassification{}, err
+	}
+	s.Lib.Books = cb
+	if loaded, err := library.LoadCurationBooks(filepath.Join(s.Lib.Root, "curation")); err == nil {
+		s.Lib.Books = loaded
+		cb = loaded
+	}
+	if err := s.syncBookClassification(ctx, bookID, cb.Books[bookID]); err != nil {
+		return model.BookClassification{}, err
+	}
+	return cb.Books[bookID], nil
 }
 
 // ApplyAISuggestedTags stores AI-suggested tags/profile without ever overriding

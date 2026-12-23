@@ -877,3 +877,70 @@ func TestW6EvidencePacksStructuredAttributionAndDrift(t *testing.T) {
 		t.Fatalf("attribution drift status change must alter BuildFingerprint")
 	}
 }
+
+func TestW6SyntopicalScopeIntersectionAndErrors(t *testing.T) {
+	ctx := context.Background()
+	svc, bookA, _ := w6Open(t, "# A\n\n自由需要制度保障。\n", "自由甲")
+	srcB := filepath.Join(t.TempDir(), "b.md")
+	if err := os.WriteFile(srcB, []byte("# B\n\n自由是无拘无束。\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resB, err := svc.AddBook(ctx, srcB, service.AddOptions{Title: "自由乙"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bookB := resB.BookID
+	if err := svc.SetBookClassification(ctx, bookA, model.BookClassification{Tags: []string{"政治"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SetBookClassification(ctx, bookB, model.BookClassification{Tags: []string{"文学"}}); err != nil {
+		t.Fatal(err)
+	}
+	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, &w6Provider{}, llm.NewBudgetTracker(5))
+
+	// Scope="政治" ∩ BookIDs=[bookA, bookB] must exclude out-of-scope bookB.
+	rep, err := e.SyntopicalMatrix(ctx, SyntopicalOptions{
+		Question: "自由",
+		Scope:    model.Scope{TagsAll: []string{"政治"}},
+		BookIDs:  []string{bookA, bookB},
+	})
+	if err != nil {
+		t.Fatalf("SyntopicalMatrix intersection: %v", err)
+	}
+	if len(rep.ScopeBooks) != 1 || rep.ScopeBooks[0] != bookA {
+		t.Fatalf("expected strict intersection [%s], got %v", bookA, rep.ScopeBooks)
+	}
+
+	// Disjoint Scope and BookIDs must return 0 books, never fall back to all books.
+	disjoint, err := e.SyntopicalMatrix(ctx, SyntopicalOptions{
+		Question: "自由",
+		Scope:    model.Scope{TagsAll: []string{"政治"}},
+		BookIDs:  []string{bookB},
+	})
+	if err != nil {
+		t.Fatalf("SyntopicalMatrix disjoint: %v", err)
+	}
+	if len(disjoint.ScopeBooks) != 0 {
+		t.Fatalf("expected 0 books for disjoint intersection, got %v", disjoint.ScopeBooks)
+	}
+
+	// Missing Meta store with non-empty Scope must return an error.
+	noMeta := &Engine{Lib: svc.Lib}
+	if _, err := noMeta.SyntopicalMatrix(ctx, SyntopicalOptions{
+		Question: "自由",
+		Scope:    model.Scope{TagsAll: []string{"政治"}},
+	}); err == nil {
+		t.Fatal("expected error when Meta is nil with non-empty Scope")
+	}
+
+	// Closed Meta store must surface scope-resolution error instead of swallowing it.
+	if err := svc.Meta.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.SyntopicalMatrix(ctx, SyntopicalOptions{
+		Question: "自由",
+		Scope:    model.Scope{TagsAll: []string{"政治"}},
+	}); err == nil {
+		t.Fatal("expected error when scope resolution fails")
+	}
+}

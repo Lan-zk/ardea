@@ -183,7 +183,7 @@ func newUIState(lib *library.Library) uiState {
 			FilterKind: "all",
 		},
 		health: views.HealthViewState{
-			BuildMode: "preview",
+			BuildMode: "inspect",
 			VectorOK:  true,
 		},
 		reader: views.ReaderViewState{
@@ -256,8 +256,8 @@ func (st *uiState) applyLibraryConfig(lib *library.Library) {
 	st.settings.EmbedBaseURL = lib.Config.Embedding.BaseURL
 	st.settings.EmbedModel = lib.Config.Embedding.Model
 	st.settings.DefaultMode = lib.Config.Build.DefaultMode
-	if st.settings.DefaultMode == "" {
-		st.settings.DefaultMode = "preview"
+	if st.settings.DefaultMode == "" || st.settings.DefaultMode == "preview" {
+		st.settings.DefaultMode = "inspect"
 	}
 	if lib.Config.Build.SectionMaxRune > 0 {
 		st.settings.MaxPageTokens = fmt.Sprintf("%d", lib.Config.Build.SectionMaxRune)

@@ -64,6 +64,8 @@ func (*baselineProvider) ChatJSON(_ context.Context, r llm.ChatRequest, target a
 	case strings.Contains(prompt, "S3"):
 		title, _, _ := strings.Cut(input, " — ")
 		result = map[string]string{"title": title, "intro": title}
+	case strings.Contains(prompt, "Pass 1"):
+		result = map[string]any{"suggested_primary_lens": "", "suggested_secondary_lenses": []string{}, "outline": []string{}, "questions": []string{}, "hypotheses": []string{}}
 	default:
 		return nil, fmt.Errorf("unexpected JSON request %s", r.SchemaName)
 	}
