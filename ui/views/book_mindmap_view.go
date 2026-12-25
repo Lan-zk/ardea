@@ -35,6 +35,49 @@ type BookMindmapViewState struct {
 	BuildProgress     float32
 	StatusNote        string
 	ErrorMessage      string
+
+	// XMind-style interactive canvas settings (zero-value safe).
+	LayoutMode         string // "" | "balanced" | "right" | "down"
+	CrossEdgeMode      string // "" | "focus" | "all" | "off"
+	Zoom               float32
+	PanX               float32
+	PanY               float32
+	MinimapHidden      bool
+	InspectorCollapsed bool
+	DragOffsets        map[string]gfx.Point
+
+	// Unexported canvas runtime cache & input state.
+	needFit           bool
+	lastDataSig       string
+	lastLayoutKey     string
+	canvasRect        gfx.Rect
+	layoutNodes       []mmLayoutNode
+	layoutByID        map[string]int
+	nodeByID          map[string]model.MindmapNode
+	childrenByParent  map[string][]string
+	roots             []string
+	worldBBox         gfx.Rect
+	crossPills        []mmCrossPillHit
+	hoveredNodeID     string
+	hoveredCollapseID string
+	hoveredCrossIdx   int
+	draggingNodeID    string
+	dragMoved         bool
+	dragStartPtr      gfx.Point
+	dragOrigOff       gfx.Point
+	panning           bool
+	miniDragging      bool
+	lastPtr           gfx.Point
+	miniRect          gfx.Rect
+	miniScale         float32
+	miniOx            float32
+	miniOy            float32
+	ctxMenuOpen       bool
+	ctxMenuPos        gfx.Point
+	ctxMenuNodeID     string
+	handlers          v.Handlers
+	handlersSet       bool
+	act               BookMindmapActions
 }
 
 // BookMindmapActions wires interactions from the single-book structure panel.
@@ -374,214 +417,162 @@ func renderBookMindmapSubView(tok Tokens, st *BookMindmapViewState, act BookMind
 		return
 	}
 
-	mm := st.Mindmap
-	childrenByParent := map[string][]model.MindmapNode{}
-	nodeByID := map[string]model.MindmapNode{}
-	var roots []model.MindmapNode
-	for _, n := range mm.Nodes {
-		nodeByID[n.ID] = n
-	}
-	for _, n := range mm.Nodes {
-		if n.ParentID == "" || n.ParentID == n.ID {
-			roots = append(roots, n)
-			continue
-		}
-		if _, ok := nodeByID[n.ParentID]; !ok {
-			roots = append(roots, n)
-		} else {
-			childrenByParent[n.ParentID] = append(childrenByParent[n.ParentID], n)
-		}
-	}
-
-	q := strings.ToLower(strings.TrimSpace(st.SearchQuery))
-	matchSelf := func(n model.MindmapNode) bool {
-		if !mindmapFilterMatches(st.BadgeFilter, n.Display.Group) {
-			return false
-		}
-		if q == "" {
-			return true
-		}
-		if strings.Contains(strings.ToLower(n.Title), q) {
-			return true
-		}
-		for _, uid := range n.UnitIDs {
-			if u, ok := st.UnitsByID[uid]; ok && strings.Contains(strings.ToLower(u.Statement), q) {
-				return true
-			}
-		}
-		return false
-	}
-
-	// Keep parent groups visible whenever any descendant matches.
-	subtreeMatch := map[string]bool{}
-	var checkSub func(n model.MindmapNode, visiting map[string]bool) bool
-	checkSub = func(n model.MindmapNode, visiting map[string]bool) bool {
-		if visiting[n.ID] {
-			return false
-		}
-		if cached, ok := subtreeMatch[n.ID]; ok {
-			return cached
-		}
-		visiting[n.ID] = true
-		ok := matchSelf(n)
-		for _, ch := range childrenByParent[n.ID] {
-			if checkSub(ch, visiting) {
-				ok = true
-			}
-		}
-		delete(visiting, n.ID)
-		subtreeMatch[n.ID] = ok
-		return ok
-	}
-	for _, r := range roots {
-		checkSub(r, map[string]bool{})
-	}
-
-	type treeRow struct {
-		node        model.MindmapNode
-		depth       int
-		hasChildren bool
-		collapsed   bool
-	}
-	var ordered []treeRow
-	visited := map[string]bool{}
-	var visit func(n model.MindmapNode, depth int)
-	visit = func(n model.MindmapNode, depth int) {
-		if visited[n.ID] {
-			return
-		}
-		visited[n.ID] = true
-		if q != "" || st.BadgeFilter != "all" {
-			if !subtreeMatch[n.ID] {
-				return
-			}
-		}
-		kids := childrenByParent[n.ID]
-		collapsed := st.CollapsedNodes[n.ID] && q == "" && st.BadgeFilter == "all"
-		ordered = append(ordered, treeRow{
-			node:        n,
-			depth:       depth,
-			hasChildren: len(kids) > 0,
-			collapsed:   collapsed,
-		})
-		if collapsed {
-			return
-		}
-		for _, ch := range kids {
-			visit(ch, depth+1)
-		}
-	}
-	for _, r := range roots {
-		visit(r, 0)
-	}
+	st.act = act
+	st.EnsureCanvasDefaults()
 
 	v.Column().Grow(1).FillHeight().Children(func() {
-		// Filter & collapse toolbar.
+		// Compact filter & layout toolbar.
 		v.Flow().PadX(18).PadY(8).Gap(8).Items(v.Center).Background(tok.CardAlt).Children(func() {
-			v.TextField(&st.SearchQuery, "筛选导图节点", "筛选节点标题或观点内容...").Width(240)
-			for _, flt := range []struct{ key, label string }{
-				{"all", "全部"},
-				{"verified_evidence", "可核验"},
-				{"needs_review", "待核对"},
-				{"unexamined_or_lexical_only", "待深读"},
-			} {
-				f := flt
-				if segBtn(tok, f.label, st.BadgeFilter == f.key) {
-					st.BadgeFilter = f.key
+			v.TextField(&st.SearchQuery, "筛选导图节点", "筛选节点标题或观点内容...").Width(210)
+			v.Row().Background(tok.Surface).Border(1, tok.BorderSub).Radius(7).Pad(2).Gap(2).Children(func() {
+				for _, flt := range []struct{ key, label string }{
+					{"all", "全部"},
+					{"verified_evidence", "可核验"},
+					{"needs_review", "待核对"},
+					{"unexamined_or_lexical_only", "待深读"},
+				} {
+					f := flt
+					if segBtn(tok, f.label, st.BadgeFilter == f.key) {
+						st.BadgeFilter = f.key
+						st.lastLayoutKey = ""
+					}
+				}
+			})
+			v.Row().Background(tok.Surface).Border(1, tok.BorderSub).Radius(7).Pad(2).Gap(2).Children(func() {
+				for _, lay := range []struct{ key, label string }{
+					{mmLayoutBalanced, "左右平衡"},
+					{mmLayoutRight, "向右逻辑图"},
+					{mmLayoutDown, "向下树状图"},
+				} {
+					l := lay
+					if segBtn(tok, l.label, st.LayoutMode == l.key) && st.LayoutMode != l.key {
+						st.LayoutMode = l.key
+						st.DragOffsets = map[string]gfx.Point{}
+						st.lastLayoutKey = ""
+						st.needFit = true
+					}
+				}
+			})
+			if v.Button(mmCrossModeLabel(st.CrossEdgeMode)).XSmall().Ghost().Tooltip("切换跨枝语义连线显示").Clicked() {
+				st.CrossEdgeMode = mmNextCrossMode(st.CrossEdgeMode)
+			}
+			if len(st.DragOffsets) > 0 {
+				if v.Button("还原排布").XSmall().Outline().Clicked() {
+					st.DragOffsets = map[string]gfx.Point{}
+					st.applyDragOffsets()
+					st.FitMindmapToCanvas()
 				}
 			}
 			v.Spacer()
 			if v.Button("全部展开").XSmall().Ghost().Clicked() {
 				clear(st.CollapsedNodes)
+				st.lastLayoutKey = ""
+				st.needFit = true
 			}
 			if v.Button("全部折叠").XSmall().Ghost().Clicked() {
-				for _, n := range mm.Nodes {
-					if len(childrenByParent[n.ID]) > 0 && n.ParentID != "" {
-						st.CollapsedNodes[n.ID] = true
-					}
-				}
+				st.ensureMindmapLayout(nil)
+				st.collapseAllBranches()
+			}
+			inspLbl := "收起详情"
+			if st.InspectorCollapsed {
+				inspLbl = "展开详情"
+			}
+			if v.Button(inspLbl).XSmall().Outline().Clicked() {
+				st.InspectorCollapsed = !st.InspectorCollapsed
 			}
 		})
 		v.Row().Height(1).FillWidth().Background(tok.BorderSub)
 
-		v.Scroll().Grow(1).FillHeight().Children(func() {
-			v.Column().Pad(18).Gap(8).Children(func() {
-				if len(ordered) == 0 {
-					v.Text("没有符合筛选条件的导图节点。").FontSize(12.5).Color(tok.TextMuted).Pad(12)
+		// Main split: XMind interactive canvas + collapsible right detail inspector.
+		v.Row().Grow(1).Height(0).FillWidth().Children(func() {
+			v.Column().Grow(1).FillHeight().Children(func() {
+				canvasBg := tok.Bg
+				if !tok.Dark {
+					canvasBg = gfx.RGB(250, 248, 243)
 				}
-				for _, tr := range ordered {
-					item := tr.node
-					selected := item.ID == st.SelectedNodeID
-					bg := tok.Card
-					border := tok.Border
-					if selected {
-						bg = tok.AccentSoft
-						border = tok.Accent
+				canvasBox := v.Control("单书思维导图画布", &st.handlers).
+					Background(canvasBg).
+					Clip().
+					Grow(1).
+					FillWidth().
+					Draw(func(dc *v.DrawContext) {
+						drawBookMindmapCanvas(dc, tok, st)
+					})
+				renderBookMindmapContextMenu(canvasBox, st, act)
+
+				v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+				// Compact native bottom canvas control bar.
+				v.Flow().Background(tok.CardAlt).PadX(14).PadY(6).Gap(6).Items(v.Center).Children(func() {
+					if v.Button("−").XSmall().Ghost().Tooltip("缩小画布 (-)").Clicked() {
+						st.ZoomMindmapAt(st.Zoom/1.18, st.canvasRect.X+st.canvasRect.Width*0.5, st.canvasRect.Y+st.canvasRect.Height*0.5)
 					}
-					bBg, bFg := mindmapBadgeColors(tok, item.Display.Group)
-					v.Key("mm:" + item.ID)
-					v.Row().PadSides(0, 0, 0, float32(tr.depth)*20).Children(func() {
-						row := v.Row().Grow(1).Background(bg).Border(1, border).Radius(8).PadX(10).PadY(9).Gap(8).Items(v.Start).Hit(v.ID(), item.Title).Children(func() {
-							if tr.hasChildren {
-								chev := "▾"
-								if tr.collapsed {
-									chev = "▸"
-								}
-								v.Key("mm-col:" + item.ID)
-								if v.Button(chev).XSmall().Ghost().Clicked() {
-									st.CollapsedNodes[item.ID] = !st.CollapsedNodes[item.ID]
-								}
-							}
-							v.Column().Gap(4).Grow(1).Shrink(1).Children(func() {
-								v.Flow().Gap(6).Items(v.Center).Children(func() {
-									if item.NodeKind == "structural_group" {
-										Pill("分组", tok.CardAlt, tok.TextMuted)
-									} else {
-										Pill(orDefault(item.Display.Label, "未标注"), bBg, bFg)
-									}
-									if len(item.UnitIDs) > 0 {
-										v.Text(fmt.Sprintf("%d 单元", len(item.UnitIDs))).FontSize(10.5).Color(tok.TextFaint)
-									}
-									if len(item.AnchorIDs) > 0 {
-										v.Text(fmt.Sprintf("%d 锚点", len(item.AnchorIDs))).FontSize(10.5).Color(tok.TextFaint)
-									}
-								})
-								v.Wrap(orDefault(item.Title, item.ID)).FontSize(13).Bold().Color(tok.Text)
-							})
-							if item.WikiSlug != "" && act.OnOpenWiki != nil {
-								if v.Button("笔记").XSmall().Outline().Clicked() {
-									act.OnOpenWiki(item.WikiSlug)
-								}
-							}
-							if len(item.AnchorIDs) > 0 && act.OnInspectAnchor != nil {
-								if v.Button("原典").XSmall().Ghost().Clicked() {
-									act.OnInspectAnchor(item.AnchorIDs[0])
-								}
-							}
-						})
-						if row.Clicked() {
-							st.SelectedNodeID = item.ID
-							if act.OnSelectNode != nil {
-								act.OnSelectNode(item)
-							}
+					if v.Button(fmt.Sprintf("%.0f%%", st.Zoom*100)).XSmall().Ghost().Tooltip("重置为 100%").Clicked() {
+						st.ResetMindmapTo100()
+					}
+					if v.Button("＋").XSmall().Ghost().Tooltip("放大画布 (+)").Clicked() {
+						st.ZoomMindmapAt(st.Zoom*1.18, st.canvasRect.X+st.canvasRect.Width*0.5, st.canvasRect.Y+st.canvasRect.Height*0.5)
+					}
+					if v.Button("适应画布").XSmall().Outline().Tooltip("适应全部节点 (0)").Clicked() {
+						st.FitMindmapToCanvas()
+					}
+					if v.Button("居中选中").XSmall().Ghost().Disabled(st.SelectedNodeID == "").Clicked() {
+						st.CenterMindmapOnNode(st.SelectedNodeID)
+					}
+					mmBtn := v.Button("小地图").XSmall()
+					if !st.MinimapHidden {
+						mmBtn = mmBtn.Secondary()
+					} else {
+						mmBtn = mmBtn.Ghost()
+					}
+					if mmBtn.Clicked() {
+						st.MinimapHidden = !st.MinimapHidden
+					}
+					v.Spacer()
+					v.Text("拖拽/双指平移 · 滚轮或 Cmd/Ctrl+双指缩放 · 拖动节点微调").FontSize(10.5).Color(tok.TextFaint)
+				})
+			})
+
+			if !st.InspectorCollapsed {
+				v.Row().Width(1).FillHeight().Background(tok.Border)
+				v.Column().Width(332).Shrink(0).FillHeight().Background(tok.Surface).Children(func() {
+					v.Row().PadX(14).PadY(10).Gap(8).Items(v.Center).Children(func() {
+						v.Text("节点详情与全部依据").FontSize(13).Bold().Color(tok.Text).Grow(1)
+						if v.Button("收起详情面板").Icon(IconClose).IconOnly().XSmall().Ghost().Clicked() {
+							st.InspectorCollapsed = true
 						}
 					})
-				}
-
-				// Contextual detail panel for the currently selected node:
-				// shows every bound EvidenceUnit, every AnchorID, and ONLY touching cross-branch edges.
-				if sel, ok := nodeByID[st.SelectedNodeID]; ok {
-					renderSelectedNodeDetail(tok, st, sel, nodeByID, act)
-				}
-			})
+					v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+					v.Scroll().Grow(1).FillHeight().Children(func() {
+						v.Column().Pad(14).Gap(10).Children(func() {
+							nodeMap := st.nodeByID
+							if len(nodeMap) == 0 && st.Mindmap != nil {
+								nodeMap = make(map[string]model.MindmapNode, len(st.Mindmap.Nodes))
+								for _, n := range st.Mindmap.Nodes {
+									nodeMap[n.ID] = n
+								}
+							}
+							if sel, ok := nodeMap[st.SelectedNodeID]; ok {
+								renderSelectedNodeDetail(tok, st, sel, nodeMap, act)
+							} else {
+								v.Wrap("点击画布任意节点，在此查看全部关联证据单元、原典锚点与跨枝关系。").FontSize(12).Color(tok.TextMuted)
+							}
+						})
+					})
+				})
+			}
 		})
 	})
 }
 
 func renderSelectedNodeDetail(tok Tokens, st *BookMindmapViewState, node model.MindmapNode, nodeByID map[string]model.MindmapNode, act BookMindmapActions) {
-	v.Column().Background(tok.Surface).Border(1, tok.Accent).Radius(10).Pad(16).Gap(10).Children(func() {
-		v.Row().Gap(8).Items(v.Center).Children(func() {
-			v.Text("节点详情与全部依据").FontSize(13.5).Bold().Color(tok.Text).Grow(1)
+	v.Column().Gap(10).Children(func() {
+		v.Flow().Gap(6).Items(v.Center).Children(func() {
+			if node.NodeKind == "structural_group" {
+				Pill("分组", tok.CardAlt, tok.TextMuted)
+			} else {
+				bBg, bFg := mindmapBadgeColors(tok, node.Display.Group)
+				Pill(orDefault(node.Display.Label, "未标注"), bBg, bFg)
+			}
 			if node.SectionID != "" && act.OnOpenReader != nil && st.BookID != "" {
 				if v.Button("跳转原文").XSmall().Outline().Clicked() {
 					act.OnOpenReader(st.BookID, node.SectionID)
@@ -593,7 +584,7 @@ func renderSelectedNodeDetail(tok Tokens, st *BookMindmapViewState, node model.M
 				}
 			}
 		})
-		v.Wrap(orDefault(node.Title, node.ID)).FontSize(12.5).Bold().Color(tok.Text)
+		v.Wrap(orDefault(node.Title, node.ID)).FontSize(13).Bold().Color(tok.Text)
 
 		if len(node.UnitIDs) > 0 {
 			v.Column().Gap(6).Children(func() {
@@ -620,6 +611,8 @@ func renderSelectedNodeDetail(tok Tokens, st *BookMindmapViewState, node model.M
 					}
 				}
 			})
+		} else {
+			v.Wrap("结构分组节点不直接绑定证据单元，可展开下方子节点核验具体依据。").FontSize(11.5).Color(tok.TextMuted)
 		}
 
 		if len(node.AnchorIDs) > 0 {
@@ -644,7 +637,7 @@ func renderSelectedNodeDetail(tok Tokens, st *BookMindmapViewState, node model.M
 				}
 			}
 			if len(touching) > 0 {
-				v.Column().Gap(4).Children(func() {
+				v.Column().Gap(5).Children(func() {
 					v.Text(fmt.Sprintf("相关跨枝关系（%d 条）", len(touching))).FontSize(11.5).Bold().Color(tok.TextMuted)
 					for i, e := range touching {
 						if i >= 12 {
@@ -659,14 +652,29 @@ func renderSelectedNodeDetail(tok Tokens, st *BookMindmapViewState, node model.M
 						}
 						targetTitle := targetID
 						if tn, ok := nodeByID[targetID]; ok {
-							targetTitle = TruncateLabel(tn.Title, 44)
+							targetTitle = TruncateLabel(tn.Title, 32)
 						}
 						v.Key("nde:" + e.ID)
 						v.Row().Gap(6).Items(v.Center).Children(func() {
 							Pill(EvidenceRelationLabel(e.Relation), tok.AccentSoft, tok.AccentText)
 							v.Text(dir).FontSize(11).Color(tok.TextFaint)
 							if v.Button(targetTitle).XSmall().Ghost().Clicked() {
+								// Expand collapsed ancestors so the target becomes visible and centered.
+								cur := targetID
+								for guard := 0; cur != "" && guard < 32; guard++ {
+									tn, ok := nodeByID[cur]
+									if !ok || tn.ParentID == "" || tn.ParentID == cur {
+										break
+									}
+									if st.CollapsedNodes[tn.ParentID] {
+										delete(st.CollapsedNodes, tn.ParentID)
+										st.lastLayoutKey = ""
+									}
+									cur = tn.ParentID
+								}
 								st.SelectedNodeID = targetID
+								st.ensureMindmapLayout(nil)
+								st.CenterMindmapOnNode(targetID)
 							}
 						})
 					}

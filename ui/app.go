@@ -1295,11 +1295,7 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 				a.inspectAnchor(anchorID)
 			},
 			OnSelectNode: func(node model.MindmapNode) {
-				if len(node.AnchorIDs) > 0 {
-					a.inspectAnchor(node.AnchorIDs[0])
-				} else if node.WikiSlug != "" {
-					a.openWikiPage(node.WikiSlug, true)
-				}
+				// Selecting a node updates the mindmap's right-side detail drawer without hijacking navigation.
 			},
 			OnSelectCell: func(cell model.MatrixCell) {
 				if len(cell.AnchorIDs) > 0 {
@@ -5874,11 +5870,7 @@ func (a *App) bookMindmapActions() views.BookMindmapActions {
 			a.inspectAnchor(anchorID)
 		},
 		OnSelectNode: func(node model.MindmapNode) {
-			if len(node.AnchorIDs) > 0 {
-				a.inspectAnchor(node.AnchorIDs[0])
-			} else if node.WikiSlug != "" {
-				a.openWikiPage(node.WikiSlug, true)
-			}
+			// Selecting a node updates the mindmap's right-side detail drawer without hijacking navigation.
 		},
 		OnSelectCell: func(cell model.MatrixCell) {
 			if len(cell.AnchorIDs) > 0 {

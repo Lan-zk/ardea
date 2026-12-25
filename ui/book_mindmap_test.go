@@ -165,7 +165,15 @@ func TestBookWorkbenchMindmapLensSyntopicalAndImpact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	for _, layout := range []string{"balanced", "right", "down"} {
+		a.m.reader.Mindmap.LayoutMode = layout
+		a.m.reader.Mindmap.CrossEdgeMode = "all"
+		repaint(t, a, d)
+	}
+	a.m.reader.Mindmap.InspectorCollapsed = true
+	a.m.reader.Mindmap.CrossEdgeMode = "off"
 	repaint(t, a, d)
+	a.m.reader.Mindmap.InspectorCollapsed = false
 	a.m.reader.Mindmap.SubMode = "matrix"
 	a.m.reader.Mindmap.SelectedCellKey = "主角为何离开港口？\x00第一幕"
 	repaint(t, a, d)

@@ -94,3 +94,51 @@
   - `ui.ContextMenuAt(target, &open, pt, body)`（`ui/facade.go`）能够基于已计算的窗口坐标展示菜单，但对于自绘 `ui.Control`（如知识地图画布），是否命中节点、区分“节点菜单”与“空白画布菜单”需在 `Handlers.Pointer` 中手动处理 `gfx.PointerButtonSecondary` 与坐标命中后再触发。
 - **Ardea 绕过方案**：
   - 在 `MapViewState.handlers.Pointer` 中拦截 `PointerButtonSecondary` + `PointerDown`，先做节点圆形碰撞检测 (`hitTestNode`) 再设置 `ctxMenuSlug` 与 `ctxMenuPos` 打开 `v.ContextMenuAt`。
+
+---
+
+## 4. 2D 交互画布与思维导图（XMind 级体验）
+
+### 4.1 macOS 触控板原生双指捏合缩放未接入，且缺少控件级 `Pinch` 回调
+- **现象与源码依据**：
+  - `app/app.go:280-285` 定义了窗口级 `app.Config.OnPinch`，但目前仅由 `app/touch.go:139-141`（Windows/Linux 触屏 `WM_POINTER`）触发。
+  - `internal/platform/darwin/native.m` 尚未实现 `magnifyWithEvent:`，因此 macOS 触控板双指捏合手势不会派发 `gfx.PinchEvent`。
+  - 控件级 `base/control.go:18-48` 的 `Handlers` 结构体仅含 `Key` / `Pointer` / `Scroll` / `Text`，缺少控件级 `Pinch` 回调。
+- **影响**：
+  - macOS 触控板无法像 XMind / Figma 一样在单书思维导图画布上原生双指捏合缩放。
+- **Ardea 绕过方案**：
+  - 在 `ui/views/book_mindmap_canvas.go` 的 `Scroll` 回调中区分 `ev.Precise` 与修饰键：精密触控板无修饰双指滑动平滑平移画布，`Cmd/Ctrl + 双指滑动` 或传统鼠标滚轮以光标为中心缩放，同时提供底部缩放控件（`−` / `百分比重置` / `＋` / `适应画布`）与快捷键 `+`/`-`/`0`。
+- **期望上游支持**：
+  - 在 macOS 后端接入 `magnifyWithEvent:` → `gfx.PinchEvent`，并在 `ui.Handlers` 中新增控件级 `Pinch func(gfx.PinchEvent) gfx.EventResult`。
+
+### 4.2 `gfx.Canvas` 缺少 2D 仿射变换矩阵栈与缩放容器内原生控件嵌入
+- **现象与源码依据**：
+  - `gfx/canvas.go` 无 `PushTransform(scale, translate)` / `PopTransform()` 变换栈。
+  - `gfx.Canvas.LabelQuad`（`gfx/quad.go`）仅 macOS 后端支持透视变形，Windows 会退回轴对齐绘制。
+  - 声明式控件（`ui.Button` / `ui.TextField`）无法放入缩放容器内跟随画布无级缩放。
+- **影响**：
+  - 思维导图节点卡片、折叠徽章、连线与文字必须全部通过 `gfx.Canvas` 原语自绘；若每帧按连续小数缩放字号直接重新换行，容易出现文本抖动和字形缓存膨胀。
+- **Ardea 绕过方案**：
+  - 在 `ui/views/book_mindmap_canvas.go` 中以世界坐标（`zoom = 1`）通过 `Canvas.WrapLines` 一次性测量并缓存多行排版结果；绘制期对缩放后字号按 `0.5pt` 量化，并启用缩放 LOD（`zoom < 0.42` 切紧凑单行/色块概览），右侧详情抽屉仍使用原生 Viva 控件。
+- **期望上游支持**：
+  - 为 `gfx.Canvas` 提供轻量的 2D 变换矩阵栈（至少包含平移与等比缩放）或 GPU 缩放层。
+
+### 4.3 `gfx.PointerCursor` 缺少开放抓手光标 (`PointerCursorGrab`)
+- **现象与源码依据**：
+  - `gfx/canvas.go:481-501` 的 `PointerCursor` 枚举仅提供 `PointerCursorHand` 与 `PointerCursorGrabbing`（握紧手），没有悬停在可拖拽空白画布上的张开抓手光标。
+- **影响**：
+  - 思维导图画布空闲悬停时无法原生显示“开放抓手”光标，仅能在拖拽过程中切为握紧手。
+- **Ardea 绕过方案**：
+  - 空闲空白画布使用 `PointerCursorDefault`，悬停可点击节点 / 折叠徽章 / 跨枝标签时切为 `PointerCursorHand`，拖动画布或拖动节点时动态切为 `PointerCursorGrabbing`。
+- **期望上游支持**：
+  - 新增 `gfx.PointerCursorGrab`，映射至各平台原生开放抓手光标（如 macOS `openHandCursor`）。
+
+### 4.4 缺少公开的 `gfx.Canvas` 离线矢量/位图导出 API
+- **现象与源码依据**：
+  - Viva 当前未公开将 `gfx.Canvas` 或自定义画布离线光栅化为 PNG 或导出 SVG 的 API。
+- **影响**：
+  - 思维导图无法直接将当前画布渲染结果另存为高清 PNG 或 SVG 图片。
+- **Ardea 绕过方案**：
+  - 继续通过纯 Go 导出器输出 Obsidian `.canvas` 与 Markmap `.markmap.md`（`internal/export/book_views.go`）；如需图片导出，后续可补纯 Go SVG 生成器。
+- **期望上游支持**：
+  - 提供离屏 `gfx.Canvas` 导出 PNG 或 SVG 的标准接口。
