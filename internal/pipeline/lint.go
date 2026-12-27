@@ -391,14 +391,32 @@ func (e *Engine) Lint(ctx context.Context, opts LintOptions) (*LintReport, error
 
 	if e.Meta != nil && e.Lib != nil {
 		cardsDir := filepath.Dir(e.Lib.CardsPath(""))
-		entries, dErr := os.ReadDir(cardsDir)
-		if dErr != nil && !os.IsNotExist(dErr) {
+		st, statErr := os.Stat(cardsDir)
+		var entries []os.DirEntry
+		var dErr error
+		if statErr != nil && !os.IsNotExist(statErr) {
 			addIssue(LintIssue{
 				Severity: "warning", Kind: "card_read_error",
 				File:    filepath.Join("build", "cards"),
-				Message: fmt.Sprintf("读取节卡片目录失败：%v", dErr),
+				Message: fmt.Sprintf("读取节卡片目录失败：%v", statErr),
 			})
-		} else if dErr == nil && len(entries) > 0 {
+		} else if statErr == nil && !st.IsDir() {
+			addIssue(LintIssue{
+				Severity: "warning", Kind: "card_read_error",
+				File:    filepath.Join("build", "cards"),
+				Message: fmt.Sprintf("读取节卡片目录失败：%s 不是目录", cardsDir),
+			})
+		} else if statErr == nil {
+			entries, dErr = os.ReadDir(cardsDir)
+			if dErr != nil {
+				addIssue(LintIssue{
+					Severity: "warning", Kind: "card_read_error",
+					File:    filepath.Join("build", "cards"),
+					Message: fmt.Sprintf("读取节卡片目录失败：%v", dErr),
+				})
+			}
+		}
+		if statErr == nil && st.IsDir() && dErr == nil && len(entries) > 0 {
 			allCards, cErr := e.readCards(ctx)
 			if cErr != nil {
 				addIssue(LintIssue{

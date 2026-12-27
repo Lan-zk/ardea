@@ -20,6 +20,7 @@ func TestRejectFutureRevisionsVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer svc.Close()
 	path := filepath.Join(libDir, "build", "revisions.json")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)

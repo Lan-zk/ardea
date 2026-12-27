@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 )
 
@@ -27,9 +28,14 @@ func archiveSource(lib *Library, srcPath, expected, ext string) (string, string,
 	if err != nil {
 		return "", "", "", err
 	}
-	defer os.Remove(tmp.Name())
+	tmpRemoved := false
+	defer func() {
+		if !tmpRemoved {
+			_ = os.Remove(tmp.Name())
+		}
+	}()
 	h := sha256.New()
-	if _, err = io.Copy(io.MultiWriter(tmp, h), src); err == nil {
+	if _, err = io.Copy(io.MultiWriter(tmp, h), src); err == nil && runtime.GOOS != "windows" {
 		err = tmp.Chmod(0444)
 	}
 	if closeErr := tmp.Close(); err == nil {
@@ -47,12 +53,19 @@ func archiveSource(lib *Library, srcPath, expected, ext string) (string, string,
 		return "", "", "", err
 	}
 	// Publish a complete immutable copy without replacing a concurrent writer.
+	// On Windows, unlinking a read-only hard link via os.Remove clears
+	// FILE_ATTRIBUTE_READONLY on the shared file record, so remove tmp first
+	// and mark dst read-only afterward.
 	if err = os.Link(tmp.Name(), dst); err != nil {
 		if !os.IsExist(err) {
 			return "", "", "", err
 		}
+		if runtime.GOOS == "windows" {
+			_ = os.Remove(tmp.Name())
+			tmpRemoved = true
+		}
 		info, e := os.Lstat(dst)
-		if e != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0444 {
+		if e != nil || !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm() != 0444) {
 			return "", "", "", fmt.Errorf("invalid archive entry %s", dst)
 		}
 		existingFile, e := os.Open(dst)
@@ -67,6 +80,15 @@ func archiveSource(lib *Library, srcPath, expected, ext string) (string, string,
 		}
 		if got := fmt.Sprintf("%x", eh.Sum(nil)); got != sum {
 			return "", "", "", fmt.Errorf("corrupted archive entry %s: sha256 %s != %s", dst, got, sum)
+		}
+		if runtime.GOOS == "windows" && info.Mode().Perm() != 0444 {
+			_ = os.Chmod(dst, 0444)
+		}
+	} else if runtime.GOOS == "windows" {
+		_ = os.Remove(tmp.Name())
+		tmpRemoved = true
+		if err = os.Chmod(dst, 0444); err != nil {
+			return "", "", "", err
 		}
 	}
 	return sum, dst, "b_" + sum[:12], nil

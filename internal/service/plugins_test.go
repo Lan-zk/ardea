@@ -43,7 +43,7 @@ json.dump(dict(protocol_version=1,blocks=[dict(kind="paragraph",locations=[dict(
 	phaseCheck(t, err)
 	data, err := os.ReadFile(marker)
 	phaseCheck(t, err)
-	if len(reports) != 1 || !reports[0].OK || !reports[0].DigitalOK || !reports[0].ScanOK || string(data) != "Ardea Doctor Digital Sample\nSCAN TEST\n" {
+	if len(reports) != 1 || !reports[0].OK || !reports[0].DigitalOK || !reports[0].ScanOK || strings.ReplaceAll(string(data), "\r\n", "\n") != "Ardea Doctor Digital Sample\nSCAN TEST\n" {
 		t.Fatal(reports, string(data))
 	}
 }
@@ -87,7 +87,7 @@ json.dump({"protocol_version": 1, "blocks": [{"kind": "paragraph", "raw_text": "
 	}
 	formats, err := os.ReadFile(marker)
 	phaseCheck(t, err)
-	if string(formats) != "docx\n" {
+	if strings.ReplaceAll(string(formats), "\r\n", "\n") != "docx\n" {
 		t.Fatalf("unexpected fixture calls: %q", formats)
 	}
 }

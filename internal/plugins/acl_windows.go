@@ -8,6 +8,35 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+type tokenOwnerInfo struct {
+	Owner *windows.SID
+}
+
+func processTokenOwners() (userSID *windows.SID, ownerSID *windows.SID, err error) {
+	tok := windows.GetCurrentProcessToken()
+	user, err := tok.GetTokenUser()
+	if err != nil {
+		return nil, nil, err
+	}
+	userSID = user.User.Sid
+	var n uint32
+	if err := windows.GetTokenInformation(tok, windows.TokenOwner, nil, 0, &n); err != nil && err != windows.ERROR_INSUFFICIENT_BUFFER {
+		return userSID, nil, err
+	}
+	if n > 0 {
+		buf := make([]byte, n)
+		if err := windows.GetTokenInformation(tok, windows.TokenOwner, &buf[0], n, &n); err != nil {
+			return userSID, nil, err
+		}
+		ownerSID = (*tokenOwnerInfo)(unsafe.Pointer(&buf[0])).Owner
+	}
+	return userSID, ownerSID, nil
+}
+
+func isProcessOwner(owner, userSID, ownerSID *windows.SID) bool {
+	return owner != nil && (userSID.Equals(owner) || (ownerSID != nil && ownerSID.Equals(owner)))
+}
+
 func checkPrivate(path string, dir, created bool) error {
 	st, err := os.Lstat(path)
 	if err != nil {
@@ -21,11 +50,10 @@ func checkPrivate(path string, dir, created bool) error {
 	if err != nil || attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 || st.IsDir() != dir || (!dir && !st.Mode().IsRegular()) {
 		return fmt.Errorf("unsafe plugin storage object")
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	sid, ownerSID, err := processTokenOwners()
 	if err != nil {
 		return err
 	}
-	sid := user.User.Sid
 	if created {
 		flags := ""
 		if dir {
@@ -48,7 +76,7 @@ func checkPrivate(path string, dir, created bool) error {
 		return err
 	}
 	owner, _, err := sd.Owner()
-	if err != nil || owner == nil || !sid.Equals(owner) {
+	if err != nil || !isProcessOwner(owner, sid, ownerSID) {
 		return fmt.Errorf("unsafe plugin storage owner")
 	}
 	acl, _, err := sd.DACL()
@@ -75,12 +103,12 @@ func checkStoreRoot(path string) error {
 	if err != nil {
 		return err
 	}
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	userSID, ownerSID, err := processTokenOwners()
 	if err != nil {
 		return err
 	}
 	owner, _, err := sd.Owner()
-	if err != nil || owner == nil || !user.User.Sid.Equals(owner) {
+	if err != nil || !isProcessOwner(owner, userSID, ownerSID) {
 		return fmt.Errorf("unsafe plugin store owner")
 	}
 	return nil

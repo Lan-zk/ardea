@@ -48,12 +48,16 @@ jobs:
           if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
 
       - name: Vet
+        shell: bash
         run: |
+          set -euo pipefail
           go vet ./...
           go vet -tags dev ./...
 
       - name: Test
+        shell: bash
         run: |
+          set -euo pipefail
           go test ./... -count=1
           go test -tags dev ./internal/buildinfo -count=1
 
@@ -72,8 +76,8 @@ jobs:
 
       - name: Build desktop (Windows amd64, CGO_ENABLED=0)
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: CGO_ENABLED=0 go build -ldflags "-H=windowsgui" -o "$env:RUNNER_TEMP\ardea-desktop.exe" ./cmd/ardea-desktop
+        shell: bash
+        run: CGO_ENABLED=0 go build -ldflags "-H=windowsgui" -o "$RUNNER_TEMP/ardea-desktop.exe" ./cmd/ardea-desktop
 
       - name: Build desktop (Linux amd64, CGO_ENABLED=0)
         if: runner.os == 'Linux'

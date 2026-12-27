@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -324,6 +325,9 @@ func TestConfigAndErrors(t *testing.T) {
 }
 
 func TestUnixSocket(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix domain socket chmod/stat test is unix-only")
+	}
 	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	// Keep the path below sockaddr_un's length limit on macOS.
 	root, err := os.MkdirTemp("/tmp", "ardea-")

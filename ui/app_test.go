@@ -11,9 +11,11 @@ import (
 	"image/color"
 	"image/png"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -547,7 +549,7 @@ func TestCrossPlatformTitlebarAndWindowControls(t *testing.T) {
 			checkLayoutZero(t, d, fmt.Sprintf("win-%dx%d-sb-%v", sz.w, sz.h, sb))
 			snap := d.Snapshot()
 			for _, h := range snap.Hits {
-				if h.MovesWindow || h.Bounds.Y >= 40 {
+				if h.MovesWindow || h.Bounds.Y >= 40 || isWindowControlHit(h) {
 					continue
 				}
 				if h.Bounds.X+h.Bounds.Width > float32(sz.w)-138+0.5 {
@@ -659,9 +661,24 @@ func TestMinWindowSizeZeroLayoutIssues(t *testing.T) {
 	}
 }
 
+func isWindowControlHit(h gfx.Hit) bool {
+	if h.Bounds.Y >= 40 {
+		return false
+	}
+	switch h.Label {
+	case "最小化", "最大化", "还原", "关闭":
+		return true
+	default:
+		return false
+	}
+}
+
 func findHitByLabel(d *app.Driver, label string) (gfx.Hit, bool) {
 	snap := d.Snapshot()
 	for i := len(snap.Hits) - 1; i >= 0; i-- {
+		if isWindowControlHit(snap.Hits[i]) {
+			continue
+		}
 		if snap.Hits[i].Label == label && !snap.Hits[i].ID.IsZero() {
 			return snap.Hits[i], true
 		}
@@ -2467,8 +2484,105 @@ with open(request["output_path"], "w", encoding="utf-8") as f:
     json.dump({"protocol_version": 1, "diagnostics": {"page_count": 1}, "blocks": blocks}, f)
 `
 
+var (
+	phase4PluginOnce sync.Once
+	phase4PluginName string
+	phase4PluginBody []byte
+	phase4PluginErr  error
+)
+
+func phase4PluginEntry(t *testing.T) (string, []byte) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return "bin/parser", []byte(phase4OCRPluginScript)
+	}
+	phase4PluginOnce.Do(func() {
+		dir, err := os.MkdirTemp("", "ardea-phase4-plugin-*")
+		if err != nil {
+			phase4PluginErr = err
+			return
+		}
+		defer os.RemoveAll(dir)
+		srcPath := filepath.Join(dir, "main.go")
+		exePath := filepath.Join(dir, "parser.exe")
+		const src = `package main
+
+import (
+	"encoding/json"
+	"os"
+)
+
+func main() {
+	var reqPath string
+	for i, arg := range os.Args {
+		if arg == "--request" && i+1 < len(os.Args) {
+			reqPath = os.Args[i+1]
+			break
+		}
+	}
+	if reqPath == "" {
+		os.Stderr.WriteString("missing --request\n")
+		os.Exit(1)
+	}
+	raw, err := os.ReadFile(reqPath)
+	if err != nil {
+		os.Stderr.WriteString(err.Error() + "\n")
+		os.Exit(1)
+	}
+	var req struct {
+		OutputPath string ` + "`json:\"output_path\"`" + `
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		os.Stderr.WriteString(err.Error() + "\n")
+		os.Exit(1)
+	}
+	out := map[string]any{
+		"protocol_version": 1,
+		"diagnostics":      map[string]any{"page_count": 1},
+		"blocks": []map[string]any{
+			{"kind": "heading", "raw_text": "OCR Chapter", "heading_level": 1},
+			{"kind": "paragraph", "locations": []map[string]any{{"page_index": 1}}, "raw_text": "SCAN TEST restored text from a scanned page with enough surrounding words to verify the candidate quality."},
+			{"kind": "paragraph", "locations": []map[string]any{{"page_index": 1}}, "raw_text": "A further paragraph of freshly recovered OCR prose that lengthens the candidate beyond the original digital baseline."},
+		},
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		os.Stderr.WriteString(err.Error() + "\n")
+		os.Exit(1)
+	}
+	if err := os.WriteFile(req.OutputPath, data, 0o644); err != nil {
+		os.Stderr.WriteString(err.Error() + "\n")
+		os.Exit(1)
+	}
+}
+`
+		if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+			phase4PluginErr = err
+			return
+		}
+		cmd := exec.Command("go", "build", "-o", exePath, srcPath)
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			phase4PluginErr = fmt.Errorf("build phase4 test plugin: %w: %s", err, out)
+			return
+		}
+		body, err := os.ReadFile(exePath)
+		if err != nil {
+			phase4PluginErr = err
+			return
+		}
+		phase4PluginName = "bin/parser.exe"
+		phase4PluginBody = body
+	})
+	if phase4PluginErr != nil {
+		t.Fatal(phase4PluginErr)
+	}
+	return phase4PluginName, phase4PluginBody
+}
+
 func writePhase4PluginPackage(t *testing.T, dir, id, name, version string) string {
 	t.Helper()
+	entry, body := phase4PluginEntry(t)
 	pkgPath := filepath.Join(dir, id+"-"+version+".ardea-plugin")
 	f, err := os.Create(pkgPath)
 	if err != nil {
@@ -2488,9 +2602,9 @@ capabilities=["ocr", "text"]
 processing="local"
 timeout_sec=30
 [targets.%s-%s]
-entry="bin/parser"
-`, id, name, version, runtime.GOOS, runtime.GOARCH)
-	add := func(path, body string, mode os.FileMode) {
+entry=%q
+`, id, name, version, runtime.GOOS, runtime.GOARCH, entry)
+	add := func(path string, body []byte, mode os.FileMode) {
 		t.Helper()
 		h := &zip.FileHeader{Name: path, Method: zip.Deflate}
 		h.SetMode(mode)
@@ -2498,12 +2612,12 @@ entry="bin/parser"
 		if err != nil {
 			t.Fatalf("zip entry %s: %v", path, err)
 		}
-		if _, err := w.Write([]byte(body)); err != nil {
+		if _, err := w.Write(body); err != nil {
 			t.Fatalf("write zip entry %s: %v", path, err)
 		}
 	}
-	add("plugin.toml", manifest, 0o644)
-	add("bin/parser", phase4OCRPluginScript, 0o755)
+	add("plugin.toml", []byte(manifest), 0o644)
+	add(entry, body, 0o755)
 	if err := zw.Close(); err != nil {
 		t.Fatalf("close plugin zip: %v", err)
 	}
@@ -3043,6 +3157,7 @@ func phase4ConfirmGrant(t *testing.T, a *App, d *app.Driver, wantMessage string)
 
 func writePhaseS2SettingsPluginPackage(t *testing.T, dir, id, name, version string) string {
 	t.Helper()
+	entry, body := phase4PluginEntry(t)
 	pkgPath := filepath.Join(dir, id+"-"+version+".ardea-plugin")
 	f, err := os.Create(pkgPath)
 	if err != nil {
@@ -3111,9 +3226,9 @@ group="高级"
 path_kind="dir"
 
 [targets.%s-%s]
-entry="bin/parser"
-`, id, name, version, runtime.GOOS, runtime.GOARCH)
-	add := func(path, body string, mode os.FileMode) {
+entry=%q
+`, id, name, version, runtime.GOOS, runtime.GOARCH, entry)
+	add := func(path string, body []byte, mode os.FileMode) {
 		t.Helper()
 		h := &zip.FileHeader{Name: path, Method: zip.Deflate}
 		h.SetMode(mode)
@@ -3121,12 +3236,12 @@ entry="bin/parser"
 		if err != nil {
 			t.Fatalf("zip entry %s: %v", path, err)
 		}
-		if _, err := w.Write([]byte(body)); err != nil {
+		if _, err := w.Write(body); err != nil {
 			t.Fatalf("write zip entry %s: %v", path, err)
 		}
 	}
-	add("plugin.toml", manifest, 0o644)
-	add("bin/parser", phase4OCRPluginScript, 0o755)
+	add("plugin.toml", []byte(manifest), 0o644)
+	add(entry, body, 0o755)
 	if err := zw.Close(); err != nil {
 		t.Fatalf("close plugin zip: %v", err)
 	}

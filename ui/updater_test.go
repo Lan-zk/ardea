@@ -15,12 +15,20 @@ import (
 	"github.com/vivaui/viva/update"
 )
 
+func testUpdateFormat() (string, string) {
+	if runtime.GOOS == "linux" {
+		return update.FormatTarGz, ".tar.gz"
+	}
+	return update.FormatZIP, ".zip"
+}
+
 func TestNewUpdateClientChecksSignedFeed(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("GenerateKey: %v", err)
 	}
 	pubB64 := base64.StdEncoding.EncodeToString(pub)
+	fmtKind, ext := testUpdateFormat()
 
 	var srvURL string
 	feed := update.Feed{
@@ -33,8 +41,8 @@ func TestNewUpdateClientChecksSignedFeed(t *testing.T) {
 				{
 					OS:     runtime.GOOS,
 					Arch:   runtime.GOARCH,
-					Format: update.FormatZIP,
-					URL:    "https://example.com/ardea.zip",
+					Format: fmtKind,
+					URL:    "https://example.com/ardea" + ext,
 					Size:   1024,
 					SHA256: "0000000000000000000000000000000000000000000000000000000000000000",
 				},

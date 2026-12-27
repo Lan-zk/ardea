@@ -321,9 +321,10 @@ jobs:
 
       - name: Generate and verify SHA256SUMS.txt
         run: |
-          (cd desktop-dist && sha256sum *) > SHA256SUMS.txt
-          (cd cli-dist && sha256sum *) >> SHA256SUMS.txt
-          sha256sum -c SHA256SUMS.txt
+          mkdir -p checksum-stage
+          cp desktop-dist/* cli-dist/* checksum-stage/
+          (cd checksum-stage && sha256sum * > ../SHA256SUMS.txt && sha256sum -c ../SHA256SUMS.txt)
+          rm -rf checksum-stage
           cat SHA256SUMS.txt
 
       - name: Generate signed Viva feeds (GitHub + CNB)

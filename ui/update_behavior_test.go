@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -42,6 +43,10 @@ func newSignedUpdateFeed(t *testing.T, version, channel, archiveName string) *si
 	}
 	archive := []byte("ardea-test-archive-" + version)
 	sum := sha256.Sum256(archive)
+	fmtKind, ext := testUpdateFormat()
+	if strings.HasSuffix(archiveName, ".zip") {
+		archiveName = strings.TrimSuffix(archiveName, ".zip") + ext
+	}
 	feed := update.Feed{
 		Schema:  update.SchemaVersion,
 		App:     AppBundleID,
@@ -52,7 +57,7 @@ func newSignedUpdateFeed(t *testing.T, version, channel, archiveName string) *si
 			Assets: []update.Asset{{
 				OS:     runtime.GOOS,
 				Arch:   runtime.GOARCH,
-				Format: update.FormatZIP,
+				Format: fmtKind,
 				URL:    "https://example.com/" + archiveName,
 				Size:   int64(len(archive)),
 				SHA256: hex.EncodeToString(sum[:]),
@@ -151,7 +156,7 @@ func (tr *hostRewriteTransport) RoundTrip(req *http.Request) (*http.Response, er
 		case strings.HasSuffix(req.URL.Path, ".sig"):
 			clone.URL.Path = "/latest.json.sig"
 		default:
-			clone.URL.Path = "/ardea-0.2.0.zip"
+			clone.URL.Path = "/" + path.Base(req.URL.Path)
 		}
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()

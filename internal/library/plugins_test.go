@@ -77,6 +77,8 @@ func TestMachinePluginsAtomicRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Force Windows lazy loadFileId before atomic replacement removes the original path.
+	_ = os.SameFile(before, before)
 	if err := SaveMachinePlugins(path, cfg); err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -106,7 +107,7 @@ func TestDiscoverAndApplyMagpie(t *testing.T) {
 	if err != nil {
 		t.Fatalf("missing credentials file: %v", err)
 	}
-	if credInfo.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && credInfo.Mode().Perm() != 0o600 {
 		t.Fatalf("credentials file mode = %o, want 0600", credInfo.Mode().Perm())
 	}
 	rawCreds, err := os.ReadFile(credPath)
