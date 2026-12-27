@@ -661,7 +661,7 @@ func renderOrganizeModal(tok Tokens, st *LibraryViewState, act LibraryActions) {
 			v.Wrap("整理对象：" + targetLabel).FontSize(13).Bold().Color(tok.Text)
 			if !st.HasModels {
 				v.Column().Background(tok.WarnBg).Border(1, tok.WarnFg).Radius(8).Pad(10).Gap(6).Children(func() {
-					v.Wrap("尚未配置完整的对话模型与语义向量模型，无法开始 AI 整理。").FontSize(12).Color(tok.WarnFg)
+					v.Wrap("尚未配置对话模型，无法开始 AI 整理。").FontSize(12).Color(tok.WarnFg)
 					if act.OnOpenModelSettings != nil {
 						if v.Button("前往配置 AI 模型").XSmall().Outline().Clicked() {
 							open = false

@@ -194,7 +194,7 @@ func TestWorkbenchCompletenessWikiOutputsInspectorReaderHealthThread(t *testing.
 	a.m.thread.Scope = model.Scope{}
 	a.persistCurrentThreadContext()
 	prov := &costingMockProvider{}
-	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Vector, prov, a.svc.Budget)
+	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, prov, a.svc.Budget)
 	a.sendThreadQueryAsync("初始提问", "chat", "custom-model-a", "")
 	a.bgWG.Wait()
 	a.onWake()
@@ -230,10 +230,6 @@ func (p *costingMockProvider) ChatText(ctx context.Context, req llm.ChatRequest)
 
 func (p *costingMockProvider) ChatJSON(ctx context.Context, req llm.ChatRequest, target any) (*llm.ChatResponse, error) {
 	return &llm.ChatResponse{Content: "{}"}, nil
-}
-
-func (p *costingMockProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	return nil, nil
 }
 
 func (p *costingMockProvider) EstimateCost(model string, promptTokens, completionTokens int) float64 {

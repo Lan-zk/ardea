@@ -33,7 +33,6 @@ import (
 
 func setupTestDesktopApp(t *testing.T) (*App, string) {
 	t.Helper()
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
 	t.Setenv("OPENAI_API_KEY", "sk-secret-must-not-leak")
 
 	root := t.TempDir()
@@ -127,7 +126,7 @@ func setupTestDesktopApp(t *testing.T) (*App, string) {
 		t.Fatalf("SaveWorkspaceData: %v", err)
 	}
 
-	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, svc.Budget)
+	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Provider, svc.Budget)
 	a := NewApp(svc, eng)
 	a.m.statePath = filepath.Join(root, "desktop.json")
 	t.Cleanup(func() { _ = a.Close() })
@@ -280,8 +279,6 @@ func TestDesktopAllViewsAndInteractions(t *testing.T) {
 	}
 	a.m.settings.ChatProvider = "openai"
 	a.m.settings.ChatModel = "gpt-4o"
-	a.m.settings.EmbedProvider = "openai"
-	a.m.settings.EmbedModel = "text-embedding-3-small"
 	a.saveSettingsConfig()
 	tomlBytes, err := os.ReadFile(filepath.Join(libDir, "ardea.toml"))
 	if err != nil {
@@ -307,7 +304,6 @@ func TestDesktopAllViewsAndInteractions(t *testing.T) {
 }
 
 func BenchmarkWarmMap(b *testing.B) {
-	b.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
 	dir := b.TempDir()
 	b.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(dir, "plugins.toml"))
 	_, _ = library.Init(dir)
@@ -316,7 +312,7 @@ func BenchmarkWarmMap(b *testing.B) {
 		b.Fatalf("service.Open: %v", err)
 	}
 	defer svc.Close()
-	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, svc.Budget)
+	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Provider, svc.Budget)
 	a := NewApp(svc, eng)
 	a.m.active = "map"
 	a.m.mapState.Nodes = []views.MapNode{
@@ -1045,12 +1041,9 @@ func TestSaveConfigNeverPersistsEnvAPIKey(t *testing.T) {
 		t.Fatalf("expected runtime key from env, got %q", a.svc.Lib.Config.LLM.APIKey)
 	}
 	a.m.settings.ChatAPIKey = ""
-	a.m.settings.EmbedAPIKey = ""
 	a.m.settings.ChatProvider = "openai-compatible"
 	a.m.settings.ChatBaseURL = "https://example.invalid/v1"
 	a.m.settings.ChatModel = "gpt-test"
-	a.m.settings.EmbedProvider = "local"
-	a.m.settings.EmbedModel = "ardea-local-hash-v1"
 	a.saveParserPolicy(model.ParsersConfig{OCRFallback: "auto"})
 	a.saveSettingsConfig()
 
@@ -1120,7 +1113,7 @@ func TestReindexRebuildsEngine(t *testing.T) {
 		t.Fatal("expected engine before reindex")
 	}
 	a.m.toasts = v.Toaster{}
-	a.runReindexAsync(false)
+	a.runReindexAsync()
 	a.bgWG.Wait()
 	a.onWake()
 
@@ -1140,31 +1133,16 @@ func TestReindexRebuildsEngine(t *testing.T) {
 
 func TestReindexFailureReportsRealErrorInsteadOfCanceled(t *testing.T) {
 	a, _ := setupTestDesktopApp(t)
-	if len(a.m.library.Books) == 0 {
-		t.Fatal("expected sample book")
-	}
-	bookID := a.m.library.Books[0].ID
-	secs, err := a.svc.Meta.ListSections(context.Background(), bookID, "")
-	if err != nil || len(secs) == 0 {
-		t.Fatalf("ListSections: %v", err)
-	}
-	bk, err := a.svc.Meta.GetBook(context.Background(), bookID)
-	if err != nil {
+	mapPath := filepath.Join(a.svc.Lib.Root, "build", "map.json")
+	if err := os.MkdirAll(filepath.Dir(mapPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Write a valid card so Reindex attempts rebuildVectors, which fails when ARDEA_ALLOW_LOCAL_EMBED=0.
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "0")
-	cardsPath := a.svc.Lib.CardsPath(bookID)
-	if err := os.MkdirAll(filepath.Dir(cardsPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	line := fmt.Sprintf(`{"card_id":"c1","book_id":%q,"revision_id":%q,"section_id":%q,"summary":"摘要"}`+"\n", bookID, bk.ActiveRevID, secs[0].SectionID)
-	if err := os.WriteFile(cardsPath, []byte(line), 0o644); err != nil {
+	if err := os.WriteFile(mapPath, []byte("{corrupt-map-json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	a.m.toasts = v.Toaster{}
-	a.runReindexAsync(false)
+	a.runReindexAsync()
 	a.bgWG.Wait()
 	a.onWake()
 
@@ -1407,10 +1385,12 @@ func (f *wave4bFakeProvider) ChatText(ctx context.Context, req llm.ChatRequest) 
 }
 
 func (f *wave4bFakeProvider) ChatJSON(ctx context.Context, req llm.ChatRequest, target any) (*llm.ChatResponse, error) {
-	return nil, errors.New("offline test provider")
-}
-
-func (f *wave4bFakeProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
+	if req.SchemaName == "search_term_expansion" && f.answer != "" {
+		if err := json.Unmarshal([]byte(f.answer), target); err != nil {
+			return nil, err
+		}
+		return &llm.ChatResponse{Content: f.answer, Model: req.Model}, nil
+	}
 	return nil, errors.New("offline test provider")
 }
 
@@ -1534,7 +1514,7 @@ func TestWave4BOutputExportAndStructuredQA(t *testing.T) {
 	longLine := "这是完整保留的第一条长要点，用于验证结构化产出不再被截断为六十四字符，并且完整保留立场限定、限定条件、原典出处与论证细节，确保导出后仍然可以直接用于汇报与复核。"
 	answer := "## 溯源原则\n\n" + longLine + "[^" + citeID + "]\n第二行补充说明。\n\n## 工程保障\n\n第三条完整要点同样不截断。\n"
 	fake := &wave4bFakeProvider{answer: answer}
-	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, nil, nil, fake, a.svc.Budget)
+	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, nil, fake, a.svc.Budget)
 	a.m.thread.ThreadID = "th-1"
 	a.m.thread.Title = "原典溯源机制"
 	a.sendThreadQueryAsync("请整理原典溯源机制", "ppt", "fake-model", "")
@@ -3955,11 +3935,47 @@ func TestWaveS2SearchDiscoveryView(t *testing.T) {
 		t.Fatalf("palette search row should open search view, active=%q query=%q", a.m.active, a.m.search.Query)
 	}
 	checkLayoutZero(t, d, "search-empty")
-	for _, chip := range []string{"全部", "原典段落", "Wiki", "书目", "问答与产出", "批注"} {
+	for _, chip := range []string{"AI 扩词", "全部", "原典段落", "Wiki", "书目", "问答与产出", "批注"} {
 		if !hasHitLabel(d, chip) {
-			t.Fatalf("search view missing filter chip %q", chip)
+			t.Fatalf("search view missing filter/toggle chip %q", chip)
 		}
 	}
+	if a.m.search.SearchExpand {
+		t.Fatal("SearchExpand must default to false for instant offline lexical search")
+	}
+
+	// Verify AI 扩词 toggle wires SearchExpand into storage.SearchQuery{Expand: true}.
+	origProv := a.svc.Provider
+	a.svc.Provider = &wave4bFakeProvider{answer: `{"terms":["原典溯源"]}`}
+	a.m.search.Query = "citation-fidelity"
+	a.runSearch("citation-fidelity")
+	for _, h := range a.m.search.Hits {
+		if h.Kind == "passage" {
+			t.Fatalf("did not expect offline lexical passage hit for unindexed English query, got %+v", h)
+		}
+	}
+	repaint(t, a, d)
+	clickHitLabel(t, d, "AI 扩词")
+	repaint(t, a, d)
+	if !a.m.search.SearchExpand {
+		t.Fatal("expected SearchExpand=true after clicking AI 扩词")
+	}
+	sawExpandedPassage := false
+	for _, h := range a.m.search.Hits {
+		if h.Kind == "passage" {
+			sawExpandedPassage = true
+			break
+		}
+	}
+	if !sawExpandedPassage {
+		t.Fatalf("expected expanded passage hit when SearchExpand=true, got %+v", a.m.search.Hits)
+	}
+	clickHitLabel(t, d, "AI 扩词")
+	repaint(t, a, d)
+	if a.m.search.SearchExpand {
+		t.Fatal("expected SearchExpand=false after toggling AI 扩词 off")
+	}
+	a.svc.Provider = origProv
 
 	// Search through the search field / button.
 	a.m.search.Query = "原典溯源"

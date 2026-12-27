@@ -1327,10 +1327,7 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 				a.cancelBuild()
 			},
 			OnReindex: func() {
-				a.runReindexAsync(false)
-			},
-			OnReembed: func() {
-				a.runReindexAsync(true)
+				a.runReindexAsync()
 			},
 			OnRunLint: func() {
 				a.runLintAsync()
@@ -1635,6 +1632,21 @@ func (a *App) drawMainWorkspace(tok views.Tokens) {
 			OnInstallUpdate: func() {
 				a.DownloadAndInstallUpdateAsync()
 			},
+			OnSetUpdateSource: func(source string) {
+				a.SetUpdateSource(source)
+			},
+			OnSetAutoCheckUpdates: func(enabled bool) {
+				a.SetAutoCheckUpdates(enabled)
+			},
+			OnSkipUpdate: func() {
+				a.SkipAvailableUpdate()
+			},
+			OnCancelUpdateDownload: func() {
+				a.CancelUpdateDownload()
+			},
+			OnOpenUpdateNotes: func() {
+				a.OpenUpdateNotes()
+			},
 			OnSavePageType: func(pt model.PageTypeSchema) {
 				a.savePageTypeSchema(pt)
 			},
@@ -1846,17 +1858,6 @@ func (a *App) drawStatusBar(tok views.Tokens) {
 	}
 	v.Row().Height(28).Background(tok.Rail).PadX(12).Gap(10).Items(v.Center).Children(func() {
 		v.Text(summary).FontSize(11).Color(tok.TextMuted)
-		if !a.m.health.VectorOK {
-			v.Row().Width(1).Height(12).Background(tok.Border)
-			v.Key("vec-alert")
-			vecRow := v.Row().Background(tok.WarnBg).Radius(999).PadX(8).PadY(2).Gap(5).Items(v.Center).Hit(v.ID(), "语义索引待更新").Children(func() {
-				views.StatusDot(tok.Amber)
-				v.Text("语义索引待更新").FontSize(10.5).Bold().Color(tok.WarnFg)
-			})
-			if vecRow.Clicked() {
-				a.activateTab("health")
-			}
-		}
 		if len(a.m.health.ReviewItems) > 0 {
 			v.Key("review-alert")
 			revLabel := fmt.Sprintf("%d 处引文待复核", len(a.m.health.ReviewItems))
@@ -4360,7 +4361,7 @@ func (a *App) switchLibrary(dir string) {
 		_ = a.svc.Close()
 	}
 	a.svc = svc
-	a.engine = pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, svc.Budget)
+	a.engine = pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Provider, svc.Budget)
 	if err := library.SaveDesktopState(a.m.statePath, dir); err != nil {
 		a.m.toasts.Show("保存书库状态失败", err.Error(), v.ToastWarning)
 	}
@@ -5190,7 +5191,7 @@ func (a *App) launchThreadTurn(prompt string, history []agent.HistoryTurn, outpu
 		}
 
 		maxSteps, maxToolCalls, maxEvidenceRunes := threadDepthBudgets(a.m.thread.Depth)
-		runner := agent.NewRunner(targetSvc.Lib, targetSvc.Meta, targetEngine.Lexical, targetEngine.Vector, targetEngine.Provider, targetEngine)
+		runner := agent.NewRunner(targetSvc.Lib, targetSvc.Meta, targetEngine.Lexical, targetEngine.Provider, targetEngine)
 		res, err := runner.Run(turnCtx, agent.RunRequest{
 			Question:         prompt,
 			History:          history,
@@ -5592,7 +5593,7 @@ func (a *App) runBuildForBooksAsync(bookIDs []string, mode, budgetStr string, dr
 	eng := a.engine
 	if eng == nil || !a.m.onboarding.HasModels {
 		a.m.library.OrganizeBusy = false
-		msg := "请先在「设置 → AI 模型」配置对话模型与语义向量模型后再进行 AI 整理。"
+		msg := "请先在「设置 → AI 模型」配置对话模型后再进行 AI 整理。"
 		a.m.library.OrganizeEstimate = msg
 		a.m.health.BuildStage = msg
 		a.m.toasts.Show("尚未配置 AI 模型", msg, v.ToastWarning)
@@ -6063,20 +6064,16 @@ func (a *App) exportBookMindmap(format string) {
 	a.m.toasts.Show("导图已导出", filepath.Base(dst), v.ToastSuccess)
 }
 
-func (a *App) runReindexAsync(reembed bool) {
+func (a *App) runReindexAsync() {
 	svc := a.svc
 	if svc == nil {
 		return
 	}
 	ctx, _, gen, done := a.beginBackground()
-	if reembed {
-		a.m.status = "正在显式补建向量并重建索引..."
-	} else {
-		a.m.status = "正在离线重放分片并重建索引..."
-	}
+	a.m.status = "正在离线重放分片并重建索引..."
 	go func() {
 		defer done()
-		res, err := svc.ReindexWithOptions(ctx, service.ReindexOptions{Reembed: reembed})
+		res, err := svc.Reindex(ctx)
 		canceled := ctx.Err() != nil
 		if err != nil && !canceled {
 			log.Printf("ardea-desktop: reindex failed: %v", err)
@@ -6090,12 +6087,11 @@ func (a *App) runReindexAsync(reembed bool) {
 					a.m.status = "已取消重建索引"
 					return
 				}
-				friendly := friendlyVectorError(err)
-				a.m.status = "重建索引失败：" + friendly
-				a.m.toasts.Show("Reindex 失败", friendly, v.ToastError)
+				a.m.status = "重建索引失败：" + err.Error()
+				a.m.toasts.Show("Reindex 失败", err.Error(), v.ToastError)
 				return
 			}
-			a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Vector, a.svc.Provider, a.svc.Budget)
+			a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Provider, a.svc.Budget)
 			a.refreshAll()
 			a.m.status = fmt.Sprintf("重建索引完成：%d 本书 / %d 章节 / %d 锚点", res.BooksIndexed, res.SectionsLoaded, res.AnchorsLoaded)
 			a.m.toasts.Show("索引已重建", a.m.status, v.ToastSuccess)
@@ -6248,10 +6244,6 @@ func (a *App) applyMagpie(idx int) {
 	a.m.settings.ChatBaseURL = cfg.LLM.BaseURL
 	a.m.settings.ChatModel = cfg.LLM.StrongModel
 	a.m.settings.ChatAPIKey = cfg.LLM.APIKey
-	a.m.settings.EmbedProvider = cfg.Embedding.Provider
-	a.m.settings.EmbedBaseURL = cfg.Embedding.BaseURL
-	a.m.settings.EmbedModel = cfg.Embedding.Model
-	a.m.settings.EmbedAPIKey = cfg.Embedding.APIKey
 	a.m.toasts.Show("已载入本机模型配置", "请点击「保存配置」生效", v.ToastInfo)
 }
 
@@ -6277,12 +6269,6 @@ func (a *App) saveSettingsConfig() {
 	cfg.LLM.CacheEnabled = a.m.settings.CacheEnabled
 	if strings.TrimSpace(a.m.settings.ChatAPIKey) != "" {
 		cfg.LLM.APIKey = strings.TrimSpace(a.m.settings.ChatAPIKey)
-	}
-	cfg.Embedding.Provider = strings.TrimSpace(a.m.settings.EmbedProvider)
-	cfg.Embedding.BaseURL = strings.TrimSpace(a.m.settings.EmbedBaseURL)
-	cfg.Embedding.Model = strings.TrimSpace(a.m.settings.EmbedModel)
-	if strings.TrimSpace(a.m.settings.EmbedAPIKey) != "" {
-		cfg.Embedding.APIKey = strings.TrimSpace(a.m.settings.EmbedAPIKey)
 	}
 	if a.m.settings.DefaultMode != "" {
 		cfg.Build.DefaultMode = a.m.settings.DefaultMode
@@ -6317,7 +6303,7 @@ func (a *App) rebuildEngine() {
 		a.engine = nil
 		return
 	}
-	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Vector, a.svc.Provider, a.svc.Budget)
+	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Provider, a.svc.Budget)
 }
 
 func (a *App) reloadSchemaFromDisk(msg string) {

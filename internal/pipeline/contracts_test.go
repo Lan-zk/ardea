@@ -185,7 +185,7 @@ func TestThreeSenseDisambiguatePairwiseBans(t *testing.T) {
 		{CardID: "c3", BookID: "b1", Summary: "Species and genus taxonomic order.", Mentions: []model.Mention{{Surface: "Order", Kind: "concept"}}},
 	}
 	b := e.newBuild(BuildOptions{Mode: "full"})
-	concepts, _, err := b.mergeConcepts(ctx, cards)
+	concepts, err := b.mergeConcepts(ctx, cards)
 	check(t, err)
 	lookup := conceptLookup(concepts)
 	idLaw, idMonastic, idTax := lookup["Order_law"], lookup["Order_monastic"], lookup["Order_taxonomy"]
@@ -213,9 +213,9 @@ func TestTableDataRowQuarantineAndRebuildRealModelGate(t *testing.T) {
 	}
 
 	e, _, _ := m5Setup(t)
-	e.Provider = &llm.CompositeProvider{UseLocal: true}
-	if err := e.RebuildPage(t.Context(), "anything"); err == nil || !strings.Contains(err.Error(), "real embedding model") {
-		t.Fatalf("expected RebuildPage to enforce real embedding gate, got %v", err)
+	e.Provider = &llm.CompositeProvider{}
+	if err := e.RebuildPage(t.Context(), "anything"); err == nil || !strings.Contains(err.Error(), "chat/reasoning model") {
+		t.Fatalf("expected RebuildPage to enforce real chat model gate, got %v", err)
 	}
 }
 
@@ -232,7 +232,7 @@ func TestIndexTemplateHumanPreservation(t *testing.T) {
 	// 1. Untouched template is replaced cleanly.
 	idxPath := filepath.Join(e.Lib.WikiDir(), "index.md")
 	check(t, os.WriteFile(idxPath, []byte(library.DefaultIndexTemplate()), 0o644))
-	_, err = b.createMap(ctx, cards, tree.Concepts, map[string][]float32{"c_grace": {1, 0}})
+	_, err = b.createMap(ctx, cards, tree.Concepts)
 	check(t, err)
 	p, err := ReadWikiPage(e.Lib, "index")
 	check(t, err)
@@ -242,7 +242,7 @@ func TestIndexTemplateHumanPreservation(t *testing.T) {
 
 	// 2. Default template with appended human note must be preserved!
 	check(t, os.WriteFile(idxPath, []byte(library.DefaultIndexTemplate()+"\n\n## 人工阅读计划\n\n必读清单。\n"), 0o644))
-	_, err = b.createMap(ctx, cards, tree.Concepts, map[string][]float32{"c_grace": {1, 0}})
+	_, err = b.createMap(ctx, cards, tree.Concepts)
 	check(t, err)
 	p, err = ReadWikiPage(e.Lib, "index")
 	check(t, err)
@@ -253,7 +253,7 @@ func TestIndexTemplateHumanPreservation(t *testing.T) {
 	// 3. Locked default index must not be modified.
 	lockedRaw := "---\nslug: index\ntitle: 知识地图\npage_type: index\nlocked: true\n---\n\n" + library.DefaultIndexTemplate()
 	check(t, os.WriteFile(idxPath, []byte(lockedRaw), 0o644))
-	_, err = b.createMap(ctx, cards, tree.Concepts, map[string][]float32{"c_grace": {1, 0}})
+	_, err = b.createMap(ctx, cards, tree.Concepts)
 	check(t, err)
 	gotRaw, err := os.ReadFile(idxPath)
 	check(t, err)
@@ -275,12 +275,8 @@ func (p *capturePromptProvider) ChatText(_ context.Context, req llm.ChatRequest)
 	return &llm.ChatResponse{Content: p.reply, CostUSD: 0.001}, nil
 }
 
-func (p *capturePromptProvider) Embed(_ context.Context, texts []string) ([][]float32, error) {
-	out := make([][]float32, len(texts))
-	for i := range texts {
-		out[i] = []float32{1, 0}
-	}
-	return out, nil
+func (p *capturePromptProvider) ChatJSON(_ context.Context, _ llm.ChatRequest, _ any) (*llm.ChatResponse, error) {
+	return &llm.ChatResponse{Content: `{"terms":[]}`}, nil
 }
 
 func TestS4FiltersInactiveClaimsBeforeLLMAndRejectsEmptyAllowed(t *testing.T) {

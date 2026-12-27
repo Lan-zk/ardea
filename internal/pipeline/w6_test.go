@@ -35,9 +35,6 @@ func (p *w6Provider) ChatText(ctx context.Context, req llm.ChatRequest) (*llm.Ch
 func (p *w6Provider) ChatJSON(ctx context.Context, req llm.ChatRequest, target any) (*llm.ChatResponse, error) {
 	return p.ChatText(ctx, req)
 }
-func (p *w6Provider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	return make([][]float32, len(texts)), nil
-}
 func (p *w6Provider) EstimateCost(string, int, int) float64 { return 0 }
 
 func w6Open(t *testing.T, md string, title string) (*service.Service, string, string) {
@@ -182,7 +179,7 @@ func TestW6SyntopicalMatrixDedupStatusesAndEphemeralNeutralTerms(t *testing.T) {
 			before[name] = data
 		}
 	}
-	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, nil)
+	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, nil, nil)
 
 	// Same-work translations collapse under work_gift but keep both drill-down positions.
 	rep, err := e.SyntopicalMatrix(ctx, SyntopicalOptions{
@@ -362,7 +359,7 @@ func TestW6SyntopicalCompositeIssueSplittingAndNoTermBleed(t *testing.T) {
 	if termSet["与"] || termSet["和"] {
 		t.Fatalf("separator leaked into terms: %v", terms)
 	}
-	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, nil)
+	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, nil, nil)
 	allBooks := []string{book1, book2, book3, book4}
 	rep, err := e.SyntopicalMatrix(ctx, SyntopicalOptions{
 		Question: "自由、秩序与主权",
@@ -486,7 +483,7 @@ func TestW6InspectNeverDowngradesFullOrDeepAndDeepHook(t *testing.T) {
 	}
 	prov := &w6Provider{}
 	schema := svc.Lib.PageTypes["source"]
-	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
+	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, prov, nil)
 	svc.Lib.WikiRules.MaxCardsPerPage = 1
 	bFull := e.newBuild(BuildOptions{Mode: "full"})
 	if err := bFull.compilePage(ctx, pageSpec{
@@ -590,7 +587,7 @@ func TestW6PartitionManifestStabilityRetirementLegacyAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = svc.Close() })
-	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, nil)
+	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, nil, nil)
 	b := e.newBuild(BuildOptions{Mode: "full"})
 	schema := model.PageTypeSchema{Directory: "concepts"}
 	hubSlug := "giftconcat"
@@ -784,7 +781,7 @@ func TestW6PendingAlignmentPartialAndLintExtensions(t *testing.T) {
 	if err := svc.Meta.ReplaceBookReadingGraph(ctx, bookID, units, nil); err != nil {
 		t.Fatalf("ReplaceBookReadingGraph: %v", err)
 	}
-	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, nil)
+	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, nil, nil)
 	report, err := e.Lint(ctx, LintOptions{Deep: false})
 	if err != nil {
 		t.Fatalf("Lint: %v", err)
@@ -868,7 +865,7 @@ func TestW6ComputeBookImpactReadOnly(t *testing.T) {
 		return out
 	}
 	before := snapshot()
-	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, nil)
+	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, nil, nil)
 	report, err := e.ComputeBookImpact(ctx, bookID)
 	if err != nil {
 		t.Fatalf("ComputeBookImpact: %v", err)
@@ -953,7 +950,7 @@ func TestW6EvidencePacksStructuredAttributionAndDrift(t *testing.T) {
 		}
 		return &llm.ChatResponse{Content: "## 编译正文\n\n测试内容", Model: "w6-test"}, nil
 	}}
-	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
+	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, prov, nil)
 	svc.Lib.WikiRules.MaxCardsPerPage = 20
 	schema := svc.Lib.PageTypes["source"]
 	b := e.newBuild(BuildOptions{Mode: "full"})
@@ -1049,7 +1046,7 @@ func TestW6SyntopicalScopeIntersectionAndErrors(t *testing.T) {
 	if err := svc.SetBookClassification(ctx, bookB, model.BookClassification{Tags: []string{"文学"}}); err != nil {
 		t.Fatal(err)
 	}
-	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, &w6Provider{}, llm.NewBudgetTracker(5))
+	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, &w6Provider{}, llm.NewBudgetTracker(5))
 
 	// Scope="政治" ∩ BookIDs=[bookA, bookB] must exclude out-of-scope bookB.
 	rep, err := e.SyntopicalMatrix(ctx, SyntopicalOptions{

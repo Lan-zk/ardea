@@ -37,7 +37,7 @@ func TestHumanWikiAndCardReuseAfterReindex(t *testing.T) {
 		t.Fatal(c)
 	}
 	build := func(force bool) *pipeline.BuildResult {
-		e := pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Vector, s.Provider, s.Budget)
+		e := pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Provider, s.Budget)
 		r, err := e.RunBuild(ctx, pipeline.BuildOptions{Mode: "full", ForceRebuild: force, Concurrency: 1})
 		phaseCheck(t, err)
 		return r

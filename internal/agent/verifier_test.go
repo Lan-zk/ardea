@@ -66,7 +66,7 @@ func TestPostAnswerVerifierSimpleLookupSkipsVerifierCall(t *testing.T) {
 			}
 		},
 	}
-	res, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil).Run(ctx, RunRequest{Question: "礼物的本质是什么？"})
+	res, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, prov, nil).Run(ctx, RunRequest{Question: "礼物的本质是什么？"})
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -232,7 +232,7 @@ func TestPostAnswerVerifierBoundedRereadAndBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	makeLedger := func() *turnLedger {
-		l := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, []string{bookID}, true, 1)
+		l := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, nil, []string{bookID}, true, 1)
 		if !l.registerAnchorID(ctx, anchor.AnchorID) {
 			t.Fatal("registerAnchorID failed")
 		}
@@ -331,7 +331,7 @@ func TestPostAnswerVerifierMultiBookRunnerIntegration(t *testing.T) {
 			}, nil
 		}
 	}}
-	res, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil).Run(ctx, RunRequest{
+	res, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, prov, nil).Run(ctx, RunRequest{
 		Question: "比较《礼物论》与《礼物与交换》对礼物的看法。",
 		BookIDs:  []string{book1, book2},
 	})
@@ -384,7 +384,7 @@ func TestReadBookStructureScopeIsolationAndNoCitations(t *testing.T) {
 	writeStructure(book1, bk1.ActiveRevID, "mindmap.json", `{"nodes":[{"label":"礼物与互惠"}]}`)
 	writeStructure(book1, bk1.ActiveRevID, "matrix.json", `{"rows":[{"issue":"礼物本质","work":"礼物论"}]}`)
 
-	ledger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, []string{book1}, true, 1)
+	ledger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, nil, []string{book1}, true, 1)
 	out, summary, err := ledger.toolReadBookStructure(ctx, book2)
 	if err != nil {
 		t.Fatal(err)
@@ -460,7 +460,7 @@ func TestReadBookStructureScopeIsolationAndNoCitations(t *testing.T) {
 	if err := svc.Meta.ReplaceBookReadingGraph(ctx, book3, units, edges); err != nil {
 		t.Fatalf("ReplaceBookReadingGraph: %v", err)
 	}
-	ledger3 := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, []string{book3}, true, 1)
+	ledger3 := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, nil, []string{book3}, true, 1)
 	unitOut, _, err := ledger3.toolReadBookStructure(ctx, book3)
 	if err != nil {
 		t.Fatal(err)

@@ -6,7 +6,7 @@
   <p>
     <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go 1.27+" />
     <img src="https://img.shields.io/badge/CLI-Zero--CGO-395d6d?style=flat-square" alt="Zero-CGO CLI" />
-    <img src="https://img.shields.io/badge/Storage-SQLite%20%2B%20Bleve%20%2B%20HNSW-6f978e?style=flat-square" alt="SQLite + Bleve + HNSW" />
+    <img src="https://img.shields.io/badge/Storage-SQLite%20%2B%20Bleve-6f978e?style=flat-square" alt="SQLite + Bleve" />
     <img src="https://img.shields.io/badge/Architecture-Local--First-d4944b?style=flat-square" alt="Local-First" />
     <img src="https://img.shields.io/badge/Protocol-HTTP%20%2F%20SSE%20%2B%20MCP-395d6d?style=flat-square" alt="HTTP/SSE + MCP" />
   </p>
@@ -45,18 +45,18 @@ Most RAG frameworks and "Chat with PDF" tools are built for one-off document loo
 | **Citation Reliability** | Relies on prompt `[1]` tags or loose chunk IDs | **Word-for-word quote verification**: every citation is checked against exact source paragraphs and footnotes, and automatically flagged for review if a re-parse shifts the text |
 | **Author Stance** | Often flattens criticism or quotations into the author's own view | **Explicit stance tracking**: distinguishes whether an author endorses, refutes, reports, or ironically mentions an idea—with context checks to catch inverted attributions |
 | **Manual Edits** | Regenerating pages silently wipes out your own notes | **Your edits stay yours**: lock full pages, rewrite sections, or add manual footnotes; rebuilds and saved Q&A merge cleanly around your writing |
-| **Runtime & Setup** | Heavy Python/Docker stacks or external database services | **Single Go binary, zero external services**: built-in `SQLite`, `Bleve`, and `HNSW` (no CGO needed), optional PDF parser plugins, plus a native GPU desktop app (`viva`) |
+| **Runtime & Setup** | Heavy Python/Docker stacks or external database services | **Single Go binary, zero external services**: built-in `SQLite` and `Bleve` (no CGO needed, zero vector database or embedding dependency), optional PDF parser plugins, plus a native GPU desktop app (`viva`) |
 
 ---
 
 ## Key Features
 
-- **Zero-Token Import & Offline Search**: Import Markdown, TXT, EPUB, and text PDFs without spending a single LLM token. Search right away with combined keyword and semantic ranking (`SQLite` + `Bleve` with CJK tokenization + `HNSW`), and open any passage in full context with `ardea read`.
+- **Zero-Token Import & Offline Search**: Import Markdown, TXT, EPUB, and text PDFs without spending a single LLM token. Search right away with the two-engine lexical & concept-bridge index (`SQLite` + `Bleve` with `gse`, CJK Bigram, bridged `CanonicalKey`/aliases, and 1-hop human SKOS), inspect hit evidence with `--explain` (`exact_phrase`, `heading_match`, `concept_bridge`, `lexical_bm25`), optionally add bounded-weight Fast LLM expansion with `--expand`, and open any passage in full context with `ardea read`.
 - **Four-Stage Wiki Builder (`S1`–`S4`)**:
-  - `S1` extracts structured section cards with exact quotes and vector embeddings (resumable if interrupted).
-  - `S2` merges synonyms and separates homonyms cleanly using optional disambiguation rules (`curation/merges.yaml`).
-  - `S3` clusters topics (Louvain) into a multi-level knowledge map and updates `wiki/index.md` from actual files on disk.
-  - `S4` compiles source, concept, and topic Wiki pages from verified citations only—splitting large concepts into focused subpages (`_d1`, `_d2`, ...) instead of compressing away detail.
+  - `S1` extracts structured section cards with exact quotes and optional `CanonicalKey`/`Aliases` bridges (resumable if interrupted, zero embeddings).
+  - `S2` discovers concept candidates across 4 channels (bilingual pairs, `CanonicalKey`/`Aliases` bridges, lexical morphology, and bucketed Fast LLM discovery), runs domain-split & unified LLM adjudication, and separates homonyms cleanly via `curation/merges.yaml`.
+  - `S3` clusters topics (Louvain) from work-saturated co-occurrence, bounded structural affinity (secondary tags / human SKOS), and Fast LLM orphan cluster assignment, updating `wiki/index.md` from actual files on disk.
+  - `S4` compiles source, concept, and topic Wiki pages from verified citations only—splitting large concepts into focused subpages (`_d1`, `_d2`, ...) via structured Fast LLM subdimension grouping (with lossless Go-side coverage fallback) instead of compressing away detail.
 - **Citations That Survive Re-parsing**: Re-parse a book later with a better parser without breaking your notes. Unchanged quotes stay `active`, shifted or OCR-edited passages preserve the original quote and surface candidates as `needs_review`, and missing passages are clearly marked `orphaned`—covering both body text and footnotes.
 - **Edit-Safe Wiki**: Add `locked: true` to freeze an entire page, or freely edit preambles, sections, and numbered footnotes (`[^1]`). Incremental rebuilds, single-page refreshes, and `query --save` all keep your writing untouched.
 - **Book-Scoped Q&A & Library Audits**: Restrict answers to specific books with `--book`, pass full Wiki sections to the model instead of mid-paragraph cuts, and clearly flag any unverified or out-of-scope citation (`【待核实：原引用无效】`). Run `lint --deep --counterfactual` to catch dead links, stale pages, and inverted author stances.
@@ -74,7 +74,7 @@ Ardea keeps **your core files and notes** strictly separate from **local search 
 </div>
 
 - **Core Files (Plain files, easy to back up or version with Git)**: content-addressed source books (`sources/sha256/`), parsed document structure (`build/doc-ir/`), section cards (`build/cards/`), citation records (`build/anchors/`), topic map (`build/map.json`), and Markdown Wiki pages (`wiki/**/*.md`).
-- **Rebuildable Indexes (`.ardea/`, regenerated anytime via `ardea reindex`)**: `SQLite` (books, paragraphs, citation states, backlinks, and job progress), `Bleve` (full-text search with CJK tokenization and concept disambiguation), and `HNSW` (vector index with model and dimension checks to prevent mixing incompatible embeddings).
+- **Rebuildable Indexes (`.ardea/`, regenerated offline anytime via `ardea reindex`)**: `SQLite` (books, paragraphs, citation states, backlinks, and job progress) and `Bleve` (full-text search with `gse` + CJK Bigram, concept IDs, bridged aliases, and 1-hop human SKOS)—zero vector index, zero embedding shards.
 
 <details>
 <summary>Editable Mermaid Architecture Diagram</summary>
@@ -99,7 +99,7 @@ flowchart TB
     end
 
     subgraph Engine["3. Wiki Builder & Q&A Engine (internal/pipeline)"]
-        S1["S1 Section Cards & Embeddings"] --> S2["S2 Concept Merge & Disambiguate"] --> S3["S3 Topic Map & Index Update"] --> S4["S4 Verified-Citation Wiki Build"]
+        S1["S1 Section Cards & Bridges"] --> S2["S2 4-Channel Merge & Disambiguate"] --> S3["S3 Topic Map & Index Update"] --> S4["S4 Verified-Citation Wiki Build"]
         QUERY["Scoped Q&A (query.go)\nFull Wiki Sections + Cards + Source Context"]
         LINT["Library Audit (lint.go)\nCitations / Dead Links / Stance Checks"]
         LLM["Model Client & Budgets (internal/llm)\nReal-Model Checks / Key Isolation / Response Cache"]
@@ -107,8 +107,8 @@ flowchart TB
 
     subgraph Storage["4. Dual-Layer Storage"]
         Truth["Core Files (Plain Files)\nsources/sha256 · build/{doc-ir,cards,anchors,map.json} · wiki/*.md"]
-        Derived["Rebuildable Indexes (.ardea/)\nSQLite · Bleve Full-Text · HNSW Vectors"]
-        Truth -. "ardea reindex" .-> Derived
+        Derived["Rebuildable Indexes (.ardea/)\nSQLite · Bleve Full-Text"]
+        Truth -. "ardea reindex (offline)" .-> Derived
     end
 
     Entry --> Control
@@ -125,8 +125,8 @@ flowchart TB
 ### Prerequisites
 
 - **Go 1.27+** (`CGO_ENABLED=0` supported for the core CLI)
-- **OpenAI-compatible Chat + Embedding endpoints** for `build`, `query`, `lint --deep`, and semantic search.
-  *(Importing books `add`, listing `books`, reading passages `read`, exporting `export`, and keyword search `--mode lexical` use **zero LLM tokens** and work completely offline.)*
+- **A single OpenAI-compatible Chat/Reasoning endpoint** for `build`, `query`, `lint --deep`, and optional `search --expand` (zero Embedding model required).
+  *(Importing books `add`, listing `books`, reading passages `read`, exporting `export`, default `search`, and offline `reindex` use **zero LLM tokens** and work completely offline.)*
 
 ### 1. Build & Initialize a Library
 
@@ -144,15 +144,15 @@ CGO_ENABLED=0 go build -o bin/ardea ./cmd/ardea
 # Import EPUB, PDF, Markdown, or TXT files
 ./bin/ardea -L ./my-library add /path/to/book1.epub /path/to/book2.pdf
 
-# List books, run keyword search, and read passages with surrounding context
+# List books, search offline with hit evidence, and read passages with surrounding context
 ./bin/ardea -L ./my-library books ls
-./bin/ardea -L ./my-library search --mode lexical "grace"
+./bin/ardea -L ./my-library search --explain "grace"
 ./bin/ardea -L ./my-library read <anchor_id_or_book:seq>
 ```
 
 ### 3. Configure Models & Build Your Wiki
 
-Configure `[llm]` and `[embedding]` in `my-library/ardea.toml`. Keep API keys in `my-library/.ardea.credentials.toml` (`0600` permissions) or environment variables—or import endpoints directly from Magpie:
+Configure `[llm]` in `my-library/ardea.toml` (single Chat/Reasoning model; no `[embedding]` section needed). Keep API keys in `my-library/.ardea.credentials.toml` (`0600` permissions) or environment variables—or import endpoints directly from Magpie:
 
 ```bash
 # Inspect config (keys are always hidden) and test model connectivity
@@ -188,7 +188,7 @@ Configure `[llm]` and `[embedding]` in `my-library/ardea.toml`. Keep API keys in
 ./bin/ardea -L ./my-library export --format obsidian --out ./vault-out
 ./bin/ardea -L ./my-library export --format html --out ./site-out
 
-# Rebuild all local indexes (.ardea/) cleanly from your library files
+# Rebuild all local indexes (.ardea/) offline with zero model calls
 ./bin/ardea -L ./my-library reindex
 ```
 
@@ -233,14 +233,14 @@ my-library/
 | `init [dir]` | Initialize a new self-contained Ardea library |
 | `add <path...>` | Archive source books and index them with zero tokens (`--reparse`, `--parser`) |
 | `books ls \| rm <book_id>` | List imported books or safely remove a book and its indexed data |
-| `search <query>` | Run `lexical`, `semantic`, or `hybrid` search (`--book`, `--genre`, `--limit`) |
+| `search <query>` | Run lexical & concept-bridge search with optional `--expand` (bounded Fast LLM term expansion) and `--explain` (hit evidence breakdown) (`--book`, `--genre`, `--limit`) |
 | `read <ref>` | Read an `anchor_id`, `book_id:seq`, or `block_id` with surrounding paragraphs and footnotes |
 | `build` | Run the four-stage Wiki build (`--mode full\|preview`, `--budget`, `--dry-run`, `--force`) |
 | `map` | Print the multi-level topic and concept map |
 | `wiki ls \| rebuild <slug>` | List Wiki pages or rebuild a specific page (marked so future runs keep it) |
 | `query <question>` | Ask questions grounded in Wiki pages, cards, and source context (`--book`, `--save`) |
 | `lint` | Audit broken citations, dead links, stale pages, and stance mismatches (`--deep`, `--counterfactual`) |
-| `reindex` | Rebuild `.ardea/` (`SQLite + Bleve + HNSW`) cleanly from local files |
+| `reindex` | Rebuild `.ardea/` (`SQLite + Bleve`) strictly offline with zero model calls |
 | `serve` | Start the local HTTP / Unix-socket API server with SSE progress updates |
 | `mcp` | Start the stdio MCP server for external AI clients |
 | `export` | Export your Wiki to Obsidian Markdown or standalone offline HTML |
@@ -253,7 +253,7 @@ my-library/
 
 | Tool | Purpose |
 | :--- | :--- |
-| `search_library` | Run hybrid, keyword, or semantic search across your library |
+| `search_library` | Run lexical and concept-bridge search across your library (with optional term expansion and evidence breakdown) |
 | `get_knowledge_map` | Fetch the multi-level topic and concept tree |
 | `read_wiki_page` | Read a compiled Wiki page by slug |
 | `read_anchor_window` | Read an exact passage with surrounding context, footnotes, and backlinks |
@@ -267,7 +267,7 @@ my-library/
 
 Ardea holds a few strict guarantees documented in [docs/architecture/contracts.md](docs/architecture/contracts.md):
 
-- **Real models only**: Production builds and semantic search require real Chat and Embedding endpoints; local hash embeddings are limited to offline tests or explicit `ARDEA_ALLOW_LOCAL_EMBED=1` debugging.
+- **Real models only**: Production builds, deep audits, research Q&A, and optional `search --expand` require a real Chat/Reasoning endpoint. Ardea has zero vector/embedding dependency, and import, parsing, default search, reading, and offline `reindex` use zero model calls.
 - **No made-up citations or gap-filling**: Quotes that cannot be matched word-for-word in the book never become `active`; topics missing from your library are reported plainly instead of filled in from model memory.
 - **Strict book & credential isolation**: `--book` filters constrain both what the model sees and what can be cited; changing `provider` or `base_url` automatically clears old keys and environment bindings.
 

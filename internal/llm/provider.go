@@ -70,10 +70,9 @@ type CostEstimate struct {
 	EstimatedUSD     float64 `json:"estimated_usd"`
 }
 
-// ModelProvider abstracts LLM completions, structured JSON output, and embeddings.
+// ModelProvider abstracts LLM completions, and structured JSON output.
 type ModelProvider interface {
 	ChatText(ctx context.Context, req ChatRequest) (*ChatResponse, error)
 	ChatJSON(ctx context.Context, req ChatRequest, target any) (*ChatResponse, error)
-	Embed(ctx context.Context, texts []string) ([][]float32, error)
 	EstimateCost(model string, promptTokens, completionTokens int) float64
 }

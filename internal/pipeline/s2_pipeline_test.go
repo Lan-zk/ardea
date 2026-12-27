@@ -61,7 +61,7 @@ func TestS2IndexOnlyWorkIDQuerySlugAndLint(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(lib.WikiDir(), "concepts", "c_other.md"), []byte("---\ntitle: \"Other\"\nslug: \"c_other\"\npage_type: \"concept\"\n---\n\n## Primary Evidence\n\nThis is a substantive uncited factual claim sentence over twenty five runes.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	eng := NewEngine(lib, nil, nil, nil, nil, nil)
+	eng := NewEngine(lib, nil, nil, nil, nil)
 	rep, err := eng.Lint(ctx, LintOptions{})
 	if err != nil {
 		t.Fatal(err)

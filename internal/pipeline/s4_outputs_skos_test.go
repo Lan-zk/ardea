@@ -24,8 +24,7 @@ func TestS4OutputsSelectedEvidenceTopicPathAndSKOSQuery(t *testing.T) {
 	if _, err := library.Init(root); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
-	svc, err := service.Open(root, service.WithProvider(&llm.CompositeProvider{UseLocal: true, Local: llm.NewLocalEmbedder(512)}))
+	svc, err := service.Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +75,7 @@ func TestS4OutputsSelectedEvidenceTopicPathAndSKOSQuery(t *testing.T) {
 		RawEnd:     len(targetBlk.RawText),
 		Exact:      targetBlk.RawText,
 	}
-	engOffline := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, nil)
+	engOffline := NewEngine(svc.Lib, svc.Meta, svc.Lexical, nil, nil)
 	doc, err := engOffline.GenerateStructuredOutput(ctx, StructuredOutputOptions{
 		Question:         "前定论核心",
 		Kind:             "outline",
@@ -118,6 +117,13 @@ func TestS4OutputsSelectedEvidenceTopicPathAndSKOSQuery(t *testing.T) {
 			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		if len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "Extract 3-6 concise domain") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []map[string]any{{"message": map[string]any{"content": `{"terms":[]}`}}},
+			})
+			return
+		}
 		seenPrompt = req.Messages[len(req.Messages)-1].Content
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -126,10 +132,8 @@ func TestS4OutputsSelectedEvidenceTopicPathAndSKOSQuery(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	engLLM := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, &llm.CompositeProvider{
-		UseLocal: true,
-		Local:    llm.NewLocalEmbedder(512),
-		Chat:     llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL}),
+	engLLM := NewEngine(svc.Lib, svc.Meta, svc.Lexical, &llm.CompositeProvider{
+		Chat: llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL}),
 	}, nil)
 	if _, err := engLLM.Query(ctx, QueryOptions{Question: "恩典论"}); err != nil {
 		t.Fatal(err)

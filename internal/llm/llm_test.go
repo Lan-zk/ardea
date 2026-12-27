@@ -17,8 +17,6 @@ import (
 type mockOpenAI struct {
 	mu           sync.Mutex
 	chatCalls    int
-	embedCalls   int
-	embedBatches [][]string
 	lastChatBody map[string]any
 	failNextChat int
 	chatContent  string
@@ -64,42 +62,6 @@ func (m *mockOpenAI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"usage": map[string]any{"prompt_tokens": 10, "completion_tokens": 5},
 		})
 
-	case "/v1/embeddings":
-		var body struct {
-			Model string   `json:"model"`
-			Input []string `json:"input"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		m.mu.Lock()
-		m.embedCalls++
-		m.embedBatches = append(m.embedBatches, append([]string(nil), body.Input...))
-		m.mu.Unlock()
-
-		data := make([]map[string]any, 0, len(body.Input))
-		promptTokens := 0
-		for i := range body.Input {
-			promptTokens += len(body.Input[i])
-		}
-		// Emit in reverse order to prove the provider reorders by index.
-		for i := len(body.Input) - 1; i >= 0; i-- {
-			first := byte(0)
-			if len(body.Input[i]) > 0 {
-				first = body.Input[i][0]
-			}
-			data = append(data, map[string]any{
-				"index":     i,
-				"embedding": []float32{float32(len(body.Input[i])), float32(first)},
-			})
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"model": body.Model,
-			"data":  data,
-			"usage": map[string]any{"prompt_tokens": promptTokens},
-		})
-
 	default:
 		http.NotFound(w, r)
 	}
@@ -118,8 +80,6 @@ func newTestProvider(t *testing.T, mock *mockOpenAI, mutate func(*OpenAIConfig))
 		BaseURL:        srv.URL, // root base URL should normalize to /v1
 		APIKey:         "test-key",
 		ChatModel:      "gpt-4o-mini",
-		EmbeddingModel: "text-embedding-3-small",
-		EmbedBatchSize: 2,
 		Cache:          cache,
 		Budget:         NewBudgetTracker(1.0),
 		RetryBaseDelay: time.Millisecond,
@@ -436,87 +396,6 @@ func TestProviderRetryOnTransient(t *testing.T) {
 	}
 }
 
-func TestProviderEmbedBatchingAndCache(t *testing.T) {
-	mock := &mockOpenAI{}
-	provider, _, _ := newTestProvider(t, mock, nil)
-	ctx := context.Background()
-	texts := []string{"a", "bb", "ccc", "dddd", "eeeee"}
-
-	vecs, err := provider.Embed(ctx, texts)
-	if err != nil {
-		t.Fatalf("Embed: %v", err)
-	}
-	if len(vecs) != len(texts) {
-		t.Fatalf("len(vecs) = %d, want %d", len(vecs), len(texts))
-	}
-	for i, vec := range vecs {
-		want0 := float64(len(texts[i]))
-		want1 := float64(texts[i][0])
-		norm := math.Sqrt(want0*want0 + want1*want1)
-		if len(vec) != 2 || math.Abs(float64(vec[0])-want0/norm) > 1e-5 || math.Abs(float64(vec[1])-want1/norm) > 1e-5 {
-			t.Fatalf("vecs[%d] = %v, want normalized [%v %v]", i, vec, want0/norm, want1/norm)
-		}
-	}
-	if mock.embedCalls != 3 {
-		t.Fatalf("embedCalls = %d, want 3 (batch size 2 over 5 texts)", mock.embedCalls)
-	}
-	wantBatches := [][]string{{"a", "bb"}, {"ccc", "dddd"}, {"eeeee"}}
-	if len(mock.embedBatches) != len(wantBatches) {
-		t.Fatalf("batches = %v", mock.embedBatches)
-	}
-	for i := range wantBatches {
-		if len(mock.embedBatches[i]) != len(wantBatches[i]) {
-			t.Fatalf("batch %d = %v, want %v", i, mock.embedBatches[i], wantBatches[i])
-		}
-		for j := range wantBatches[i] {
-			if mock.embedBatches[i][j] != wantBatches[i][j] {
-				t.Fatalf("batch %d = %v, want %v", i, mock.embedBatches[i], wantBatches[i])
-			}
-		}
-	}
-	spent := provider.budget.Spent()
-	if spent <= 0 {
-		t.Fatalf("embedding spend = %v, want > 0", spent)
-	}
-
-	// Identical request is served entirely from cache.
-	vecs2, err := provider.Embed(ctx, texts)
-	if err != nil {
-		t.Fatalf("second Embed: %v", err)
-	}
-	if mock.embedCalls != 3 {
-		t.Fatalf("cache hit issued HTTP requests: embedCalls = %d", mock.embedCalls)
-	}
-	if provider.budget.Spent() != spent {
-		t.Fatalf("cache hit changed spend: %v -> %v", spent, provider.budget.Spent())
-	}
-	for i := range vecs {
-		if vecs[i][0] != vecs2[i][0] || vecs[i][1] != vecs2[i][1] {
-			t.Fatalf("cached vec[%d] = %v, want %v", i, vecs2[i], vecs[i])
-		}
-	}
-
-	// Partial cache: only missing inputs are sent.
-	partial := []string{"a", "new", "bb"}
-	vecs3, err := provider.Embed(ctx, partial)
-	if err != nil {
-		t.Fatalf("partial Embed: %v", err)
-	}
-	if mock.embedCalls != 4 {
-		t.Fatalf("embedCalls = %d, want 4", mock.embedCalls)
-	}
-	if len(mock.embedBatches[3]) != 1 || mock.embedBatches[3][0] != "new" {
-		t.Fatalf("partial batch = %v, want [new]", mock.embedBatches[3])
-	}
-	checkNormVec := func(v []float32, raw0, raw1 float64) bool {
-		norm := math.Sqrt(raw0*raw0 + raw1*raw1)
-		return len(v) == 2 && math.Abs(float64(v[0])-raw0/norm) <= 1e-5 && math.Abs(float64(v[1])-raw1/norm) <= 1e-5
-	}
-	if !checkNormVec(vecs3[0], 1, 'a') || !checkNormVec(vecs3[2], 2, 'b') || !checkNormVec(vecs3[1], 3, 'n') {
-		t.Fatalf("partial vecs = %v", vecs3)
-	}
-}
-
 func TestProviderBudgetHardStopAndCacheHitZeroCost(t *testing.T) {
 	mock := &mockOpenAI{chatContent: "ok"}
 	budget := NewBudgetTracker(0.01)
@@ -555,14 +434,6 @@ func TestProviderBudgetHardStopAndCacheHitZeroCost(t *testing.T) {
 	if mock.chatCalls != 1 {
 		t.Fatalf("budget-exceeded call hit network: chatCalls = %d", mock.chatCalls)
 	}
-
-	// Embeddings also hard-stop before HTTP.
-	if _, err := provider.Embed(ctx, []string{"x"}); !errors.Is(err, ErrBudgetExceeded) {
-		t.Fatalf("Embed err = %v, want ErrBudgetExceeded", err)
-	}
-	if mock.embedCalls != 0 {
-		t.Fatalf("budget-exceeded embed hit network: embedCalls = %d", mock.embedCalls)
-	}
 }
 
 func TestBudgetTrackerOutOfOrderReservations(t *testing.T) {
@@ -591,29 +462,10 @@ func TestBudgetTrackerOutOfOrderReservations(t *testing.T) {
 	}
 }
 
-func TestCacheVersionV2AndEmbedIdentity(t *testing.T) {
+func TestCacheVersionV2AndCredentialIsolation(t *testing.T) {
 	if cacheFormatVersion != "v2" {
 		t.Fatalf("cacheFormatVersion = %q, want v2", cacheFormatVersion)
 	}
-	p := NewOpenAIProvider(OpenAIConfig{
-		BaseURL:        "https://api.example.com/v1/",
-		APIKey:         "test-key",
-		ChatModel:      "gpt-4o-mini",
-		EmbeddingModel: "text-embedding-3-small",
-	})
-	if p.maxInputRunes != 4000 {
-		t.Fatalf("default maxInputRunes = %d, want 4000", p.maxInputRunes)
-	}
-	prov, baseURL, mdl := p.EmbedIdentity()
-	if prov != "openai" || baseURL != "https://api.example.com/v1" || mdl != "text-embedding-3-small" {
-		t.Fatalf("unexpected EmbedIdentity: %q %q %q", prov, baseURL, mdl)
-	}
-	comp := &CompositeProvider{Embedder: p}
-	cProv, cURL, cMdl := comp.EmbedIdentity()
-	if cProv != prov || cURL != baseURL || cMdl != mdl {
-		t.Fatalf("CompositeProvider.EmbedIdentity mismatch: %q %q %q", cProv, cURL, cMdl)
-	}
-
 	// Strict origin credential isolation: different port or scheme must not inherit key.
 	if allowCredentialForBase("http://localhost:8080/v1", "http://localhost:9090/v1") {
 		t.Fatal("must not share credential across different ports on localhost")

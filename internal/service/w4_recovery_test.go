@@ -3,46 +3,26 @@ package service
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
-	"errors"
-	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/wiki"
 )
 
-type offlineProbe struct {
-	buildMock
-	embeds, resolves int
-	fail             bool
-}
+type offlineProbe struct{}
 
-func (p *offlineProbe) ChatText(context.Context, llm.ChatRequest) (*llm.ChatResponse, error) {
+func (offlineProbe) ChatText(context.Context, llm.ChatRequest) (*llm.ChatResponse, error) {
 	panic("unexpected ChatText")
 }
-func (p *offlineProbe) ChatJSON(context.Context, llm.ChatRequest, any) (*llm.ChatResponse, error) {
+func (offlineProbe) ChatJSON(context.Context, llm.ChatRequest, any) (*llm.ChatResponse, error) {
 	panic("unexpected ChatJSON")
 }
-func (p *offlineProbe) Embed(ctx context.Context, text []string) ([][]float32, error) {
-	p.embeds++
-	if p.fail {
-		return nil, errors.New("offline")
-	}
-	return p.buildMock.Embed(ctx, text)
-}
-func (p *offlineProbe) ResolveEmbedIdentity(context.Context) (string, string, string, error) {
-	p.resolves++
-	if p.fail {
-		return "", "", "", errors.New("unexpected network probe")
-	}
-	return "test", "test://fixture", "fixture", nil
-}
+func (offlineProbe) EstimateCost(string, int, int) float64 { return 0 }
 
 func w4Book(t *testing.T, s *Service, title string) *AddResult {
 	t.Helper()
@@ -62,12 +42,8 @@ func w4Fixture(t *testing.T) (*Service, *offlineProbe, *AddResult) {
 	p := &offlineProbe{}
 	s := phaseOpen(t, phaseRoot(t), WithProvider(p))
 	b := w4Book(t, s, "Grace")
-	_, err := s.ReindexWithOptions(t.Context(), ReindexOptions{Reembed: true})
+	_, err := s.Reindex(t.Context())
 	phaseCheck(t, err)
-	if p.embeds != 1 || s.Vector.Len() != 1 {
-		t.Fatal(p, s.Vector.Len())
-	}
-	p.embeds, p.resolves, p.fail = 0, 0, true
 	return s, p, b
 }
 
@@ -80,68 +56,56 @@ func TestW4OfflineCacheLoss(t *testing.T) {
 	_, err := cli.Reindex(t.Context())
 	phaseCheck(t, err)
 	s = phaseOpen(t, root, WithProvider(p))
-	hits, err := s.Vector.Search([]float32{1, 0}, 1, nil)
+	hits, err := s.Search(t.Context(), storage.SearchQuery{Query: "Grace", Limit: 5})
 	phaseCheck(t, err)
-	if p.embeds != 0 || p.resolves != 0 || len(hits) != 1 || hits[0].BookID != b.BookID {
-		t.Fatal(p, hits)
+	if len(hits) == 0 || hits[0].BookID != b.BookID {
+		t.Fatal(hits)
 	}
 	phaseCheck(t, s.Close())
-	phaseCheck(t, os.WriteFile(filepath.Join(root, ".ardea", "generation.json"), []byte(`{"generation":"wrong"}`), 0600))
+	phaseCheck(t, os.WriteFile(filepath.Join(root, ".ardea", "generation.json"), []byte(`{"revisions_hash":"wrong"}`), 0600))
 	repaired := phaseOpen(t, root, WithProvider(p))
-	if repaired.Vector.Len() != 1 || p.embeds != 0 || p.resolves != 0 {
-		t.Fatal("mixed generations")
+	repairedHits, err := repaired.Search(t.Context(), storage.SearchQuery{Query: "Grace", Limit: 5})
+	phaseCheck(t, err)
+	if len(repairedHits) == 0 || repairedHits[0].BookID != b.BookID {
+		t.Fatal("failed to repair generation mismatch:", repairedHits)
 	}
 }
 
 func TestW4NoSwapOnFault(t *testing.T) {
-	s, p, b := w4Fixture(t)
+	s, _, b := w4Fixture(t)
 	ctx := t.Context()
-	root := embeddingsRoot(s.Lib)
-	exp, err := readExpected(s.Lib)
-	phaseCheck(t, err)
-	var path string
-	for key := range exp.Entries {
-		path = filepath.Join(root, key, "vectors.bin")
-	}
-	read := func(path string) []byte { t.Helper(); raw, err := os.ReadFile(path); phaseCheck(t, err); return raw }
-	original := read(path)
-	expected := filepath.Join(root, "expected.json")
 	generation := filepath.Join(s.Lib.Root, ".ardea", "generation.json")
-	before, cache := read(expected), read(generation)
-	live := s.Vector
-	verify := func() {
+	read := func(path string) []byte {
 		t.Helper()
-		if !bytes.Equal(before, read(expected)) || !bytes.Equal(cache, read(generation)) || s.Vector != live || !live.Has(mustSectionID(t, s, b)) {
-			t.Fatal("changed committed data on failure")
-		}
+		raw, err := os.ReadFile(path)
+		phaseCheck(t, err)
+		return raw
 	}
-	phaseCheck(t, os.Remove(path))
-	if _, err = s.Reindex(ctx); !errors.Is(err, ErrReplayMissingShards) {
-		t.Fatal(err)
+	cache := read(generation)
+	liveMeta := s.Meta
+	liveLex := s.Lexical
+
+	// Corrupt map.json: Reindex must fail before swapping .ardea/ or closing live handles.
+	mapPath := filepath.Join(s.Lib.Root, "build", "map.json")
+	phaseCheck(t, os.WriteFile(mapPath, []byte("{corrupt"), 0600))
+	if _, err := s.Reindex(ctx); err == nil {
+		t.Fatal("expected Reindex error on corrupt map.json")
 	}
-	verify()
-	for _, bits := range []uint32{math.Float32bits(0.5), math.Float32bits(float32(math.NaN())), 0} {
-		bad := bytes.Clone(original)
-		binary.LittleEndian.PutUint32(bad[len(bad)-8:], bits)
-		phaseCheck(t, os.WriteFile(path, bad, 0600))
-		if _, err = s.Reindex(ctx); !errors.Is(err, ErrReplayCorruptShard) {
-			t.Fatal(err)
-		}
-		verify()
+	if !bytes.Equal(cache, read(generation)) || s.Meta != liveMeta || s.Lexical != liveLex {
+		t.Fatal("changed committed data or swapped stores on failure")
 	}
-	if p.embeds != 0 || p.resolves != 0 {
-		t.Fatal(p)
+	_ = os.Remove(mapPath)
+
+	// Corrupt cards file: staging fails before .ardea/ swap, preserving live handles and generation.json.
+	origCard := read(s.Lib.CardsPath(b.BookID))
+	phaseCheck(t, os.WriteFile(s.Lib.CardsPath(b.BookID), []byte("{corrupt card\n"), 0600))
+	if _, err := s.Reindex(ctx); err == nil {
+		t.Fatal("expected Reindex error on corrupt cards file")
 	}
-	phaseCheck(t, os.WriteFile(path, original, 0600))
-	if _, err = s.ReindexWithOptions(ctx, ReindexOptions{Reembed: true}); err == nil || p.embeds != 1 {
-		t.Fatal(p, err)
+	if !bytes.Equal(cache, read(generation)) || s.Meta != liveMeta || s.Lexical != liveLex {
+		t.Fatal("changed committed data on staging failure")
 	}
-	verify()
-	phaseCheck(t, os.Remove(s.Lib.CardsPath(b.BookID)))
-	if _, err = s.ReindexWithOptions(ctx, ReindexOptions{Reembed: true}); !errors.Is(err, ErrMissingEmbedInputs) || p.embeds != 1 {
-		t.Fatal(p, err)
-	}
-	verify()
+	phaseCheck(t, os.WriteFile(s.Lib.CardsPath(b.BookID), origCard, 0600))
 }
 
 func TestW4OfflineReindexReplaysReadingGraph(t *testing.T) {
@@ -156,7 +120,7 @@ func TestW4OfflineReindexReplaysReadingGraph(t *testing.T) {
 	sec := doc.Sections[0]
 	card := model.SectionCard{CardID: "c_" + b.BookID, BookID: b.BookID, RevisionID: b.RevisionID, SectionID: sec.SectionID, Summary: "Grace"}
 	phaseCheck(t, writeJSONAtomic(s.Lib.CardsPath(b.BookID), card))
-	_, err = s.ReindexWithOptions(t.Context(), ReindexOptions{Reembed: true})
+	_, err = s.Reindex(t.Context())
 	phaseCheck(t, err)
 
 	a1, _, err := anchor.MintAnchorChecked(doc, sec.SectionID, "Grace is a gift.")
@@ -215,13 +179,9 @@ func TestW4OfflineReindexReplaysReadingGraph(t *testing.T) {
 	root := s.Lib.Root
 	phaseCheck(t, s.Close())
 	phaseCheck(t, os.RemoveAll(filepath.Join(root, ".ardea")))
-	p.embeds, p.resolves, p.fail = 0, 0, true
 	cli := phaseOpen(t, root, WithSkipAllIndexes(), WithProvider(p))
 	_, err = cli.Reindex(t.Context())
 	phaseCheck(t, err)
-	if p.embeds != 0 || p.resolves != 0 {
-		t.Fatalf("offline replay made model/network calls: embeds=%d resolves=%d", p.embeds, p.resolves)
-	}
 	replayed := phaseOpen(t, root, WithProvider(p))
 	ctx := t.Context()
 	units, err := replayed.Meta.ListUnitsByBook(ctx, b.BookID)
@@ -259,28 +219,14 @@ func TestW4OfflineReindexReplaysReadingGraph(t *testing.T) {
 	phaseCheck(t, replayed.Close())
 }
 
-func mustSectionID(t *testing.T, s *Service, b *AddResult) string {
-	t.Helper()
-	doc, err := readDocument(s.Lib.DocIRPath(b.BookID, b.RevisionID))
-	phaseCheck(t, err)
-	return doc.Sections[0].SectionID
-}
-
-func TestW4PendingDeleteCorruptGraphAndInterruptedSwap(t *testing.T) {
+func TestW4PendingDeleteAndInterruptedSwap(t *testing.T) {
 	s, p, b := w4Fixture(t)
 	survivor := w4Book(t, s, "Mercy")
-	p.fail = false
-	_, err := s.ReindexWithOptions(t.Context(), ReindexOptions{Reembed: true})
+	_, err := s.Reindex(t.Context())
 	phaseCheck(t, err)
-	p.embeds, p.resolves, p.fail = 0, 0, true
 	root := s.Lib.Root
 	phaseCheck(t, s.Close())
 	phaseCheck(t, writeJSONAtomic(tombstonePath(s.Lib, b.BookID), bookTombstone{BookID: b.BookID, TargetGen: 2}))
-	graph := s.Lib.HNSWPath()
-	if runtime.GOOS == "windows" {
-		graph = filepath.Join(graph, "vectors.bin")
-	}
-	phaseCheck(t, os.WriteFile(graph, []byte("bad graph"), 0600))
 	phaseCheck(t, os.Rename(filepath.Join(root, ".ardea"), filepath.Join(root, ".ardea.old")))
 	phaseCheck(t, os.MkdirAll(filepath.Join(root, ".ardea.staging-interrupted"), 0700))
 	phaseCheck(t, os.MkdirAll(filepath.Join(root, ".ardea", "bleve"), 0700))
@@ -288,10 +234,10 @@ func TestW4PendingDeleteCorruptGraphAndInterruptedSwap(t *testing.T) {
 	recovered := phaseOpen(t, root, WithProvider(p))
 	books, err := recovered.Meta.ListBooks(t.Context())
 	phaseCheck(t, err)
-	if len(books) != 1 || books[0].BookID != survivor.BookID || recovered.Vector.Len() != 1 || p.embeds+p.resolves != 0 {
-		t.Fatal(books, p)
+	if len(books) != 1 || books[0].BookID != survivor.BookID {
+		t.Fatal(books)
 	}
-	for _, file := range []string{tombstonePath(s.Lib, b.BookID), filepath.Join(embeddingsRoot(s.Lib), b.BookID), filepath.Join(root, ".ardea.old"), filepath.Join(root, ".ardea.staging-interrupted")} {
+	for _, file := range []string{tombstonePath(s.Lib, b.BookID), filepath.Join(root, ".ardea.old"), filepath.Join(root, ".ardea.staging-interrupted")} {
 		if _, err = os.Stat(file); !os.IsNotExist(err) {
 			t.Fatal(file, err)
 		}
@@ -337,81 +283,4 @@ func TestW4RemovalProtectsAndRetries(t *testing.T) {
 	if _, err = os.Stat(reading); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
-}
-
-func TestW4ConfigOnlyMismatch(t *testing.T) {
-	s, p, _ := w4Fixture(t)
-	cfg := filepath.Join(s.Lib.Root, "ardea.toml")
-	raw, err := os.ReadFile(cfg)
-	phaseCheck(t, err)
-	phaseCheck(t, os.WriteFile(cfg, bytes.Replace(raw, []byte("text-embedding-3-small"), []byte("different-model"), 1), 0600))
-	if _, err = s.Reindex(t.Context()); !errors.Is(err, ErrVectorSpaceMismatch) || p.embeds+p.resolves != 0 {
-		t.Fatal(p, err)
-	}
-}
-
-func TestW4ReembedMidFailureCleansOrphanShards(t *testing.T) {
-	p := &offlineProbe{}
-	s := phaseOpen(t, phaseRoot(t), WithProvider(p))
-	b1 := w4Book(t, s, "Alpha")
-	b2 := w4Book(t, s, "Beta")
-	_, err := s.ReindexWithOptions(t.Context(), ReindexOptions{Reembed: true})
-	phaseCheck(t, err)
-	root := embeddingsRoot(s.Lib)
-	expBefore, err := readExpected(s.Lib)
-	phaseCheck(t, err)
-	if len(expBefore.Entries) != 2 {
-		t.Fatalf("expected 2 initial shards for %s and %s, got %+v", b1.BookID, b2.BookID, expBefore.Entries)
-	}
-	listShardDirs := func() map[string]bool {
-		out := map[string]bool{}
-		_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
-			if err != nil || !d.IsDir() {
-				return nil
-			}
-			if _, statErr := os.Stat(filepath.Join(path, "vectors.bin")); statErr == nil {
-				rel, _ := filepath.Rel(root, path)
-				out[filepath.ToSlash(rel)] = true
-			}
-			return nil
-		})
-		return out
-	}
-	dirsBefore := listShardDirs()
-	rawExpectedBefore, err := os.ReadFile(filepath.Join(root, "expected.json"))
-	phaseCheck(t, err)
-	// Fail on the second embed call (second book in sorted order).
-	failOnce := &failOnNthEmbed{buildMock: p.buildMock, failAt: 2}
-	s.Provider = failOnce
-	if _, err := s.ReindexWithOptions(t.Context(), ReindexOptions{Reembed: true}); err == nil {
-		t.Fatal("expected mid-reembed failure")
-	}
-	rawExpectedAfter, err := os.ReadFile(filepath.Join(root, "expected.json"))
-	phaseCheck(t, err)
-	if !bytes.Equal(rawExpectedBefore, rawExpectedAfter) {
-		t.Fatal("expected.json changed on failed reembed")
-	}
-	dirsAfter := listShardDirs()
-	if len(dirsAfter) != len(dirsBefore) {
-		t.Fatalf("orphan shard directories left behind: before=%v after=%v", dirsBefore, dirsAfter)
-	}
-	for k := range dirsBefore {
-		if !dirsAfter[k] {
-			t.Fatalf("old shard missing after failed reembed: %s", k)
-		}
-	}
-}
-
-type failOnNthEmbed struct {
-	buildMock
-	calls  int
-	failAt int
-}
-
-func (f *failOnNthEmbed) Embed(ctx context.Context, text []string) ([][]float32, error) {
-	f.calls++
-	if f.calls == f.failAt {
-		return nil, errors.New("injected embed failure")
-	}
-	return f.buildMock.Embed(ctx, text)
 }

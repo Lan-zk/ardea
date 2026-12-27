@@ -30,13 +30,11 @@ func TestContextualProgressiveDisclosureAndCalmShell(t *testing.T) {
 	}
 
 	// On-demand bottom status bar alerts appear when health issues exist.
-	a.m.health.VectorOK = false
 	a.m.health.ReviewItems = []views.HealthReviewItem{{AnchorID: "anc-r1", BookID: "b1"}}
 	repaint(t, a, d)
-	if !hasSnapshotText(d, "语义索引待更新") || !hasSnapshotText(d, "1 处引文待复核") {
+	if !hasSnapshotText(d, "1 处引文待复核") {
 		t.Fatal("expected on-demand status bar health alerts when issues exist")
 	}
-	a.m.health.VectorOK = true
 	a.m.health.ReviewItems = nil
 
 	// Wiki toolbar shows 阅读 / 编辑; entering 编辑 reveals 分栏预览 inside the editor toolbar.

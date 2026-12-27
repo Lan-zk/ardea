@@ -25,8 +25,7 @@ func TestHardeningSelectedEvidenceScopeAndQRefSecurity(t *testing.T) {
 	if _, err := library.Init(root); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
-	svc, err := service.Open(root, service.WithProvider(&llm.CompositeProvider{UseLocal: true, Local: llm.NewLocalEmbedder(512)}))
+	svc, err := service.Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,10 +108,8 @@ func TestHardeningSelectedEvidenceScopeAndQRefSecurity(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, &llm.CompositeProvider{
-		UseLocal: true,
-		Local:    llm.NewLocalEmbedder(512),
-		Chat:     llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL}),
+	eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, &llm.CompositeProvider{
+		Chat: llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL}),
 	}, nil)
 
 	res, err := eng.Query(ctx, QueryOptions{
@@ -131,7 +128,7 @@ func TestHardeningSelectedEvidenceScopeAndQRefSecurity(t *testing.T) {
 	}
 
 	// P1-04 + P3-01: GenerateStructuredOutput respects scope for SelectedEvidence & strips unused QueryRefs.
-	engOffline := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, nil)
+	engOffline := NewEngine(svc.Lib, svc.Meta, svc.Lexical, nil, nil)
 	outDoc, err := engOffline.GenerateStructuredOutput(ctx, StructuredOutputOptions{
 		Question:         "范围测试",
 		Kind:             "outline",
@@ -215,13 +212,12 @@ func TestHardeningP1IndexOnlyAndPartialBuildAndStaleMap(t *testing.T) {
 	}
 }
 
-func TestQueryUnknownBookIDDoesNotLeakSemanticVectors(t *testing.T) {
+func TestQueryUnknownBookIDDoesNotLeakOutOfScopePassages(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
 	if _, err := library.Init(root); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
 
 	var seenUserPrompt string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -232,6 +228,14 @@ func TestQueryUnknownBookIDDoesNotLeakSemanticVectors(t *testing.T) {
 			} `json:"messages"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Messages) > 0 && strings.Contains(body.Messages[0].Content, "Extract 3-6 concise domain") {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"model":   "test-chat",
+				"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": `{"terms":["城邦","契约"]}`}, "finish_reason": "stop"}},
+			})
+			return
+		}
 		for _, m := range body.Messages {
 			if m.Role == "user" {
 				seenUserPrompt = m.Content
@@ -246,7 +250,7 @@ func TestQueryUnknownBookIDDoesNotLeakSemanticVectors(t *testing.T) {
 	defer srv.Close()
 
 	chatProv := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL, APIKey: "k", ChatModel: "test-chat"})
-	comp := &llm.CompositeProvider{Chat: chatProv, UseLocal: true, Local: llm.NewLocalEmbedder(64)}
+	comp := &llm.CompositeProvider{Chat: chatProv}
 	svc, err := service.Open(root, service.WithProvider(comp))
 	if err != nil {
 		t.Fatal(err)
@@ -261,34 +265,15 @@ func TestQueryUnknownBookIDDoesNotLeakSemanticVectors(t *testing.T) {
 	if err := os.WriteFile(p2, []byte("# 第一章\n\n秘密段落乙：契约正义的边界。"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	b1, err := svc.AddBook(ctx, p1, service.AddOptions{Title: "书甲"})
-	if err != nil {
+	if _, err := svc.AddBook(ctx, p1, service.AddOptions{Title: "书甲"}); err != nil {
 		t.Fatal(err)
 	}
-	b2, err := svc.AddBook(ctx, p2, service.AddOptions{Title: "书乙"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	secs1, _ := svc.Meta.ListSections(ctx, b1.BookID, b1.RevisionID)
-	secs2, _ := svc.Meta.ListSections(ctx, b2.BookID, b2.RevisionID)
-	vecs, err := comp.Embed(ctx, []string{"城邦自由的根基", "契约正义的边界"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Vector.SetProvenance(storage.VectorSpaceMeta{
-		Provider: "local", BaseURL: "local://hash", Model: "local-hash", InputVersion: model.EmbedInputVersion, Dim: len(vecs[0]),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Vector.Upsert(secs1[0].SectionID, vecs[0], map[string]string{"book_id": b1.BookID, "section_id": secs1[0].SectionID}); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Vector.Upsert(secs2[0].SectionID, vecs[1], map[string]string{"book_id": b2.BookID, "section_id": secs2[0].SectionID}); err != nil {
+	if _, err := svc.AddBook(ctx, p2, service.AddOptions{Title: "书乙"}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Search with unknown book_id must return 0 hits.
-	hits, err := svc.Search(ctx, storage.SearchQuery{Query: "城邦自由", BookIDs: []string{"b_nonexistent"}, Mode: storage.SearchHybrid, Limit: 5})
+	hits, err := svc.Search(ctx, storage.SearchQuery{Query: "城邦自由", BookIDs: []string{"b_nonexistent"}, Limit: 5})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +282,7 @@ func TestQueryUnknownBookIDDoesNotLeakSemanticVectors(t *testing.T) {
 	}
 
 	// Query with unknown book_id must not leak b1/b2 passages or qrefs.
-	eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, comp, nil)
+	eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, comp, nil)
 	res, err := eng.Query(ctx, QueryOptions{Question: "城邦自由的根基是什么？", BookIDs: []string{"b_nonexistent"}})
 	if err != nil {
 		t.Fatal(err)
@@ -312,7 +297,6 @@ func TestQueryUnknownBookIDDoesNotLeakSemanticVectors(t *testing.T) {
 
 func TestS1AmbiguousQuoteRetryIdempotencyAndReviewClosure(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
 
 	setupBook := func(t *testing.T, expandOnRetry bool) (*service.Service, *Engine, string, *atomic.Int32) {
 		t.Helper()
@@ -348,7 +332,7 @@ func TestS1AmbiguousQuoteRetryIdempotencyAndReviewClosure(t *testing.T) {
 		t.Cleanup(srv.Close)
 
 		chatProv := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL, APIKey: "k", ChatModel: "test-fast"})
-		comp := &llm.CompositeProvider{Chat: chatProv, UseLocal: true, Local: llm.NewLocalEmbedder(64)}
+		comp := &llm.CompositeProvider{Chat: chatProv}
 		svc, err := service.Open(root, service.WithProvider(comp))
 		if err != nil {
 			t.Fatal(err)
@@ -364,7 +348,7 @@ func TestS1AmbiguousQuoteRetryIdempotencyAndReviewClosure(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, comp, llm.NewBudgetTracker(10.0))
+		eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, comp, llm.NewBudgetTracker(10.0))
 		return svc, eng, bk.BookID, &chatCalls
 	}
 

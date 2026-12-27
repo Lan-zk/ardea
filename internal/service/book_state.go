@@ -64,6 +64,9 @@ func loadRevisions(lib *library.Library) (RevisionsState, error) {
 	if err = json.Unmarshal(data, &state); err != nil {
 		return state, fmt.Errorf("decode revisions.json: %w", err)
 	}
+	if state.Version > 2 {
+		return state, fmt.Errorf("revisions.json version %d is newer than this Ardea build (supports up to 2): please upgrade Ardea", state.Version)
+	}
 	if state.Version != 2 || state.Books == nil {
 		return state, fmt.Errorf("invalid revisions.json structure")
 	}

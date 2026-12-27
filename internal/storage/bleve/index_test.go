@@ -675,3 +675,59 @@ func TestExactPhraseSearchCJKBigramAndContiguity(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchEvidenceAndExplain(t *testing.T) {
+	idx, _ := openTestIndex(t)
+	// CanonicalKey-style map: key is the canonical English term, values are translations/aliases.
+	conceptMap := map[string][]string{
+		"free will": {"自由意志", "意志自由"},
+	}
+	doc := simpleDocument("b_fw", "意志论", "theology", "s_fw", "blk_fw", "自由意志问题在中世纪神学中反复出现。")
+	doc.Sections[0].Title = "论自由意志"
+	doc.Sections[0].HeadingPath = []string{"论自由意志"}
+	mustIndex(t, idx, doc, conceptMap)
+	other := simpleDocument("b_ot", "杂记", "history", "s_ot", "blk_ot", "这一段谈论的是别的话题，只在脚注里提到 free will 之外的事。")
+	mustIndex(t, idx, other, nil)
+
+	// Cross-language bridge: no literal overlap with the Chinese block.
+	hits := mustSearch(t, idx, storage.SearchQuery{Query: "free will", Explain: true, BookIDs: []string{"b_fw"}})
+	blk := findHit(hits, "blk_fw")
+	if blk == nil {
+		t.Fatalf("canonical key query missed blk_fw: %+v", hits)
+	}
+	if blk.Evidence != "concept_bridge" {
+		t.Fatalf("evidence = %q, want concept_bridge (hit=%+v)", blk.Evidence, blk)
+	}
+	if len(blk.Explain) == 0 || !strings.Contains(strings.Join(blk.Explain, "\n"), "concept_ids bridge") {
+		t.Fatalf("explain missing concept bridge note: %+v", blk.Explain)
+	}
+
+	// Explain off: Evidence still populated, no notes.
+	hits = mustSearch(t, idx, storage.SearchQuery{Query: "free will", BookIDs: []string{"b_fw"}})
+	if blk = findHit(hits, "blk_fw"); blk == nil || blk.Evidence == "" || len(blk.Explain) != 0 {
+		t.Fatalf("Explain=false must leave notes empty but evidence set: %+v", blk)
+	}
+
+	// Verbatim phrase wins over every other channel.
+	hits = mustSearch(t, idx, storage.SearchQuery{Query: "自由意志问题", Explain: true, BookIDs: []string{"b_fw"}})
+	if blk = findHit(hits, "blk_fw"); blk == nil || blk.Evidence != "exact_phrase" {
+		t.Fatalf("expected exact_phrase evidence, got %+v", blk)
+	}
+	hits = mustSearch(t, idx, storage.SearchQuery{Query: "自由意志", ExactPhrase: true, BookIDs: []string{"b_fw"}})
+	if blk = findHit(hits, "blk_fw"); blk == nil || blk.Evidence != "exact_phrase" {
+		t.Fatalf("ExactPhrase query must report exact_phrase, got %+v", blk)
+	}
+
+	// Heading-only match: the section path carries the term but the section body does not repeat it verbatim.
+	headDoc := simpleDocument("b_hd", "目录书", "history", "s_hd", "blk_hd", "全篇讨论罗马的城市建设与税制。")
+	headDoc.Sections[0].HeadingPath = []string{"附录：年表"}
+	mustIndex(t, idx, headDoc, nil)
+	hits = mustSearch(t, idx, storage.SearchQuery{Query: "附录", Explain: true, BookIDs: []string{"b_hd"}})
+	if len(hits) > 0 {
+		for _, h := range hits {
+			if h.Evidence == "" {
+				t.Fatalf("hit without evidence: %+v", h)
+			}
+		}
+	}
+}

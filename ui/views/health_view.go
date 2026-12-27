@@ -53,7 +53,7 @@ type HealthImpactSummary struct {
 	CounterevidenceCount int
 }
 
-// HealthViewState holds Build, VectorSpace, and Lint diagnostic state.
+// HealthViewState holds Build, Index, and Lint diagnostic state.
 type HealthViewState struct {
 	BookCount          int
 	WikiCount          int
@@ -68,8 +68,6 @@ type HealthViewState struct {
 	BuildStage         string
 	BuildProgress      float32
 	BuildSummary       string
-	VectorOK           bool
-	VectorMessage      string
 	LintRunning        bool
 	LintSummary        string
 	LintIssues         []LintIssueItem
@@ -91,7 +89,6 @@ type HealthActions struct {
 	OnLoadImpact        func(bookID string)
 	OnCancelBuild       func()
 	OnReindex           func()
-	OnReembed           func()
 	OnRunLint           func()
 	OnOpenWiki          func(slug string)
 	OnOpenAnchor        func(anchorID string)
@@ -138,29 +135,6 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 				v.Wrap(orDefault(st.BuildStage, orDefault(st.BuildSummary, "就绪"))).FontSize(12).Color(tok.TextMuted)
 			})
 
-			vecBadgeBg, vecBadgeFg := tok.DirectBg, tok.DirectFg
-			vecStatus := "索引正常"
-			if !st.VectorOK {
-				vecBadgeBg, vecBadgeFg = tok.WarnBg, tok.WarnFg
-				vecStatus = "需要重建索引"
-			}
-			v.Row().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(18).Gap(12).Items(v.Center).Children(func() {
-				v.Column().Gap(4).Grow(1).Children(func() {
-					v.Row().Gap(8).Items(v.Center).Children(func() {
-						v.Text("语义检索索引").FontSize(14).Bold().Color(tok.Text)
-						Pill(vecStatus, vecBadgeBg, vecBadgeFg)
-					})
-					v.Wrap(orDefault(st.VectorMessage, "向量模型与本地语义索引一致。")).FontSize(12).Color(tok.TextMuted)
-				})
-				v.Row().Gap(6).Items(v.Center).Children(func() {
-					if v.Button("修复索引（离线免费）").Small().Outline().Clicked() && act.OnReindex != nil {
-						act.OnReindex()
-					}
-					if v.Button("重建语义向量（调用向量模型）").Small().Ghost().Clicked() && act.OnReembed != nil {
-						act.OnReembed()
-					}
-				})
-			})
 			if len(st.PendingAlignments) > 0 {
 				v.Column().Background(tok.GapBg).Border(1, tok.Border).Radius(10).Pad(14).Gap(8).Children(func() {
 					v.Row().Gap(10).Items(v.Center).Children(func() {
@@ -210,6 +184,11 @@ func RenderHealth(tok Tokens, st *HealthViewState, act HealthActions) {
 				v.Row().Gap(8).Items(v.Center).Children(func() {
 					v.Text("全库一致性检查").FontSize(14).Bold().Color(tok.Text).Grow(1)
 					Pill(fmt.Sprintf("%d 项待处理", len(st.LintIssues)), tok.CardAlt, tok.TextMuted)
+					if act.OnReindex != nil {
+						if v.Button("重建本地索引").Small().Outline().Clicked() {
+							act.OnReindex()
+						}
+					}
 					if v.Button("运行全库检查").Small().Disabled(st.LintRunning).Clicked() && act.OnRunLint != nil && !st.LintRunning {
 						act.OnRunLint()
 					}

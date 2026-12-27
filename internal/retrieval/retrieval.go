@@ -8,144 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"slices"
 	"sort"
 	"strings"
 	"unicode"
 
-	"github.com/Lan-zk/ardea/internal/library"
-	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage"
 )
-
-// CheckSemanticGate enforces the real-model and VectorSpaceMeta provenance contracts
-// before any semantic embedding or HNSW search runs.
-func CheckSemanticGate(ctx context.Context, lib *library.Library, vec storage.VectorIndex, prov llm.ModelProvider) error {
-	if prov == nil {
-		return errors.New("no embedding provider configured")
-	}
-	if cp, ok := prov.(*llm.CompositeProvider); ok {
-		if cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
-			return errors.New("semantic search requires a configured real embedding model (local/none is disabled; configure [embedding] in ardea.toml)")
-		}
-		if !cp.UseLocal {
-			if _, _, mdl := cp.EmbedIdentity(); strings.TrimSpace(mdl) == "" {
-				return errors.New("semantic search requires a configured embedding model in [embedding]")
-			}
-		}
-		if os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" && lib != nil {
-			if cp.Chat == nil || strings.EqualFold(strings.TrimSpace(lib.Config.LLM.Provider), "none") ||
-				(strings.TrimSpace(lib.Config.LLM.FastModel) == "" && strings.TrimSpace(lib.Config.LLM.StrongModel) == "" && strings.TrimSpace(cp.ChatModel) == "") {
-				return errors.New("semantic search requires a configured chat/reasoning model in [llm]")
-			}
-		}
-	}
-	if vec == nil || vec.Len() == 0 {
-		return nil
-	}
-	preMeta, err := resolveExpectedVectorSpace(ctx, prov)
-	if err != nil {
-		return err
-	}
-	return storage.VerifyVectorSpace(vec, preMeta)
-}
-
-// VerifyEmbeddedSpace checks vector space provenance after receiving query embeddings
-// (including actual vector dimension).
-func VerifyEmbeddedSpace(ctx context.Context, vec storage.VectorIndex, prov llm.ModelProvider, dim int) error {
-	if vec == nil || vec.Len() == 0 {
-		return nil
-	}
-	postMeta, err := resolveExpectedVectorSpace(ctx, prov)
-	if err != nil {
-		return err
-	}
-	postMeta.Dim = dim
-	return storage.VerifyVectorSpace(vec, postMeta)
-}
-
-func resolveExpectedVectorSpace(ctx context.Context, prov llm.ModelProvider) (storage.VectorSpaceMeta, error) {
-	if prov == nil {
-		return storage.VectorSpaceMeta{}, nil
-	}
-	if rid, ok := prov.(interface {
-		ResolveEmbedIdentity(context.Context) (string, string, string, error)
-	}); ok {
-		p, baseURL, mdl, err := rid.ResolveEmbedIdentity(ctx)
-		if err != nil {
-			return storage.VectorSpaceMeta{}, err
-		}
-		return storage.VectorSpaceMeta{
-			Provider:     p,
-			BaseURL:      baseURL,
-			Model:        mdl,
-			InputVersion: model.EmbedInputVersion,
-		}, nil
-	}
-	if id, ok := prov.(interface {
-		EmbedIdentity() (string, string, string)
-	}); ok {
-		p, baseURL, mdl := id.EmbedIdentity()
-		return storage.VectorSpaceMeta{
-			Provider:     p,
-			BaseURL:      baseURL,
-			Model:        mdl,
-			InputVersion: model.EmbedInputVersion,
-		}, nil
-	}
-	return storage.VectorSpaceMeta{}, nil
-}
-
-// FilterSemanticEligibleBooks excludes index_only books from automatic semantic recall.
-// It returns eligible=nil only when !restricted and no index_only books exist (meaning unfiltered
-// search). Callers must check ShouldSkipSemanticSearch before calling VectorIndex.Search so a
-// non-nil empty slice (e.g. when restricted bookIDs match nothing) never degrades to unfiltered search.
-func FilterSemanticEligibleBooks(ctx context.Context, meta storage.MetaStore, bookIDs []string, restricted bool) (eligible []string, indexOnlyCount int, err error) {
-	if meta == nil {
-		if restricted {
-			return append([]string(nil), bookIDs...), 0, nil
-		}
-		return nil, 0, nil
-	}
-	books, err := meta.ListBooks(ctx)
-	if err != nil {
-		return nil, 0, err
-	}
-	wanted := map[string]bool{}
-	for _, id := range bookIDs {
-		if id = strings.TrimSpace(id); id != "" {
-			wanted[id] = true
-		}
-	}
-	hasIndexOnly := false
-	eligible = make([]string, 0, len(books))
-	for _, bk := range books {
-		if restricted && !wanted[bk.BookID] {
-			continue
-		}
-		if bk.IndexOnly {
-			indexOnlyCount++
-			hasIndexOnly = true
-			continue
-		}
-		eligible = append(eligible, bk.BookID)
-	}
-	if !restricted && !hasIndexOnly {
-		return nil, 0, nil
-	}
-	return eligible, indexOnlyCount, nil
-}
-
-// ShouldSkipSemanticSearch returns true when semantic recall must be skipped because a restricted
-// scope matched no eligible books or all eligible books were excluded as index_only.
-func ShouldSkipSemanticSearch(restricted bool, eligible []string, indexOnlyCount int) bool {
-	if restricted && len(eligible) == 0 {
-		return true
-	}
-	return indexOnlyCount > 0 && len(eligible) == 0
-}
 
 func isCJKRun(r rune) bool {
 	return unicode.Is(unicode.Han, r) || unicode.Is(unicode.Hiragana, r) ||
@@ -329,7 +199,7 @@ func ResolveSectionBlocks(ctx context.Context, meta storage.MetaStore, sectionID
 // BookCoverage describes a book's actual extraction and retrieval channel status.
 // Existing fields (ExtractedSections, TotalSections, IndexOnly, Channel) are preserved for
 // compatibility; the orthogonal fields disclose each coverage dimension separately so
-// skipped non-content sections and card-only state are never mistaken for vector coverage.
+// skipped non-content sections and card-only state are never mistaken for full lexical or card coverage.
 type BookCoverage struct {
 	BookID            string
 	Title             string
@@ -338,13 +208,11 @@ type BookCoverage struct {
 	IndexOnly         bool
 	Channel           string
 
-	EligibleSections    int  // content sections eligible for extraction/indexing (excludes skipped non-content)
-	SkippedSections     int  // non-content sections excluded from the eligible denominator
-	ParsedSections      int  // eligible sections with at least one parsed block in metadata
-	LexicalIndexed      int  // eligible sections available to the rebuildable lexical channel
-	VectorIndexed       int  // eligible sections actually present in the vector index when verified
-	InterpretedSections int  // eligible sections that have an extracted section card
-	VectorKnown         bool // true when a vector index was supplied and VectorIndexed was probed
+	EligibleSections    int // content sections eligible for extraction/indexing (excludes skipped non-content)
+	SkippedSections     int // non-content sections excluded from the eligible denominator
+	ParsedSections      int // eligible sections with at least one parsed block in metadata
+	LexicalIndexed      int // eligible sections available to the rebuildable lexical channel
+	InterpretedSections int // eligible sections that have an extracted section card
 }
 
 // isSkippedCoverageSection reports whether a section is non-content material that must not
@@ -358,20 +226,9 @@ func isSkippedCoverageSection(sec model.Section) bool {
 }
 
 // BuildBookChannelCoverage summarizes per-book extraction counts and active retrieval channels.
-// It cannot probe a vector index, so VectorKnown stays false and vector readiness is never
-// inferred from card counts; use BuildBookChannelCoverageWithVector when a VectorIndex exists.
+// Retrieval is lexical (Bleve) plus optional section cards; card coverage is never inferred
+// for books without extracted cards.
 func BuildBookChannelCoverage(ctx context.Context, meta storage.MetaStore, cards []model.SectionCard, bookIDs []string, restricted bool) []BookCoverage {
-	return buildBookChannelCoverage(ctx, meta, nil, cards, bookIDs, restricted)
-}
-
-// BuildBookChannelCoverageWithVector behaves like BuildBookChannelCoverage, but probes vec.Has
-// per eligible section so VectorIndexed reflects the actual vector index rather than card counts.
-// When vec is nil it falls back to BuildBookChannelCoverage semantics (VectorKnown=false).
-func BuildBookChannelCoverageWithVector(ctx context.Context, meta storage.MetaStore, vec storage.VectorIndex, cards []model.SectionCard, bookIDs []string, restricted bool) []BookCoverage {
-	return buildBookChannelCoverage(ctx, meta, vec, cards, bookIDs, restricted)
-}
-
-func buildBookChannelCoverage(ctx context.Context, meta storage.MetaStore, vec storage.VectorIndex, cards []model.SectionCard, bookIDs []string, restricted bool) []BookCoverage {
 	if meta == nil {
 		return nil
 	}
@@ -408,8 +265,6 @@ func buildBookChannelCoverage(ctx context.Context, meta storage.MetaStore, vec s
 			total = len(secs)
 		}
 		eligible, skipped, parsed, interpreted := 0, 0, 0, 0
-		vecIndexed := 0
-		vectorKnown := vec != nil
 		if sErr != nil {
 			// Section enumeration failed: keep legacy counts and avoid inventing a denominator.
 			interpreted = extCount
@@ -426,15 +281,12 @@ func buildBookChannelCoverage(ctx context.Context, meta storage.MetaStore, vec s
 				if extractedSet[sec.SectionID] {
 					interpreted++
 				}
-				if vec != nil && vec.Has(sec.SectionID) {
-					vecIndexed++
-				}
 			}
 		}
 		// Lexical indexing is built directly from parsed canonical blocks; MetaStore has no
 		// per-section lexical probe, so parsed eligible sections are the honest lexical count.
 		lexicalIndexed := parsed
-		channel := coverageChannel(bk.IndexOnly, total, eligible, interpreted, vecIndexed, vectorKnown)
+		channel := coverageChannel(bk.IndexOnly, total, eligible, interpreted)
 		out = append(out, BookCoverage{
 			BookID:              bk.BookID,
 			Title:               bk.Title,
@@ -446,44 +298,27 @@ func buildBookChannelCoverage(ctx context.Context, meta storage.MetaStore, vec s
 			SkippedSections:     skipped,
 			ParsedSections:      parsed,
 			LexicalIndexed:      lexicalIndexed,
-			VectorIndexed:       vecIndexed,
 			InterpretedSections: interpreted,
-			VectorKnown:         vectorKnown,
 		})
 	}
 	return out
 }
 
-func coverageChannel(indexOnly bool, total, eligible, interpreted, vecIndexed int, vectorKnown bool) string {
+func coverageChannel(indexOnly bool, total, eligible, interpreted int) string {
 	if indexOnly {
-		return "仅词法（index_only，已退出自动语义召回）"
+		return "仅词法（index_only）"
 	}
 	denom := eligible
 	if denom == 0 {
 		denom = total
 	}
-	if vectorKnown {
-		switch {
-		case vecIndexed == 0 && interpreted == 0:
-			return "仅词法（未构建卡片/向量）"
-		case vecIndexed == 0:
-			return fmt.Sprintf("仅词法（有卡片但无向量索引；卡片 %d/%d 节）", interpreted, denom)
-		case denom > 0 && vecIndexed < denom:
-			return fmt.Sprintf("部分语义+全词法（向量 %d/%d 节）", vecIndexed, denom)
-		case denom > 0 && interpreted < denom:
-			return fmt.Sprintf("语义+词法（卡片 %d/%d 节）", interpreted, denom)
-		default:
-			return "语义+词法"
-		}
-	}
-	// Without a vector index the vector state is unknown; never infer it from card count.
 	switch {
 	case interpreted == 0:
-		return "仅词法（未构建卡片/向量）"
+		return "仅词法（未构建卡片）"
 	case denom > 0 && interpreted < denom:
-		return fmt.Sprintf("部分语义+全词法（卡片 %d/%d 节；向量未核验；抽样/未全量构建）", interpreted, denom)
+		return fmt.Sprintf("部分卡片+全词法（卡片 %d/%d 节；抽样/未全量构建）", interpreted, denom)
 	default:
-		return fmt.Sprintf("语义+词法（卡片 %d/%d 节；向量未核验）", interpreted, denom)
+		return "词法+卡片"
 	}
 }
 
@@ -524,13 +359,7 @@ func FormatCoverageSummary(items []BookCoverage, restricted bool) string {
 }
 
 func coverageDetailSuffix(it BookCoverage, denom int) string {
-	var vector string
-	if it.VectorKnown {
-		vector = fmt.Sprintf("向量 %d/%d 节", it.VectorIndexed, denom)
-	} else {
-		vector = "向量未核验"
-	}
-	return fmt.Sprintf(" | 覆盖明细：解析 %d/%d 节 · 词法 %d/%d 节 · %s", it.ParsedSections, denom, it.LexicalIndexed, denom, vector)
+	return fmt.Sprintf(" | 覆盖明细：解析 %d/%d 节 · 词法 %d/%d 节 · 卡片 %d/%d 节", it.ParsedSections, denom, it.LexicalIndexed, denom, it.InterpretedSections, denom)
 }
 
 // ContiguousHeadingSections returns sectionID along with up to one preceding and one

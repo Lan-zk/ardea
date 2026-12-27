@@ -116,13 +116,10 @@ func TestS3SelectedEvidenceAndEphemeralQRef(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	svc.Lib.Config.Embedding.Provider = "local"
 	provider := &llm.CompositeProvider{
-		UseLocal: true,
-		Local:    llm.NewLocalEmbedder(512),
-		Chat:     llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL}),
+		Chat: llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL}),
 	}
-	eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provider, nil)
+	eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, provider, nil)
 
 	// 1. SelectedEvidence mode: verbatim verify + quarantine unauthorized a_* + zero full recall.
 	selRes, err := eng.Query(ctx, QueryOptions{
@@ -225,13 +222,10 @@ func TestS3QuerySelectedEvidencePartialInvalidation(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	svc.Lib.Config.Embedding.Provider = "local"
 	provider := &llm.CompositeProvider{
-		UseLocal: true,
-		Local:    llm.NewLocalEmbedder(512),
-		Chat:     llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL}),
+		Chat: llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL}),
 	}
-	eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provider, nil)
+	eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, provider, nil)
 	_, err = eng.Query(ctx, QueryOptions{
 		Question: "礼物是否可交换？",
 		SelectedEvidence: []workspace.QueryRef{

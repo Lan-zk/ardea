@@ -25,14 +25,15 @@ type SearchHitItem struct {
 
 // SearchViewState holds the dedicated grouped full-text discovery view state.
 type SearchViewState struct {
-	Query       string
-	LastQuery   string
-	Filter      string // "all" | "passage" | "wiki" | "book" | "workspace" | "annotation"
-	ScopeLabel  string
-	ScopeActive bool
-	Hits        []SearchHitItem
-	Message     string
-	Searching   bool
+	Query        string
+	LastQuery    string
+	SearchExpand bool
+	Filter       string // "all" | "passage" | "wiki" | "book" | "workspace" | "annotation"
+	ScopeLabel   string
+	ScopeActive  bool
+	Hits         []SearchHitItem
+	Message      string
+	Searching    bool
 }
 
 // SearchActions wires discovery view events to the app controller.
@@ -153,8 +154,24 @@ func RenderSearch(tok Tokens, st *SearchViewState, act SearchActions) {
 					entered := field.Submitted()
 					edited := field.Changed()
 					queryNow := strings.TrimSpace(st.Query)
-					if (entered || (edited && queryNow != st.LastQuery)) && act.OnSearch != nil {
+					if (entered || (!st.SearchExpand && edited && queryNow != st.LastQuery)) && act.OnSearch != nil {
 						act.OnSearch(queryNow)
+					}
+					expandBg, expandFg, expandBd := tok.Bg, tok.TextMuted, tok.BorderSub
+					if st.SearchExpand {
+						expandBg, expandFg, expandBd = tok.AccentSoft, tok.AccentText, tok.Accent
+					}
+					expandChip := v.Row().Background(expandBg).Border(1, expandBd).Radius(6).PadX(9).PadY(4).Items(v.Center).Hit(v.ID(), "AI 扩词").Children(func() {
+						t := v.Text("AI 扩词").FontSize(11.5).Color(expandFg)
+						if st.SearchExpand {
+							t.Bold()
+						}
+					})
+					if expandChip.Clicked() {
+						st.SearchExpand = !st.SearchExpand
+						if queryNow != "" && act.OnSearch != nil {
+							act.OnSearch(queryNow)
+						}
 					}
 					if v.Button("搜索").Small().Secondary().Clicked() && act.OnSearch != nil {
 						act.OnSearch(strings.TrimSpace(st.Query))

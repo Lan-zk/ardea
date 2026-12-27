@@ -75,3 +75,51 @@ func TestSaveDesktopPrefsPreservesLibrary(t *testing.T) {
 		t.Fatalf("unexpected prefs: %+v", got)
 	}
 }
+
+func TestNormalizeUpdateSource(t *testing.T) {
+	for raw, want := range map[string]string{
+		"":        "auto",
+		"auto":    "auto",
+		"CNB":     "cnb",
+		" cnb ":   "cnb",
+		"GitHub":  "github",
+		"unknown": "auto",
+	} {
+		if got := library.NormalizeUpdateSource(raw); got != want {
+			t.Errorf("NormalizeUpdateSource(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}
+
+func TestEffectiveAutoCheckUpdates(t *testing.T) {
+	if !(library.DesktopState{}).EffectiveAutoCheckUpdates() {
+		t.Fatal("default nil AutoCheckUpdates should enable checks")
+	}
+	off := false
+	on := true
+	if (library.DesktopState{AutoCheckUpdates: &off}).EffectiveAutoCheckUpdates() {
+		t.Fatal("explicit false should disable checks")
+	}
+	if !(library.DesktopState{AutoCheckUpdates: &on}).EffectiveAutoCheckUpdates() {
+		t.Fatal("explicit true should enable checks")
+	}
+}
+
+func TestSaveDesktopPrefsPreservesUpdateSettings(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "desktop.json")
+	if err := library.SaveDesktopPrefs(statePath, func(ds *library.DesktopState) {
+		ds.UpdateSource = "cnb"
+		off := false
+		ds.AutoCheckUpdates = &off
+		ds.SkippedUpdateVersion = "0.2.0"
+	}); err != nil {
+		t.Fatalf("SaveDesktopPrefs: %v", err)
+	}
+	got, err := library.LoadDesktopState(statePath)
+	if err != nil {
+		t.Fatalf("LoadDesktopState: %v", err)
+	}
+	if got.UpdateSource != "cnb" || got.EffectiveAutoCheckUpdates() || got.SkippedUpdateVersion != "0.2.0" {
+		t.Fatalf("unexpected update prefs: %+v", got)
+	}
+}

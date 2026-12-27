@@ -64,7 +64,7 @@ func run(dir string) error {
 	if err != nil {
 		return err
 	}
-	e := pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Vector, s.Provider, s.Budget)
+	e := pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Provider, s.Budget)
 	a := ui.NewApp(s, e)
 	defer a.Close()
 
@@ -77,7 +77,7 @@ func run(dir string) error {
 			application.SetDockBadge(buildinfo.DockBadge)
 		}
 		log.Printf("ardea-desktop: started (version=%s, dev=%v, library=%s)", ui.AppDisplayVersion, buildinfo.Development, resolved)
-		if ui.AppVersion != "0.0.0" || os.Getenv("ARDEA_CHECK_UPDATES") == "1" {
+		if a.ShouldAutoCheckUpdates() && (ui.AppVersion != "0.0.0" || os.Getenv("ARDEA_CHECK_UPDATES") == "1") {
 			a.CheckForUpdatesAsync(true)
 		}
 		return nil

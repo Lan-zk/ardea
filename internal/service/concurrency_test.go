@@ -161,13 +161,6 @@ func TestImportGenerationAndCancelableWait(t *testing.T) {
 type buildMock struct{}
 
 func (buildMock) EstimateCost(string, int, int) float64 { return 0 }
-func (buildMock) Embed(_ context.Context, in []string) ([][]float32, error) {
-	out := make([][]float32, len(in))
-	for i := range out {
-		out[i] = []float32{1, 0}
-	}
-	return out, nil
-}
 func (buildMock) ChatText(context.Context, llm.ChatRequest) (*llm.ChatResponse, error) {
 	return &llm.ChatResponse{Content: "## Grace\n\nGrace is a gift."}, nil
 }
@@ -185,7 +178,7 @@ func TestBuildReindexDuringParse(t *testing.T) {
 	first, err := s.AddBook(ctx, path, AddOptions{})
 	phaseCheck(t, err)
 	g, done := p.start(t, ctx, s, path, true)
-	engine := pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Vector, s.Provider, s.Budget)
+	engine := pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Provider, s.Budget)
 	_, err = engine.RunBuild(ctx, pipeline.BuildOptions{Concurrency: 1})
 	phaseCheck(t, err)
 	_, err = s.Reindex(ctx)
@@ -229,7 +222,7 @@ func setupAnnotationMigration(t *testing.T) (*Service, blockingParser, string, s
 	ctx := t.Context()
 	first, err := s.AddBook(ctx, path, AddOptions{})
 	phaseCheck(t, err)
-	engine := pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Vector, s.Provider, s.Budget)
+	engine := pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Provider, s.Budget)
 	_, err = engine.RunBuild(ctx, pipeline.BuildOptions{Concurrency: 1})
 	phaseCheck(t, err)
 	records, err := s.Meta.ListAnchorsByBook(ctx, first.BookID)
@@ -367,7 +360,7 @@ func TestImportRecovery(t *testing.T) {
 	if _, err = os.Stat(log); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
-	hits, err := s.Search(ctx, storage.SearchQuery{Mode: storage.SearchLexical, Query: "gift"})
+	hits, err := s.Search(ctx, storage.SearchQuery{Query: "gift"})
 	phaseCheck(t, err)
 	if len(hits) != 2 {
 		t.Fatal(hits)

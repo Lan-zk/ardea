@@ -20,7 +20,7 @@ Success means a reader can move seamlessly from a synthesized claim or generated
 
 - **Verbatim source provenance**: Every citation chip (`[^n]`) resolves to a tracked anchor (`active`, `needs_review`, or `missing`) in the original book and opens in the Companion Inspector or Reader.
 - **Explicit stance attribution**: Multi-book synthesis keeps each author's and book's position distinct instead of flattening disagreements into vague summaries.
-- **Human-sovereign knowledge**: Users can lock Wiki sections/pages, curate concept merges (`merges.yaml`), and inspect library health (`Lint`, `VectorSpace`) without hidden degradation.
+- **Human-sovereign knowledge**: Users can lock Wiki sections/pages, curate concept merges (`merges.yaml`), and inspect library health (`Lint`) without hidden degradation.
 - **No silent fill-in**: Missing coverage is reported as an explicit library gap rather than fabricated from model priors.
 
 ## Operating Context
@@ -33,7 +33,7 @@ Success means a reader can move seamlessly from a synthesized claim or generated
 
 - **Core CLI**: Pure Go (`CGO_ENABLED=0`) cross-compilable across macOS, Windows, and Linux.
 - **Desktop UI**: Native GPU desktop built on `github.com/vivaui/viva` (`v0.6.0`), adapting window chrome, titlebar insets, menus, and keyboard shortcuts per OS.
-- **Model contract**: Requires real LLM and Embedding models for production builds/semantic search; API keys are isolated in `.ardea.credentials.toml` (`0600`).
+- **Model contract**: Zero-vector architecture (`.ardea/` uses `SQLite + Bleve` only). Requires a real Chat/Reasoning model for production builds, deep audits, research Q&A, and optional `search --expand`; import, parsing, default lexical/concept-bridge search, reading, and offline `reindex` require zero model calls. API keys are isolated in `.ardea.credentials.toml` (`0600`).
 - **Licensing**: Permissive Go dependencies only (MIT / BSD / Apache-2.0); no GPL/AGPL dependencies.
 
 ## Brand Commitments

@@ -1,0 +1,59 @@
+# Cloud Native Build (CNB) pipeline for https://cnb.cool/waitforit-lan/ardea
+#
+# Architecture notes:
+# - Default CNB hosted nodes are Linux Docker containers. Push a `v*` tag on GitHub to build
+#   macOS (arm64), Windows (amd64), and Linux (amd64) in GitHub Actions and mirror
+#   every installer + SHA256SUMS.txt + latest.json to CNB Releases automatically via
+#   `.github/workflows/release.yml` and `.github/scripts/sync-cnb-release.mjs`.
+# - This manual web trigger lets you build Linux `.deb`, `.tar.gz` and the CLI directly on CNB
+#   without racing the automated GitHub -> CNB mirror sync on tag pushes.
+# - To build macOS or Windows natively on CNB in the future, attach self-hosted Custom Runners
+#   in CNB Organization Settings -> 构建节点 (e.g., tags `[mac, arm64]` or `[windows, amd64]`)
+#   and target them with `runner: { namespace: group, tags: [...] }` (Custom Runners execute
+#   directly on the host without Docker).
+
+main:
+  web_trigger_build_linux:
+    - docker:
+        image: golang:bookworm
+      runner:
+        cpus: 8
+      stages:
+        - name: Install Linux desktop dependencies
+          script: |
+            set -euo pipefail
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              build-essential pkg-config python3 dpkg \
+              libpango-1.0-0 libpangocairo-1.0-0 libfontconfig1 fonts-dejavu-core
+            # go.mod pins the exact Go toolchain (currently 1.27.4); GOTOOLCHAIN=auto
+            # downloads it on demand so the container image does not need a version bump.
+            go version
+
+        - name: Run Go tests
+          script: |
+            set -euo pipefail
+            export GOTOOLCHAIN=auto
+            go test ./... -count=1
+
+        - name: Build Linux CLI (CGO_ENABLED=0)
+          script: |
+            set -euo pipefail
+            export GOTOOLCHAIN=auto
+            mkdir -p dist
+            CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ./dist/ardea ./cmd/ardea
+
+        - name: Build Linux desktop packages (.deb & .tar.gz)
+          script: |
+            set -euo pipefail
+            export GOTOOLCHAIN=auto
+            CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /tmp/ardea-desktop ./cmd/ardea-desktop
+            go run github.com/vivaui/viva/cmd/viva package \
+              --target linux \
+              --arch amd64 \
+              --format tar.gz,deb \
+              --program /tmp/ardea-desktop
+            cp build/*-linux-amd64.tar.gz build/*-linux-amd64.deb dist/
+
+        - name: List built artifacts
+          script: ls -lh dist/

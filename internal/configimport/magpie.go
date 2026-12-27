@@ -291,8 +291,7 @@ func (s *MagpieSnapshot) FindSource(id string) (MagpieSource, error) {
 	return MagpieSource{}, fmt.Errorf("magpie source %q not found", id)
 }
 
-// ApplyMagpieSource writes the selected Magpie source into cfg, configuring local embeddings
-// when no dedicated embedding endpoint is configured.
+// ApplyMagpieSource writes the selected Magpie source into cfg.
 func ApplyMagpieSource(cfg *model.LibraryConfig, src MagpieSource, fastModel, strongModel string) {
 	if strings.TrimSpace(fastModel) == "" {
 		fastModel = src.DefaultFast
@@ -314,17 +313,6 @@ func ApplyMagpieSource(cfg *model.LibraryConfig, src MagpieSource, fastModel, st
 	if strongModel != "" {
 		cfg.LLM.StrongModel = strongModel
 	}
-
-	// Magpie chat gateways rarely expose OpenAI embeddings; fall back cleanly to local embeddings
-	// unless the user already configured an embedding key.
-	if cfg.Embedding.APIKey == "" && (cfg.Embedding.Provider == "" || cfg.Embedding.Provider == "openai-compatible" || cfg.Embedding.Provider == "local") {
-		cfg.Embedding.Provider = "local"
-		cfg.Embedding.BaseURL = ""
-		cfg.Embedding.APIKey = ""
-		cfg.Embedding.APIKeyEnv = ""
-		cfg.Embedding.Model = "ardea-local-hash-v1"
-		cfg.Embedding.Dimension = 256
-	}
 }
 
 const credentialsFileName = ".ardea.credentials.toml"
@@ -333,9 +321,6 @@ type credentialsTOML struct {
 	LLM struct {
 		APIKey string `toml:"api_key,omitempty"`
 	} `toml:"llm"`
-	Embedding struct {
-		APIKey string `toml:"api_key,omitempty"`
-	} `toml:"embedding"`
 }
 
 // SaveConfigAtomic persists ardea.toml (0o644) without secrets and splits any
@@ -343,9 +328,7 @@ type credentialsTOML struct {
 func SaveConfigAtomic(libRoot string, cfg model.LibraryConfig) error {
 	var creds credentialsTOML
 	creds.LLM.APIKey = cfg.LLM.APIKey
-	creds.Embedding.APIKey = cfg.Embedding.APIKey
 	cfg.LLM.APIKey = ""
-	cfg.Embedding.APIKey = ""
 
 	data, err := toml.Marshal(cfg)
 	if err != nil {
@@ -359,7 +342,7 @@ func SaveConfigAtomic(libRoot string, cfg model.LibraryConfig) error {
 
 	credPath := filepath.Join(libRoot, credentialsFileName)
 	var credErr error
-	if creds.LLM.APIKey == "" && creds.Embedding.APIKey == "" {
+	if creds.LLM.APIKey == "" {
 		if err := os.Remove(credPath); err != nil && !os.IsNotExist(err) {
 			credErr = err
 		}

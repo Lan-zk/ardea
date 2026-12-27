@@ -3,6 +3,7 @@
 > **源码基线**：`HEAD 9eeff78`（经主控与 Codex High `gpt-6.3-astra`、`effort=high` 2 轮只读源码对勘收敛）
 > **配套哲学**：[`docs/architecture/knowledge-reading-philosophy.md`](../architecture/knowledge-reading-philosophy.md)
 > **现行规范边界**：[`docs/architecture/contracts.md`](../architecture/contracts.md) 仍为当前仓库现行工程契约单一事实源；本文涉及的契约修订须随对应 Wave 代码合并同步更新至 `contracts.md`。
+> **零向量重构已落地说明**：Ardea 已正式完成零向量重构——移除全部向量数据库与分片（`internal/storage/hnsw/`、`internal/storage/embeddings/`、`build/embeddings/`、`github.com/coder/hnsw`）、`VectorSpaceMeta`、`--reembed`、Embedding 模型依赖与 Phase 2 向量实验（`PassageWindowVectors`、`PassagePrefixMode`、`PropositionVectors`）。现行 `.ardea/` 收敛为严格离线零调用的 `SQLite + Bleve` 双引擎；`CoverageAndChannelStatus` 去除 `VectorIndexed`（收敛为 `Parsed / LexicalIndexed / Interpreted / Citable` 四维）；`Book.IndexOnly` 语义调整为“闭架纯词法参考书目（退出自动 Wiki 构建）”；`ExperimentsConfig` 仅保留 `SubgraphPPR` 与 `RerankEnabled`。下方 `HEAD 9eeff78` 审计盘点与演进设计作为历史工程记录完整保留，涉及向量/Embedding 条目均已在相应位置标注退役状态。
 
 ### 全文状态标签约定
 
@@ -94,7 +95,7 @@ type EvidenceEdge struct {
 
 1. **锚点定位维（`AnchorStatus`）**：沿用 `active` / `needs_review` / `orphaned`（`internal/model/anchor.go:5–17`）。明确 `active` 只证明逐字定位有效，不证明语义支持。
 2. **判断支持与归属复核维（`SupportAndAttributionStatus`）**：维护旧/新责任快照（`Zone`、`Contributor`、`ContributorRole`、正文/脚注类型、脚注回指 `RefByBlockID`）。即便文本逐字未变，只要责任归属漂移，立即冻结依赖该归属的判断（原段仍可导航）；合取缺必要项标 `suspended`。
-3. **阅读覆盖与检索渠道维（`CoverageAndChannelStatus`）**：分项如实记录 `parsed`、`lexically_indexed`、`vector_indexed`、`interpreted`、`citable`；不混淆 `index_only` 书目是否经人工读过。
+3. **阅读覆盖与检索渠道维（`CoverageAndChannelStatus`）**：已随零向量重构去除 `vector_indexed`，收敛为 4 项正交状态：`parsed`、`lexically_indexed`、`interpreted`、`citable`；`Book.IndexOnly` 定义为闭架纯词法参考书目（退出自动 Wiki 构建）。
 4. **问题适用性与可比性维（`ApplicabilityAndComparabilityStatus`）**：严格区分 `not_applicable` / `incommensurable` / `unknown` / `uncertain`。
 5. **页面发布与回链用途维（`PublicationStatus`）**：`wiki_slug` 允许为空（未独立成页不阻断直跳原段）；升级现有 `(anchor_id, wiki_slug)` 回链键以携带引用用途，`SyncWikiPage`、`Reindex` 与导出共用同一正式回链判定器。
 
@@ -115,7 +116,7 @@ type EvidenceEdge struct {
 
 ---
 
-## 三、目录布局、离线重放与双写崩溃恢复契约 `[目标]`
+## 三、目录布局、离线重放与双写崩溃恢复契约 `[历史演进记录；向量分片与 --reembed 已退役]`
 
 ### 3.1 书库目录职责边界
 
@@ -128,10 +129,11 @@ my-library/
 │   ├── doc-ir/                                  #   确定性解析 Canonical Doc-IR
 │   ├── cards/                                   #   节级目录与 mentions（增 unit_ids）
 │   ├── anchors/                                 #   抗漂移锚点记录
-│   ├── reading/<book>/<rev>/                    #   2A 观察分片、2B 账本增量、章末快照、覆盖清单、导航资产、导图/矩阵源图、分区清单与原子 manifest
-│   └── embeddings/<book>/<rev>/<kind>/<space>/  #   原始小端 float32 分片 + 行索引(row_id->range/input_hash) + SHA256 清单
-└── .ardea/                                      # [便宜缓存 / 完全可删] 同代标识的 SQLite + Bleve + 可延迟加载 ANN
+│   └── reading/<book>/<rev>/                    #   2A 观察分片、2B 账本增量、章末快照、覆盖清单、导航资产、导图/矩阵源图、分区清单与原子 manifest
+└── .ardea/                                      # [便宜缓存 / 完全可删] 同代标识的 SQLite + Bleve（零向量索引）
 ```
+
+> *注：原方案中的 `build/embeddings/` 二进制分片、`ardea reindex --reembed` 以及 §3.4 跨平台 HNSW/ANN 存储策略均已随零向量重构整体退役；现行离线重建与 `generation.json` 恢复契约以 [`docs/architecture/contracts.md`](../architecture/contracts.md) §2 为准。*
 
 ### 3.2 离线零调用 `ardea reindex` 与唯一显式付费入口 `ardea reindex --reembed`
 
@@ -235,10 +237,10 @@ my-library/
 
 ### 5.5 明确列为条件实验的能力 `[实验，默认关闭]`
 
-- **确定性细粒度段组向量**（按标题/声音/区域/脚注流分界，超长块切原始区间、重叠仅作邻接，验证合格区间并集全覆盖，按原段去重分路 RRF）；
-- **LLM 上下文解歧前缀**（仅存 `build/reading/` 用于向量输入，**绝不进入逐字搜索、白名单或引文**；须与“无前缀”“确定性标题+归属前缀”消融对比）；
-- **原子命题/定义向量**；
-- **受限子图 PPR 与深度重排**（仅当显式一跳限定/回指与无图基线不足时才试验；受 `Scope`、修订、关系类型与节点数约束，图路径只产导航，禁用 AI 词表传递扩召）。
+- ~~**确定性细粒度段组向量**~~（已随零向量重构退役）；
+- ~~**LLM 上下文解歧前缀**~~（已随零向量重构退役）；
+- ~~**原子命题/定义向量**~~（已随零向量重构退役）；
+- **受限子图 PPR 与深度重排**（`SubgraphPPR`、`RerankEnabled`，均默认关闭；仅当显式一跳限定/回指与无图基线不足时才试验；受 `Scope`、修订、关系类型与节点数约束，图路径只产导航，禁用 AI 词表传递扩召）。
 
 ---
 
@@ -250,7 +252,7 @@ my-library/
 | **W4 可逆闭环与离线重放**<br>`[目标]` | `Doc-IR` 覆盖清单 + 零 Token 索引/书目导航资产；`build/embeddings/` 二进制分片 + 独立承诺清单 + 离线零调用 `reindex` 与 `reindex --reembed` + 不可变双写恢复；Windows 全库精确流扫 + 延迟加载 ANN；S4 逐块归属与脚注修复；`RemoveBook` 幂等清理与 `parseErr` 默认保护；三档模式解耦与 `preview -> inspect` 全链路迁移。 | `internal/parser/`、`internal/service/{service,commit}.go`、`internal/storage/{hnsw,sqlite}/`、`internal/pipeline/{build,s4_wiki}.go`、`internal/api/server.go`、`ui/state.go`、同步更新 `contracts.md` | 每个合格区间有去向；无伪引、重复引文降级、脚注译序无串位；断网删 `.ardea/` 后零调用重放通过；故障注入“旧图损坏 + 待删墓碑 + 重建中断”通过；`RemoveBook` 断点重试不复活删书。 |
 | **W5 统一证据语法与单书导图/矩阵**<br>`[目标]` | `Unit`/`Edge` 独立持久 ID（淘汰 `card_id#i`）与五维正交状态；Pass 1 XRay + 2A/2B 有界关联判读 + Pass 3 反向收束 + Pass 4 全量结构核验/定向语义审计；单书导图/矩阵源图与投影 + 稳定 `partition_id -> _dN` 子页 + 原子发布 + 导出降级适配。 | `internal/model/`、`internal/storage/sqlite/cards.go`、`internal/pipeline/{s1_cards,s4_wiki}.go`、`internal/wiki/`、`internal/export/`、`ui/` | 先用**混合文集、倒叙小说、含版本例外手册**打穿，再覆盖六类；对照“孤节 / 全历史 / 有界账本”测遗漏、限定召回、人物归属与首章错误别名注入后的传播与纠正率；验干净重跑与断点重放一致性、人工改页留存、回原段点击有效。 |
 | **W6 跨书主题矩阵与定向后验**<br>`[目标]` | S4 原典证据包编研；按问题触发的议题 × 作品主题矩阵（临时中立标尺 + 译本下钻）；新书影响与订阅匹配 + `partialBookBuild` 待对齐登记；复杂综合风险触发的后置逐句核验。 | `internal/pipeline/{s2_concepts,s3_map,s4_wiki,lint*}.go`、`internal/agent/{runner,tools}.go` | 验同作多译去重、异义防误并、假冲突率、条件保留率、缺口拒答、增删前后受影响面精确性及视图纠错/寻证价值。 |
-| **Phase 2 条件分支**<br>`[实验]` | 严格按首次失败层分流触发：候选池缺证才依次试“段组向量 → 无前缀/确定性前缀/LLM 前缀消融 → 命题向量 → 受限 PPR”；候选在但不可见先修选证再试重排；可见仍错先修解释。 | 独立实验开关与向量分片空间 | 每项实验单独达标方可默认开启，未达标维持关闭。 |
+| **Phase 2 条件分支**<br>`[实验]` | 严格按首次失败层分流触发：向量类实验（段组向量 / LLM 前缀 / 命题向量）已随零向量重构退役；仅保留 `SubgraphPPR` 与 `RerankEnabled` 两个默认关闭的实验开关。 | 独立实验开关 | 每项实验单独达标方可默认开启，未达标维持关闭。 |
 
 ---
 
@@ -280,7 +282,7 @@ my-library/
 
 ## 八、待实施期进一步验证的开放项
 
-1. W4 前通过真实样本库实测精扫 vs ANN 的切换行数/字节阈值与 Windows/macOS 峰值 RSS；
+1. ~~W4 前通过真实样本库实测精扫 vs ANN 的切换行数/字节阈值与 Windows/macOS 峰值 RSS~~（已随零向量重构退役）；
 2. W5 实测 `2,000 tokens` `[可调参数]` 状态上限下，长篇著作首章错误别名注入后的污染范围与纠正率；
-3. Phase 2 真实配对盲评确定 LLM 上下文前缀相比确定性标题归属前缀是否具备稳定净收益；
-4. `build/embeddings/` 与 `build/reading/` 的长期备份体积与可选压缩策略（不影响离线校验与流式读取）。
+3. ~~Phase 2 真实配对盲评确定 LLM 上下文前缀相比确定性标题归属前缀是否具备稳定净收益~~（已随零向量重构退役）；
+4. `build/reading/` 的长期备份体积与可选压缩策略（不影响离线校验与流式读取；`build/embeddings/` 已移除）。

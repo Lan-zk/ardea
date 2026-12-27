@@ -32,12 +32,16 @@ type cliOptions struct {
 	jsonOutput bool
 }
 
+// cliVersion is injectable via -ldflags "-X main.cliVersion=...".
+var cliVersion = "dev"
+
 func newRootCmd() *cobra.Command {
 	opts := &cliOptions{}
 
 	root := &cobra.Command{
-		Use:   "ardea",
-		Short: "Ardea — local-first personal book library knowledge engine",
+		Use:     "ardea",
+		Short:   "Ardea — local-first personal book library knowledge engine",
+		Version: cliVersion,
 	}
 	root.PersistentFlags().StringVarP(&opts.libraryDir, "library", "L", ".", "Path to Ardea library directory")
 	root.PersistentFlags().BoolVar(&opts.jsonOutput, "json", false, "Output structured JSON")
@@ -74,7 +78,7 @@ func printJSON(v any) error {
 }
 
 func newEngine(svc *service.Service) *pipeline.Engine {
-	return pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, svc.Budget)
+	return pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Provider, svc.Budget)
 }
 
 type scopeFlags struct {
@@ -230,7 +234,8 @@ func newAddCmd(opts *cliOptions) *cobra.Command {
 
 func newSearchCmd(opts *cliOptions) *cobra.Command {
 	var (
-		mode    string
+		expand  bool
+		explain bool
 		bookIDs []string
 		genres  []string
 		limit   int
@@ -238,7 +243,7 @@ func newSearchCmd(opts *cliOptions) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "search <query>",
-		Short: "Search across the book library (lexical, semantic, or hybrid RRF)",
+		Short: "Search across the book library (lexical + concept bridge, optional LLM term expansion)",
 		Args:  cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			svc, err := service.Open(opts.libraryDir)
@@ -250,11 +255,12 @@ func newSearchCmd(opts *cliOptions) *cobra.Command {
 			scopeVal := scope.scope()
 			hits, err := svc.Search(context.Background(), storage.SearchQuery{
 				Query:   strings.Join(args, " "),
-				Mode:    storage.SearchMode(mode),
 				BookIDs: bookIDs,
 				Genres:  genres,
 				Scope:   scopeVal,
 				Limit:   limit,
+				Expand:  expand,
+				Explain: explain,
 			})
 			if err != nil {
 				return err
@@ -275,11 +281,20 @@ func newSearchCmd(opts *cliOptions) *cobra.Command {
 				}
 				fmt.Printf("%2d. [%s | %.4f] %s (%s %s)\n    %s\n",
 					i+1, h.Source, h.Score, h.BookTitle, loc, h.PageLabel, strings.TrimSpace(h.Snippet))
+				if explain {
+					if h.Evidence != "" {
+						fmt.Printf("    evidence: %s\n", h.Evidence)
+					}
+					for _, note := range h.Explain {
+						fmt.Printf("    explain:  %s\n", note)
+					}
+				}
 			}
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&mode, "mode", "hybrid", "Search mode: lexical|semantic|hybrid")
+	cmd.Flags().BoolVar(&expand, "expand", false, "Use fast Chat LLM to expand query terms with bounded-weight RRF")
+	cmd.Flags().BoolVar(&explain, "explain", false, "Show per-hit match evidence and scoring breakdown")
 	cmd.Flags().StringSliceVar(&bookIDs, "book", nil, "Filter by book_id")
 	cmd.Flags().StringSliceVar(&genres, "genre", nil, "Filter by genre")
 	cmd.Flags().IntVar(&limit, "limit", 10, "Maximum results to return")
@@ -342,8 +357,7 @@ func newReadCmd(opts *cliOptions) *cobra.Command {
 }
 
 func newReindexCmd(opts *cliOptions) *cobra.Command {
-	var reembed bool
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "reindex",
 		Short: "Replay verified local shards and rebuild indexes offline (no model calls)",
 		Args:  cobra.NoArgs,
@@ -357,7 +371,7 @@ func newReindexCmd(opts *cliOptions) *cobra.Command {
 			if _, err := workspace.MigrateLegacyWorkspace(svc.Lib.Root); err != nil {
 				return err
 			}
-			res, err := svc.ReindexWithOptions(cmd.Context(), service.ReindexOptions{Reembed: reembed})
+			res, err := svc.Reindex(cmd.Context())
 			if err != nil {
 				return err
 			}
@@ -369,8 +383,6 @@ func newReindexCmd(opts *cliOptions) *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&reembed, "reembed", false, "Regenerate vectors from existing cards and Doc-IR (may incur embedding charges, never runs Chat). For missing inputs, run ardea build.")
-	return cmd
 }
 
 func newBooksCmd(opts *cliOptions) *cobra.Command {
@@ -891,15 +903,12 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 			}
 			redacted := lib.Config
 			redacted.LLM.APIKey = configimport.RedactKey(redacted.LLM.APIKey)
-			redacted.Embedding.APIKey = configimport.RedactKey(redacted.Embedding.APIKey)
 			if opts.jsonOutput {
 				return printJSON(redacted)
 			}
 			fmt.Printf("Library: %s (%s)\n", lib.Config.Library.Name, lib.Root)
 			fmt.Printf("LLM:     base_url=%s fast=%s strong=%s key=%s\n",
 				redacted.LLM.BaseURL, redacted.LLM.FastModel, redacted.LLM.StrongModel, redacted.LLM.APIKey)
-			fmt.Printf("Embed:   provider=%s base_url=%s model=%s dim=%d\n",
-				redacted.Embedding.Provider, redacted.Embedding.BaseURL, redacted.Embedding.Model, redacted.Embedding.Dimension)
 			fmt.Printf("Build:   mode=%s budget=$%.2f\n", redacted.Build.DefaultMode, redacted.Build.DefaultBudget)
 			return nil
 		},
@@ -951,17 +960,15 @@ func newConfigCmd(opts *cliOptions) *cobra.Command {
 			}
 			if opts.jsonOutput {
 				return printJSON(map[string]any{
-					"source":    src.ID,
-					"base_url":  cfg.LLM.BaseURL,
-					"fast":      cfg.LLM.FastModel,
-					"strong":    cfg.LLM.StrongModel,
-					"embedding": cfg.Embedding.Provider + ":" + cfg.Embedding.Model,
+					"source":   src.ID,
+					"base_url": cfg.LLM.BaseURL,
+					"fast":     cfg.LLM.FastModel,
+					"strong":   cfg.LLM.StrongModel,
 				})
 			}
 			fmt.Printf("Imported Magpie source %q (%s)\n", src.Name, cfg.LLM.BaseURL)
 			fmt.Printf("  fast_model:   %s\n", cfg.LLM.FastModel)
 			fmt.Printf("  strong_model: %s\n", cfg.LLM.StrongModel)
-			fmt.Printf("  embedding:    %s (%s)\n", cfg.Embedding.Provider, cfg.Embedding.Model)
 			return nil
 		},
 	}

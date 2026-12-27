@@ -2,6 +2,7 @@
 
 > **文档定位与来源**：本文档基于莫提默·艾德勒《如何阅读一本书》、数字人文与定性研究方法论、现代图书馆学及长文本检索研究，并经主控与 **Codex High（`gpt-6.3-astra`，`effort=high`）** 2 轮只读源码对勘（基线 `HEAD 9eeff78`）对抗收敛后定稿。
 > **权威边界声明**：本文档冻结 Ardea 下一阶段演进的长期承诺、边界、反模式与读者验收准则。**现行工程契约的单一事实源仍为 [`docs/architecture/contracts.md`](contracts.md)**；任何契约变更均须随具体实现 Wave 同步切换。配套实施蓝图中的预算估算、Token 上限、样本量与统计阈值均属可调参数，不作为永久哲学真理。
+> **架构演进决议（零向量重构已定稿）**：Ardea 已正式移除全部向量数据库、HNSW 索引、向量分片与 Embedding 模型依赖；`.ardea/` 收敛为离线零调用 `SQLite + Bleve` 双引擎，构建/问答仅要求真实 Chat/Reasoning 模型。Phase 2 中的向量实验（`PassageWindowVectors`、`PassagePrefixMode`、`PropositionVectors`）已一并终止，仅保留默认关闭的 `SubgraphPPR` 与 `RerankEnabled`。下方 `HEAD 9eeff78` 基线诊断作为历史背景保留。
 
 ---
 
@@ -17,7 +18,7 @@ Ardea 现有底座已经显著优于通用 RAG 与“一键 AI 读书摘要”�
 
 1. **孤节盲读（`internal/pipeline/s1_cards.go`）**：`S1` 并行抽取单节卡片时看不到全书骨架、术语界定与前文论证状态，容易把铺垫、假设或局部过渡当成孤立命题，也无法接续后文修正。
 2. **扁平命题袋（`internal/model/card.go`）**：`SectionCard.Claims` 只记录扁平命题与单个引文锚点，缺失前提、推论关系、限定条件（Qualifier）、反例与跨节演进路径，导致结论脱离成立边界。
-3. **粗粒度均值稀释与落段误融（`internal/retrieval/retrieval.go`、`internal/pipeline/query.go`）**：向量索引仅做节级均值池化，稀释局部关键细节；且 `ResolveSectionBlocks` 在零字面重合时返回 `(body[0], false)`，`Agent` 将其仅作导航线索，而 `Query` 丢弃了布尔值、清空 `SectionID` 后将 `body[0]` 误融为普通正文段并扩窗。
+3. **粗粒度均值稀释与落段误融（`internal/retrieval/retrieval.go`、`internal/pipeline/query.go`）**：基线中向量索引仅做节级均值池化，稀释局部关键细节；且 `ResolveSectionBlocks` 在零字面重合时返回 `(body[0], false)`，`Agent` 将其仅作导航线索，而 `Query` 丢弃了布尔值、清空 `SectionID` 后将 `body[0]` 误融为普通正文段并扩窗。*（注：节向量与 HNSW 路径已在零向量重构中彻底移除，现行检索基于 Bleve 概念桥接与可选有界词项扩展。）*
 4. **机械抽样与副文本闲置（`internal/pipeline/s1_cards.go`）**：现行 `preview` 模式按 `RuneCount >= 200` 等距抽最多 5 节，后再跳过书目/索引，既非真正的检视阅读，也未能把人类作者与专业索引师沉淀的书后索引、参考文献转化为结构化导航资产。
 5. **词表百科化的离线综合（`internal/pipeline/s4_wiki.go`）**：离线 `S4` 跨书综合主要基于 `S1` 卡片做二次编译，缺少带逐块归属与脚注的原典证据包回读（高风险窗口会压平邻段字符串，普通作者断言默认无窗口），也未按主题阅读的中立比较问题组织。
 
@@ -39,7 +40,7 @@ Ardea 衡量知识处理成败的最小验收单位，不是“生成的 Wiki �
 | **TEI P5 Stand-off Annotation**<br>（[TEI P5 外置标注规范](https://www.tei-c.org/Vault/P5/4.4.0/doc/tei-p5-doc/en/html/SA.html)） | 允许**多套互不兼容的解释结构**（如论说论证树、小说的叙述序与故事时间线、个人批注、跨译本对照）同时指向同一份不可变原文，互不覆写、互不毁损原件。 | 将解释层或模型推断写回并污染原典正文文本。 |
 | **Framework Method**<br>（[Gale et al., BMC Med Res Methodol](https://bmcmedresmethodol.biomedcentral.com/counter/pdf/10.1186/1471-2288-13-117#page=2)） | 以“个案 × 编码维度”的二维矩阵做跨章或跨书比较，同时在每个单元格内严密保留通向原始语境的回链，避免脱离脉络断章取义。 | 强行假设任意两本书必然可比——必须明确允许“不适用”与“不可通约”，不得为了填满表格强行对齐或造锚。 |
 | **专业书后索引学 & 现代图书馆学**<br>（Nancy Mulvany *Indexing Books*；详见 [`03-modern-library-management-insights.md`](../research/03-modern-library-management-insights.md)） | 1. 书后索引是高密度概念导航资产（词头、原页标、频次分布、`See also` 参见网）；<br>2. `work_id` 分离作品与译本/载体，防止虚假共识；<br>3. 文献保证原则与人工规范控制优先。 | 把书后索引的页码出现或参考文献条目直接等同于“作者赞同该观点”或“本馆已收藏该书”。 |
-| **长文本代理阅读与检索评测研究**<br>（ReadAgent / PageIndex / Contextual Retrieval / Dense X / HippoRAG 2 / [ICLR 自纠研究](https://openreview.net/pdf?id=IkmD3fKBPQ) / [NoCha](https://aclanthology.org/2024.emnlp-main.948/) / [TLDM 2026](https://aclanthology.org/2026.latechclfl-1.28/)） | 1. 将摘要、Wiki 与导图降级为导航地图与回读入口，遇细节必须回查原典；<br>2. 细粒度上下文窗口与显式覆盖账本；<br>3. **外部原据约束下的独立复审**（ICLR 自纠研究提示无外部反馈的盲目自纠可能退化）；<br>4. 借鉴 NoCha 最小真假对与 TLDM 2026 故事世界/时间分项思想强化评测。 | 1. 将依赖池化前 token 表征的 `Late Chunking`（[arXiv:2409.04701](https://arxiv.org/abs/2409.04701)）混同于现行整向量 `Embed` 接口；<br>2. 在缺乏本库净收益实证前默认开启图扩散 / PPR（关注 [HippoRAG 2](https://proceedings.mlr.press/v267/gutierrez25a.html) 动机的同时警惕 [arXiv:2602.01965](https://arxiv.org/abs/2602.01965) 高连接枢纽漂移风险）。 |
+| **长文本代理阅读与检索评测研究**<br>（ReadAgent / PageIndex / Contextual Retrieval / Dense X / HippoRAG 2 / [ICLR 自纠研究](https://openreview.net/pdf?id=IkmD3fKBPQ) / [NoCha](https://aclanthology.org/2024.emnlp-main.948/) / [TLDM 2026](https://aclanthology.org/2026.latechclfl-1.28/)） | 1. 将摘要、Wiki 与导图降级为导航地图与回读入口，遇细节必须回查原典；<br>2. 细粒度上下文窗口与显式覆盖账本；<br>3. **外部原据约束下的独立复审**（ICLR 自纠研究提示无外部反馈的盲目自纠可能退化）；<br>4. 借鉴 NoCha 最小真假对与 TLDM 2026 故事世界/时间分项思想强化评测。 | 1. 将依赖池化前 token 表征的 `Late Chunking`（[arXiv:2409.04701](https://arxiv.org/abs/2409.04701)）混同于整向量 `Embed` 接口（注：Ardea 零向量重构已彻底移除 Embedding 与向量前缀实验）；<br>2. 在缺乏本库净收益实证前默认开启图扩散 / PPR（关注 [HippoRAG 2](https://proceedings.mlr.press/v267/gutierrez25a.html) 动机的同时警惕 [arXiv:2602.01965](https://arxiv.org/abs/2602.01965) 高连接枢纽漂移风险）。 |
 
 ---
 
@@ -50,7 +51,7 @@ Ardea 衡量知识处理成败的最小验收单位，不是“生成的 Wiki �
 个人藏书的深度处理是“**一次性投入、长期复用**”的知识资产投资，因此我们不把单书处理时长或 Token 消耗作为首要妥协条件。但这绝不等于无节制堆砌 Prompt 或模型调用：
 
 - **覆盖可追踪，呈现克制**：底层尽可能消除静默遗漏，顶层通过**渐进披露（Progressive Disclosure）**保持阅读清爽，避免信息过载淹没判断。
-- **高成本机制必须自证净收益**：任何增加复杂度或调用成本的设计（如 LLM 上下文前缀、命题向量、图扩散 PPR、全量语义复核），都必须在受控对比中证明确实提升真实效果且不引入归属/引证退化，否则保持关闭。
+- **高成本机制必须自证净收益**：任何增加复杂度或调用成本的设计（如图扩散 PPR、深度重排、全量语义复核），都必须在受控对比中证明确实提升真实效果且不引入归属/引证退化，否则保持关闭（LLM 上下文前缀、命题向量等向量类实验已随零向量重构终止）。
 
 ### 原则 2：废除“伪无损”口号，冻结三类诚实保真承诺
 
@@ -92,7 +93,7 @@ flowchart TB
     TXT["2. 版本化文本层 (Canonical Text)\nDoc-IR · 正文/脚注双流 · 归属/质量/覆盖清单\n（非文本视觉块仅按需附独立派生说明）"]
 
     subgraph PAR["3. 并列检索与结构解释层（双轨独立，互不卡口）"]
-        RET["左轨：直达原典检索\nBleve 全文 · 书后索引/书目导航\n按需启用多粒度原典向量窗口"]
+        RET["左轨：直达原典检索\nBleve 全文 · 书后索引/书目导航\n双语概念桥接 + 可选有界词项扩展 (--expand)"]
         INT["右轨：有出处结构解释\n检视假设 (XRay) · 局部观察与有界关联判读\n统一 Unit/Edge 图谱 · 术语/人物账本"]
     end
 

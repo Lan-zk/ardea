@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Lan-zk/ardea/internal/configimport"
 	"github.com/Lan-zk/ardea/internal/library"
@@ -184,7 +185,6 @@ func newUIState(lib *library.Library) uiState {
 		},
 		health: views.HealthViewState{
 			BuildMode: "inspect",
-			VectorOK:  true,
 		},
 		reader: views.ReaderViewState{
 			Window:      2,
@@ -198,15 +198,18 @@ func newUIState(lib *library.Library) uiState {
 			Step: 1,
 		},
 		settings: views.SettingsViewState{
-			Category:          "general",
-			DarkMode:          ds.DarkMode,
-			UIFont:            ds.UIFont,
-			ReadingFont:       readingFont,
-			MonoFont:          ds.MonoFont,
-			Density:           density,
-			FontSize:          v.SliderState{Value: fontSize},
-			AppVersion:        AppVersion,
-			AppDisplayVersion: AppDisplayVersion,
+			Category:             "general",
+			DarkMode:             ds.DarkMode,
+			UIFont:               ds.UIFont,
+			ReadingFont:          readingFont,
+			MonoFont:             ds.MonoFont,
+			Density:              density,
+			FontSize:             v.SliderState{Value: fontSize},
+			AppVersion:           AppVersion,
+			AppDisplayVersion:    AppDisplayVersion,
+			UpdateSource:         library.NormalizeUpdateSource(ds.UpdateSource),
+			AutoCheckUpdates:     ds.EffectiveAutoCheckUpdates(),
+			SkippedUpdateVersion: ds.SkippedUpdateVersion,
 		},
 		updater: updaterState{
 			status: "idle",
@@ -235,8 +238,7 @@ func (st *uiState) applyLibraryConfig(lib *library.Library) {
 	st.library.LibraryDir = lib.Root
 	st.library.LibraryName = filepath.Base(lib.Root)
 	st.onboarding.LibraryDir = lib.Root
-	st.onboarding.HasModels = strings.TrimSpace(lib.Config.LLM.StrongModel) != "" &&
-		strings.TrimSpace(lib.Config.Embedding.Model) != ""
+	st.onboarding.HasModels = strings.TrimSpace(lib.Config.LLM.StrongModel) != ""
 	st.library.HasModels = st.onboarding.HasModels
 
 	st.settings.LibraryDir = lib.Root
@@ -252,9 +254,6 @@ func (st *uiState) applyLibraryConfig(lib *library.Library) {
 	if st.settings.ChatModel == "" {
 		st.settings.ChatModel = lib.Config.LLM.FastModel
 	}
-	st.settings.EmbedProvider = lib.Config.Embedding.Provider
-	st.settings.EmbedBaseURL = lib.Config.Embedding.BaseURL
-	st.settings.EmbedModel = lib.Config.Embedding.Model
 	st.settings.DefaultMode = lib.Config.Build.DefaultMode
 	if st.settings.DefaultMode == "" || st.settings.DefaultMode == "preview" {
 		st.settings.DefaultMode = "inspect"
@@ -622,15 +621,6 @@ func (a *App) refreshAll() {
 		a.saveThreadSnapshot()
 	}
 
-	// Check VectorSpace health.
-	if err := a.svc.VerifyVectorSpace(); err != nil {
-		a.m.health.VectorOK = false
-		a.m.health.VectorMessage = friendlyVectorError(err)
-	} else {
-		a.m.health.VectorOK = true
-		exp := a.svc.ExpectedVectorSpace()
-		a.m.health.VectorMessage = fmt.Sprintf("向量模型一致：%s (%s)", exp.Model, exp.Provider)
-	}
 	if pending, pErr := pipeline.ListPendingAlignments(a.svc.Lib); pErr == nil && pending != nil {
 		a.m.health.PendingAlignments = append([]string(nil), pending.BookIDs...)
 	} else {
@@ -1799,7 +1789,7 @@ func (a *App) rebuildPaletteResults() {
 	items := []views.PaletteItem{
 		{Kind: "view", ID: "library", Title: "书库 (Library Shelf)", Subtitle: "浏览与导入藏书"},
 		{Kind: "view", ID: "wiki", Title: "Wiki 知识库", Subtitle: "多类型概念与条目"},
-		{Kind: "view", ID: "map", Title: "知识地图", Subtitle: "2D 向量图谱与别名合并"},
+		{Kind: "view", ID: "map", Title: "知识地图", Subtitle: "2D 概念图谱与别名合并"},
 		{Kind: "view", ID: "outputs", Title: "产出工作台", Subtitle: "长文报告 / PPT / 对比大纲"},
 		{Kind: "view", ID: "health", Title: "校对与维护", Subtitle: "AI 整理 / 索引 / 一致性检查"},
 		{Kind: "view", ID: "reader", Title: "原典精读器", Subtitle: "沉浸式分章阅读"},
@@ -1859,25 +1849,6 @@ func maxInt(a, b int) int {
 
 // Keep pipeline imported for future compile calls.
 var _ = pipeline.BuildOptions{}
-
-func friendlyVectorError(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := err.Error()
-	lower := strings.ToLower(msg)
-	switch {
-	case strings.Contains(lower, "missing_embed_inputs"), strings.Contains(lower, "ardea build"):
-		return "缺少原文或卡片，请先运行 ardea build 重建输入。"
-	case strings.Contains(lower, "vector_space_mismatch"), strings.Contains(lower, "vector space mismatch"), strings.Contains(lower, "dim"):
-		return "向量空间与当前模型不一致。请恢复原配置，或运行 ardea reindex --reembed 重新生成向量（可能收费）。"
-	case strings.Contains(lower, "--reembed"), strings.Contains(lower, "replay_missing_shards"), strings.Contains(lower, "replay_corrupt_shard"):
-		return "向量分片缺失或损坏。请恢复备份，或运行 ardea reindex --reembed 补建向量（可能收费）。"
-	case strings.Contains(lower, "provenance metadata"), strings.Contains(lower, "ardea reindex"):
-		return "索引缓存不完整，请点击「重建索引」离线回放本地分片（ardea reindex）。"
-	}
-	return msg
-}
 
 func disambiguateWikiItemTitles(items []views.WikiItem) {
 	groups := map[string][]int{}
@@ -3103,15 +3074,21 @@ func (a *App) runSearch(query string) {
 		hits = append(hits, h)
 	}
 
-	// Passage hits (real hybrid retrieval with active Scope).
-	searchHits, err := a.svc.Search(ctx, storage.SearchQuery{
-		Query: q,
-		Mode:  storage.SearchHybrid,
-		Scope: a.m.FocusScope,
-		Limit: 30,
+	// Passage hits (lexical + concept bridge retrieval, with optional bounded LLM term expansion).
+	searchCtx := ctx
+	if st.SearchExpand {
+		var cancel context.CancelFunc
+		searchCtx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+	searchHits, err := a.svc.Search(searchCtx, storage.SearchQuery{
+		Query:  q,
+		Expand: st.SearchExpand,
+		Scope:  a.m.FocusScope,
+		Limit:  30,
 	})
 	if err != nil {
-		st.Message = "原典混合检索暂不可用：" + err.Error() + "（仍显示本地匹配结果）"
+		st.Message = "原典检索暂不可用：" + err.Error() + "（仍显示本地匹配结果）"
 	}
 	for _, h := range searchHits {
 		kind := strings.ToLower(strings.TrimSpace(h.Kind))

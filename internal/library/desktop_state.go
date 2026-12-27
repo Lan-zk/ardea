@@ -26,6 +26,30 @@ type DesktopState struct {
 	MonoFont        string                     `json:"mono_font,omitempty"`
 	LibrarySort     string                     `json:"library_sort,omitempty"`
 	BookReadingPos  map[string]ReadingPosition `json:"book_reading_pos,omitempty"`
+
+	UpdateSource         string `json:"update_source,omitempty"` // "auto" | "cnb" | "github"
+	AutoCheckUpdates     *bool  `json:"auto_check_updates,omitempty"`
+	SkippedUpdateVersion string `json:"skipped_update_version,omitempty"`
+}
+
+// NormalizeUpdateSource maps a persisted update source to "auto" | "cnb" | "github".
+func NormalizeUpdateSource(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "cnb":
+		return "cnb"
+	case "github":
+		return "github"
+	default:
+		return "auto"
+	}
+}
+
+// EffectiveAutoCheckUpdates reports whether startup update checks are enabled (default true).
+func (d DesktopState) EffectiveAutoCheckUpdates() bool {
+	if d.AutoCheckUpdates == nil {
+		return true
+	}
+	return *d.AutoCheckUpdates
 }
 
 // DefaultDesktopStatePath returns ~/.config/ardea/desktop.json.

@@ -187,7 +187,7 @@ func TestThreadLifecycleExportRetryAndHistoryFilter(t *testing.T) {
 	// Verify failed turn is marked Failed=true, excluded from history, and regenerate replaces reply without duplicating user message.
 	a.openThreadByID(th2, false)
 	prov := &scriptedFailThenOKProvider{}
-	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Vector, prov, a.svc.Budget)
+	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, prov, a.svc.Budget)
 
 	a.sendThreadQueryAsync("测试失败重试问题", "chat", "mock-model", "")
 	a.bgWG.Wait()
@@ -237,7 +237,7 @@ func TestThreadLifecycleExportRetryAndHistoryFilter(t *testing.T) {
 
 	// Delete active thread (including while streaming) removes file and switches off deleted thread.
 	blockCh := make(chan struct{})
-	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Vector, &blockingStreamProvider{
+	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, &blockingStreamProvider{
 		onStart: func(cb llm.StreamCallbacks) { close(blockCh) },
 	}, a.svc.Budget)
 	a.sendThreadQueryAsync("会被删除的流式问题", "chat", "mock-model", "")
@@ -270,10 +270,6 @@ func (p *scriptedFailThenOKProvider) ChatText(ctx context.Context, req llm.ChatR
 
 func (p *scriptedFailThenOKProvider) ChatJSON(ctx context.Context, req llm.ChatRequest, target any) (*llm.ChatResponse, error) {
 	return &llm.ChatResponse{Content: "{}"}, nil
-}
-
-func (p *scriptedFailThenOKProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	return nil, nil
 }
 
 func (p *scriptedFailThenOKProvider) EstimateCost(model string, promptTokens, completionTokens int) float64 {

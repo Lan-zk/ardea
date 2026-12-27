@@ -14,7 +14,7 @@ import (
 	"github.com/Lan-zk/ardea/internal/llm"
 )
 
-func TestChatJSONResponseFormatFallbackAndLocalEmbedder(t *testing.T) {
+func TestChatJSONResponseFormatFallback(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
@@ -36,11 +36,7 @@ func TestChatJSONResponseFormatFallbackAndLocalEmbedder(t *testing.T) {
 		ChatModel:  "test-model",
 		MaxRetries: 0,
 	})
-	comp := &llm.CompositeProvider{
-		Chat:     chat,
-		Local:    llm.NewLocalEmbedder(256),
-		UseLocal: true,
-	}
+	comp := &llm.CompositeProvider{Chat: chat}
 
 	var out struct {
 		OK bool `json:"ok"`
@@ -54,14 +50,6 @@ func TestChatJSONResponseFormatFallbackAndLocalEmbedder(t *testing.T) {
 	}
 	if !out.OK || calls.Load() != 2 {
 		t.Fatalf("unexpected fallback result ok=%v calls=%d", out.OK, calls.Load())
-	}
-
-	vecs, err := comp.Embed(context.Background(), []string{"恩典与自由", "grace and freedom"})
-	if err != nil {
-		t.Fatalf("Local Embed: %v", err)
-	}
-	if len(vecs) != 2 || len(vecs[0]) != 256 || len(vecs[1]) != 256 {
-		t.Fatalf("unexpected local embed dims: %d", len(vecs))
 	}
 }
 

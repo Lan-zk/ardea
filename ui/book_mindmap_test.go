@@ -31,13 +31,6 @@ func (stubMindmapProvider) ChatJSON(ctx context.Context, req llm.ChatRequest, ta
 	}
 	return &llm.ChatResponse{Content: raw, Model: "stub"}, nil
 }
-func (stubMindmapProvider) Embed(_ context.Context, texts []string) ([][]float32, error) {
-	out := make([][]float32, len(texts))
-	for i := range texts {
-		out[i] = []float32{1, 0}
-	}
-	return out, nil
-}
 func (stubMindmapProvider) EstimateCost(string, int, int) float64 { return 0 }
 
 func TestBookWorkbenchMindmapLensSyntopicalAndImpact(t *testing.T) {
@@ -90,7 +83,7 @@ func TestBookWorkbenchMindmapLensSyntopicalAndImpact(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(readDir, "mindmap.json"), mmRaw, 0o644)
 	_ = os.WriteFile(filepath.Join(readDir, "matrix.json"), mxRaw, 0o644)
 
-	a := NewApp(svc, pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, svc.Budget))
+	a := NewApp(svc, pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Provider, svc.Budget))
 	defer a.Close()
 	a.refreshAll()
 
@@ -135,14 +128,6 @@ func TestBookWorkbenchMindmapLensSyntopicalAndImpact(t *testing.T) {
 	}
 	if reloaded.Books[res.BookID].PrimaryLens != model.LensExpository || len(reloaded.Books[res.BookID].SecondaryLenses) != 1 {
 		t.Fatalf("lens not persisted: %+v", reloaded.Books[res.BookID])
-	}
-
-	// Verify 3-way friendlyVectorError distinction.
-	if msg := friendlyVectorError(service.ErrReplayMissingShards); !strings.Contains(msg, "reembed") && !strings.Contains(msg, "补") {
-		t.Fatalf("expected reembed hint for missing shards, got %q", msg)
-	}
-	if msg := friendlyVectorError(service.ErrMissingEmbedInputs); !strings.Contains(msg, "build") && !strings.Contains(msg, "重编") {
-		t.Fatalf("expected build hint for missing embed inputs, got %q", msg)
 	}
 
 	// Verify cyclic mindmap + degraded structure + notes sub-view + background build bar render cleanly.
@@ -214,7 +199,6 @@ func TestBookWorkbenchMindmapLensSyntopicalAndImpact(t *testing.T) {
 }
 
 func TestMindmapDeepBuildScopesToSingleBook(t *testing.T) {
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
 	libDir := t.TempDir()
 	if _, err := library.Init(libDir); err != nil {
 		t.Fatal(err)
@@ -242,12 +226,11 @@ func TestMindmapDeepBuildScopesToSingleBook(t *testing.T) {
 	svc.Lib.Config.LLM.Provider = "openai"
 	svc.Lib.Config.LLM.FastModel = "m"
 	svc.Lib.Config.LLM.StrongModel = "m"
-	svc.Lib.Config.Embedding.Model = "e"
 
 	var mu sync.Mutex
 	var gotBooks []string
 	doneCh := make(chan struct{}, 1)
-	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, stubMindmapProvider{}, svc.Budget)
+	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, stubMindmapProvider{}, svc.Budget)
 	eng.DeepReadingHook = func(_ context.Context, docs []*model.CanonicalDocument) error {
 		mu.Lock()
 		for _, doc := range docs {

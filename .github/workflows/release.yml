@@ -7,12 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0-alpha.1)'
+        description: 'Release tag (e.g. v0.1.0)'
         required: true
-        default: 'v0.1.0-alpha.1'
+        default: 'v0.1.0'
 
 permissions:
   contents: write
+
+env:
+  CNB_REPOSITORY: "waitforit-lan/ardea"
 
 jobs:
   prepare:
@@ -64,7 +67,7 @@ jobs:
 
   build-macos-arm64:
     needs: prepare
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -93,10 +96,11 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
+          CNB_REPOSITORY: ${{ env.CNB_REPOSITORY }}
         run: |
           mkdir -p dist-bin desktop-dist
-          FEED_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${CHANNEL}-feed/latest.json"
-          LDFLAGS="-s -w -buildid= -X github.com/Lan-zk/ardea/ui.AppVersion=${APP_VERSION} -X github.com/Lan-zk/ardea/ui.AppDisplayVersion=${TAG} -X github.com/Lan-zk/ardea/ui.UpdateChannel=${CHANNEL} -X github.com/Lan-zk/ardea/ui.UpdateFeedURL=${FEED_URL}"
+          # Omit UpdateFeedURL so runtime uses UpdateSource Auto (CNB first, GitHub fallback).
+          LDFLAGS="-s -w -buildid= -X github.com/Lan-zk/ardea/ui.AppVersion=${APP_VERSION} -X github.com/Lan-zk/ardea/ui.AppDisplayVersion=${TAG} -X github.com/Lan-zk/ardea/ui.UpdateChannel=${CHANNEL} -X github.com/Lan-zk/ardea/ui.UpdateCNBRepo=${CNB_REPOSITORY} -X github.com/Lan-zk/ardea/ui.UpdateGitHubRepo=${GITHUB_REPOSITORY}"
           go build -trimpath -ldflags "${LDFLAGS}" -o ./dist-bin/ardea-desktop ./cmd/ardea-desktop
           go run github.com/vivaui/viva/cmd/viva package \
             --target darwin \
@@ -108,24 +112,27 @@ jobs:
           cp build/*-darwin-arm64.dmg desktop-dist/
           ls -lh desktop-dist/
 
-      - name: Build macOS arm64 CLI
+      - name: Build macOS CLI (arm64 + amd64)
         env:
           CGO_ENABLED: "0"
-          GOOS: darwin
-          GOARCH: arm64
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           mkdir -p cli-stage cli-dist
-          go build -trimpath -ldflags "-s -w" -o ./cli-stage/ardea ./cmd/ardea
-          tar -czf "cli-dist/ardea-cli-${TAG}-darwin-arm64.tar.gz" -C cli-stage ardea
+          for GOARCH in arm64 amd64; do
+            GOOS=darwin GOARCH="$GOARCH" go build -trimpath -ldflags "-s -w -X main.cliVersion=${TAG}" -o ./cli-stage/ardea ./cmd/ardea
+            tar -czf "cli-dist/ardea-cli-${TAG}-darwin-${GOARCH}.tar.gz" -C cli-stage ardea
+          done
+          ls -lh cli-dist/
 
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-macos
+          if-no-files-found: error
           path: desktop-dist/*
       - uses: actions/upload-artifact@v4
         with:
           name: cli-macos
+          if-no-files-found: error
           path: cli-dist/*
 
   build-windows-amd64:
@@ -160,7 +167,7 @@ jobs:
           $c = [regex]::Replace($c, '(?m)^version\s*=\s*"[^"]+"', "version = `"$env:APP_VERSION`"")
           Set-Content -Path viva.toml -Value $c -NoNewline
 
-      - name: Build & package Windows amd64 NSIS installer
+      - name: Build & package Windows amd64 desktop (.zip + NSIS installer)
         shell: pwsh
         env:
           CGO_ENABLED: "0"
@@ -169,10 +176,10 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
+          CNB_REPOSITORY: ${{ env.CNB_REPOSITORY }}
         run: |
           New-Item -ItemType Directory -Force -Path dist-bin, desktop-dist | Out-Null
-          $feedUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/download/$env:CHANNEL-feed/latest.json"
-          $ldflags = "-s -w -buildid= -H=windowsgui -X github.com/Lan-zk/ardea/ui.AppVersion=$env:APP_VERSION -X github.com/Lan-zk/ardea/ui.AppDisplayVersion=$env:TAG -X github.com/Lan-zk/ardea/ui.UpdateChannel=$env:CHANNEL -X github.com/Lan-zk/ardea/ui.UpdateFeedURL=$feedUrl"
+          $ldflags = "-s -w -buildid= -H=windowsgui -X github.com/Lan-zk/ardea/ui.AppVersion=$env:APP_VERSION -X github.com/Lan-zk/ardea/ui.AppDisplayVersion=$env:TAG -X github.com/Lan-zk/ardea/ui.UpdateChannel=$env:CHANNEL -X github.com/Lan-zk/ardea/ui.UpdateCNBRepo=$env:CNB_REPOSITORY -X github.com/Lan-zk/ardea/ui.UpdateGitHubRepo=$env:GITHUB_REPOSITORY"
           go build -trimpath -ldflags $ldflags -o ./dist-bin/ardea-desktop.exe ./cmd/ardea-desktop
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:GOOS = ""
@@ -180,10 +187,11 @@ jobs:
           go run github.com/vivaui/viva/cmd/viva package `
             --target windows `
             --arch amd64 `
-            --format nsis `
+            --format nsis,zip `
             --program ./dist-bin/ardea-desktop.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item build/*-windows-amd64-setup.exe desktop-dist/
+          Copy-Item build/*-windows-amd64.zip desktop-dist/
           Get-ChildItem desktop-dist/
 
       - name: Build Windows amd64 CLI
@@ -195,22 +203,24 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           New-Item -ItemType Directory -Force -Path cli-stage, cli-dist | Out-Null
-          go build -trimpath -ldflags "-s -w" -o ./cli-stage/ardea.exe ./cmd/ardea
+          go build -trimpath -ldflags "-s -w -X main.cliVersion=$env:TAG" -o ./cli-stage/ardea.exe ./cmd/ardea
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path ./cli-stage/ardea.exe -DestinationPath "cli-dist/ardea-cli-$env:TAG-windows-amd64.zip" -Force
 
       - uses: actions/upload-artifact@v4
         with:
           name: desktop-windows
+          if-no-files-found: error
           path: desktop-dist/*
       - uses: actions/upload-artifact@v4
         with:
           name: cli-windows
+          if-no-files-found: error
           path: cli-dist/*
 
-  release:
-    needs: [prepare, build-macos-arm64, build-windows-amd64]
-    runs-on: ubuntu-latest
+  build-linux-amd64:
+    needs: prepare
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -218,31 +228,113 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: desktop-macos
-          path: desktop-dist
-      - uses: actions/download-artifact@v4
-        with:
-          name: desktop-windows
-          path: desktop-dist
-      - uses: actions/download-artifact@v4
-        with:
-          name: cli-macos
-          path: cli-dist
-      - uses: actions/download-artifact@v4
-        with:
-          name: cli-windows
-          path: cli-dist
+      - name: Update viva.toml version
+        env:
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+        run: |
+          python3 -c "
+          import os, re
+          with open('viva.toml', 'r') as f:
+              s = f.read()
+          s = re.sub(r'^version\s*=\s*\"[^\"]+\"', f'version = \"{os.environ[\"APP_VERSION\"]}\"', s, flags=re.M)
+          with open('viva.toml', 'w') as f:
+              f.write(s)
+          "
 
-      - name: Generate signed Viva update feed & SHA256SUMS
+      - name: Build & package Linux amd64 desktop (.tar.gz + .deb)
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: amd64
+          TAG: ${{ needs.prepare.outputs.tag }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          CNB_REPOSITORY: ${{ env.CNB_REPOSITORY }}
+        run: |
+          mkdir -p dist-bin desktop-dist
+          LDFLAGS="-s -w -buildid= -X github.com/Lan-zk/ardea/ui.AppVersion=${APP_VERSION} -X github.com/Lan-zk/ardea/ui.AppDisplayVersion=${TAG} -X github.com/Lan-zk/ardea/ui.UpdateChannel=${CHANNEL} -X github.com/Lan-zk/ardea/ui.UpdateCNBRepo=${CNB_REPOSITORY} -X github.com/Lan-zk/ardea/ui.UpdateGitHubRepo=${GITHUB_REPOSITORY}"
+          go build -trimpath -ldflags "${LDFLAGS}" -o ./dist-bin/ardea-desktop ./cmd/ardea-desktop
+          go run github.com/vivaui/viva/cmd/viva package \
+            --target linux \
+            --arch amd64 \
+            --format tar.gz,deb \
+            --program ./dist-bin/ardea-desktop
+          cp build/*-linux-amd64.tar.gz desktop-dist/
+          cp build/*-linux-amd64.deb desktop-dist/
+          ls -lh desktop-dist/
+
+      - name: Build Linux CLI (amd64 + arm64)
+        env:
+          CGO_ENABLED: "0"
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          mkdir -p cli-stage cli-dist
+          for GOARCH in amd64 arm64; do
+            GOOS=linux GOARCH="$GOARCH" go build -trimpath -ldflags "-s -w -X main.cliVersion=${TAG}" -o ./cli-stage/ardea ./cmd/ardea
+            tar -czf "cli-dist/ardea-cli-${TAG}-linux-${GOARCH}.tar.gz" -C cli-stage ardea
+          done
+          ls -lh cli-dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux
+          if-no-files-found: error
+          path: desktop-dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-linux
+          if-no-files-found: error
+          path: cli-dist/*
+
+  release:
+    name: Publish GitHub Release & Mirror to CNB
+    needs: [prepare, build-macos-arm64, build-windows-amd64, build-linux-amd64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download desktop artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: desktop-dist
+          merge-multiple: true
+          pattern: desktop-*
+
+      - name: Download CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: cli-dist
+          merge-multiple: true
+          pattern: cli-*
+
+      - name: Generate and verify SHA256SUMS.txt
+        run: |
+          (cd desktop-dist && sha256sum *) > SHA256SUMS.txt
+          (cd cli-dist && sha256sum *) >> SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate signed Viva feeds (GitHub + CNB)
         env:
           VIVA_UPDATE_KEY: ${{ secrets.VIVA_UPDATE_KEY }}
           TAG: ${{ needs.prepare.outputs.tag }}
           APP_VERSION: ${{ needs.prepare.outputs.app_version }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
+          CNB_REPOSITORY: ${{ env.CNB_REPOSITORY }}
         run: |
-          mkdir -p feed-dist
+          mkdir -p feed-github feed-cnb
           go run github.com/vivaui/viva/cmd/viva feed \
             -app io.github.lan-zk.ardea \
             -version "${APP_VERSION}" \
@@ -250,11 +342,63 @@ jobs:
             -dir ./desktop-dist \
             -base-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}" \
             -notes "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" \
-            -out ./feed-dist/latest.json
+            -out ./feed-github/latest.json
+          go run github.com/vivaui/viva/cmd/viva feed \
+            -app io.github.lan-zk.ardea \
+            -version "${APP_VERSION}" \
+            -channel "${CHANNEL}" \
+            -dir ./desktop-dist \
+            -base-url "https://cnb.cool/${CNB_REPOSITORY}/-/releases/download/${TAG}" \
+            -notes "https://cnb.cool/${CNB_REPOSITORY}/-/releases/tag/${TAG}" \
+            -out ./feed-cnb/latest.json
 
-          (cd desktop-dist && sha256sum *) > SHA256SUMS.txt
-          (cd cli-dist && sha256sum *) >> SHA256SUMS.txt
-          cat feed-dist/latest.json
+      - name: Build bilingual release notes & CNB release metadata
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          CNB_REPOSITORY: ${{ env.CNB_REPOSITORY }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python3 - "$TAG" "$CNB_REPOSITORY" "$COMMIT_SHA" <<'PY'
+          import json, pathlib, re, sys, textwrap
+          tag, cnb_repo, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+          notes = []
+          cl = pathlib.Path("CHANGELOG.md")
+          if cl.is_file():
+              text = cl.read_text(encoding="utf-8")
+              ver = tag.lstrip("v")
+              pat = re.compile(rf"(?ms)^## \[?v?{re.escape(ver)}\]?[^\n]*\n(.*?)(?=^## |\Z)")
+              m = pat.search(text)
+              if m and m.group(1).strip():
+                  notes.append(m.group(1).strip())
+          table = textwrap.dedent(f"""\
+          ## 下载 / Downloads
+
+          | 平台 / Platform | 桌面端 / Desktop | 命令行 / CLI |
+          |---|---|---|
+          | macOS (Apple Silicon `arm64`) | `Ardea-{tag}-darwin-arm64.zip` / `.dmg` | `ardea-cli-{tag}-darwin-arm64.tar.gz` |
+          | Windows (`amd64`) | `Ardea-{tag}-windows-amd64-setup.exe` / `.zip` | `ardea-cli-{tag}-windows-amd64.zip` |
+          | Linux (`amd64`) | `Ardea-{tag}-linux-amd64.tar.gz` / `.deb` | `ardea-cli-{tag}-linux-amd64.tar.gz` |
+
+          > 国内镜像下载（CNB）：https://cnb.cool/{cnb_repo}/-/releases/tag/{tag}
+          > 校验文件：`SHA256SUMS.txt` · 应用内更新优先走 CNB 镜像并自动回退 GitHub，校验 SHA-256。
+          > macOS 首次打开未公证版本如提示无法验证，可执行：`xattr -cr "/Applications/Ardea.app"`
+          """).strip()
+          notes.append(table)
+          body = "\n\n".join(notes).strip() + "\n"
+          pathlib.Path("release-body.md").write_text(body, encoding="utf-8")
+          gh_rel = {
+              "tagName": tag,
+              "name": f"Ardea {tag}",
+              "body": body,
+              "targetCommitish": sha,
+              "isPrerelease": "-" in tag,
+              "isDraft": False,
+          }
+          pathlib.Path("github-release.json").write_text(
+              json.dumps(gh_rel, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
 
       - name: Publish GitHub Release & rolling update feed
         env:
@@ -263,26 +407,80 @@ jobs:
           CHANNEL: ${{ needs.prepare.outputs.channel }}
           IS_PRE: ${{ needs.prepare.outputs.is_prerelease }}
         run: |
+          set -euo pipefail
           PRE_FLAG=""
           if [[ "$IS_PRE" == "true" ]]; then
             PRE_FLAG="--prerelease"
           fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" desktop-dist/* cli-dist/* feed-dist/* SHA256SUMS.txt --clobber
+            gh release upload "$TAG" desktop-dist/* cli-dist/* SHA256SUMS.txt \
+              feed-github/latest.json feed-github/latest.json.sig --clobber
+            gh release edit "$TAG" --notes-file release-body.md $PRE_FLAG
           else
-            gh release create "$TAG" desktop-dist/* cli-dist/* feed-dist/* SHA256SUMS.txt \
+            gh release create "$TAG" desktop-dist/* cli-dist/* SHA256SUMS.txt \
+              feed-github/latest.json feed-github/latest.json.sig \
               --title "Ardea $TAG" \
-              --notes "Automated macOS (arm64) & Windows (amd64) build for $TAG with signed in-app auto-update feed." \
+              --notes-file release-body.md \
               $PRE_FLAG
           fi
 
           FEED_TAG="${CHANNEL}-feed"
           if gh release view "$FEED_TAG" >/dev/null 2>&1; then
-            gh release upload "$FEED_TAG" feed-dist/latest.json feed-dist/latest.json.sig --clobber
+            gh release upload "$FEED_TAG" feed-github/latest.json feed-github/latest.json.sig --clobber
           else
-            gh release create "$FEED_TAG" feed-dist/latest.json feed-dist/latest.json.sig \
+            gh release create "$FEED_TAG" feed-github/latest.json feed-github/latest.json.sig \
               --title "Ardea Update Feed ($CHANNEL)" \
               --notes "Rolling signed update feed for Ardea $CHANNEL channel. Do not delete." \
               --prerelease
           fi
+
+      - name: Mirror release to CNB mirror
+        continue-on-error: true
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_UPLOAD_CONCURRENCY: "3"
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+          IS_PRE: ${{ needs.prepare.outputs.is_prerelease }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CNB_TOKEN:-}" ]; then
+            echo "::notice::CNB_TOKEN secret is not configured; skipping CNB release mirror sync."
+            exit 0
+          fi
+
+          mkdir -p cnb-release-assets
+          cp desktop-dist/* cli-dist/* SHA256SUMS.txt \
+             feed-cnb/latest.json feed-cnb/latest.json.sig \
+             cnb-release-assets/
+
+          MAKE_LATEST=""
+          if [ "$IS_PRE" != "true" ]; then
+            MAKE_LATEST="--make-latest"
+          fi
+          node .github/scripts/sync-cnb-release.mjs \
+            --github-release github-release.json \
+            --assets-dir cnb-release-assets \
+            --overwrite-existing $MAKE_LATEST
+
+          python3 - "$CHANNEL" "$GITHUB_SHA" <<'PY'
+          import json, sys
+          channel, sha = sys.argv[1], sys.argv[2]
+          feed = {
+              "tagName": f"{channel}-feed",
+              "name": f"Ardea Update Feed ({channel})",
+              "body": f"Rolling signed update feed for Ardea {channel} channel. Do not delete.",
+              "isPrerelease": True,
+              "targetCommitish": sha,
+          }
+          with open("cnb-feed-release.json", "w", encoding="utf-8") as f:
+              json.dump(feed, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+
+          node .github/scripts/sync-cnb-release.mjs \
+            --github-release cnb-feed-release.json \
+            --assets-dir feed-cnb \
+            --overwrite-existing

@@ -16,8 +16,9 @@ import (
 )
 
 type queryFixLexicalIndex struct {
-	hits []storage.SearchHit
-	err  error
+	hits     []storage.SearchHit
+	termHits map[string][]storage.SearchHit
+	err      error
 }
 
 func (q *queryFixLexicalIndex) Close() error      { return nil }
@@ -26,19 +27,28 @@ func (q *queryFixLexicalIndex) IndexDocument(context.Context, *model.CanonicalDo
 	return nil
 }
 func (q *queryFixLexicalIndex) DeleteBook(context.Context, string) error { return nil }
-func (q *queryFixLexicalIndex) Search(context.Context, storage.SearchQuery) ([]storage.SearchHit, error) {
+func (q *queryFixLexicalIndex) Search(_ context.Context, sq storage.SearchQuery) ([]storage.SearchHit, error) {
+	if q.termHits != nil {
+		if list, ok := q.termHits[sq.Query]; ok {
+			return append([]storage.SearchHit(nil), list...), q.err
+		}
+	}
 	return append([]storage.SearchHit(nil), q.hits...), q.err
 }
 
 type queryFixStubProvider struct {
-	answer     string
-	lastReq    llm.ChatRequest
-	chatCalls  int
-	embedCalls int
+	answer      string
+	expandTerms []string
+	expandErr   error
+	lastReq     llm.ChatRequest
+	lastTextReq llm.ChatRequest
+	chatCalls   int
+	jsonCalls   int
 }
 
 func (p *queryFixStubProvider) ChatText(_ context.Context, req llm.ChatRequest) (*llm.ChatResponse, error) {
 	p.lastReq = req
+	p.lastTextReq = req
 	p.chatCalls++
 	ans := p.answer
 	if ans == "" {
@@ -47,46 +57,29 @@ func (p *queryFixStubProvider) ChatText(_ context.Context, req llm.ChatRequest) 
 	return &llm.ChatResponse{Content: ans, Model: req.Model}, nil
 }
 
-func (p *queryFixStubProvider) ChatJSON(_ context.Context, req llm.ChatRequest, _ any) (*llm.ChatResponse, error) {
-	return p.ChatText(context.Background(), req)
-}
-
-func (p *queryFixStubProvider) Embed(_ context.Context, texts []string) ([][]float32, error) {
-	p.embedCalls++
-	out := make([][]float32, len(texts))
-	for i := range texts {
-		out[i] = []float32{1, 0, 0}
+func (p *queryFixStubProvider) ChatJSON(_ context.Context, req llm.ChatRequest, target any) (*llm.ChatResponse, error) {
+	p.lastReq = req
+	p.jsonCalls++
+	if p.expandErr != nil {
+		return nil, p.expandErr
 	}
-	return out, nil
+	if out, ok := target.(*struct {
+		Terms []string `json:"terms"`
+	}); ok {
+		out.Terms = append([]string(nil), p.expandTerms...)
+	}
+	return &llm.ChatResponse{Content: `{"terms":[]}`, Model: req.Model}, nil
 }
 
 func (p *queryFixStubProvider) EstimateCost(string, int, int) float64 { return 0 }
 
 func (p *queryFixStubProvider) lastUserPrompt() string {
-	for i := len(p.lastReq.Messages) - 1; i >= 0; i-- {
-		if p.lastReq.Messages[i].Role == "user" {
-			return p.lastReq.Messages[i].Content
+	for i := len(p.lastTextReq.Messages) - 1; i >= 0; i-- {
+		if p.lastTextReq.Messages[i].Role == "user" {
+			return p.lastTextReq.Messages[i].Content
 		}
 	}
 	return ""
-}
-
-type queryFixVectorIndex struct {
-	present map[string]bool
-}
-
-func (v *queryFixVectorIndex) Close() error                                      { return nil }
-func (v *queryFixVectorIndex) Upsert(string, []float32, map[string]string) error { return nil }
-func (v *queryFixVectorIndex) DeleteByBook(string) error                         { return nil }
-func (v *queryFixVectorIndex) Search([]float32, int, []string) ([]storage.SearchHit, error) {
-	return nil, nil
-}
-func (v *queryFixVectorIndex) Save() error                         { return nil }
-func (v *queryFixVectorIndex) Len() int                            { return len(v.present) }
-func (v *queryFixVectorIndex) Has(id string) bool                  { return v.present[id] }
-func (v *queryFixVectorIndex) Provenance() storage.VectorSpaceMeta { return storage.VectorSpaceMeta{} }
-func (v *queryFixVectorIndex) SetProvenance(storage.VectorSpaceMeta) error {
-	return nil
 }
 
 func queryFixBlock(bookID, revID, secID, blockID string, seq int, kind model.BlockKind, text string) model.Block {
@@ -142,7 +135,7 @@ func setupQueryFixEngine(t *testing.T, hits []storage.SearchHit) (*Engine, *quer
 	}
 	lex := &queryFixLexicalIndex{hits: hits}
 	prov := &queryFixStubProvider{}
-	eng := NewEngine(lib, st, lex, nil, prov, nil)
+	eng := NewEngine(lib, st, lex, prov, nil)
 	return eng, prov, st
 }
 
@@ -267,7 +260,7 @@ func TestQueryNavigationOnlyContextLabeledAndCoverageHonest(t *testing.T) {
 		"section_id=s2",
 		"read_section(book_id=bk1, section_id=s2)",
 		"已抽取 0/3 节（跳过非正文 2 节）",
-		"向量未核验",
+		"词法 3/3 节",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("prompt missing %q:\n%s", want, prompt)
@@ -309,15 +302,14 @@ func TestQueryMatchedBlockKeepsContiguousArgumentExpansionAndFootnotes(t *testin
 	}
 }
 
-func TestQueryContextCoverageUsesVectorIndexWhenPresent(t *testing.T) {
+func TestQueryContextCoverageLexicalAndCardHonest(t *testing.T) {
 	ctx := context.Background()
 	eng, _, _ := setupQueryFixEngine(t, nil)
-	eng.Vector = &queryFixVectorIndex{present: map[string]bool{"s1": true, "s4": true}}
 	text := eng.queryPromptContextScopedWithQRefs(ctx, nil, false, nil, nil, nil, nil, nil, nil)
 	if !strings.Contains(text, "已抽取 0/3 节（跳过非正文 2 节）") {
 		t.Fatalf("coverage denominator/skipped wrong:\n%s", text)
 	}
-	if !strings.Contains(text, "向量 1/3 节") || strings.Contains(text, "向量未核验") {
-		t.Fatalf("coverage should reflect probed vector index (skipped sections excluded):\n%s", text)
+	if !strings.Contains(text, "解析 3/3 节 · 词法 3/3 节 · 卡片 0/3 节") || strings.Contains(text, "向量") {
+		t.Fatalf("coverage should report zero-vector lexical + card counts:\n%s", text)
 	}
 }

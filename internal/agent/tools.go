@@ -29,7 +29,6 @@ type turnLedger struct {
 	lib             *library.Library
 	meta            storage.MetaStore
 	lex             storage.LexicalIndex
-	vec             storage.VectorIndex
 	provider        llm.ModelProvider
 	bookIDs         []string
 	wantedBooks     map[string]bool
@@ -49,7 +48,7 @@ type turnLedger struct {
 	visibleIndex    map[string]int
 }
 
-func newTurnLedger(lib *library.Library, meta storage.MetaStore, lex storage.LexicalIndex, vec storage.VectorIndex, prov llm.ModelProvider, bookIDs []string, restricted bool, maxWindow int) *turnLedger {
+func newTurnLedger(lib *library.Library, meta storage.MetaStore, lex storage.LexicalIndex, prov llm.ModelProvider, bookIDs []string, restricted bool, maxWindow int) *turnLedger {
 	wanted := make(map[string]bool, len(bookIDs))
 	for _, id := range bookIDs {
 		wanted[id] = true
@@ -61,7 +60,6 @@ func newTurnLedger(lib *library.Library, meta storage.MetaStore, lex storage.Lex
 		lib:            lib,
 		meta:           meta,
 		lex:            lex,
-		vec:            vec,
 		provider:       prov,
 		bookIDs:        bookIDs,
 		wantedBooks:    wanted,
@@ -479,7 +477,7 @@ func researchTools() []llm.ToolDefinition {
 			Name:        "search_passages",
 			Description: "Search primary-text passages in the current scope, returning verbatim hits or section navigation clues. Provide either query or terms.",
 			Parameters: obj(map[string]any{
-				"query":        str("A question or search expression. Runs lexical search, combined with semantic search when available."),
+				"query":        str("A question or search expression. Runs multi-channel lexical search (with 1-hop human SKOS expansion)."),
 				"terms":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "List of up to 12 distinct terms (proper names, alternate translations, original-language forms) searched lexically one by one and interleaved. When non-empty, replaces query."},
 				"exact_phrase": map[string]any{"type": "boolean", "description": "Require contiguous lexical phrase matching (case-insensitive, normalized whitespace) for query or each item in terms."},
 				"exclude_read": map[string]any{"type": "boolean", "description": "Skip blocks already returned as primary-text evidence in this turn to surface new passages."},
@@ -536,7 +534,7 @@ func (l *turnLedger) executeTool(ctx context.Context, tc llm.ToolCall) (output s
 	switch tc.Name {
 	case "list_books":
 		return l.toolListBooks(ctx)
-	case "search_passages":
+	case "search_passages", "search_library":
 		var args struct {
 			Query       string   `json:"query"`
 			Terms       []string `json:"terms"`
@@ -546,7 +544,7 @@ func (l *turnLedger) executeTool(ctx context.Context, tc llm.ToolCall) (output s
 			Limit       int      `json:"limit"`
 		}
 		if err := json.Unmarshal([]byte(tc.Arguments), &args); err != nil {
-			return "", "参数解析失败", fmt.Errorf("invalid search_passages args: %w", err)
+			return "", "参数解析失败", fmt.Errorf("invalid %s args: %w", tc.Name, err)
 		}
 		return l.toolSearchPassages(ctx, args.Query, args.Terms, args.ExactPhrase, args.ExcludeRead, args.BookID, args.Limit)
 	case "read_section":
@@ -625,9 +623,9 @@ func (l *turnLedger) toolListBooks(ctx context.Context) (string, string, error) 
 		case st.CardCount == 0:
 			ch = "仅词法(未建卡)"
 		case st.SectionCount > 0 && st.CardCount < st.SectionCount:
-			ch = "部分语义+全词法"
+			ch = "部分卡片+全词法"
 		default:
-			ch = "语义+词法"
+			ch = "卡片+词法"
 		}
 		fmt.Fprintf(&b, "- `%s` 《%s》 | 作者：%s | 标签：%s | 画像：%s | 已抽取 %d/%d 节 (%s)",
 			bk.BookID, bk.Title, bk.Author, strings.Join(bk.Tags, ","), bk.Profile, st.CardCount, st.SectionCount, ch)
@@ -737,51 +735,13 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query string, terms
 		}
 	}
 
-	var lexHits, semHits []storage.SearchHit
+	var lexHits []storage.SearchHit
 	if l.lex != nil {
 		hits, err := l.lex.Search(ctx, storage.SearchQuery{Query: lexQuery, BookIDs: targetBooks, Limit: limit * 2, ExactPhrase: exactPhrase})
 		if err != nil {
 			return "", "词法检索失败", err
 		}
 		lexHits = hits
-	}
-	var semNote string
-	if !exactPhrase && l.vec != nil && l.vec.Len() > 0 && l.provider != nil {
-		if gateErr := retrieval.CheckSemanticGate(ctx, l.lib, l.vec, l.provider); gateErr != nil {
-			l.fatalGateErr = gateErr
-			return "", "语义检索门禁未通过", gateErr
-		}
-		eligible, idxOnlyCount, fErr := retrieval.FilterSemanticEligibleBooks(ctx, l.meta, targetBooks, l.restricted || len(targetBooks) > 0)
-		if fErr != nil {
-			return "", "语义检索范围过滤失败", fErr
-		}
-		if retrieval.ShouldSkipSemanticSearch(l.restricted || len(targetBooks) > 0, eligible, idxOnlyCount) {
-			if idxOnlyCount > 0 {
-				semNote = "（注：当前检索范围内的书目均为 index_only，仅使用词法检索）\n"
-			} else {
-				semNote = "（注：当前检索范围内没有可用的语义书目，仅使用词法检索）\n"
-			}
-		} else {
-			vecs, err := l.provider.Embed(ctx, []string{query})
-			if err != nil {
-				return "", "语义向量编码失败", err
-			}
-			if len(vecs) > 0 {
-				if vErr := retrieval.VerifyEmbeddedSpace(ctx, l.vec, l.provider, len(vecs[0])); vErr != nil {
-					l.fatalGateErr = vErr
-					return "", "语义向量空间校验未通过", vErr
-				}
-				filterIDs := targetBooks
-				if eligible != nil {
-					filterIDs = eligible
-				}
-				hits, sErr := l.vec.Search(vecs[0], limit*2, filterIDs)
-				if sErr != nil {
-					return "", "语义向量检索失败", sErr
-				}
-				semHits = hits
-			}
-		}
 	}
 
 	unmatchedSections := map[string]bool{}
@@ -816,31 +776,23 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query string, terms
 		return out
 	}
 
-	semW := 1.0
 	k := 60
-	if l.lib != nil {
-		if l.lib.Config.Search.SemanticWeight > 0 {
-			semW = l.lib.Config.Search.SemanticWeight
-		}
-		if l.lib.Config.Search.RRFK > 0 {
-			k = l.lib.Config.Search.RRFK
-		}
+	if l.lib != nil && l.lib.Config.Search.RRFK > 0 {
+		k = l.lib.Config.Search.RRFK
 	}
 	maxPerBook := 0
 	if len(targetBooks) != 1 {
 		maxPerBook = max(2, (limit+1)/2)
 	}
-	fused := storage.RRFMergeWeighted(
-		[][]storage.SearchHit{resolveHits(lexHits), resolveHits(semHits)},
-		[]float64{1.0, semW},
+	fused := storage.RRFMerge(
+		[][]storage.SearchHit{resolveHits(lexHits)},
 		k, limit, maxPerBook,
 	)
 	if len(fused) == 0 {
-		return semNote + "当前范围内未检索到匹配段落。可尝试换用同义词、概念名或使用 list_books / read_wiki 浏览。", "命中 0 条", nil
+		return "当前范围内未检索到匹配段落。可尝试换用同义词、概念名或使用 list_books / read_wiki 浏览。", "命中 0 条", nil
 	}
 
 	var b strings.Builder
-	b.WriteString(semNote)
 	count := 0
 	for _, h := range fused {
 		if l.meta == nil {
@@ -869,9 +821,9 @@ func (l *turnLedger) toolSearchPassages(ctx context.Context, query string, terms
 	}
 	if count == 0 {
 		if excludeRead {
-			return semNote + "这批候选中未命中新段落（已跳过本轮已读段落）。", "命中 0 条", nil
+			return "这批候选中未命中新段落（已跳过本轮已读段落）。", "命中 0 条", nil
 		}
-		return semNote + "当前范围内未检索到可用原典段落。", "命中 0 条", nil
+		return "当前范围内未检索到可用原典段落。", "命中 0 条", nil
 	}
 	return b.String(), fmt.Sprintf("检索 %q 命中 %d 条", query, count), nil
 }

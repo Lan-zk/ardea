@@ -48,11 +48,16 @@ func scoreEvalAnswer(
 		Question:           tc.Question,
 		ArdeaQuarantined:   strings.Contains(qRes.Answer, "【待核实"),
 		BaselineRawHits:    rawHits,
-		BaselineHasAnchors: strings.Contains(baselineText, "[^a_"),
+		BaselineHasAnchors: strings.Contains(baselineText, "[^a_") || strings.Contains(baselineText, "[^qref_"),
 	}
 	for _, id := range qRes.CitedAnchorIDs {
 		a, err := meta.GetAnchor(ctx, id)
 		if err == nil && a != nil && a.Status == model.AnchorActive {
+			sc.ArdeaActiveAnchors++
+		}
+	}
+	for _, qr := range qRes.QueryRefs {
+		if st, _, err := storage.VerifyQueryRefSpan(ctx, meta, qr.BookID, qr.RevisionID, qr.BlockID, qr.Exact, qr.RawStart, qr.RawEnd); err == nil && st == "active" {
 			sc.ArdeaActiveAnchors++
 		}
 	}
@@ -126,10 +131,10 @@ func TestEvalRubricScoring(t *testing.T) {
 	}
 }
 
-// TestLiveEvalVsHybridBaseline runs a real-model comparative evaluation when
-// ARDEA_REAL_EVAL=1 is set and real credentials are configured in the workspace
-// or environment.
-func TestLiveEvalVsHybridBaseline(t *testing.T) {
+// TestLiveEvalVsLexicalBaseline runs a real-model comparative evaluation comparing
+// Ardea Wiki+Query against a raw lexical baseline using a single Chat model (no embedding
+// model required) when ARDEA_REAL_EVAL=1 is set.
+func TestLiveEvalVsLexicalBaseline(t *testing.T) {
 	if os.Getenv("ARDEA_REAL_EVAL") != "1" {
 		t.Skip("set ARDEA_REAL_EVAL=1 to run real-model comparative evaluation")
 	}
@@ -145,25 +150,20 @@ func TestLiveEvalVsHybridBaseline(t *testing.T) {
 
 	baseURL := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL"))
 	chatModel := strings.TrimSpace(os.Getenv("ARDEA_CHAT_MODEL"))
-	embedModel := strings.TrimSpace(os.Getenv("ARDEA_EMBED_MODEL"))
 	apiKey := strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
-	if apiKey == "" || chatModel == "" || embedModel == "" {
-		t.Skip("live eval requires OPENAI_API_KEY, ARDEA_CHAT_MODEL, and ARDEA_EMBED_MODEL")
+	if apiKey == "" || chatModel == "" {
+		t.Skip("live eval requires OPENAI_API_KEY and ARDEA_CHAT_MODEL")
 	}
 	svc.Lib.Config.LLM.BaseURL = baseURL
 	svc.Lib.Config.LLM.FastModel = chatModel
 	svc.Lib.Config.LLM.StrongModel = chatModel
-	svc.Lib.Config.Embedding.Provider = "openai"
-	svc.Lib.Config.Embedding.BaseURL = baseURL
-	svc.Lib.Config.Embedding.Model = embedModel
 	rawProv := llm.NewOpenAIProvider(llm.OpenAIConfig{
-		BaseURL:        baseURL,
-		APIKey:         apiKey,
-		ChatModel:      chatModel,
-		EmbeddingModel: embedModel,
+		BaseURL:   baseURL,
+		APIKey:    apiKey,
+		ChatModel: chatModel,
 	})
 
-	// One shared ledger covers both arms (Ardea engine and manual baseline) plus shared
+	// One shared ledger covers both arms (Ardea engine and manual lexical baseline) plus shared
 	// indexing overhead. Strict pricing (opt-in via ARDEA_EVAL_STRICT_PRICING=1) pauses
 	// the run instead of silently falling back when a model has no pricing entry.
 	budgetLimit := 1.5
@@ -177,24 +177,17 @@ func TestLiveEvalVsHybridBaseline(t *testing.T) {
 	sharedBudget := llm.NewBudgetTracker(budgetLimit)
 	if os.Getenv("ARDEA_EVAL_STRICT_PRICING") == "1" {
 		sharedBudget.SetStrictPricing(true)
-		if !llm.HasKnownPricing(chatModel) || !llm.HasKnownPricing(embedModel) {
-			reason := "unknown model pricing"
-			if !llm.HasKnownPricing(chatModel) {
-				reason += " (chat=" + chatModel + ")"
-			}
-			if !llm.HasKnownPricing(embedModel) {
-				reason += " (embedding=" + embedModel + ")"
-			}
+		if !llm.HasKnownPricing(chatModel) {
+			reason := "unknown model pricing (chat=" + chatModel + ")"
 			sharedBudget.MarkIncomplete(reason)
 			t.Fatalf("strict pricing enabled but %s", reason)
 		}
 	}
 
-	// Ardea engine uses provider copies bound to the shared ledger; the baseline arm uses
+	// Ardea engine uses a provider copy bound to the shared ledger; the baseline arm uses
 	// the unbound raw provider with explicit ReserveSharedBudget/SettleSharedBudget calls.
 	ardeaChatProv := rawProv.WithBudget(sharedBudget)
-	ardeaEmbedProv := rawProv.WithBudget(sharedBudget)
-	svc.Provider = &llm.CompositeProvider{Chat: ardeaChatProv, Embedder: ardeaEmbedProv, ChatModel: chatModel}
+	svc.Provider = &llm.CompositeProvider{Chat: ardeaChatProv, ChatModel: chatModel}
 
 	corpusDir := filepath.Join(t.TempDir(), "corpus")
 	if err := os.MkdirAll(corpusDir, 0o755); err != nil {
@@ -216,7 +209,7 @@ func TestLiveEvalVsHybridBaseline(t *testing.T) {
 	if _, err := svc.AddBook(ctx, book2, service.AddOptions{Title: "契约与商业信用"}); err != nil {
 		t.Fatal(err)
 	}
-	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, sharedBudget)
+	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Provider, sharedBudget)
 	res, err := eng.RunBuild(ctx, pipeline.BuildOptions{Mode: "full", BudgetUSD: budgetLimit})
 	if err != nil {
 		sharedBudget.MarkIncomplete("build failed: " + err.Error())
@@ -252,7 +245,7 @@ func TestLiveEvalVsHybridBaseline(t *testing.T) {
 		if sharedBudget.IsIncomplete() {
 			t.Fatalf("shared budget marked incomplete during Ardea query: %s", sharedBudget.IncompleteReason())
 		}
-		rawHits, err := svc.Search(ctx, storage.SearchQuery{Query: tc.Question, Mode: storage.SearchHybrid, Limit: 5})
+		rawHits, err := svc.Search(ctx, storage.SearchQuery{Query: tc.Question, Limit: 5})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -303,7 +296,7 @@ func TestLiveEvalVsHybridBaseline(t *testing.T) {
 		"budget_limit_usd":  sharedBudget.LimitUSD(),
 	}
 	b, _ := json.MarshalIndent(report, "", "  ")
-	t.Logf("live comparative eval report:\n%s", string(b))
+	t.Logf("live comparative eval report (Ardea Wiki+Query vs raw lexical baseline):\n%s", string(b))
 	if lint.ErrorCount > 0 {
 		t.Fatalf("expected 0 lint errors, got %d", lint.ErrorCount)
 	}

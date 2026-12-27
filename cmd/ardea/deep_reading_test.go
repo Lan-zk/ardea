@@ -109,4 +109,18 @@ func TestDeepReadingCLISubcommands(t *testing.T) {
 	if err != nil || !strings.Contains(out, `"books_indexed": 1`) {
 		t.Fatalf("offline reindex failed: err=%v out=%s", err, out)
 	}
+	out, err = runCLI(t, "-L", libDir, "search", "法治", "--explain")
+	if err != nil || !strings.Contains(out, "evidence:") || !strings.Contains(out, "explain:") {
+		t.Fatalf("search --explain failed: err=%v out=%s", err, out)
+	}
+	out, err = runCLI(t, "-L", libDir, "config", "show")
+	if err != nil || strings.Contains(out, "Embed:") || strings.Contains(out, "embedding:") {
+		t.Fatalf("config show unexpected output: err=%v out=%s", err, out)
+	}
+	if _, err = runCLI(t, "-L", libDir, "search", "法治", "--mode", "hybrid"); err == nil {
+		t.Fatal("expected removed --mode flag to fail")
+	}
+	if _, err = runCLI(t, "-L", libDir, "reindex", "--reembed"); err == nil {
+		t.Fatal("expected removed --reembed flag to fail")
+	}
 }

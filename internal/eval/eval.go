@@ -13,7 +13,7 @@ import (
 )
 
 type EvalReport struct {
-	LexicalRecall, SemanticRecall, HybridRecall               float64
+	LexicalRecall, ExpandedRecall, FusedRecall                float64
 	AliasMergeAccuracy, StanceAccuracy, QuoteBackfillAccuracy float64
 	TotalCases                                                int
 }
@@ -22,11 +22,12 @@ type retrievalCase struct {
 	query, book, section string
 }
 
-// Each query has one relevant section. Score lexical and semantic at 1,
-// and require both channel leaders to survive fusion at 2.
-func retrieve(ctx context.Context, s *service.Service, mode storage.SearchMode, c retrievalCase, lexicalBook string) error {
-	q := storage.SearchQuery{Mode: mode, Query: c.query, Limit: 1, MaxPerBook: 1, RRFK: 60}
-	if mode == storage.SearchHybrid {
+// Each query has one relevant section. Score keyless lexical and LLM-expanded
+// recall at 1, and require bounded-weight RRF (1.0 primary vs 0.45 expanded)
+// to keep the primary lexical leader at rank 1 while retaining the expanded hit at 2.
+func retrieve(ctx context.Context, s *service.Service, expand, fused bool, c retrievalCase, lexicalBook string) error {
+	q := storage.SearchQuery{Query: c.query, Expand: expand, Limit: 1, MaxPerBook: 1, RRFK: 60}
+	if fused {
 		// Request more than the corpus size so duplicate books cannot hide below the cutoff.
 		q.Limit = 20
 	}
@@ -37,7 +38,7 @@ func retrieve(ctx context.Context, s *service.Service, mode storage.SearchMode, 
 	if len(hits) == 0 {
 		return fmt.Errorf("no hits")
 	}
-	if mode == storage.SearchHybrid {
+	if fused {
 		seen := map[string]bool{}
 		for _, h := range hits {
 			if seen[h.BookID] {
@@ -45,19 +46,26 @@ func retrieve(ctx context.Context, s *service.Service, mode storage.SearchMode, 
 			}
 			seen[h.BookID] = true
 		}
-		if len(hits) < 2 || hits[0].Score < 1.0/61-1e-12 || hits[1].Score < 1.0/61-1e-12 {
-			return fmt.Errorf("expected two distinct rank-one RRF contributions, got %v", hits)
+		if len(hits) < 2 || hits[0].Score < 1.0/61-1e-12 || hits[1].Score < 0.45/61-1e-12 {
+			return fmt.Errorf("expected weighted rank-one RRF contributions (1.0/61 and 0.45/61), got %v", hits)
+		}
+		if hits[0].BookTitle != lexicalBook || hits[0].Source != "lexical" {
+			return fmt.Errorf("expected primary lexical leader %s at rank 1, got %+v", lexicalBook, hits[0])
 		}
 		hits = hits[:2]
-		if hits[0].BookTitle != lexicalBook && hits[1].BookTitle != lexicalBook {
-			return fmt.Errorf("missing lexical leader %s", lexicalBook)
-		}
+	}
+	wantSource := "lexical"
+	if expand && !fused {
+		wantSource = "lexical_expanded"
 	}
 	for _, h := range hits {
-		if h.Source != string(mode) {
-			return fmt.Errorf("unexpected source %s", h.Source)
+		if !fused && h.Source != wantSource {
+			return fmt.Errorf("unexpected source %s (want %s)", h.Source, wantSource)
 		}
 		if h.BookTitle == c.book {
+			if fused && h.Source != "lexical_expanded" {
+				return fmt.Errorf("expected expanded hit for %s to carry source lexical_expanded, got %s", c.book, h.Source)
+			}
 			sec, err := s.Meta.GetSection(ctx, h.SectionID)
 			if err != nil {
 				return err

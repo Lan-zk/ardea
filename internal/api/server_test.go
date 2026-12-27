@@ -36,7 +36,6 @@ func check(t *testing.T, err error) {
 func mockLLM(t *testing.T, release <-chan struct{}) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Input    []string
 			Messages []llm.Message
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -45,14 +44,6 @@ func mockLLM(t *testing.T, release <-chan struct{}) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		enc := json.NewEncoder(w)
-		if strings.HasSuffix(r.URL.Path, "/embeddings") {
-			var data []any
-			for i := range req.Input {
-				data = append(data, map[string]any{"index": i, "embedding": []float32{1, 0}})
-			}
-			_ = enc.Encode(map[string]any{"data": data})
-			return
-		}
 		if len(req.Messages) < 2 {
 			t.Error("missing messages")
 			return
@@ -60,6 +51,8 @@ func mockLLM(t *testing.T, release <-chan struct{}) http.HandlerFunc {
 		prompt, input := req.Messages[0].Content, req.Messages[1].Content
 		var content string
 		switch {
+		case strings.Contains(prompt, "search terms"):
+			content = `{"terms":["Grace","恩典"]}`
 		case strings.Contains(prompt, "S1"):
 			select {
 			case <-release:
@@ -107,7 +100,7 @@ func TestLibraryAPI(t *testing.T) {
 	release := make(chan struct{})
 	mock := httptest.NewServer(mockLLM(t, release))
 	defer mock.Close()
-	svc := openService(t, service.WithProvider(llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: mock.URL, EmbeddingModel: "text-embedding-3-small"})))
+	svc := openService(t, service.WithProvider(llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: mock.URL})))
 	srv := api.NewServer(svc)
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
@@ -154,7 +147,11 @@ func TestLibraryAPI(t *testing.T) {
 		t.Fatal(books)
 	}
 	var hits []storage.SearchHit
-	call("GET", "search?q=恩典&mode=lexical&book="+added.BookID+"&genre=essay&limit=1", nil, &hits)
+	call("GET", "search?q=恩典&explain=true&book="+added.BookID+"&genre=essay&limit=1", nil, &hits)
+	if len(hits) != 1 || hits[0].BookID != added.BookID || hits[0].Evidence == "" || len(hits[0].Explain) == 0 {
+		t.Fatal(hits)
+	}
+	call("POST", "search", map[string]any{"q": "恩典", "expand": true, "explain": true, "book": added.BookID, "limit": 1}, &hits)
 	if len(hits) != 1 || hits[0].BookID != added.BookID {
 		t.Fatal(hits)
 	}
@@ -294,6 +291,8 @@ func TestConfigAndErrors(t *testing.T) {
 		{"POST", "build", "{} {}", "", 400},
 		{"POST", "build", `{"mode":"bad"}`, "", 400},
 		{"GET", "read?ref=x&window=x", "", "", 400},
+		{"GET", "search?q=grace&mode=hybrid", "", "", 400},
+		{"POST", "reindex", `{"reembed":true}`, "", 400},
 		{"GET", "jobs/missing/events", "", "", 404},
 		{"PUT", "wiki/index", `{"markdown":"---\nslug: [\n---\n"}`, "", 400},
 		{"PUT", "config", `{"library":{"name":"Changed"}}`, "", 200},
@@ -528,9 +527,8 @@ func TestConfigCredentialIsolationAndDeleteLockCORS(t *testing.T) {
 	added, err := svc.AddBook(ctx, bookPath, service.AddOptions{Title: "LockTest"})
 	check(t, err)
 	svc.Provider = llm.NewOpenAIProvider(llm.OpenAIConfig{
-		BaseURL:        blockSrv.URL + "/v1",
-		ChatModel:      "m1",
-		EmbeddingModel: "e1",
+		BaseURL:   blockSrv.URL + "/v1",
+		ChatModel: "m1",
 	})
 	buildReq := httptest.NewRequest("POST", "/api/v1/build", strings.NewReader(`{"mode":"preview"}`))
 	buildRec := httptest.NewRecorder()

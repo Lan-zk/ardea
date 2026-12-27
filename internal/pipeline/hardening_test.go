@@ -1,7 +1,6 @@
 package pipeline
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -73,13 +72,12 @@ func TestInlineAliasStableID(t *testing.T) {
 	e, _, _ := m5Setup(t)
 	server := httptest.NewServer(&mockAPI{t: t})
 	defer server.Close()
-	e.Lib.Config.Embedding.Provider = "local"
-	e.Provider = &llm.CompositeProvider{UseLocal: true, Local: llm.NewLocalEmbedder(512), Chat: llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: server.URL})}
+	e.Provider = &llm.CompositeProvider{Chat: llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: server.URL})}
 	b := e.newBuild(BuildOptions{})
 	for _, summary := range []string{"作者西缅查理（Charles Simeon）", "Charles Simeon (西缅查理)"} {
 		check(t, e.Meta.ReplaceConcepts(t.Context(), []model.Concept{{ConceptID: "c_prior", Canonical: "西缅查理"}}))
 		cards := []model.SectionCard{{Summary: summary, Mentions: []model.Mention{{Surface: "Charles Simeon"}, {Surface: "西缅查理"}}}}
-		concepts, _, err := b.mergeConcepts(t.Context(), cards)
+		concepts, err := b.mergeConcepts(t.Context(), cards)
 		check(t, err)
 		lookup := conceptLookup(concepts)
 		if len(concepts) != 1 || lookup["Charles Simeon"] != "c_prior" || lookup["西缅查理"] != "c_prior" {
@@ -94,20 +92,17 @@ func TestPreviewIndexLinks(t *testing.T) {
 	cards, err := e.readCards(ctx)
 	check(t, err)
 	var concepts []model.Concept
-	vectors := map[string][]float32{}
 	var inputs []model.SectionCard
 	for i := range 7 {
 		name := fmt.Sprintf("Name%d", i)
 		id := shortID("c", name)
 		concepts = append(concepts, model.Concept{ConceptID: id, Canonical: name, Kind: "concept"})
-		vectors[id] = make([]float32, 7)
-		vectors[id][i] = 1
 		card := cards[0]
 		card.Mentions = []model.Mention{{Surface: name}}
 		inputs = append(inputs, card)
 	}
 	b := e.newBuild(BuildOptions{Mode: "preview"})
-	tree, err := b.createMap(ctx, inputs, concepts, vectors)
+	tree, err := b.createMap(ctx, inputs, concepts)
 	check(t, err)
 	check(t, b.compile(ctx, inputs, tree, ""))
 	index, err := ReadWikiPage(e.Lib, "index")
@@ -118,37 +113,6 @@ func TestPreviewIndexLinks(t *testing.T) {
 	for _, slug := range index.WikiLinks {
 		_, err := ReadWikiPage(e.Lib, slug)
 		check(t, err)
-	}
-}
-
-type captureEmbedding struct {
-	llm.ModelProvider
-	input string
-}
-
-func (p *captureEmbedding) Embed(_ context.Context, inputs []string) ([][]float32, error) {
-	p.input = inputs[0]
-	return [][]float32{{1}}, nil
-}
-
-func TestFreeEmbeddingBound(t *testing.T) {
-	e, _, _ := m5Setup(t)
-	provider := &captureEmbedding{}
-	e.Provider = provider
-	e.Lib.Config.Embedding.Model = "text-embedding-3-small"
-	for _, name := range []string{"local", "none"} {
-		e.Lib.Config.Embedding.Provider = name
-		b := e.newBuild(BuildOptions{BudgetUSD: 1e-10})
-		_, err := b.embed(t.Context(), []string{strings.Repeat("中", 4001)})
-		check(t, err)
-		if provider.input != strings.Repeat("中", 4001) || b.ledger.Spent() != 0 {
-			t.Fatal(name)
-		}
-		_, err = b.embed(t.Context(), []string{strings.Repeat("中", 32001)})
-		check(t, err)
-		if provider.input != strings.Repeat("中", 32000) || b.ledger.Spent() != 0 {
-			t.Fatal(name)
-		}
 	}
 }
 

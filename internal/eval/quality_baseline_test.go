@@ -26,17 +26,7 @@ type baselineProvider struct {
 	system, question, reply string
 }
 
-func (*baselineProvider) EmbedIdentity() (string, string, string) {
-	return "offline", "https://eval.invalid", "themes"
-}
 func (*baselineProvider) EstimateCost(string, int, int) float64 { return 0 }
-func (*baselineProvider) Embed(_ context.Context, texts []string) ([][]float32, error) {
-	out := make([][]float32, len(texts))
-	for i, x := range texts {
-		out[i] = embedding(x)
-	}
-	return out, nil
-}
 
 func (*baselineProvider) ChatJSON(_ context.Context, r llm.ChatRequest, target any) (*llm.ChatResponse, error) {
 	prompt, input := r.Messages[0].Content, r.Messages[1].Content
@@ -59,13 +49,23 @@ func (*baselineProvider) ChatJSON(_ context.Context, r llm.ChatRequest, target a
 			}
 		}
 		result = c
+	case strings.Contains(prompt, `JSON: {"decisions":`):
+		result = map[string]any{"decisions": []any{}}
+	case strings.Contains(prompt, `JSON: {"candidates":`):
+		result = map[string]any{"candidates": [][]string{}}
 	case strings.Contains(prompt, "S2"):
 		result = map[string]any{"merges": [][]string{}}
+	case strings.Contains(prompt, `JSON: {"assignments":`):
+		result = map[string]any{"assignments": []any{}}
+	case strings.Contains(prompt, `JSON: {"groups":`):
+		result = map[string]any{"groups": []any{}}
 	case strings.Contains(prompt, "S3"):
 		title, _, _ := strings.Cut(input, " — ")
 		result = map[string]string{"title": title, "intro": title}
 	case strings.Contains(prompt, "Pass 1"):
 		result = map[string]any{"suggested_primary_lens": "", "suggested_secondary_lenses": []string{}, "outline": []string{}, "questions": []string{}, "hypotheses": []string{}}
+	case strings.Contains(prompt, `"terms"`):
+		result = map[string]any{"terms": []string{}}
 	default:
 		return nil, fmt.Errorf("unexpected JSON request %s", r.SchemaName)
 	}
@@ -123,7 +123,7 @@ func newBaseline(t testing.TB) *baseline {
 	s, err := service.Open(root, service.WithProvider(p))
 	mustBaseline(t, err)
 	t.Cleanup(func() { mustBaseline(t, s.Close()) })
-	return &baseline{t, s, pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Vector, p, s.Budget), p}
+	return &baseline{t, s, pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, p, s.Budget), p}
 }
 
 func (f *baseline) add(title, body string) string {
@@ -357,22 +357,15 @@ func TestUnrelatedQuery(t *testing.T) {
 		t.Fatal(f.p.question)
 	}
 	f.p.reply = "证据不足。{{quote:a_fabricated}}"
-	// Hybrid top-k can supply raw windows even without a matching card.
-	// Repeat without vectors to isolate card-derived evidence and its fallback.
-	for _, hybrid := range []bool{true, false} {
-		if !hybrid {
-			f.e.Vector = nil
-		}
-		r := f.query("quasarinterferometry")
-		if strings.Contains(f.p.question, "Section Cards") || strings.Contains(f.p.question, "已有 Wiki") {
-			t.Fatal(f.p.question)
-		}
-		if !hybrid && (strings.Contains(f.p.question, "Attribution Windows") || strings.Contains(f.p.question, "[^a_")) {
-			t.Fatal(f.p.question)
-		}
-		if len(r.CitedAnchorIDs) != 0 || strings.Contains(r.Answer, "[^a_") || strings.Contains(r.Answer, "{{quote:") {
-			t.Fatal(r)
-		}
+	r := f.query("quasarinterferometry")
+	if strings.Contains(f.p.question, "Section Cards") || strings.Contains(f.p.question, "已有 Wiki") {
+		t.Fatal(f.p.question)
+	}
+	if strings.Contains(f.p.question, "Attribution Windows") || strings.Contains(f.p.question, "[^a_") {
+		t.Fatal(f.p.question)
+	}
+	if len(r.CitedAnchorIDs) != 0 || strings.Contains(r.Answer, "[^a_") || strings.Contains(r.Answer, "{{quote:") {
+		t.Fatal(r)
 	}
 }
 
@@ -453,7 +446,7 @@ func MeasureLibraryScale(t testing.TB, books, sections int) libraryScale {
 	f.compile("full", false)
 	m.BuildDuration = time.Since(start)
 	start = time.Now()
-	hits, err := f.s.Search(ctx, storage.SearchQuery{Mode: storage.SearchHybrid, Query: "恩典", Limit: 5})
+	hits, err := f.s.Search(ctx, storage.SearchQuery{Query: "恩典", Limit: 5})
 	m.SearchDuration = time.Since(start)
 	mustBaseline(t, err)
 	if len(hits) == 0 {

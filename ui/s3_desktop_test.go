@@ -362,10 +362,6 @@ func (p *captureChatProvider) ChatJSON(ctx context.Context, req llm.ChatRequest,
 	return nil, fmt.Errorf("offline test provider")
 }
 
-func (p *captureChatProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	return nil, fmt.Errorf("offline test provider")
-}
-
 func (p *captureChatProvider) EstimateCost(model string, promptTokens, completionTokens int) float64 {
 	return 0
 }
@@ -455,7 +451,7 @@ func TestWaveS3ThreadScopePreflightEvidenceRefsAndNoteSave(t *testing.T) {
 
 	// Send with SelectedEvidence; fake model cites both qrefs.
 	fake := &captureChatProvider{answer: fmt.Sprintf("证据一 [^%s]；证据二 [^%s]。", ref1.QRefID, ref2.QRefID)}
-	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Vector, fake, a.svc.Budget)
+	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, fake, a.svc.Budget)
 	a.activateTab("thread")
 	a.m.thread.SelectedEvidence = []views.QueryRef{ref1, ref2}
 	a.m.thread.Input = "请对比两段证据"

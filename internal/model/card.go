@@ -1,7 +1,6 @@
 package model
 
 import (
-	"fmt"
 	"strings"
 	"time"
 )
@@ -40,8 +39,10 @@ const (
 
 // Mention is a surface term extracted from a section.
 type Mention struct {
-	Surface string `json:"surface"`
-	Kind    string `json:"kind"` // concept | entity | work | term
+	Surface      string   `json:"surface"`
+	Kind         string   `json:"kind"`                    // concept | entity | work | term
+	CanonicalKey string   `json:"canonical_key,omitempty"` // standardized lowercase English/original academic term
+	Aliases      []string `json:"aliases,omitempty"`       // up to 2 well-established alternate translations/abbreviations
 }
 
 // ClaimVerificationStatus tracks whether a claim's citation/stance has been verified.
@@ -53,9 +54,6 @@ const (
 	ClaimStanceMismatch   ClaimVerificationStatus = "stance_mismatch"
 	ClaimNeedsHumanReview ClaimVerificationStatus = "needs_human_review"
 )
-
-// EmbedInputVersion identifies the canonical section embedding input format.
-const EmbedInputVersion = "v2"
 
 // Claim is a structured proposition tied to a verified verbatim anchor.
 type Claim struct {
@@ -85,30 +83,8 @@ type SectionCard struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
-// BuildSectionEmbedInput builds the canonical section embedding text shared by S1 and reindex.
-func BuildSectionEmbedInput(bookTitle string, headingPath []string, summary string, claims []Claim, sectionText string) string {
-	parts := make([]string, 0, len(claims)+2)
-	if summary != "" {
-		parts = append(parts, summary)
-	}
-	for _, cl := range claims {
-		if cl.Proposition != "" {
-			parts = append(parts, cl.Proposition)
-		}
-	}
-	if sectionText != "" {
-		parts = append(parts, sectionText)
-	}
-	full := fmt.Sprintf("[%s | %s]\n%s", bookTitle, strings.Join(headingPath, " / "), strings.Join(parts, "\n"))
-	r := []rune(full)
-	if len(r) > 32000 {
-		return string(r[:32000])
-	}
-	return full
-}
-
 // IsNonContentSection returns true for frontmatter/TOC sections with zero claims
-// so they do not pollute semantic vector retrieval.
+// so they do not pollute card and lexical retrieval.
 func IsNonContentSection(headingPath []string, title string, claimsCount int) bool {
 	if claimsCount > 0 {
 		return false

@@ -64,10 +64,6 @@ func (p *scriptStreamProvider) ChatJSON(ctx context.Context, req llm.ChatRequest
 	return &llm.ChatResponse{Content: `{}`, Model: "mock-model"}, nil
 }
 
-func (p *scriptStreamProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	return nil, nil
-}
-
 func (p *scriptStreamProvider) EstimateCost(model string, promptTokens, completionTokens int) float64 {
 	return 0
 }
@@ -157,7 +153,7 @@ func TestAgentMultiStepToolCallsStreamingAndZeroAnchorMutation(t *testing.T) {
 
 	var events []Event
 	var streamed strings.Builder
-	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
+	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, prov, nil)
 	res, err := runner.Run(ctx, RunRequest{
 		Question: "礼物的本质是什么？",
 		OnEvent: func(ev Event) {
@@ -236,7 +232,7 @@ func TestAgentMultiTurnHistoryStripsOldFootnotes(t *testing.T) {
 		},
 	}
 
-	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
+	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, prov, nil)
 	res, err := runner.Run(ctx, RunRequest{
 		Question: "它和商品交换有什么区别？",
 		History: []HistoryTurn{
@@ -331,7 +327,7 @@ func TestAgentSelectedEvidenceFastPathAndScopeIntersection(t *testing.T) {
 		},
 	}
 
-	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
+	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, prov, nil)
 	out, err := runner.Run(ctx, RunRequest{
 		Question:         "总结一下选定证据",
 		BookIDs:          []string{bookID},
@@ -396,8 +392,8 @@ func TestAgentFallbackToPipelineWhenToolsUnsupported(t *testing.T) {
 		ChatModel:  "compat-model",
 		MaxRetries: -1,
 	})
-	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
-	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, eng)
+	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, prov, nil)
+	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, prov, eng)
 
 	var sawTurnEnd bool
 	res, err := runner.Run(ctx, RunRequest{
@@ -433,7 +429,7 @@ func TestAgentContextCancellationStopsCleanly(t *testing.T) {
 		},
 	}
 
-	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
+	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, prov, nil)
 	_, err := runner.Run(ctx, RunRequest{Question: "礼物是什么？"})
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled, got %v", err)
@@ -484,7 +480,7 @@ func TestAgentDualAnchorSameBlockAndFocusAnchor(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ledger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, nil, false, 1)
+	ledger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, nil, nil, false, 1)
 	out, _, err := ledger.toolGetWindow(ctx, "", "a_second", 1)
 	if err != nil {
 		t.Fatal(err)
@@ -512,7 +508,7 @@ func TestAgentZeroToolCallGuard(t *testing.T) {
 			}, nil
 		},
 	}
-	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
+	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, prov, nil)
 	res, err := runner.Run(ctx, RunRequest{Question: "礼物是什么？", MaxSteps: 3})
 	if err != nil {
 		t.Fatal(err)
@@ -539,7 +535,7 @@ func TestAgentInterleavedMultiTermAndDoubleBudgetAndExplicitBookCoverage(t *test
 	}
 	book2 := res2.BookID
 
-	ledger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, []string{book1, book2}, true, 1)
+	ledger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, nil, []string{book1, book2}, true, 1)
 	out, _, err := ledger.toolSearchPassages(ctx, "", []string{"礼物", "契约"}, false, false, "", 8)
 	if err != nil {
 		t.Fatal(err)
@@ -579,7 +575,7 @@ func TestAgentInterleavedMultiTermAndDoubleBudgetAndExplicitBookCoverage(t *test
 			}
 		},
 	}
-	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
+	runner := NewRunner(svc.Lib, svc.Meta, svc.Lexical, prov, nil)
 	res, err := runner.Run(ctx, RunRequest{
 		Question:     "比较两本书对礼物的看法",
 		BookIDs:      []string{book1, book2},
@@ -600,7 +596,7 @@ func TestAgentInterleavedMultiTermAndDoubleBudgetAndExplicitBookCoverage(t *test
 	}
 }
 
-func TestAgentHardeningPromptProtocolLedgerAndSemanticGate(t *testing.T) {
+func TestAgentHardeningPromptProtocolAndLedger(t *testing.T) {
 	ctx := context.Background()
 	svc, book1 := setupTestLibrary(t)
 
@@ -611,16 +607,16 @@ func TestAgentHardeningPromptProtocolLedgerAndSemanticGate(t *testing.T) {
 	}))
 	defer srv400.Close()
 	prov400 := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv400.URL, APIKey: "k", ChatModel: "bad-model", MaxRetries: -1})
-	eng400 := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov400, nil)
-	if _, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov400, eng400).Run(ctx, RunRequest{Question: "礼物是什么？"}); err == nil {
+	eng400 := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, prov400, nil)
+	if _, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, prov400, eng400).Run(ctx, RunRequest{Question: "礼物是什么？"}); err == nil {
 		t.Fatal("expected unrelated HTTP 400 to fail instead of falling back")
 	}
 
 	// 2. CompositeProvider wrapping a non-streaming ModelProvider falls back via SupportsStream().
 	nonStream := &nonStreamChatProvider{reply: "非流式回退回答。"}
-	compNonStream := &llm.CompositeProvider{Chat: nonStream, UseLocal: true, Local: llm.NewLocalEmbedder(64)}
-	engNonStream := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, compNonStream, nil)
-	resNS, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, compNonStream, engNonStream).Run(ctx, RunRequest{Question: "礼物是什么？"})
+	compNonStream := &llm.CompositeProvider{Chat: nonStream}
+	engNonStream := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, compNonStream, nil)
+	resNS, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, compNonStream, engNonStream).Run(ctx, RunRequest{Question: "礼物是什么？"})
 	if err != nil {
 		t.Fatalf("non-stream CompositeProvider fallback: %v", err)
 	}
@@ -652,7 +648,7 @@ func TestAgentHardeningPromptProtocolLedgerAndSemanticGate(t *testing.T) {
 			return &llm.ChatResponse{Content: "最终总结。", Model: "gpt-test", FinishReason: "stop"}, nil
 		},
 	}
-	if _, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provFinal, nil).Run(ctx, RunRequest{
+	if _, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, provFinal, nil).Run(ctx, RunRequest{
 		Question: "礼物是什么？",
 		MaxSteps: 2,
 	}); err != nil {
@@ -669,20 +665,17 @@ func TestAgentHardeningPromptProtocolLedgerAndSemanticGate(t *testing.T) {
 		t.Fatalf("expected Tools kept and ToolChoice='none' on final step after tool calls, got tools=%d tool_choice=%v", len(capturedReqs[1].Tools), capturedReqs[1].ToolChoice)
 	}
 
-	// 5. Unmatched semantic section navigation fallback marks searchedBlocks ONLY (no qref_, no readBooks).
+	// 5. Unmatched section-level concept-bridge hit marks searchedBlocks ONLY (no qref_, no readBooks).
 	secs, _ := svc.Meta.ListSections(ctx, book1, "")
-	if err := svc.Vector.SetProvenance(storage.VectorSpaceMeta{
-		Provider: "local", BaseURL: "local://hash", Model: "local-hash", InputVersion: model.EmbedInputVersion, Dim: 64,
-	}); err != nil {
-		t.Fatal(err)
+	sectionNavLex := &stubSectionLexicalIndex{
+		hits: []storage.SearchHit{{
+			DocID:     secs[0].SectionID,
+			Kind:      "section",
+			BookID:    book1,
+			SectionID: secs[0].SectionID,
+		}},
 	}
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
-	localProv := &llm.CompositeProvider{Chat: nonStream, UseLocal: true, Local: llm.NewLocalEmbedder(64)}
-	navVecs := localProv.Local.EmbedTexts([]string{"xyzzy_nonexistent_term"})
-	if err := svc.Vector.Upsert(secs[0].SectionID, navVecs[0], map[string]string{"book_id": book1, "section_id": secs[0].SectionID}); err != nil {
-		t.Fatal(err)
-	}
-	ledgerNav := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, localProv, []string{book1}, true, 1)
+	ledgerNav := newTurnLedger(svc.Lib, svc.Meta, sectionNavLex, nonStream, []string{book1}, true, 1)
 	outNav, _, err := ledgerNav.toolSearchPassages(ctx, "xyzzy_nonexistent_term", nil, false, false, "", 4)
 	if err != nil {
 		t.Fatalf("toolSearchPassages nav fallback: %v", err)
@@ -695,19 +688,43 @@ func TestAgentHardeningPromptProtocolLedgerAndSemanticGate(t *testing.T) {
 			len(ledgerNav.searchedBlocks), len(ledgerNav.readBlocks), len(ledgerNav.readBooks), len(ledgerNav.ephemeralQRefs))
 	}
 
-	// 6. Vector space provenance mismatch fails fast from Runner.Run.
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "0")
-	mismatchProv := &scriptStreamProvider{
-		step: func(callIdx int, req llm.ChatRequest, cb llm.StreamCallbacks) (*llm.ChatResponse, error) {
-			return &llm.ChatResponse{
-				Model: "gpt-test", FinishReason: "tool_calls",
-				ToolCalls: []llm.ToolCall{{ID: "c1", Name: "search_passages", Arguments: `{"query":"礼物"}`}},
-			}, nil
-		},
+	// 6. 1-hop human SKOS narrower expansion in search_passages + search_library alias + visible-only whitelist.
+	if err := svc.SaveConceptRelations(ctx, []model.ConceptRelation{
+		{Subject: "赠予秩序", Narrower: []string{"互惠"}, Source: model.TagSourceHuman},
+		{Subject: "赠予秩序", Narrower: []string{"AI未确认词"}, Source: model.TagSourceAISuggested},
+	}); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, mismatchProv, nil).Run(ctx, RunRequest{Question: "礼物是什么？"}); err == nil {
-		t.Fatal("expected Runner.Run to fail fast on vector space provenance mismatch")
+	skosLedger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, nonStream, []string{book1}, true, 1)
+	skosOut, _, err := skosLedger.executeTool(ctx, llm.ToolCall{
+		ID:        "c_skos",
+		Name:      "search_library",
+		Arguments: `{"query":"赠予秩序","limit":4}`,
+	})
+	if err != nil {
+		t.Fatalf("search_library SKOS expansion failed: %v", err)
 	}
+	if !strings.Contains(skosOut, "互惠") || !strings.Contains(skosOut, "qref_") {
+		t.Fatalf("expected 1-hop human SKOS narrower term '互惠' to recall passage with qref, got:\n%s", skosOut)
+	}
+	if len(skosLedger.ephemeralQRefs) != 1 || len(skosLedger.visibleEvidence) != 1 {
+		t.Fatalf("expected visible-only ledger to register exactly 1 qref and 1 visible evidence, got qrefs=%d visible=%d",
+			len(skosLedger.ephemeralQRefs), len(skosLedger.visibleEvidence))
+	}
+}
+
+type stubSectionLexicalIndex struct {
+	hits []storage.SearchHit
+}
+
+func (s *stubSectionLexicalIndex) Close() error      { return nil }
+func (s *stubSectionLexicalIndex) AddTerms([]string) {}
+func (s *stubSectionLexicalIndex) IndexDocument(context.Context, *model.CanonicalDocument, map[string][]string) error {
+	return nil
+}
+func (s *stubSectionLexicalIndex) DeleteBook(context.Context, string) error { return nil }
+func (s *stubSectionLexicalIndex) Search(context.Context, storage.SearchQuery) ([]storage.SearchHit, error) {
+	return append([]storage.SearchHit(nil), s.hits...), nil
 }
 
 type nonStreamChatProvider struct {
@@ -719,9 +736,6 @@ func (p *nonStreamChatProvider) ChatText(_ context.Context, _ llm.ChatRequest) (
 }
 func (p *nonStreamChatProvider) ChatJSON(_ context.Context, _ llm.ChatRequest, _ any) (*llm.ChatResponse, error) {
 	return &llm.ChatResponse{Content: "{}"}, nil
-}
-func (p *nonStreamChatProvider) Embed(_ context.Context, texts []string) ([][]float32, error) {
-	return llm.NewLocalEmbedder(64).EmbedTexts(texts), nil
 }
 func (p *nonStreamChatProvider) EstimateCost(string, int, int) float64 { return 0 }
 
@@ -756,7 +770,7 @@ func TestAgentPromptSingleSourceWorkIDAndMaxStepsGuards(t *testing.T) {
 			return &llm.ChatResponse{Content: "回答。", Model: "gpt-test", FinishReason: "stop"}, nil
 		},
 	}
-	if _, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provDefault, nil).Run(ctx, RunRequest{
+	if _, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, provDefault, nil).Run(ctx, RunRequest{
 		Question: "礼物是什么？",
 		MaxSteps: 3,
 	}); err != nil {
@@ -781,7 +795,7 @@ func TestAgentPromptSingleSourceWorkIDAndMaxStepsGuards(t *testing.T) {
 			return &llm.ChatResponse{Content: "不应调用"}, nil
 		},
 	}
-	resOne, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provNoCall, nil).Run(ctx, RunRequest{
+	resOne, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, provNoCall, nil).Run(ctx, RunRequest{
 		Question: "礼物是什么？",
 		MaxSteps: 1,
 	})
@@ -794,8 +808,8 @@ func TestAgentPromptSingleSourceWorkIDAndMaxStepsGuards(t *testing.T) {
 
 	// 8b. MaxSteps=1 with Fallback delegates to Engine.Query.
 	nonStream := &nonStreamChatProvider{reply: "回退一次性取证回答。"}
-	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nonStream, nil)
-	resOneFB, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provNoCall, eng).Run(ctx, RunRequest{
+	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, nonStream, nil)
+	resOneFB, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, provNoCall, eng).Run(ctx, RunRequest{
 		Question: "礼物是什么？",
 		MaxSteps: 1,
 	})
@@ -812,7 +826,7 @@ func TestAgentPromptSingleSourceWorkIDAndMaxStepsGuards(t *testing.T) {
 			return &llm.ChatResponse{Content: "直接回答。", Model: "gpt-test", FinishReason: "stop"}, nil
 		},
 	}
-	resTwo, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provTwo, nil).Run(ctx, RunRequest{
+	resTwo, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, provTwo, nil).Run(ctx, RunRequest{
 		Question: "礼物是什么？",
 		MaxSteps: 2,
 	})
@@ -856,7 +870,7 @@ func TestAgentToolOutputContractsSearchWindowPaginationWikiClaims(t *testing.T) 
 	}
 
 	// 2 & 3. search_passages normal + terms include book_id/section_id/block_id; neighbors have block_id without minting qref_.
-	ledger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, []string{longBookID}, true, 1)
+	ledger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, nil, []string{longBookID}, true, 1)
 	searchOut, _, err := ledger.toolSearchPassages(ctx, "核心命题", nil, false, false, longBookID, 4)
 	if err != nil {
 		t.Fatal(err)
@@ -888,7 +902,7 @@ func TestAgentToolOutputContractsSearchWindowPaginationWikiClaims(t *testing.T) 
 	}
 
 	// Window neighbor block_id without minting neighbor qref.
-	winLedger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, []string{longBookID}, true, 1)
+	winLedger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, nil, []string{longBookID}, true, 1)
 	var midBlk model.Block
 	for _, blk := range longBlks {
 		if strings.Contains(blk.RawText, "核心命题") {
@@ -907,19 +921,16 @@ func TestAgentToolOutputContractsSearchWindowPaginationWikiClaims(t *testing.T) 
 		t.Fatalf("expected only 1 qref for target block in window, got %d", len(winLedger.ephemeralQRefs))
 	}
 
-	// navOnly hit includes book_id and section_id.
-	if err := svc.Vector.SetProvenance(storage.VectorSpaceMeta{
-		Provider: "local", BaseURL: "local://hash", Model: "local-hash", InputVersion: model.EmbedInputVersion, Dim: 64,
-	}); err != nil {
-		t.Fatal(err)
+	// navOnly hit (section-level hit with zero body overlap) includes book_id and section_id.
+	navSectionLex := &stubSectionLexicalIndex{
+		hits: []storage.SearchHit{{
+			DocID:     longSecID,
+			Kind:      "section",
+			BookID:    longBookID,
+			SectionID: longSecID,
+		}},
 	}
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
-	localProv := &llm.CompositeProvider{Chat: &nonStreamChatProvider{reply: "ok"}, UseLocal: true, Local: llm.NewLocalEmbedder(64)}
-	longVecs := localProv.Local.EmbedTexts([]string{"zzzz_no_lexical_overlap"})
-	if err := svc.Vector.Upsert(longSecID, longVecs[0], map[string]string{"book_id": longBookID, "section_id": longSecID}); err != nil {
-		t.Fatal(err)
-	}
-	navLedger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, localProv, []string{longBookID}, true, 1)
+	navLedger := newTurnLedger(svc.Lib, svc.Meta, navSectionLex, &nonStreamChatProvider{reply: "ok"}, []string{longBookID}, true, 1)
 	navOut, _, err := navLedger.toolSearchPassages(ctx, "zzzz_no_lexical_overlap", nil, false, false, longBookID, 4)
 	if err != nil {
 		t.Fatal(err)
@@ -929,7 +940,7 @@ func TestAgentToolOutputContractsSearchWindowPaginationWikiClaims(t *testing.T) 
 	}
 
 	// 4. read_section pagination emits exact next_offset on >4000-rune cut and omits next_offset on final page.
-	pageLedger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, []string{longBookID}, true, 1)
+	pageLedger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, nil, []string{longBookID}, true, 1)
 	page1, _, err := pageLedger.toolReadSection(ctx, longBookID, longSecID, 0, 10)
 	if err != nil {
 		t.Fatal(err)
@@ -979,7 +990,7 @@ func TestAgentToolOutputContractsSearchWindowPaginationWikiClaims(t *testing.T) 
 	if err := os.WriteFile(wikiPath, []byte(wikiRaw), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	wikiLedger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, nil, []string{book1}, true, 1)
+	wikiLedger := newTurnLedger(svc.Lib, svc.Meta, svc.Lexical, nil, []string{book1}, true, 1)
 	wikiOut, _, err := wikiLedger.toolReadWiki(ctx, book1, "")
 	if err != nil {
 		t.Fatal(err)
@@ -1073,7 +1084,7 @@ func TestAgentB1ResetBeforeToolStartAndB2ScopeExcludedComparison(t *testing.T) {
 			},
 		}
 		var events []Event
-		if _, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil).Run(ctx, RunRequest{
+		if _, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, prov, nil).Run(ctx, RunRequest{
 			Question: "列出书目",
 			OnEvent:  func(ev Event) { events = append(events, ev) },
 		}); err != nil {
@@ -1108,7 +1119,7 @@ func TestAgentB1ResetBeforeToolStartAndB2ScopeExcludedComparison(t *testing.T) {
 			return &llm.ChatResponse{Content: "已核验范围内书目。", Model: "gpt-test", FinishReason: "stop"}, nil
 		},
 	}
-	resB2, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provB2, nil).Run(ctx, RunRequest{
+	resB2, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, provB2, nil).Run(ctx, RunRequest{
 		Question: "比较两本书",
 		BookIDs:  []string{book1, book2},
 		Scope:    model.Scope{TagsAll: []string{"humanities"}},
@@ -1166,7 +1177,7 @@ func TestAgentSelectedEvidencePartialInvalidation(t *testing.T) {
 			return &llm.ChatResponse{Content: "依据选文回答[^qref_valid1]。", Model: "gpt-test", FinishReason: "stop"}, nil
 		},
 	}
-	if _, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil).Run(ctx, RunRequest{
+	if _, err := NewRunner(svc.Lib, svc.Meta, svc.Lexical, prov, nil).Run(ctx, RunRequest{
 		Question:         "总结选文",
 		SelectedEvidence: []workspace.QueryRef{validRef, invalidRef},
 	}); err != nil {

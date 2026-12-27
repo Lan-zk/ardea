@@ -25,19 +25,17 @@ type Runner struct {
 	Lib      *library.Library
 	Meta     storage.MetaStore
 	Lexical  storage.LexicalIndex
-	Vector   storage.VectorIndex
 	Provider llm.ModelProvider
 	Fallback *pipeline.Engine
 	Verifier *PostAnswerVerifier
 }
 
 // NewRunner constructs a research agent runner bound to library storage and model provider.
-func NewRunner(lib *library.Library, meta storage.MetaStore, lex storage.LexicalIndex, vec storage.VectorIndex, prov llm.ModelProvider, fallback *pipeline.Engine) *Runner {
+func NewRunner(lib *library.Library, meta storage.MetaStore, lex storage.LexicalIndex, prov llm.ModelProvider, fallback *pipeline.Engine) *Runner {
 	return &Runner{
 		Lib:      lib,
 		Meta:     meta,
 		Lexical:  lex,
-		Vector:   vec,
 		Provider: prov,
 		Fallback: fallback,
 	}
@@ -181,7 +179,7 @@ func (r *Runner) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 		maxEvidenceRunes = 24000
 	}
 
-	ledger := newTurnLedger(r.Lib, r.Meta, r.Lexical, r.Vector, r.Provider, bookIDs, restricted, maxWindow)
+	ledger := newTurnLedger(r.Lib, r.Meta, r.Lexical, r.Provider, bookIDs, restricted, maxWindow)
 	sysPrompt, preOutOfScopeHints, err := r.systemPrompt(ctx, question, bookIDs, restricted, explicitTargets, excludedTargets)
 	if err != nil {
 		return nil, err
@@ -496,9 +494,9 @@ func (r *Runner) systemPrompt(ctx context.Context, question string, bookIDs []st
 				case st.CardCount == 0:
 					ch = "lexical only (no cards)"
 				case st.SectionCount > 0 && st.CardCount < st.SectionCount:
-					ch = "partial semantic + full lexical"
+					ch = "partial cards + full lexical"
 				default:
-					ch = "semantic + lexical"
+					ch = "cards + lexical"
 				}
 				secTotal := "未知"
 				if st.SectionCount > 0 {

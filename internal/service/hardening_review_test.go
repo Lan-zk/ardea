@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/Lan-zk/ardea/internal/library"
-	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/workspace"
@@ -24,8 +23,7 @@ func TestHardeningP0AnchorPromotionBatchOverwriteAndPinboardRace(t *testing.T) {
 	if _, err := library.Init(root); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
-	svc, err := Open(root, WithProvider(&llm.CompositeProvider{UseLocal: true, Local: llm.NewLocalEmbedder(512)}))
+	svc, err := Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,8 +168,7 @@ func TestHardeningP1TaxonomyRaceAndP2CurationLifecycle(t *testing.T) {
 	if _, err := library.Init(root); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
-	svc, err := Open(root, WithProvider(&llm.CompositeProvider{UseLocal: true, Local: llm.NewLocalEmbedder(512)}))
+	svc, err := Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +193,7 @@ func TestHardeningP1TaxonomyRaceAndP2CurationLifecycle(t *testing.T) {
 		}()
 		go func() {
 			defer wg.Done()
-			_, _ = svc.Search(ctx, storage.SearchQuery{Query: "自由", Mode: storage.SearchLexical, Limit: 5})
+			_, _ = svc.Search(ctx, storage.SearchQuery{Query: "自由", Limit: 5})
 		}()
 	}
 	wg.Wait()
@@ -215,7 +212,7 @@ func TestHardeningP1TaxonomyRaceAndP2CurationLifecycle(t *testing.T) {
 	if bk.Title != "原始书名" || bk.Author != "原始作者" {
 		t.Fatalf("expected original Doc-IR title/author restored in SQLite, got %+v", bk)
 	}
-	hits, err := svc.Search(ctx, storage.SearchQuery{Query: "自由论", Mode: storage.SearchLexical, Limit: 5})
+	hits, err := svc.Search(ctx, storage.SearchQuery{Query: "自由论", Limit: 5})
 	if err != nil || len(hits) == 0 || hits[0].BookTitle != "原始书名" {
 		t.Fatalf("expected Bleve hit BookTitle=原始书名, got %+v (err=%v)", hits, err)
 	}

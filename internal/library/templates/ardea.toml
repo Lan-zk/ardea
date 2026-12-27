@@ -15,21 +15,11 @@ temperature = 0.2
 max_concurrency = 4
 cache_enabled = true
 
-[embedding]
-provider = "openai-compatible"
-base_url = "https://api.openai.com/v1"
-api_key_env = "OPENAI_API_KEY"
-model = "text-embedding-3-small"
-dimension = 1536
-batch_size = 32
-
 [search]
-default_mode = "hybrid"
 rrf_k = 60
 max_per_book = 5
 default_window = 1
 enable_bigram = true
-semantic_weight = 1.0
 
 [build]
 default_mode = "full"

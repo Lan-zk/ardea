@@ -57,8 +57,16 @@ const (
 
 var searchFields = []string{
 	fieldDocID, fieldKind, fieldBookID, fieldBookTitle, fieldGenre, fieldTags, fieldProfile,
-	fieldSectionID, fieldBlockID, fieldPageLabel, fieldSectionPath, fieldTextSeg,
+	fieldSectionID, fieldBlockID, fieldPageLabel, fieldSectionPath, fieldTextSeg, fieldConceptIDs,
 }
+
+// Evidence labels describe the strongest channel that explains a lexical hit.
+const (
+	EvidenceExactPhrase   = "exact_phrase"
+	EvidenceHeadingMatch  = "heading_match"
+	EvidenceConceptBridge = "concept_bridge"
+	EvidenceLexicalBM25   = "lexical_bm25"
+)
 
 var (
 	segOnce sync.Once
@@ -466,9 +474,38 @@ func (ix *Index) AddTerms(terms []string) {
 	}
 }
 
+// registerEntryTerms feeds every concept term (CanonicalKey, aliases, translations)
+// into the shared segmenter dictionary so indexing and query-time tokenization agree.
+func (ix *Index) registerEntryTerms(entries []conceptEntry) {
+	var terms []string
+	for _, entry := range entries {
+		for _, term := range entry.matchTerms {
+			terms = append(terms, cjkSegments(term)...)
+		}
+	}
+	if len(terms) > 0 {
+		ix.AddTerms(terms)
+	}
+}
+
+// cjkSegments returns the whitespace-separated parts of a normalized term that contain CJK runes.
+func cjkSegments(term string) []string {
+	var out []string
+	for _, part := range strings.Fields(term) {
+		for _, r := range part {
+			if isCJK(r) {
+				out = append(out, part)
+				break
+			}
+		}
+	}
+	return out
+}
+
 // ReplaceConceptAliases resets and rebuilds the concept alias expansion table from conceptMap.
 func (ix *Index) ReplaceConceptAliases(conceptMap map[string][]string) {
 	entries := parseConceptMap(conceptMap)
+	ix.registerEntryTerms(entries)
 	ix.mu.Lock()
 	ix.aliasToIDs = make(map[string][]string)
 	for _, entry := range entries {
@@ -496,6 +533,7 @@ func (ix *Index) IndexDocument(ctx context.Context, doc *model.CanonicalDocument
 
 	entries := parseConceptMap(conceptMap)
 	if len(entries) > 0 {
+		ix.registerEntryTerms(entries)
 		ix.mu.Lock()
 		for _, entry := range entries {
 			for _, id := range entry.ids {
@@ -803,6 +841,7 @@ func (ix *Index) Search(ctx context.Context, q storage.SearchQuery) ([]storage.S
 		return nil, err
 	}
 	var clean string
+	var conceptIDs []string
 	var disjuncts []bq.Query
 	if q.ExactPhrase {
 		clean = strings.Join(strings.Fields(strings.TrimSpace(q.Query)), " ")
@@ -818,7 +857,7 @@ func (ix *Index) Search(ctx context.Context, q storage.SearchQuery) ([]storage.S
 		}
 	} else {
 		clean = sanitizeQuery(q.Query)
-		conceptIDs := ix.resolveQueryConceptIDs(clean, q.ConceptIDs)
+		conceptIDs = ix.resolveQueryConceptIDs(clean, q.ConceptIDs)
 		if clean != "" {
 			match := bq.NewMatchQuery(clean)
 			match.SetField(fieldTextSeg)
@@ -928,6 +967,7 @@ func (ix *Index) Search(ctx context.Context, q storage.SearchQuery) ([]storage.S
 			continue
 		}
 		hit := ix.toSearchHit(match, clean)
+		hit.Evidence, hit.Explain = classifyEvidence(match, q, clean, conceptIDs)
 		if q.MaxPerBook > 0 && hit.BookID != "" {
 			if perBook[hit.BookID] >= q.MaxPerBook {
 				continue
@@ -975,6 +1015,84 @@ func (ix *Index) toSearchHit(match *search.DocumentMatch, cleanQuery string) sto
 	}
 	hit.Snippet = snippet
 	return hit
+}
+
+// classifyEvidence labels the strongest channel behind a hit and, when q.Explain is set,
+// returns human-readable scoring/channel notes. Priority: exact phrase > heading match >
+// concept bridge > plain BM25 lexical match.
+func classifyEvidence(match *search.DocumentMatch, q storage.SearchQuery, clean string, queryConceptIDs []string) (string, []string) {
+	text := fieldString(match.Fields[fieldTextSeg])
+	path := fieldStrings(match.Fields[fieldSectionPath])
+
+	phrase := clean != "" && containsExactPhrase(text, clean)
+
+	heading := false
+	var headingHit string
+	if normClean := normalizeForMatch(clean); normClean != "" {
+		for _, h := range path {
+			if containsTermNorm(normalizeForMatch(h), normClean) {
+				heading = true
+				headingHit = h
+				break
+			}
+		}
+	}
+
+	var bridged []string
+	if len(queryConceptIDs) > 0 {
+		want := make(map[string]struct{}, len(queryConceptIDs))
+		for _, id := range queryConceptIDs {
+			want[strings.ToLower(id)] = struct{}{}
+		}
+		for _, id := range fieldStrings(match.Fields[fieldConceptIDs]) {
+			if _, ok := want[strings.ToLower(id)]; ok {
+				bridged = append(bridged, id)
+			}
+		}
+		sort.Strings(bridged)
+	}
+
+	evidence := EvidenceLexicalBM25
+	switch {
+	case phrase:
+		evidence = EvidenceExactPhrase
+	case heading:
+		evidence = EvidenceHeadingMatch
+	case len(bridged) > 0:
+		evidence = EvidenceConceptBridge
+	}
+	if !q.Explain {
+		return evidence, nil
+	}
+
+	notes := []string{
+		"evidence=" + evidence,
+		fmt.Sprintf("bleve_score=%.4f", match.Score),
+	}
+	if clean != "" {
+		notes = append(notes, "query="+clean)
+	}
+	if q.ExactPhrase {
+		notes = append(notes, "mode=exact_phrase (verbatim phrase required)")
+	}
+	if phrase {
+		notes = append(notes, "text_seg contains the query phrase verbatim")
+	}
+	if heading {
+		notes = append(notes, "section heading matches query: "+headingHit)
+	}
+	if len(bridged) > 0 {
+		notes = append(notes, "concept_ids bridge: "+strings.Join(bridged, ","))
+	} else if len(queryConceptIDs) > 0 {
+		notes = append(notes, "query resolved concepts (not on this hit): "+strings.Join(queryConceptIDs, ","))
+	}
+	if !phrase && !heading && len(bridged) == 0 {
+		notes = append(notes, "ranked by BM25 over gse segments and CJK bigrams")
+	}
+	if q.Expand {
+		notes = append(notes, "query produced by bounded term expansion")
+	}
+	return evidence, notes
 }
 
 func exactBigramConjunction(clean string) bq.Query {
@@ -1192,6 +1310,13 @@ func (ix *Index) loadAliases() {
 	var aliases map[string][]string
 	if err := json.Unmarshal(data, &aliases); err != nil {
 		return
+	}
+	var terms []string
+	for term := range aliases {
+		terms = append(terms, cjkSegments(term)...)
+	}
+	if len(terms) > 0 {
+		ix.AddTerms(terms)
 	}
 	ix.mu.Lock()
 	defer ix.mu.Unlock()

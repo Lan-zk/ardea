@@ -164,7 +164,7 @@ func TestMultilingualPluginLifecycle(t *testing.T) {
 		t.Fatal(blocks)
 	}
 	for _, q := range []string{"Ornithology", "Doctor"} {
-		hits, err := s.Search(ctx, storage.SearchQuery{Query: q, Mode: storage.SearchLexical})
+		hits, err := s.Search(ctx, storage.SearchQuery{Query: q})
 		phaseCheck(t, err)
 		if len(hits) == 0 || hits[0].SectionID != secs[0].SectionID {
 			t.Fatal(q, hits)

@@ -27,7 +27,6 @@ type m5MockAPI struct {
 
 func (m *m5MockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Input    []string
 		Messages []llm.Message
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -36,14 +35,6 @@ func (m *m5MockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	enc := json.NewEncoder(w)
-	if strings.HasSuffix(r.URL.Path, "/embeddings") {
-		var data []any
-		for i := range req.Input {
-			data = append(data, map[string]any{"index": i, "embedding": []float32{1, 0}})
-		}
-		_ = enc.Encode(map[string]any{"data": data, "usage": map[string]int{"prompt_tokens": 10}})
-		return
-	}
 	if len(req.Messages) != 2 {
 		m.t.Errorf("unexpected messages: %v", req.Messages)
 		return
@@ -51,6 +42,8 @@ func (m *m5MockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	prompt, input := req.Messages[0].Content, req.Messages[1].Content
 	var content string
 	switch {
+	case strings.Contains(prompt, "Extract 3-6 concise domain"):
+		content = `{"terms":["Grace","gift"]}`
 	case strings.Contains(prompt, "S1"):
 		content = `{"summary":"Grace","mentions":[{"surface":"Grace","kind":"concept"}],"claims":[{"proposition":"Grace is a gift","proposer":"author","author_stance":"endorse","evidence_quote":"Grace is a gift."}]}`
 	case strings.Contains(prompt, "S2"):
@@ -105,14 +98,13 @@ func m5Setup(t *testing.T) (*Engine, *m5MockAPI, string) {
 	check(t, err)
 	budget := llm.NewBudgetTracker(10)
 	provider := llm.NewOpenAIProvider(llm.OpenAIConfig{
-		BaseURL:        server.URL,
-		Budget:         budget,
-		EmbeddingModel: "text-embedding-3-small",
+		BaseURL: server.URL,
+		Budget:  budget,
 	})
 	svc, err := service.Open(root, service.WithProvider(provider))
 	check(t, err)
 	t.Cleanup(func() { check(t, svc.Close()) })
-	engine := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provider, budget)
+	engine := NewEngine(svc.Lib, svc.Meta, svc.Lexical, provider, budget)
 
 	path := filepath.Join(root, "grace.md")
 	text := "# Chapter One\n\n虽然很多人质疑，但是 Grace is a gift. However, Grace remains a gift.\n"

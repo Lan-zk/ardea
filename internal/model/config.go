@@ -1,14 +1,11 @@
 package model
 
-import "fmt"
-
 // LibraryConfig maps to ardea.toml at the root of a library directory.
 type LibraryConfig struct {
 	Experiments ExperimentsConfig `toml:"experiments,omitempty" json:"experiments,omitempty"`
 	Version     int               `toml:"version" json:"version"`
 	Library     LibraryMetaConfig `toml:"library" json:"library"`
 	LLM         LLMConfig         `toml:"llm" json:"llm"`
-	Embedding   EmbeddingConfig   `toml:"embedding" json:"embedding"`
 	Search      SearchConfig      `toml:"search" json:"search"`
 	Build       BuildConfig       `toml:"build" json:"build"`
 	Parsers     ParsersConfig     `toml:"parsers,omitempty" json:"parsers,omitempty"`
@@ -46,27 +43,12 @@ type LLMConfig struct {
 	CacheEnabled   bool    `toml:"cache_enabled" json:"cache_enabled"`
 }
 
-// EmbeddingConfig configures vector embedding generation.
-type EmbeddingConfig struct {
-	Provider         string   `toml:"provider" json:"provider"`
-	BaseURL          string   `toml:"base_url" json:"base_url"`
-	FallbackBaseURLs []string `toml:"fallback_base_urls,omitempty" json:"fallback_base_urls,omitempty"`
-	APIKeyEnv        string   `toml:"api_key_env" json:"api_key_env"`
-	APIKey           string   `toml:"api_key" json:"api_key"`
-	Model            string   `toml:"model" json:"model"`
-	Dimension        int      `toml:"dimension" json:"dimension"`
-	BatchSize        int      `toml:"batch_size" json:"batch_size"`
-	MaxInputRunes    int      `toml:"max_input_runes,omitempty" json:"max_input_runes,omitempty"`
-}
-
-// SearchConfig controls hybrid retrieval defaults.
+// SearchConfig controls lexical retrieval defaults.
 type SearchConfig struct {
-	DefaultMode    string  `toml:"default_mode" json:"default_mode"`
-	RRFK           int     `toml:"rrf_k" json:"rrf_k"`
-	MaxPerBook     int     `toml:"max_per_book" json:"max_per_book"`
-	DefaultWindow  int     `toml:"default_window" json:"default_window"`
-	EnableBigram   bool    `toml:"enable_bigram" json:"enable_bigram"`
-	SemanticWeight float64 `toml:"semantic_weight" json:"semantic_weight"`
+	RRFK          int  `toml:"rrf_k" json:"rrf_k"`
+	MaxPerBook    int  `toml:"max_per_book" json:"max_per_book"`
+	DefaultWindow int  `toml:"default_window" json:"default_window"`
+	EnableBigram  bool `toml:"enable_bigram" json:"enable_bigram"`
 }
 
 // BuildConfig controls ingest and wiki compilation defaults.
@@ -145,20 +127,10 @@ type BookOverride struct {
 }
 
 type ExperimentsConfig struct {
-	PassageWindowVectors bool   `toml:"passage_window_vectors" json:"passage_window_vectors"`
-	PassagePrefixMode    string `toml:"passage_prefix_mode" json:"passage_prefix_mode"`
-	PropositionVectors   bool   `toml:"proposition_vectors" json:"proposition_vectors"`
-	SubgraphPPR          bool   `toml:"subgraph_ppr" json:"subgraph_ppr"`
-	RerankEnabled        bool   `toml:"rerank_enabled" json:"rerank_enabled"`
+	SubgraphPPR   bool `toml:"subgraph_ppr" json:"subgraph_ppr"`
+	RerankEnabled bool `toml:"rerank_enabled" json:"rerank_enabled"`
 }
 
 func (e *ExperimentsConfig) ApplyDefaults() error {
-	switch e.PassagePrefixMode {
-	case "":
-		e.PassagePrefixMode = "none"
-	case "none", "deterministic_header", "llm_context":
-	default:
-		return fmt.Errorf("invalid experiments.passage_prefix_mode %q", e.PassagePrefixMode)
-	}
 	return nil
 }

@@ -62,7 +62,7 @@ var mdEscaper = strings.NewReplacer("\\", "\\\\", "|", "\\|", "[", "\\[", "]", "
 func evidenceText(text string, unitIDs, anchorIDs []string, s model.FiveDimStatus, display model.ReaderDisplayBadge, ctx model.ScopeDisplayContext) string {
 	badge := model.SynthesizeReaderDisplay(s, ctx)
 	// Cached display text cannot override a newer review or a missing citation.
-	if badge.Group == "unexamined_or_lexical_only" && display.Label != "" && display.Group != "verified_evidence" && !s.Coverage.IndexOnly && !s.Coverage.LexicalIndexed && !s.Coverage.Parsed && !s.Coverage.VectorIndexed {
+	if badge.Group == "unexamined_or_lexical_only" && display.Label != "" && display.Group != "verified_evidence" && !s.Coverage.IndexOnly && !s.Coverage.LexicalIndexed && !s.Coverage.Parsed {
 		badge = display
 	}
 	if badge.Group == "verified_evidence" && len(anchorIDs) == 0 && len(unitIDs) == 0 {

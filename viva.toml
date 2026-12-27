@@ -1,7 +1,7 @@
 [app]
 name = "Ardea"
 id = "io.github.lan-zk.ardea"
-version = "0.0.1"
+version = "0.1.0"
 executable = "ardea-desktop"
 package = "./cmd/ardea-desktop"
 icon = "assets/icon.png"

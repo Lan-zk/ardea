@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/Lan-zk/ardea/internal/library"
-	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage"
 )
@@ -18,8 +17,7 @@ func TestS4SKOSRelationsPersistenceAndSearch(t *testing.T) {
 	if _, err := library.Init(root); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
-	svc, err := Open(root, WithProvider(&llm.CompositeProvider{UseLocal: true, Local: llm.NewLocalEmbedder(512)}))
+	svc, err := Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +56,7 @@ func TestS4SKOSRelationsPersistenceAndSearch(t *testing.T) {
 	}
 	_ = svc.Close()
 
-	reopened, err := Open(root, WithProvider(&llm.CompositeProvider{UseLocal: true, Local: llm.NewLocalEmbedder(512)}))
+	reopened, err := Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +66,7 @@ func TestS4SKOSRelationsPersistenceAndSearch(t *testing.T) {
 		t.Fatalf("expected 1 shelf and 3 relations preserved, got %+v", reopened.Lib.Taxonomy)
 	}
 
-	hits, err := reopened.Search(ctx, storage.SearchQuery{Query: "恩典", Mode: storage.SearchLexical, Limit: 10})
+	hits, err := reopened.Search(ctx, storage.SearchQuery{Query: "恩典", Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}

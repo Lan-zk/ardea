@@ -15,7 +15,6 @@ import (
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage/bleve"
-	"github.com/Lan-zk/ardea/internal/storage/hnsw"
 	"github.com/Lan-zk/ardea/internal/storage/sqlite"
 	"github.com/Lan-zk/ardea/internal/workspace"
 )
@@ -377,12 +376,6 @@ func (s *Service) syncImport(ctx context.Context, doc *model.CanonicalDocument, 
 		if err = s.Meta.DeleteBookCards(ctx, id); err != nil {
 			return err
 		}
-		if err = s.Vector.DeleteByBook(id); err != nil {
-			return err
-		}
-		if err = s.Vector.Save(); err != nil {
-			return err
-		}
 		if err = removeIfPresent(s.Lib.CardsPath(id)); err != nil {
 			return err
 		}
@@ -436,10 +429,6 @@ func (s *Service) recoverPendingTransactions(ctx context.Context) error {
 		return err
 	}
 	tmp.Lexical, err = bleve.Open(filepath.Join(scratch, "bleve"))
-	if err != nil {
-		return err
-	}
-	tmp.Vector, err = hnsw.Open(filepath.Join(scratch, "vectors.hnsw"))
 	if err != nil {
 		return err
 	}

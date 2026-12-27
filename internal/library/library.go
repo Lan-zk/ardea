@@ -19,6 +19,14 @@ import (
 
 var validSchemaTypeRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 
+// CurrentConfigVersion and CurrentWikiSchemaVersion freeze the v0.1.0 config
+// format baseline. Older (or missing) versions are accepted; newer versions are
+// rejected so an older Ardea build never silently overwrites newer user assets.
+const (
+	CurrentConfigVersion     = 1
+	CurrentWikiSchemaVersion = 1
+)
+
 // Library represents an opened Ardea library directory on disk.
 type Library struct {
 	Root      string
@@ -214,9 +222,6 @@ type credentialsConfig struct {
 	LLM struct {
 		APIKey string `toml:"api_key"`
 	} `toml:"llm"`
-	Embedding struct {
-		APIKey string `toml:"api_key"`
-	} `toml:"embedding"`
 }
 
 // LoadDiskConfig reads ardea.toml and overlays .ardea.credentials.toml when
@@ -231,6 +236,11 @@ func LoadDiskConfig(path string) (model.LibraryConfig, error) {
 	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse config %s: %w", path, err)
 	}
+	if cfg.Version <= 0 {
+		cfg.Version = CurrentConfigVersion
+	} else if cfg.Version > CurrentConfigVersion {
+		return cfg, fmt.Errorf("ardea.toml version %d is newer than this Ardea build (supports up to %d): please upgrade Ardea", cfg.Version, CurrentConfigVersion)
+	}
 	credPath := filepath.Join(filepath.Dir(path), credentialsFileName)
 	if credData, err := os.ReadFile(credPath); err == nil {
 		var creds credentialsConfig
@@ -239,9 +249,6 @@ func LoadDiskConfig(path string) (model.LibraryConfig, error) {
 		}
 		if creds.LLM.APIKey != "" {
 			cfg.LLM.APIKey = creds.LLM.APIKey
-		}
-		if creds.Embedding.APIKey != "" {
-			cfg.Embedding.APIKey = creds.Embedding.APIKey
 		}
 	} else if !os.IsNotExist(err) {
 		return cfg, fmt.Errorf("read credentials %s: %w", credPath, err)
@@ -259,9 +266,6 @@ func LoadConfig(path string) (model.LibraryConfig, error) {
 	if cfg.LLM.APIKey == "" && cfg.LLM.APIKeyEnv != "" {
 		cfg.LLM.APIKey = os.Getenv(cfg.LLM.APIKeyEnv)
 	}
-	if cfg.Embedding.APIKey == "" && cfg.Embedding.APIKeyEnv != "" {
-		cfg.Embedding.APIKey = os.Getenv(cfg.Embedding.APIKeyEnv)
-	}
 	return cfg, nil
 }
 
@@ -274,6 +278,11 @@ func LoadSchemaWiki(path string) (model.SchemaWikiConfig, error) {
 	}
 	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("parse wiki schema %s: %w", path, err)
+	}
+	if cfg.Version <= 0 {
+		cfg.Version = CurrentWikiSchemaVersion
+	} else if cfg.Version > CurrentWikiSchemaVersion {
+		return cfg, fmt.Errorf("schema/wiki.toml version %d is newer than this Ardea build (supports up to %d): please upgrade Ardea", cfg.Version, CurrentWikiSchemaVersion)
 	}
 	return cfg, nil
 }
@@ -800,11 +809,6 @@ func (l *Library) SQLitePath() string {
 // BlevePath returns the path to .ardea/bleve.
 func (l *Library) BlevePath() string {
 	return filepath.Join(l.Root, ".ardea", "bleve")
-}
-
-// HNSWPath returns the path to .ardea/vectors.hnsw.
-func (l *Library) HNSWPath() string {
-	return filepath.Join(l.Root, ".ardea", "vectors.hnsw")
 }
 
 // WikiDir returns the path to wiki/.

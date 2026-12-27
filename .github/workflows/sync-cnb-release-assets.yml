@@ -1,0 +1,151 @@
+name: Sync CNB Release Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sync to CNB (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CNB_REPOSITORY: "waitforit-lan/ardea"
+
+jobs:
+  sync-release-to-cnb:
+    name: Sync release to CNB
+    if: github.repository == 'Lan-zk/ardea'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Download GitHub release assets
+        env:
+          TAG_NAME: ${{ inputs.tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/github-release" "$RUNNER_TEMP/release-assets"
+          gh release view "$TAG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --json tagName,name,body,targetCommitish,isPrerelease,isDraft,assets \
+            > "$RUNNER_TEMP/github-release/release.json"
+          gh release download "$TAG_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir "$RUNNER_TEMP/release-assets" \
+            --clobber
+
+      - name: Regenerate CNB-pointed signed Viva feed
+        env:
+          VIVA_UPDATE_KEY: ${{ secrets.VIVA_UPDATE_KEY }}
+          TAG_NAME: ${{ inputs.tag }}
+          CNB_REPOSITORY: ${{ env.CNB_REPOSITORY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VIVA_UPDATE_KEY:-}" ]; then
+            echo "::notice::VIVA_UPDATE_KEY is not configured; keeping the downloaded GitHub-pointed feed."
+            exit 0
+          fi
+          ASSETS="$RUNNER_TEMP/release-assets"
+          if ! compgen -G "$ASSETS"/*-darwin-*.zip >/dev/null \
+             && ! compgen -G "$ASSETS"/*-windows-*-setup.exe >/dev/null \
+             && ! compgen -G "$ASSETS"/*-linux-*.tar.gz >/dev/null; then
+            echo "::notice::No desktop archives found; skipping CNB feed regeneration."
+            exit 0
+          fi
+
+          CLEAN="${TAG_NAME#v}"
+          if [[ "$CLEAN" =~ ^0\.1\.0-alpha\.([0-9]+)$ ]]; then
+            APP_VERSION="0.0.${BASH_REMATCH[1]}"
+          elif [[ "$CLEAN" =~ ^([0-9]+\.[0-9]+\.[0-9]+) ]]; then
+            APP_VERSION="${BASH_REMATCH[1]}"
+          else
+            APP_VERSION="0.0.1"
+          fi
+          CHANNEL="stable"
+          if [[ "$TAG_NAME" == *-* ]]; then
+            if [[ "$TAG_NAME" == *-alpha* ]]; then
+              CHANNEL="alpha"
+            elif [[ "$TAG_NAME" == *-beta* ]]; then
+              CHANNEL="beta"
+            else
+              CHANNEL="rc"
+            fi
+          fi
+
+          rm -f "$ASSETS/latest.json" "$ASSETS/latest.json.sig"
+          mkdir -p "$RUNNER_TEMP/feed-cnb"
+          go run github.com/vivaui/viva/cmd/viva feed \
+            -app io.github.lan-zk.ardea \
+            -version "${APP_VERSION}" \
+            -channel "${CHANNEL}" \
+            -dir "$ASSETS" \
+            -base-url "https://cnb.cool/${CNB_REPOSITORY}/-/releases/download/${TAG_NAME}" \
+            -notes "https://cnb.cool/${CNB_REPOSITORY}/-/releases/tag/${TAG_NAME}" \
+            -out "$RUNNER_TEMP/feed-cnb/latest.json"
+          cp "$RUNNER_TEMP/feed-cnb/latest.json" "$RUNNER_TEMP/feed-cnb/latest.json.sig" "$ASSETS/"
+
+      - name: Sync release assets to CNB
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_UPLOAD_CONCURRENCY: "3"
+          TAG_NAME: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CNB_TOKEN:-}" ]; then
+            echo "::error::CNB_TOKEN secret is required to sync release assets to CNB."
+            exit 1
+          fi
+          MAKE_LATEST=""
+          if [[ "$TAG_NAME" != *-* ]]; then
+            MAKE_LATEST="--make-latest"
+          fi
+          node .github/scripts/sync-cnb-release.mjs \
+            --github-release "$RUNNER_TEMP/github-release/release.json" \
+            --assets-dir "$RUNNER_TEMP/release-assets" \
+            --overwrite-existing \
+            $MAKE_LATEST
+
+          if [ -d "$RUNNER_TEMP/feed-cnb" ]; then
+            CHANNEL="stable"
+            if [[ "$TAG_NAME" == *-alpha* ]]; then
+              CHANNEL="alpha"
+            elif [[ "$TAG_NAME" == *-beta* ]]; then
+              CHANNEL="beta"
+            elif [[ "$TAG_NAME" == *-* ]]; then
+              CHANNEL="rc"
+            fi
+            python3 - "$CHANNEL" "$GITHUB_SHA" > cnb-feed-release.json <<'PY'
+          import json, sys
+          channel, sha = sys.argv[1], sys.argv[2]
+          feed = {
+              "tagName": f"{channel}-feed",
+              "name": f"Ardea Update Feed ({channel})",
+              "body": f"Rolling signed update feed for Ardea {channel} channel. Do not delete.",
+              "isPrerelease": True,
+              "targetCommitish": sha,
+          }
+          json.dump(feed, sys.stdout, ensure_ascii=False, indent=2)
+          sys.stdout.write("\n")
+          PY
+            node .github/scripts/sync-cnb-release.mjs \
+              --github-release cnb-feed-release.json \
+              --assets-dir "$RUNNER_TEMP/feed-cnb" \
+              --overwrite-existing
+          fi

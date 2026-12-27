@@ -2,25 +2,14 @@ package storage
 
 import (
 	"context"
-	"fmt"
 	"sort"
 
 	"github.com/Lan-zk/ardea/internal/model"
 )
 
-// SearchMode selects lexical, semantic, or hybrid RRF retrieval.
-type SearchMode string
-
-const (
-	SearchLexical  SearchMode = "lexical"
-	SearchSemantic SearchMode = "semantic"
-	SearchHybrid   SearchMode = "hybrid"
-)
-
 // SearchQuery captures unified retrieval parameters.
 type SearchQuery struct {
 	Query       string
-	Mode        SearchMode
 	BookIDs     []string
 	Genres      []string
 	Scope       model.Scope
@@ -29,9 +18,13 @@ type SearchQuery struct {
 	MaxPerBook  int
 	RRFK        int
 	ExactPhrase bool
+	// Expand marks a query as the bounded LLM term-expansion path (set by callers; default off).
+	Expand bool
+	// Explain asks the index to append human-readable scoring/channel notes to each hit.
+	Explain bool
 }
 
-// SearchHit is a ranked hit from lexical, semantic, or hybrid search.
+// SearchHit is a ranked lexical hit.
 type SearchHit struct {
 	DocID       string   `json:"doc_id"`
 	Kind        string   `json:"kind"` // block | section | concept
@@ -44,8 +37,12 @@ type SearchHit struct {
 	SectionPath []string `json:"section_path,omitempty"`
 	Snippet     string   `json:"snippet"`
 	Score       float64  `json:"score"`
-	Source      string   `json:"source"` // lexical | semantic | hybrid
+	Source      string   `json:"source"` // lexical | lexical_expanded
 	MatchedTerm string   `json:"matched_term,omitempty"`
+	// Evidence names the strongest retrieval channel: exact_phrase | heading_match | concept_bridge | lexical_bm25.
+	Evidence string `json:"evidence,omitempty"`
+	// Explain carries human-readable scoring/channel notes when SearchQuery.Explain is set.
+	Explain []string `json:"explain,omitempty"`
 }
 
 // BookStats holds aggregated per-book counts computed in bulk SQL.
@@ -185,54 +182,6 @@ type LexicalIndex interface {
 	Search(ctx context.Context, q SearchQuery) ([]SearchHit, error)
 }
 
-// VectorSpaceMeta records provenance for a vector index so mixed embedding
-// spaces (different model, endpoint, input version, or dimension) are caught.
-type VectorSpaceMeta struct {
-	Provider     string `json:"provider,omitempty"`
-	BaseURL      string `json:"base_url,omitempty"`
-	Model        string `json:"model,omitempty"`
-	InputVersion string `json:"input_version,omitempty"`
-	Dim          int    `json:"dim,omitempty"`
-}
-
-// VectorIndex provides section-level approximate nearest neighbor search.
-type VectorIndex interface {
-	Close() error
-	Upsert(id string, vec []float32, meta map[string]string) error
-	DeleteByBook(bookID string) error
-	Search(query []float32, topK int, filterBookIDs []string) ([]SearchHit, error)
-	Save() error
-	Len() int
-	Has(id string) bool
-	Provenance() VectorSpaceMeta
-	SetProvenance(meta VectorSpaceMeta) error
-}
-
-// VerifyVectorSpace checks that non-empty vector indexes have complete, compatible provenance with expected.
-func VerifyVectorSpace(vec VectorIndex, expected VectorSpaceMeta) error {
-	if vec == nil || vec.Len() == 0 {
-		return nil
-	}
-	prov := vec.Provenance()
-	if prov.Provider == "" || prov.BaseURL == "" || prov.Model == "" || prov.InputVersion == "" || prov.Dim <= 0 {
-		return fmt.Errorf("vector index has %d vectors without complete provenance metadata (provider=%q base_url=%q model=%q input_version=%q dim=%d): run 'ardea reindex' to rebuild vectors",
-			vec.Len(), prov.Provider, prov.BaseURL, prov.Model, prov.InputVersion, prov.Dim)
-	}
-	if expected == (VectorSpaceMeta{}) {
-		return nil
-	}
-	if (expected.Provider != "" && prov.Provider != expected.Provider) ||
-		(expected.BaseURL != "" && prov.BaseURL != expected.BaseURL) ||
-		(expected.Model != "" && prov.Model != expected.Model) ||
-		(expected.InputVersion != "" && prov.InputVersion != expected.InputVersion) ||
-		(expected.Dim > 0 && prov.Dim != expected.Dim) {
-		return fmt.Errorf("vector space mismatch (index=%s/%s %s dim=%d, configured=%s/%s %s dim=%d): run 'ardea reindex' to rebuild vectors",
-			prov.Provider, prov.Model, prov.InputVersion, prov.Dim,
-			expected.Provider, expected.Model, expected.InputVersion, expected.Dim)
-	}
-	return nil
-}
-
 // RRFMerge combines multiple ranked hit lists using Reciprocal Rank Fusion (k=60 default)
 // and enforces an optional per-book diversity cap.
 func RRFMerge(lists [][]SearchHit, k, limit, maxPerBook int) []SearchHit {
@@ -309,7 +258,9 @@ func RRFMergeWeighted(lists [][]SearchHit, weights []float64, k, limit, maxPerBo
 				}
 			} else {
 				copyHit := h
-				copyHit.Source = "hybrid"
+				if copyHit.Source != "lexical_expanded" {
+					copyHit.Source = "lexical"
+				}
 				merged[key] = &agg{hit: copyHit, score: contrib}
 			}
 		}
@@ -349,25 +300,4 @@ func RRFMergeWeighted(lists [][]SearchHit, weights []float64, k, limit, maxPerBo
 		}
 	}
 	return out
-}
-
-// BatchItem is a single vector mutation. Stores copy caller-owned slices and maps.
-type BatchItem struct {
-	ID   string
-	Vec  []float32
-	Meta map[string]string
-}
-
-func VectorHit(id string, meta map[string]string, score float64) SearchHit {
-	hit := SearchHit{DocID: meta["doc_id"], Kind: meta["kind"], BookID: meta["book_id"], BookTitle: meta["book_title"], SectionID: meta["section_id"], BlockID: meta["block_id"], AnchorID: meta["anchor_id"], PageLabel: meta["page_label"], Snippet: meta["snippet"], Score: score, Source: "semantic"}
-	if hit.DocID == "" {
-		hit.DocID = id
-	}
-	if hit.Kind == "" {
-		hit.Kind = "section"
-	}
-	if hit.SectionID == "" {
-		hit.SectionID = id
-	}
-	return hit
 }

@@ -28,7 +28,7 @@ func NewServer(svc *service.Service) *Server {
 
 func (s *Server) engine() *pipeline.Engine {
 	v := s.svc
-	return pipeline.NewEngine(v.Lib, v.Meta, v.Lexical, v.Vector, v.Provider, v.Budget)
+	return pipeline.NewEngine(v.Lib, v.Meta, v.Lexical, v.Provider, v.Budget)
 }
 
 type toolProp struct {
@@ -85,7 +85,8 @@ var tools = []toolDef{
 			Type: "object",
 			Properties: map[string]toolProp{
 				"query":        {Type: "string", Description: "Search query"},
-				"mode":         {Type: "string", Description: "Retrieval mode", Enum: []string{"lexical", "semantic", "hybrid"}},
+				"expand":       {Type: "boolean", Description: "Use fast Chat LLM to expand query terms with bounded-weight RRF (default false)"},
+				"explain":      {Type: "boolean", Description: "Include per-hit match evidence and scoring breakdown (default false)"},
 				"limit":        {Type: "integer", Description: "Max hits (default 10)"},
 				"tags_all":     {Type: tagListProp.Type, Description: "Tags that must all match (prefix-aware)", Items: tagListProp.Items},
 				"tags_any":     {Type: tagListProp.Type, Description: "Tags where any may match", Items: tagListProp.Items},
@@ -259,7 +260,9 @@ func decodeArgs(raw json.RawMessage, v any) error {
 	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
 		raw = []byte("{}")
 	}
-	return json.Unmarshal(raw, v)
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	return dec.Decode(v)
 }
 
 func jsonText(v any) (string, bool) {
@@ -275,7 +278,8 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 	case "search_library":
 		var a struct {
 			Query       string     `json:"query"`
-			Mode        string     `json:"mode"`
+			Expand      bool       `json:"expand"`
+			Explain     bool       `json:"explain"`
 			Limit       int        `json:"limit"`
 			TagsAll     stringList `json:"tags_all"`
 			TagsAny     stringList `json:"tags_any"`
@@ -287,12 +291,6 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 		}
 		if strings.TrimSpace(a.Query) == "" {
 			return "missing query", true
-		}
-		mode := storage.SearchMode(a.Mode)
-		switch mode {
-		case "", storage.SearchLexical, storage.SearchSemantic, storage.SearchHybrid:
-		default:
-			return "invalid mode: " + a.Mode, true
 		}
 		if a.Limit < 0 {
 			return "invalid limit", true
@@ -306,7 +304,13 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 			ExcludeTags: a.ExcludeTags,
 			Profiles:    a.Profiles,
 		})
-		hits, err := s.svc.Search(ctx, storage.SearchQuery{Query: a.Query, Mode: mode, Limit: a.Limit, Scope: scope})
+		hits, err := s.svc.Search(ctx, storage.SearchQuery{
+			Query:   a.Query,
+			Expand:  a.Expand,
+			Explain: a.Explain,
+			Limit:   a.Limit,
+			Scope:   scope,
+		})
 		if err != nil {
 			return err.Error(), true
 		}

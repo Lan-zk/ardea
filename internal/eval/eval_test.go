@@ -1,7 +1,7 @@
 // Package eval offline mock-pipeline wiring tests.
-// NOTE: eval_test.go exercises deterministic mock providers to validate wiring and
-// regression guards; it is NOT a real-model quality benchmark. For live model
-// evaluation against a hybrid-retrieval baseline, run live_eval_test.go with ARDEA_REAL_EVAL=1.
+// NOTE: eval_test.go exercises deterministic mock providers to validate zero-vector
+// wiring and regression guards; it is NOT a real-model quality benchmark. For live model
+// evaluation against a raw lexical baseline, run live_eval_test.go with ARDEA_REAL_EVAL=1.
 package eval
 
 import (
@@ -29,35 +29,13 @@ var vocabulary = [][]string{
 	{"Grace", "恩典"}, {"Sovereignty", "主权"}, {"Liberty", "自由"}, {"Servitude", "奴役"}, {"Duty", "义务"}, {"Grammar", "语法"}, {"Logic", "逻辑"},
 }
 
-// Project passages and paraphrases onto shared themes without using book IDs or ranks.
-var themes = [][]string{
-	{"赦免", "unearned"}, {"common love", "solidarity"}, {"wages", "compensation"}, {"账簿", "enforcement"},
-	{"指令", "autonomy"}, {"cloak", "integrity"}, {"前提", "reasoning"},
-	{"two cups", "bereavement"}, {"rattled", "anxiety"}, {"green shoot", "renewal"},
-}
-
-func embedding(text string) []float32 {
-	v := make([]float32, len(themes)+len(vocabulary)+1)
-	v[len(v)-1] = 0.1
-	for i, group := range vocabulary {
-		if slices.Contains(group, text) {
-			v[len(themes)+i] = 1
-			// Related opposites are candidates for S2, but must stay separate.
-			if text == "奴役" || text == "Servitude" {
-				libertyIndex := slices.IndexFunc(vocabulary, func(group []string) bool { return slices.Contains(group, "Liberty") })
-				v[len(themes)+libertyIndex] = 1
-			}
-			return v
-		}
-	}
-	for i, words := range themes {
-		for _, word := range words {
-			if strings.Contains(text, word) {
-				v[i] = 1
-			}
-		}
-	}
-	return v
+// Map thematic paraphrases to primary-source terms for deterministic query-expansion tests.
+var themes = []struct {
+	cue, term string
+}{
+	{"unearned", "赦免"}, {"solidarity", "common love"}, {"compensation", "wages"}, {"enforcement", "账簿"},
+	{"autonomy", "指令"}, {"integrity", "cloak"}, {"reasoning", "前提"},
+	{"bereavement", "two cups"}, {"anxiety", "rattled"}, {"renewal", "green shoot"},
 }
 
 var quotation = regexp.MustCompile(`“([^”]+)”(然而这完全是谬误| I reject this)?`)
@@ -67,13 +45,18 @@ func extract(input string) model.SectionCard {
 	heading, _, _ := strings.Cut(body, "\n")
 	card := model.SectionCard{Summary: heading}
 	for i, group := range vocabulary {
+		canonicalKey := strings.ToLower(group[0])
 		for _, term := range group {
 			if strings.Contains(body, term) {
 				kind := "concept"
 				if i < 4 {
 					kind = "entity"
 				}
-				card.Mentions = append(card.Mentions, model.Mention{Surface: term, Kind: kind})
+				card.Mentions = append(card.Mentions, model.Mention{
+					Surface:      term,
+					Kind:         kind,
+					CanonicalKey: canonicalKey,
+				})
 			}
 		}
 	}
@@ -91,8 +74,12 @@ func extract(input string) model.SectionCard {
 
 func mock(t *testing.T) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/embeddings") {
+			t.Errorf("unexpected /embeddings call in zero-vector architecture: %s", r.URL.Path)
+			http.Error(w, "embeddings removed", http.StatusGone)
+			return
+		}
 		var req struct {
-			Input    []string
 			Messages []llm.Message
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -101,14 +88,6 @@ func mock(t *testing.T) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		enc := json.NewEncoder(w)
-		if strings.HasSuffix(r.URL.Path, "/embeddings") {
-			var data []any
-			for i, x := range req.Input {
-				data = append(data, map[string]any{"index": i, "embedding": embedding(x)})
-			}
-			checkHTTP(t, enc.Encode(map[string]any{"data": data, "usage": map[string]int{"prompt_tokens": 10}}))
-			return
-		}
 		if len(req.Messages) != 2 {
 			t.Error("missing prompts")
 			return
@@ -118,6 +97,31 @@ func mock(t *testing.T) http.HandlerFunc {
 		switch {
 		case strings.Contains(prompt, "S1"):
 			response = extract(input)
+		case strings.Contains(prompt, `JSON: {"decisions":`):
+			response = map[string]any{"decisions": []any{}}
+		case strings.Contains(prompt, `JSON: {"candidates":`):
+			// Related opposites may be nominated by Channel D discovery,
+			// and S2 adjudication must still keep them separate.
+			var entries []struct {
+				Name string `json:"name"`
+			}
+			if err := json.Unmarshal([]byte(input), &entries); err != nil {
+				t.Error(err)
+				return
+			}
+			present := map[string]bool{}
+			for _, e := range entries {
+				present[e.Name] = true
+			}
+			var cands [][]string
+			for _, a := range []string{"Liberty", "自由"} {
+				for _, b := range []string{"Servitude", "奴役"} {
+					if present[a] && present[b] {
+						cands = append(cands, []string{a, b})
+					}
+				}
+			}
+			response = map[string]any{"candidates": cands}
 		case strings.Contains(prompt, "S2"):
 			var pairs []struct{ A, B string }
 			if err := json.Unmarshal([]byte(input), &pairs); err != nil {
@@ -133,6 +137,10 @@ func mock(t *testing.T) http.HandlerFunc {
 				}
 			}
 			response = map[string]any{"merges": merges}
+		case strings.Contains(prompt, `JSON: {"assignments":`):
+			response = map[string]any{"assignments": []any{}}
+		case strings.Contains(prompt, `JSON: {"groups":`):
+			response = map[string]any{"groups": []any{}}
 		case strings.Contains(prompt, "S3"):
 			title, _, _ := strings.Cut(input, " — ")
 			response = map[string]string{"title": title, "intro": strings.Split(input, "\n")[0]}
@@ -155,6 +163,15 @@ func mock(t *testing.T) http.HandlerFunc {
 				}
 			}
 			response = md.String()
+		case strings.Contains(prompt, `"terms"`):
+			lower := strings.ToLower(input)
+			var expanded []string
+			for _, th := range themes {
+				if strings.Contains(lower, th.cue) {
+					expanded = append(expanded, th.term)
+				}
+			}
+			response = map[string]any{"terms": expanded}
 		default:
 			t.Errorf("unexpected prompt %s", prompt)
 			return
@@ -203,7 +220,7 @@ func build(t *testing.T) (*service.Service, map[string]string) {
 	_, err := library.Init(root)
 	check(t, err)
 	budget := llm.NewBudgetTracker(10)
-	provider := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: server.URL, Budget: budget, EmbeddingModel: "text-embedding-3-small"})
+	provider := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: server.URL, ChatModel: "mock-chat", Budget: budget})
 	s, err := service.Open(root, service.WithProvider(provider))
 	check(t, err)
 	t.Cleanup(func() { check(t, s.Close()) })
@@ -222,7 +239,7 @@ func build(t *testing.T) (*service.Service, map[string]string) {
 		}
 		ids[title] = result.BookID
 	}
-	engine := pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, s.Vector, provider, budget)
+	engine := pipeline.NewEngine(s.Lib, s.Meta, s.Lexical, provider, budget)
 	result, err := engine.RunBuild(ctx, pipeline.BuildOptions{Concurrency: 1})
 	check(t, err)
 	if result.CardsCreated != 10 || result.TopicsCount == 0 || result.PagesWritten == 0 {
@@ -251,13 +268,13 @@ func TestGolden(t *testing.T) {
 		{"Veyrath", city, "Two loyalties"}, {"Keldwyn", reform, "The printer's ledger"}, {"Orliven", ethics, "The borrowed cloak"}, {"Neralune", storm, "Chapter I The cup"},
 		{"维岚", grace, "白白的礼物"}, {"澄浦", qing, "译馆的两枚印"}, {"雾桥", liberty, "岔路"}, {"青槐", school, "三艺小辞典"}, {"Hayek", liberty, "岔路"}, {"Augustine", city, "Two loyalties"},
 	}
-	semantic := []retrievalCase{
+	paraphrased := []retrievalCase{
 		{"unearned pardon", grace, "白白的礼物"}, {"civic solidarity", city, "Two loyalties"}, {"worker compensation", reform, "The printer's ledger"}, {"treaty enforcement", qing, "译馆的两枚印"},
 		{"personal autonomy", liberty, "岔路"}, {"private integrity", ethics, "The borrowed cloak"}, {"deductive reasoning", school, "三艺小辞典"},
 		{"bereavement ritual", storm, "Chapter I The cup"}, {"anticipatory anxiety", storm, "Chapter II The latch"}, {"emotional renewal", storm, "Chapter III The orchard"},
 	}
-	// Pair each theme with a lexical cue from another book. Neither channel
-	// alone can supply both rank-one scores.
+	// Pair each paraphrase with a primary lexical cue from another book: bounded-weight RRF
+	// (1.0 primary vs 0.45 expanded) must keep the primary cue at rank 1 and the expanded hit at rank 2.
 	cues := map[string]struct{ term, book string }{
 		"unearned pardon":      {"Veyrath", city},
 		"civic solidarity":     {"Keldwyn", reform},
@@ -270,34 +287,34 @@ func TestGolden(t *testing.T) {
 		"anticipatory anxiety": {"Orliven", ethics},
 		"emotional renewal":    {"Veyrath", city},
 	}
-	run := func(mode storage.SearchMode, cases []retrievalCase) float64 {
+	run := func(label string, expand, fused bool, cases []retrievalCase) float64 {
 		passed := 0
 		for _, c := range cases {
 			var other string
-			if mode == storage.SearchSemantic {
-				// A lexical match in the target book would invalidate this semantic-only label.
-				hits, err := s.Search(ctx, storage.SearchQuery{Mode: storage.SearchLexical, Query: c.query, BookIDs: []string{ids[c.book]}, Limit: 1})
+			if expand && !fused {
+				// A plain lexical match in the target book would invalidate this expansion-only label.
+				hits, err := s.Search(ctx, storage.SearchQuery{Query: c.query, BookIDs: []string{ids[c.book]}, Limit: 1})
 				check(t, err)
 				if len(hits) > 0 {
-					t.Errorf("semantic query %q also matched %s lexically", c.query, c.book)
+					t.Errorf("expansion query %q also matched %s without Expand", c.query, c.book)
 				}
 			}
-			if mode == storage.SearchHybrid {
+			if fused {
 				cue := cues[c.query]
 				c.query = cue.term + " " + c.query
 				other = cue.book
 			}
-			if err := retrieve(ctx, s, mode, c, other); err != nil {
-				t.Logf("%s %q: %v", mode, c.query, err)
+			if err := retrieve(ctx, s, expand, fused, c, other); err != nil {
+				t.Logf("%s %q: %v", label, c.query, err)
 			} else {
 				passed++
 			}
 		}
-		return score(string(mode), len(cases), passed, 0.90)
+		return score(label, len(cases), passed, 0.90)
 	}
-	report.LexicalRecall = run(storage.SearchLexical, lexical)
-	report.SemanticRecall = run(storage.SearchSemantic, semantic)
-	report.HybridRecall = run(storage.SearchHybrid, semantic)
+	report.LexicalRecall = run("lexical", false, false, lexical)
+	report.ExpandedRecall = run("expanded", true, false, paraphrased)
+	report.FusedRecall = run("fused", true, true, paraphrased)
 
 	concepts, err := s.Meta.ListConcepts(ctx)
 	check(t, err)

@@ -37,7 +37,6 @@ type mockAPI struct {
 func (m *mockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m.calls.Add(1)
 	var req struct {
-		Input    []string
 		Messages []llm.Message
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -45,18 +44,6 @@ func (m *mockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if strings.HasSuffix(r.URL.Path, "/embeddings") {
-		var data []any
-		for i, s := range req.Input {
-			v := []float32{1, 0}
-			if s == "Grace" {
-				v = []float32{0, 1}
-			}
-			data = append(data, map[string]any{"index": i, "embedding": v})
-		}
-		json.NewEncoder(w).Encode(map[string]any{"data": data, "usage": map[string]int{"prompt_tokens": 10}})
-		return
-	}
 	if len(req.Messages) != 2 {
 		m.t.Errorf("messages %v", req.Messages)
 		return
@@ -64,6 +51,8 @@ func (m *mockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	prompt, input := req.Messages[0].Content, req.Messages[1].Content
 	var content string
 	switch {
+	case strings.Contains(prompt, "Extract 3-6 concise domain"):
+		content = `{"terms":["Grace"]}`
 	case strings.Contains(prompt, "S1"):
 		m.extractions.Add(1)
 		name := "Augustine"
@@ -76,7 +65,7 @@ func (m *mockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			name = "奥古斯汀"
 			stance = model.StanceRefute
 		}
-		card := model.SectionCard{Summary: "Grace", Mentions: []model.Mention{{Surface: name, Kind: "entity"}, {Surface: "Grace", Kind: "concept"}}, Claims: []model.Claim{
+		card := model.SectionCard{Summary: "Grace", Mentions: []model.Mention{{Surface: name, Kind: "entity", CanonicalKey: "augustine"}, {Surface: "Grace", Kind: "concept", CanonicalKey: "grace"}}, Claims: []model.Claim{
 			{Proposition: "grounded", Proposer: "author", AuthorStance: stance, EvidenceQuote: "Grace is a gift."},
 			{Proposition: "fabrication", Proposer: "author", AuthorStance: stance, EvidenceQuote: "never happened"},
 			{Proposition: "bad stance", Proposer: "author", AuthorStance: "invented", EvidenceQuote: "Grace"},
@@ -84,18 +73,30 @@ func (m *mockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		data, _ := json.Marshal(card)
 		content = string(data)
 	case strings.Contains(prompt, "S2"):
-		var pairs []candidate
-		if err := json.Unmarshal([]byte(input), &pairs); err != nil {
-			m.t.Error(err)
+		if strings.Contains(prompt, `JSON: {"candidates":`) {
+			content = `{"candidates":[["Augustine","奥古斯丁"]]}`
+		} else if strings.Contains(prompt, `JSON: {"decisions":`) {
+			content = `{"decisions":[]}`
+		} else {
+			var pairs []candidate
+			if err := json.Unmarshal([]byte(input), &pairs); err != nil {
+				m.t.Error(err)
+			}
+			var merges [][]string
+			for _, p := range pairs {
+				merges = append(merges, []string{p.A, p.B})
+			}
+			data, _ := json.Marshal(map[string]any{"merges": merges})
+			content = string(data)
 		}
-		var merges [][]string
-		for _, p := range pairs {
-			merges = append(merges, []string{p.A, p.B})
-		}
-		data, _ := json.Marshal(map[string]any{"merges": merges})
-		content = string(data)
 	case strings.Contains(prompt, "S3"):
-		content = `{"title":"恩典","intro":"探讨恩典。"}`
+		if strings.Contains(prompt, `JSON: {"assignments":`) {
+			content = `{"assignments":[]}`
+		} else if strings.Contains(prompt, `JSON: {"groups":`) {
+			content = `{"groups":[]}`
+		} else {
+			content = `{"title":"恩典","intro":"探讨恩典。"}`
+		}
 	case strings.Contains(prompt, "S4"):
 		var payload struct {
 			Existing string `json:"existing_body"`
@@ -136,11 +137,11 @@ func TestPipeline(t *testing.T) {
 	_, err := library.Init(root)
 	check(t, err)
 	budget := llm.NewBudgetTracker(1)
-	provider := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: server.URL, Budget: budget, EmbeddingModel: "text-embedding-3-small"})
+	provider := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: server.URL, Budget: budget})
 	svc, err := service.Open(root, service.WithProvider(provider))
 	check(t, err)
 	defer func() { check(t, svc.Close()) }()
-	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provider, budget)
+	e := NewEngine(svc.Lib, svc.Meta, svc.Lexical, provider, budget)
 	add := func(name string, n int) *service.AddResult {
 		path := filepath.Join(root, name+".md")
 		var text strings.Builder
@@ -192,7 +193,7 @@ func TestPipeline(t *testing.T) {
 	}
 	result, err := e.RunBuild(ctx, BuildOptions{Concurrency: 3})
 	check(t, err)
-	if result.CardsCreated != 7 || result.ConceptsCount != 2 || result.TopicsCount != 1 || result.PagesWritten < 5 || result.SpentUSD <= 0 || api.extractions.Load() != 16 || e.Vector.Len() != 8 {
+	if result.CardsCreated != 7 || result.ConceptsCount != 2 || result.TopicsCount != 1 || result.PagesWritten < 5 || result.SpentUSD <= 0 || api.extractions.Load() != 16 {
 		t.Fatalf("resume %+v calls %d", result, api.extractions.Load())
 	}
 	for _, book := range []*service.AddResult{first, second} {
@@ -384,16 +385,16 @@ func TestSameKindCompatibleAndS3OrphanGuard(t *testing.T) {
 	}
 
 	clusters := [][]string{{"c1", "c2"}, {"c3", "c4"}, {"orphan"}}
-	vecs := map[string][]float32{
-		"c1":     {1, 0},
-		"c2":     {0.9, 0.1},
-		"c3":     {0, 1},
-		"c4":     {0.1, 0.9},
-		"orphan": {0.05, 0.95},
-	}
+	names := map[string]string{"c1": "C1", "c2": "C2", "c3": "C3", "c4": "C4", "orphan": "Orphan"}
 	freq := map[string]int{"c1": 3, "c2": 2, "c3": 2, "c4": 2, "orphan": 0}
 	sum := map[string]string{"c1": "s1", "c2": "s2", "c3": "s3", "c4": "s4"}
-	merged := mergeOrphanClusters(clusters, vecs, freq, sum)
+	tags := map[string]map[string]bool{
+		"c1":     {"哲学": true},
+		"c3":     {"历史/近代史": true},
+		"orphan": {"历史/近代史": true},
+	}
+	var b *build
+	merged := b.mergeOrphanClusters(context.Background(), clusters, names, freq, sum, tags)
 	if len(merged) != 2 {
 		t.Fatalf("expected 2 merged clusters, got %v", merged)
 	}
@@ -404,7 +405,7 @@ func TestSameKindCompatibleAndS3OrphanGuard(t *testing.T) {
 		}
 	}
 	if !foundOrphanInSecond {
-		t.Fatalf("expected orphan to merge into [c3 c4] cluster, got %v", merged)
+		t.Fatalf("expected orphan to merge into [c3 c4] cluster via tag overlap, got %v", merged)
 	}
 }
 
@@ -426,15 +427,6 @@ func (s *stubS4Provider) ChatJSON(ctx context.Context, req llm.ChatRequest, targ
 	return &llm.ChatResponse{Content: `{}`, Model: "stub"}, nil
 }
 
-func (s *stubS4Provider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	s.calls.Add(1)
-	out := make([][]float32, len(texts))
-	for i := range texts {
-		out[i] = []float32{1, 0}
-	}
-	return out, nil
-}
-
 func (s *stubS4Provider) EstimateCost(string, int, int) float64 { return 0 }
 
 func TestS4HubFastSkipAndPartialProgressResilience(t *testing.T) {
@@ -448,7 +440,7 @@ func TestS4HubFastSkipAndPartialProgressResilience(t *testing.T) {
 
 	// Part 1: non-fatal error on c_fail does not prevent c_ok from completing and persisting.
 	prov := &stubS4Provider{failSlug: `"summary":"s_fail"`}
-	eng := &Engine{Lib: lib, Meta: svc.Meta, Vector: svc.Vector, Lexical: svc.Lexical, Provider: prov}
+	eng := &Engine{Lib: lib, Meta: svc.Meta, Lexical: svc.Lexical, Provider: prov}
 	cards := []model.SectionCard{
 		{
 			CardID:   "card_fail",
@@ -487,7 +479,7 @@ func TestS4HubFastSkipAndPartialProgressResilience(t *testing.T) {
 	check(t, os.WriteFile(subPath, []byte("---\nslug: c_hub_d1\ntitle: 概念：子维度1\npage_type: concept\n---\n\n# 子维度1\n"), 0o600))
 
 	zeroProv := &stubS4Provider{}
-	eng2 := &Engine{Lib: lib, Meta: svc.Meta, Vector: svc.Vector, Lexical: svc.Lexical, Provider: zeroProv}
+	eng2 := &Engine{Lib: lib, Meta: svc.Meta, Lexical: svc.Lexical, Provider: zeroProv}
 	b2 := eng2.newBuild(BuildOptions{Concurrency: 2})
 	lib.WikiRules.MaxCardsPerPage = 1
 	cards2 := []model.SectionCard{{CardID: "card_1", BookID: "b1", Summary: "s1"}, {CardID: "card_2", BookID: "b1", Summary: "s2"}}
@@ -515,22 +507,28 @@ func TestS4HubFastSkipAndPartialProgressResilience(t *testing.T) {
 	}
 }
 
-func TestTopKNeighborsDeterministic(t *testing.T) {
-	ids := []string{"a", "b", "c", "d", "e"}
-	vecs := [][]float32{
-		{1, 0, 0},
-		{0.95, 0.31, 0},
-		{0.95, 0.31, 0}, // intentional tie with b
-		{0.85, 0.52, 0},
-		{0, 0, 1},
+func TestMorphologyPairsDeterministic(t *testing.T) {
+	names := []string{"国家治理体系", "国家治理能力", "治理体系", "制度建设", "constitutionalism", "constitutional"}
+	kinds := map[string]string{
+		"国家治理体系":            "concept",
+		"国家治理能力":            "concept",
+		"治理体系":              "concept",
+		"制度建设":              "concept",
+		"constitutionalism": "concept",
+		"constitutional":    "concept",
 	}
-	base, err := topKNeighbors(context.Background(), ids, vecs, 2, 0.70)
-	check(t, err)
+	g := groups{parent: map[string]string{}}
+	for _, n := range names {
+		g.parent[n] = n
+	}
+	base := morphologyPairs(names, kinds, g)
+	if len(base) == 0 {
+		t.Fatal("expected deterministic morphology candidate pairs")
+	}
 	for run := 0; run < 10; run++ {
-		got, err := topKNeighbors(context.Background(), ids, vecs, 2, 0.70)
-		check(t, err)
+		got := morphologyPairs(names, kinds, g)
 		if fmt.Sprint(got) != fmt.Sprint(base) {
-			t.Fatalf("non-deterministic topKNeighbors on run %d: got=%v base=%v", run, got, base)
+			t.Fatalf("non-deterministic morphologyPairs on run %d: got=%v base=%v", run, got, base)
 		}
 	}
 }
@@ -587,7 +585,7 @@ func TestReviewFixesP0P1P2Invariants(t *testing.T) {
 	check(t, svc.Meta.ReplaceWikiLinks(context.Background(), "t_stale", []model.Link{{SourceSlug: "t_stale", TargetSlug: "c_human", Kind: "wikilink", Weight: 1}}, nil))
 
 	prov := &stubS4Provider{}
-	eng := &Engine{Lib: lib, Meta: svc.Meta, Vector: svc.Vector, Lexical: svc.Lexical, Provider: prov}
+	eng := &Engine{Lib: lib, Meta: svc.Meta, Lexical: svc.Lexical, Provider: prov}
 	cards := []model.SectionCard{{CardID: "card_ok", BookID: "b1", Summary: "s", Mentions: []model.Mention{{Surface: "新概念", Kind: "concept"}}, Claims: []model.Claim{{Proposition: "新概念"}}}}
 	tree := &MapTree{Concepts: []model.Concept{{ConceptID: "c_new", Canonical: "新概念", Kind: "concept"}}}
 

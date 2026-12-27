@@ -20,7 +20,6 @@ import (
 	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/service"
-	"github.com/Lan-zk/ardea/internal/storage/embeddings"
 )
 
 // readingMock is a deterministic OpenAI-compatible mock for the deep reading
@@ -86,7 +85,6 @@ func defaultReadingResponse(kind string) string {
 
 func (m *readingMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var raw struct {
-		Input    []string
 		Messages []llm.Message
 	}
 	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
@@ -94,14 +92,6 @@ func (m *readingMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	if strings.HasSuffix(r.URL.Path, "/embeddings") {
-		data := make([]map[string]any, 0, len(raw.Input))
-		for i := range raw.Input {
-			data = append(data, map[string]any{"index": i, "embedding": []float32{1, 0}})
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"data": data, "usage": map[string]int{"prompt_tokens": 10}})
-		return
-	}
 	if len(raw.Messages) < 2 {
 		http.Error(w, "expected system and user messages", http.StatusBadRequest)
 		return
@@ -184,13 +174,13 @@ func newReadingTestEngine(t *testing.T, respond func(kind, input string) (string
 	srv := httptest.NewServer(mock)
 	t.Cleanup(srv.Close)
 	budget := llm.NewBudgetTracker(100)
-	provider := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL, Budget: budget, EmbeddingModel: "text-embedding-3-small"})
+	provider := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL, Budget: budget})
 	svc, err := service.Open(root, service.WithProvider(provider))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = svc.Close() })
-	eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provider, budget)
+	eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, provider, budget)
 	return eng, svc.Lib, mock
 }
 
@@ -354,7 +344,7 @@ func TestReadingS1InspectSelectionAndShard(t *testing.T) {
 		}
 	})
 
-	t.Run("s1_write_populates_claim_ids_and_expected_shard", func(t *testing.T) {
+	t.Run("s1_write_populates_claim_ids", func(t *testing.T) {
 		root := t.TempDir()
 		if _, err := library.Init(root); err != nil {
 			t.Fatal(err)
@@ -363,13 +353,13 @@ func TestReadingS1InspectSelectionAndShard(t *testing.T) {
 		srv := httptest.NewServer(mock)
 		defer srv.Close()
 		budget := llm.NewBudgetTracker(10)
-		provider := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL, Budget: budget, EmbeddingModel: "text-embedding-3-small"})
+		provider := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: srv.URL, Budget: budget})
 		svc, err := service.Open(root, service.WithProvider(provider))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer svc.Close()
-		eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provider, budget)
+		eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, provider, budget)
 		src := filepath.Join(t.TempDir(), "book.md")
 		content := "# Chapter One\n\nGrace is a gift. However, Grace remains a gift.\n\n# Chapter Two\n\nGrace is still a gift today.\n"
 		if err := os.WriteFile(src, []byte(content), 0o600); err != nil {
@@ -407,37 +397,6 @@ func TestReadingS1InspectSelectionAndShard(t *testing.T) {
 		}
 		if claimSeen == 0 {
 			t.Fatal("expected verified claims with anchors")
-		}
-
-		embRoot := filepath.Join(root, "build", "embeddings")
-		exp, err := embeddings.ReadExpected(embRoot)
-		if err != nil {
-			t.Fatalf("ReadExpected: %v", err)
-		}
-		if len(exp.Entries) == 0 {
-			t.Fatal("expected.json has no entries after S1 batch commit")
-		}
-		for key, entry := range exp.Entries {
-			if entry.Kind != "section" || entry.ExpectedCount == 0 {
-				t.Fatalf("unexpected expected entry %s: %+v", key, entry)
-			}
-			dir, manifest, err := entry.Open(embRoot)
-			if err != nil {
-				t.Fatalf("expected entry %s cannot open shard: %v", key, err)
-			}
-			if manifest.Count != entry.ExpectedCount {
-				t.Fatalf("manifest count %d != expected %d", manifest.Count, entry.ExpectedCount)
-			}
-			rows := 0
-			if err := embeddings.Stream(dir, manifest, func(embeddings.Row, []float32) error {
-				rows++
-				return nil
-			}); err != nil {
-				t.Fatalf("stream shard: %v", err)
-			}
-			if rows != entry.ExpectedCount {
-				t.Fatalf("streamed rows %d != expected %d", rows, entry.ExpectedCount)
-			}
 		}
 	})
 }
@@ -1662,18 +1621,9 @@ func (p *budgetedReadingProvider) ChatJSON(ctx context.Context, req llm.ChatRequ
 	return &llm.ChatResponse{Content: raw, Model: req.Model}, nil
 }
 
-func (p *budgetedReadingProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	out := make([][]float32, len(texts))
-	for i := range texts {
-		out[i] = []float32{1, 0}
-	}
-	return out, nil
-}
-
 func (p *budgetedReadingProvider) EstimateCost(string, int, int) float64 { return p.cost }
 
 func TestReadingDeepBuildSharesOuterBudgetAndSpentUSD(t *testing.T) {
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
 	root := t.TempDir()
 	if _, err := library.Init(root); err != nil {
 		t.Fatal(err)
@@ -1694,10 +1644,9 @@ func TestReadingDeepBuildSharesOuterBudgetAndSpentUSD(t *testing.T) {
 	svc.Lib.Config.LLM.Provider = "openai"
 	svc.Lib.Config.LLM.FastModel = "fast-test"
 	svc.Lib.Config.LLM.StrongModel = "strong-test"
-	svc.Lib.Config.Embedding.Model = "embed-test"
 
 	// 1. Tight budget must halt deep reading / X-Ray instead of resetting to a fresh ledger.
-	tightEng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, &budgetedReadingProvider{cost: 1.0}, llm.NewBudgetTracker(1.5))
+	tightEng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, &budgetedReadingProvider{cost: 1.0}, llm.NewBudgetTracker(1.5))
 	resTight, errTight := tightEng.RunBuild(context.Background(), BuildOptions{Mode: "deep", BudgetUSD: 1.5, Concurrency: 1})
 	if errTight == nil {
 		t.Fatalf("expected budget exhaustion error under shared outer budget, got result=%+v", resTight)
@@ -1707,7 +1656,7 @@ func TestReadingDeepBuildSharesOuterBudgetAndSpentUSD(t *testing.T) {
 	}
 
 	// 2. Ample budget aggregates S1 + X-Ray + Pass 2/3/4 spend into outer SpentUSD.
-	ampleEng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, &budgetedReadingProvider{cost: 0.25}, llm.NewBudgetTracker(10.0))
+	ampleEng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, &budgetedReadingProvider{cost: 0.25}, llm.NewBudgetTracker(10.0))
 	resAmple, errAmple := ampleEng.RunBuild(context.Background(), BuildOptions{Mode: "deep", BudgetUSD: 10.0, Concurrency: 1})
 	if errAmple != nil {
 		t.Fatalf("ample deep build failed: %v", errAmple)
@@ -1768,14 +1717,6 @@ func (p *truncatingPass2AProvider) ChatJSON(_ context.Context, req llm.ChatReque
 	return &llm.ChatResponse{Content: string(raw), Model: "stub"}, nil
 }
 
-func (p *truncatingPass2AProvider) Embed(_ context.Context, texts []string) ([][]float32, error) {
-	out := make([][]float32, len(texts))
-	for i := range texts {
-		out[i] = []float32{1, 0}
-	}
-	return out, nil
-}
-
 func (p *truncatingPass2AProvider) EstimateCost(string, int, int) float64 { return 0 }
 
 func TestReadingPass2ASplitsBlocksOnOutputTruncated(t *testing.T) {
@@ -1789,7 +1730,7 @@ func TestReadingPass2ASplitsBlocksOnOutputTruncated(t *testing.T) {
 		t.Fatal(err)
 	}
 	prov := &truncatingPass2AProvider{}
-	eng := NewEngine(loadedLib, nil, nil, nil, prov, llm.NewBudgetTracker(5))
+	eng := NewEngine(loadedLib, nil, nil, prov, llm.NewBudgetTracker(5))
 	doc := synthReadingDoc("b-split", "分块测试书", "rev-1",
 		synthSection{id: "s1", title: "长章", paragraphs: []string{
 			"第一段陈述了一个核心论点。",
@@ -1917,7 +1858,7 @@ func projectionTestEngine(t *testing.T) (*library.Library, *Engine) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return lib, NewEngine(lib, nil, nil, nil, nil, nil)
+	return lib, NewEngine(lib, nil, nil, nil, nil)
 }
 
 func TestReadingProjectionExcludesHeadingOnlyAndBoilerplate(t *testing.T) {

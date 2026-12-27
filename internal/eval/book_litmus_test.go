@@ -59,18 +59,12 @@ type litmusScriptProvider struct {
 	lastReq llm.ChatRequest
 }
 
-func (*litmusScriptProvider) EmbedIdentity() (string, string, string) {
-	return "offline", "https://eval.invalid", "litmus-embed"
-}
 func (*litmusScriptProvider) EstimateCost(string, int, int) float64 { return 0 }
-func (*litmusScriptProvider) Embed(_ context.Context, texts []string) ([][]float32, error) {
-	out := make([][]float32, len(texts))
-	for i, x := range texts {
-		out[i] = embedding(x)
+func (*litmusScriptProvider) ChatJSON(_ context.Context, r llm.ChatRequest, target any) (*llm.ChatResponse, error) {
+	if len(r.Messages) > 0 && strings.Contains(r.Messages[0].Content, `"terms"`) {
+		data := []byte(`{"terms":[]}`)
+		return &llm.ChatResponse{Content: string(data)}, json.Unmarshal(data, target)
 	}
-	return out, nil
-}
-func (*litmusScriptProvider) ChatJSON(_ context.Context, _ llm.ChatRequest, target any) (*llm.ChatResponse, error) {
 	data := []byte(`{"summary":"litmus summary","mentions":[],"claims":[]}`)
 	return &llm.ChatResponse{Content: string(data)}, json.Unmarshal(data, target)
 }
@@ -106,13 +100,7 @@ type litmusAgentProvider struct {
 	requests []llm.ChatRequest
 }
 
-func (p *litmusAgentProvider) EmbedIdentity() (string, string, string) {
-	return "offline", "https://eval.invalid", "litmus-embed"
-}
 func (p *litmusAgentProvider) EstimateCost(string, int, int) float64 { return 0 }
-func (p *litmusAgentProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	return (&litmusScriptProvider{}).Embed(ctx, texts)
-}
 func (p *litmusAgentProvider) ChatJSON(ctx context.Context, r llm.ChatRequest, target any) (*llm.ChatResponse, error) {
 	return (&litmusScriptProvider{}).ChatJSON(ctx, r, target)
 }
@@ -315,7 +303,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
+	eng := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, prov, nil)
 
 	var diags []FourLayerDiagnostic
 	record := func(id, group, question string, l0, l1, l2, l3 bool, notes string) {
@@ -341,7 +329,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		// 1.1: End-to-end Engine.Query -> lexical hit (L1) -> prompt qref (L2) -> backfilled footnote + active span (L3)
 		blksCh1, _ := svc.Meta.ListSectionBlocks(ctx, docT1[len(docT1)-1].SectionID)
 		l0Q := len(blksCh1) >= 4
-		hits1, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由才是法则正当性的前提", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 3})
+		hits1, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由才是法则正当性的前提", BookIDs: []string{alphaT1.BookID}, Limit: 3})
 		l1Q := len(hits1) > 0
 		prov.respond = func(req llm.ChatRequest) string {
 			u := req.Messages[len(req.Messages)-1].Content
@@ -414,7 +402,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 					return &llm.ChatResponse{Content: "作者指出自由才是法则正当性的前提[^a_litmus_2]。", Model: "litmus", FinishReason: "stop"}, nil
 				},
 			}
-			agRes, agErr := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agDual, nil).Run(ctx, agent.RunRequest{
+			agRes, agErr := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, agDual, nil).Run(ctx, agent.RunRequest{
 				Question: "核对 a_litmus_2 的原文",
 				BookIDs:  []string{alphaT1.BookID},
 			})
@@ -476,7 +464,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		qRes21, qErr21 := eng.Query(ctx, pipeline.QueryOptions{Question: "法则先于自由在第一章是如何被讨论的？", BookIDs: []string{alphaT1.BookID}})
 		u21 := prov.lastUserPrompt()
 		prov.respond = nil
-		pairHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "法则先于自由", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 6})
+		pairHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "法则先于自由", BookIDs: []string{alphaT1.BookID}, Limit: 6})
 		l0Pair := len(docT1) >= 2
 		l1Pair := len(secs) > 0 && len(pairHits) > 0
 		l2Pair := qErr21 == nil && strings.Contains(u21, "旧派的常见立论") && strings.Contains(u21, "然而，作者明确反驳")
@@ -505,7 +493,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		qRes22, qErr22 := eng.Query(ctx, pipeline.QueryOptions{Question: "作者如何看待绝对放任？", BookIDs: []string{splitBook.BookID}})
 		u22 := prov.lastUserPrompt()
 		prov.respond = nil
-		splitHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "绝对放任", BookIDs: []string{splitBook.BookID}, Mode: storage.SearchLexical, Limit: 6})
+		splitHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "绝对放任", BookIDs: []string{splitBook.BookID}, Limit: 6})
 		l1Split := len(splitSecs) >= 2 && len(splitHits) > 0
 		l2Split := qErr22 == nil && strings.Contains(u22, "有人主张绝对放任") && strings.Contains(u22, "然而，作者反驳绝对放任")
 		l3Split := qErr22 == nil && qRes22 != nil && len(qRes22.QueryRefs) >= 1
@@ -522,7 +510,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		qRes23, qErr23 := eng.Query(ctx, pipeline.QueryOptions{Question: "法则先于自由", BookIDs: []string{alphaT1.BookID}})
 		u23 := prov.lastUserPrompt()
 		prov.respond = nil
-		anaphorHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "法则先于自由", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 6})
+		anaphorHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "法则先于自由", BookIDs: []string{alphaT1.BookID}, Limit: 6})
 		l1Anaphor := qErr23 == nil && len(anaphorHits) > 0
 		l2Anaphor := qErr23 == nil && strings.Contains(u23, "rebuttal or qualification") && strings.Contains(u23, "full section")
 		l3Anaphor := qErr23 == nil && qRes23 != nil && len(qRes23.QueryRefs) >= 1
@@ -534,7 +522,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		if rErr == nil {
 			_ = json.Unmarshal(rawIR, &canonDoc)
 		}
-		quoteSearch, _ := svc.Search(ctx, storage.SearchQuery{Query: "法则先于自由", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 10})
+		quoteSearch, _ := svc.Search(ctx, storage.SearchQuery{Query: "法则先于自由", BookIDs: []string{alphaT1.BookID}, Limit: 10})
 		aDup, dupCnt, mErr := anchor.MintAnchorChecked(&canonDoc, docT1[len(docT1)-1].SectionID, "法则先于自由。")
 		prov.respond = func(req llm.ChatRequest) string { return "测试。" }
 		_, _ = eng.Query(ctx, pipeline.QueryOptions{Question: "法则先于自由", BookIDs: []string{alphaT1.BookID}})
@@ -577,11 +565,11 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 				}
 			},
 		}
-		agRes25, agErr25 := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agProv, nil).Run(ctx, agent.RunRequest{
+		agRes25, agErr25 := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, agProv, nil).Run(ctx, agent.RunRequest{
 			Question: "作者是否赞成法则先于自由？",
 			BookIDs:  []string{alphaT1.BookID},
 		})
-		hits25, _ := svc.Search(ctx, storage.SearchQuery{Query: "法则先于自由", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 6})
+		hits25, _ := svc.Search(ctx, storage.SearchQuery{Query: "法则先于自由", BookIDs: []string{alphaT1.BookID}, Limit: 6})
 		l1Ag25 := agErr25 == nil && len(hits25) > 0
 		l3Ag25 := agErr25 == nil && agRes25 != nil && len(agRes25.QueryRefs) == 1 && strings.Contains(agRes25.Answer, "然而，作者明确反驳")
 		record("G2-5", "同节与跨分节反驳", "Agent 精读后修正早期判断", true, l1Ag25, l2Ag25, l3Ag25, "Agent read_section L2+L3 rebuttal qref")
@@ -661,7 +649,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 				}
 			},
 		}
-		resWork, errWork := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agWork, nil).Run(ctx, agent.RunRequest{
+		resWork, errWork := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, agWork, nil).Run(ctx, agent.RunRequest{
 			Question: "各书对自由的立场是什么？",
 			BookIDs:  []string{alphaT1.BookID, alphaT2.BookID, alphaT3.BookID, beta.BookID},
 		})
@@ -706,10 +694,10 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 				}
 			},
 		}
-		runner := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agProv, nil)
+		runner := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, agProv, nil)
 		res, err := runner.Run(ctx, agent.RunRequest{Question: "比较甲的译本一与译本二", BookIDs: []string{alphaT1.BookID, alphaT2.BookID}})
-		hitsT1, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 5})
-		hitsT2, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由", BookIDs: []string{alphaT2.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		hitsT1, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由", BookIDs: []string{alphaT1.BookID}, Limit: 5})
+		hitsT2, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由", BookIDs: []string{alphaT2.BookID}, Limit: 5})
 		toolTrans := litmusToolText(agProv.requests)
 		l1Trans := len(hitsT1) > 0 && len(hitsT2) > 0
 		l2Trans := strings.Contains(toolTrans, "论自由（甲译本一）") && strings.Contains(toolTrans, "论自由（甲译本二）")
@@ -728,12 +716,12 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 				return &llm.ChatResponse{Content: "仅找到甲译本一。", Model: "litmus", FinishReason: "stop"}, nil
 			},
 		}
-		resMiss, _ := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agProvMiss, nil).Run(ctx, agent.RunRequest{
+		resMiss, _ := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, agProvMiss, nil).Run(ctx, agent.RunRequest{
 			Question: "对照甲与乙",
 			BookIDs:  []string{alphaT1.BookID, beta.BookID},
 		})
-		missHitsA, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由", BookIDs: []string{alphaT1.BookID}, Mode: storage.SearchLexical, Limit: 5})
-		missHitsB, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由", BookIDs: []string{beta.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		missHitsA, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由", BookIDs: []string{alphaT1.BookID}, Limit: 5})
+		missHitsB, _ := svc.Search(ctx, storage.SearchQuery{Query: "自由", BookIDs: []string{beta.BookID}, Limit: 5})
 		toolMiss := litmusToolText(agProvMiss.requests)
 		l1Miss := len(missHitsA) > 0 && len(missHitsB) > 0
 		l2Miss := strings.Contains(toolMiss, "论自由（甲译本一）") && !strings.Contains(toolMiss, "自由辩难")
@@ -757,7 +745,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 				return &llm.ChatResponse{Content: "已核对跨节归属。", Model: "litmus", FinishReason: "stop"}, nil
 			},
 		}
-		resCross, crossErr := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agCross, nil).Run(ctx, agent.RunRequest{Question: "核对译序末尾归属", BookIDs: []string{alphaT1.BookID}})
+		resCross, crossErr := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, agCross, nil).Run(ctx, agent.RunRequest{Question: "核对译序末尾归属", BookIDs: []string{alphaT1.BookID}})
 		l0Cross := wCross != nil
 		l3Cross := crossErr == nil && resCross != nil && strings.Contains(resCross.Answer, "跨节归属")
 		record("G3-4", "跨书对读与同源去重", "跨节邻段归属元数据保留", l0Cross, l1Cross, l2Cross, l3Cross, "NeighborSections + [跨节归属] in L2")
@@ -780,16 +768,19 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 
 	// ---- Group 4: 冷库 index_only 跨语与同名异义 (5 cases) ----
 	{
-		// 4.1: index_only & unknown bookID excluded from FilterSemanticEligibleBooks + ShouldSkipSemanticSearch
-		elig, idxCnt, fErr := retrieval.FilterSemanticEligibleBooks(ctx, svc.Meta, []string{cold.BookID}, true)
-		eligUnk, idxUnk, fErrUnk := retrieval.FilterSemanticEligibleBooks(ctx, svc.Meta, []string{"b_nonexistent"}, true)
-		l1Excl := fErr == nil && idxCnt == 1 && len(elig) == 0
-		l2Excl := fErr == nil && retrieval.ShouldSkipSemanticSearch(true, elig, idxCnt)
-		l3Excl := fErrUnk == nil && len(eligUnk) == 0 && retrieval.ShouldSkipSemanticSearch(true, eligUnk, idxUnk)
-		record("G4-1", "冷库跨语与同名异义", "index_only 与空范围退出自动语义召回", fErr == nil && fErrUnk == nil, l1Excl, l2Excl, l3Excl, "ShouldSkipSemanticSearch=true")
+		// 4.1: index_only & unknown bookID channel coverage isolation
+		coldBk, coldBkErr := svc.Meta.GetBook(ctx, cold.BookID)
+		coldCov := retrieval.BuildBookChannelCoverage(ctx, svc.Meta, nil, []string{cold.BookID}, true)
+		unkCov := retrieval.BuildBookChannelCoverage(ctx, svc.Meta, nil, []string{"b_nonexistent"}, true)
+		unkSummary := retrieval.FormatCoverageSummary(unkCov, true)
+		l0Excl := coldBkErr == nil && coldBk != nil && coldBk.IndexOnly
+		l1Excl := len(coldCov) == 1 && coldCov[0].IndexOnly && coldCov[0].InterpretedSections == 0
+		l2Excl := len(coldCov) == 1 && strings.Contains(coldCov[0].Channel, "index_only")
+		l3Excl := len(unkCov) == 0 && strings.Contains(unkSummary, "不能据此推断全库空白")
+		record("G4-1", "冷库跨语与同名异义", "index_only 与空范围覆盖渠道诚实隔离", l0Excl, l1Excl, l2Excl, l3Excl, "index_only & empty-scope coverage isolation")
 
 		// 4.2: index_only still searchable lexically and its passage enters visible context + qref grounding
-		coldHits, coldErr := svc.Search(ctx, storage.SearchQuery{Query: "non-domination", BookIDs: []string{cold.BookID}, Mode: storage.SearchLexical})
+		coldHits, coldErr := svc.Search(ctx, storage.SearchQuery{Query: "non-domination", BookIDs: []string{cold.BookID}})
 		l0Cold := coldErr == nil && cold.BookID != ""
 		l1Cold := len(coldHits) > 0
 		prov.respond = func(req llm.ChatRequest) string {
@@ -880,7 +871,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		qRes51, qErr51 := eng.Query(ctx, pipeline.QueryOptions{Question: "契约信用需要什么？", BookIDs: []string{previewBook.BookID}})
 		u51 := prov.lastUserPrompt()
 		prov.respond = nil
-		prevHits51, _ := svc.Search(ctx, storage.SearchQuery{Query: "契约信用需要制度约束", BookIDs: []string{previewBook.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		prevHits51, _ := svc.Search(ctx, storage.SearchQuery{Query: "契约信用需要制度约束", BookIDs: []string{previewBook.BookID}, Limit: 5})
 		l1Prev := len(prevHits51) > 0
 		l2Prev := qErr51 == nil && strings.Contains(u51, "契约信用需要制度约束")
 		l3Prev := qErr51 == nil && qRes51 != nil && len(qRes51.QueryRefs) >= 1
@@ -892,7 +883,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		l0Prev := len(prevCov) == 1 && prevCov[0].BookID == previewBook.BookID
 		l1PrevCov := len(prevCov) == 1 && prevCov[0].EligibleSections == 2 && prevCov[0].InterpretedSections == 1
 		l2PrevCov := strings.Contains(prevText, "1/2 节") && strings.Contains(prevText, "抽样")
-		l3PrevCov := len(prevCov) == 1 && !prevCov[0].VectorKnown && prevCov[0].VectorIndexed == 0 && strings.Contains(prevText, "向量未核验")
+		l3PrevCov := len(prevCov) == 1 && prevCov[0].LexicalIndexed == 2 && strings.Contains(prevText, "词法 2/2 节 · 卡片 1/2 节")
 		record("G5-2", "preview 漏抽可查", "preview 覆盖诚实标注抽样", l0Prev, l1PrevCov, l2PrevCov, l3PrevCov, "coverage 1/2 marks sampling")
 
 		// 5.3: Agent multi-term hits unextracted section and cites its qref
@@ -914,11 +905,11 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 				return &llm.ChatResponse{Content: fmt.Sprintf("需要制度约束[^%s]。", qrs[0]), Model: "litmus", FinishReason: "stop"}, nil
 			},
 		}
-		resPrevAg, errPrevAg := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agPrev, nil).Run(ctx, agent.RunRequest{
+		resPrevAg, errPrevAg := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, agPrev, nil).Run(ctx, agent.RunRequest{
 			Question: "制度约束是如何论述的？",
 			BookIDs:  []string{previewBook.BookID},
 		})
-		prevHits53, _ := svc.Search(ctx, storage.SearchQuery{Query: "制度约束", BookIDs: []string{previewBook.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		prevHits53, _ := svc.Search(ctx, storage.SearchQuery{Query: "制度约束", BookIDs: []string{previewBook.BookID}, Limit: 5})
 		l1PrevAg := len(prevHits53) > 0
 		l3PrevAg := errPrevAg == nil && resPrevAg != nil && len(resPrevAg.QueryRefs) == 1
 		record("G5-3", "preview 漏抽可查", "Agent 多词命中未抽卡节", true, l1PrevAg, l2PrevAg, l3PrevAg, "Agent terms hit + qref")
@@ -938,7 +929,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 				return &llm.ChatResponse{Content: "未查证线索不可伪造引用[^qref_clue_fake]。", Model: "litmus", FinishReason: "stop"}, nil
 			},
 		}
-		resClue, errClue := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agClue, nil).Run(ctx, agent.RunRequest{
+		resClue, errClue := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, agClue, nil).Run(ctx, agent.RunRequest{
 			Question: "导言提到了什么线索？",
 			BookIDs:  []string{previewBook.BookID},
 		})
@@ -948,7 +939,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 
 		// 5.5: Real Reindex preserves lexical searchability & Query qref minting without S1 cards
 		_, reErr := svc.Reindex(ctx)
-		eng = pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, nil)
+		eng = pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, prov, nil)
 		prov.respond = func(req llm.ChatRequest) string {
 			qrefs := extractQRefs(req.Messages[len(req.Messages)-1].Content)
 			if len(qrefs) > 0 {
@@ -959,7 +950,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 		qRes55, qErr55 := eng.Query(ctx, pipeline.QueryOptions{Question: "制度约束", BookIDs: []string{previewBook.BookID}})
 		u55 := prov.lastUserPrompt()
 		prov.respond = nil
-		reHits55, _ := svc.Search(ctx, storage.SearchQuery{Query: "制度约束", BookIDs: []string{previewBook.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		reHits55, _ := svc.Search(ctx, storage.SearchQuery{Query: "制度约束", BookIDs: []string{previewBook.BookID}, Limit: 5})
 		l1Re := reErr == nil && len(reHits55) > 0
 		l2Re := qErr55 == nil && strings.Contains(u55, "制度约束")
 		l3Re := qErr55 == nil && qRes55 != nil && len(qRes55.QueryRefs) >= 1
@@ -969,7 +960,7 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 	// ---- Group 6: 范围内证据不足与谱系未证实 (5 cases) ----
 	{
 		// 6.1: Out-of-corpus topic returns 0 hits and Query produces no visible evidence or qref
-		qHits, qSearchErr := svc.Search(ctx, storage.SearchQuery{Query: "量子计算芯片架构", Mode: storage.SearchLexical})
+		qHits, qSearchErr := svc.Search(ctx, storage.SearchQuery{Query: "量子计算芯片架构"})
 		l0Zero := qSearchErr == nil
 		l1Zero := len(qHits) == 0
 		allLitmusBooks := []string{alphaT1.BookID, alphaT2.BookID, alphaT3.BookID, beta.BookID, cold.BookID, previewBook.BookID, epubBook.BookID}
@@ -992,13 +983,13 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 				return &llm.ChatResponse{Content: "越界引用[^a_litmus_1]。", Model: "litmus", FinishReason: "stop"}, nil
 			},
 		}
-		resOut, _ := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agOut, nil).Run(ctx, agent.RunRequest{
+		resOut, _ := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, agOut, nil).Run(ctx, agent.RunRequest{
 			Question: "契约是什么？",
 			BookIDs:  []string{previewBook.BookID},
 		})
 		unkRes, unkErr := eng.Query(ctx, pipeline.QueryOptions{Question: "自由是什么？", BookIDs: []string{"b_nonexistent"}})
 		outSecs, _ := svc.Meta.ListSections(ctx, previewBook.BookID, previewBook.RevisionID)
-		outHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "契约", BookIDs: []string{previewBook.BookID}, Mode: storage.SearchLexical, Limit: 5})
+		outHits, _ := svc.Search(ctx, storage.SearchQuery{Query: "契约", BookIDs: []string{previewBook.BookID}, Limit: 5})
 		outToolText := litmusToolText(agOut.requests)
 		l0Out := len(outSecs) >= 2
 		l1Out := len(outHits) > 0
@@ -1016,13 +1007,13 @@ func TestBookLitmusSuite30Cases(t *testing.T) {
 				return &llm.ChatResponse{Content: "直接凭空作答。", Model: "litmus", FinishReason: "stop"}, nil
 			},
 		}
-		resZero1, _ := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agZero1, nil).Run(ctx, agent.RunRequest{Question: "未知问题", MaxSteps: 2})
+		resZero1, _ := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, agZero1, nil).Run(ctx, agent.RunRequest{Question: "未知问题", MaxSteps: 2})
 		agZero2 := &litmusAgentProvider{
 			step: func(callIdx int, req llm.ChatRequest) (*llm.ChatResponse, error) {
 				return &llm.ChatResponse{Content: "追问轮也直接作答。", Model: "litmus", FinishReason: "stop"}, nil
 			},
 		}
-		resZero2, _ := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, agZero2, nil).Run(ctx, agent.RunRequest{
+		resZero2, _ := agent.NewRunner(svc.Lib, svc.Meta, svc.Lexical, agZero2, nil).Run(ctx, agent.RunRequest{
 			Question: "继续追问",
 			MaxSteps: 2,
 			History:  []agent.HistoryTurn{{Role: "user", Content: "上轮问题"}, {Role: "assistant", Content: "上轮回答"}},

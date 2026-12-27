@@ -9,7 +9,6 @@ import (
 
 	"github.com/Lan-zk/ardea/internal/anchor"
 	"github.com/Lan-zk/ardea/internal/model"
-	"github.com/Lan-zk/ardea/internal/storage"
 	"github.com/Lan-zk/ardea/internal/storage/sqlite"
 )
 
@@ -151,27 +150,7 @@ func TestResolveSectionBlockMatchPreservesSectionAndMatchKind(t *testing.T) {
 	}
 }
 
-type testVectorIndex struct {
-	present map[string]bool
-	meta    storage.VectorSpaceMeta
-}
-
-func (v *testVectorIndex) Close() error                                      { return nil }
-func (v *testVectorIndex) Upsert(string, []float32, map[string]string) error { return nil }
-func (v *testVectorIndex) DeleteByBook(string) error                         { return nil }
-func (v *testVectorIndex) Search([]float32, int, []string) ([]storage.SearchHit, error) {
-	return nil, nil
-}
-func (v *testVectorIndex) Save() error                         { return nil }
-func (v *testVectorIndex) Len() int                            { return len(v.present) }
-func (v *testVectorIndex) Has(id string) bool                  { return v.present[id] }
-func (v *testVectorIndex) Provenance() storage.VectorSpaceMeta { return v.meta }
-func (v *testVectorIndex) SetProvenance(m storage.VectorSpaceMeta) error {
-	v.meta = m
-	return nil
-}
-
-func TestBookCoverageExcludesNonContentSectionsAndVectorHonesty(t *testing.T) {
+func TestBookCoverageExcludesNonContentSectionsAndLexicalCardHonesty(t *testing.T) {
 	ctx := context.Background()
 	st, err := sqlite.Open(filepath.Join(t.TempDir(), "meta.sqlite"))
 	if err != nil {
@@ -208,8 +187,7 @@ func TestBookCoverageExcludesNonContentSectionsAndVectorHonesty(t *testing.T) {
 	cardsOne := []model.SectionCard{{BookID: "bk1", SectionID: "s1"}}
 	cardsBoth := []model.SectionCard{{BookID: "bk1", SectionID: "s1"}, {BookID: "bk1", SectionID: "s2"}}
 
-	// Card-only (no vector index): denominator excludes 3 skipped non-content sections,
-	// and vector state is explicitly unknown rather than inferred from card counts.
+	// Full cards: denominator excludes 3 skipped non-content sections.
 	cov := BuildBookChannelCoverage(ctx, st, cardsBoth, []string{"bk1"}, true)
 	if len(cov) != 1 {
 		t.Fatalf("coverage len = %d", len(cov))
@@ -221,90 +199,35 @@ func TestBookCoverageExcludesNonContentSectionsAndVectorHonesty(t *testing.T) {
 	if it.ParsedSections != 2 || it.LexicalIndexed != 2 || it.InterpretedSections != 2 {
 		t.Fatalf("parsed/lexical/interpreted = %d/%d/%d", it.ParsedSections, it.LexicalIndexed, it.InterpretedSections)
 	}
-	if it.VectorKnown || it.VectorIndexed != 0 {
-		t.Fatalf("card-only coverage must not claim known vectors: %+v", it)
-	}
-	if strings.Contains(it.Channel, "语义+词法（向量") && !strings.Contains(it.Channel, "向量未核验") {
-		t.Fatalf("card-only channel falsely claims vector readiness: %q", it.Channel)
+	if it.Channel != "词法+卡片" {
+		t.Fatalf("full-card channel = %q", it.Channel)
 	}
 	text := FormatCoverageSummary(cov, true)
-	if !strings.Contains(text, "已抽取 2/2 节（跳过非正文 3 节）") || !strings.Contains(text, "向量未核验") {
-		t.Fatalf("summary not honest about skipped sections/vector: %q", text)
+	if !strings.Contains(text, "已抽取 2/2 节（跳过非正文 3 节）") || !strings.Contains(text, "卡片 2/2 节") || strings.Contains(text, "向量") {
+		t.Fatalf("summary = %q", text)
 	}
 
-	// Vector-backed: only s1 is actually present in the vector index even though both
-	// eligible sections have cards. VectorIndexed must reflect the vector index, not cards.
-	vec := &testVectorIndex{present: map[string]bool{"s1": true, "s3": true, "s4": true}}
-	covVec := BuildBookChannelCoverageWithVector(ctx, st, vec, cardsBoth, []string{"bk1"}, true)
-	if len(covVec) != 1 {
-		t.Fatalf("vector coverage len = %d", len(covVec))
+	// Partial cards: lexical stays full, card coverage is disclosed as partial.
+	covPartial := BuildBookChannelCoverage(ctx, st, cardsOne, []string{"bk1"}, true)
+	if len(covPartial) != 1 || covPartial[0].InterpretedSections != 1 || covPartial[0].EligibleSections != 2 {
+		t.Fatalf("partial coverage = %+v", covPartial)
 	}
-	itVec := covVec[0]
-	if !itVec.VectorKnown || itVec.VectorIndexed != 1 || itVec.EligibleSections != 2 {
-		t.Fatalf("vector coverage = %+v (skipped sections or cards must not count as vectors)", itVec)
+	if !strings.Contains(covPartial[0].Channel, "部分卡片+全词法") {
+		t.Fatalf("partial channel = %q", covPartial[0].Channel)
 	}
-	if !strings.Contains(itVec.Channel, "部分语义+全词法（向量 1/2 节）") {
-		t.Fatalf("vector channel = %q", itVec.Channel)
-	}
-	vecText := FormatCoverageSummary(covVec, true)
-	if !strings.Contains(vecText, "向量 1/2 节") || strings.Contains(vecText, "向量未核验") {
-		t.Fatalf("vector summary = %q", vecText)
+	partialText := FormatCoverageSummary(covPartial, true)
+	if !strings.Contains(partialText, "已抽取 1/2 节（跳过非正文 3 节）") || !strings.Contains(partialText, "抽样") {
+		t.Fatalf("partial summary = %q", partialText)
 	}
 
-	// A vector index missing both eligible sections must not be reported as semantic.
-	emptyVec := &testVectorIndex{present: map[string]bool{"s3": true}}
-	covEmpty := BuildBookChannelCoverageWithVector(ctx, st, emptyVec, cardsOne, []string{"bk1"}, true)
-	if len(covEmpty) != 1 || !covEmpty[0].VectorKnown || covEmpty[0].VectorIndexed != 0 {
-		t.Fatalf("empty vector coverage = %+v", covEmpty)
-	}
-	if !strings.Contains(covEmpty[0].Channel, "有卡片但无向量索引") {
-		t.Fatalf("empty vector channel = %q", covEmpty[0].Channel)
+	// No cards: lexical only.
+	covNone := BuildBookChannelCoverage(ctx, st, nil, []string{"bk1"}, true)
+	if len(covNone) != 1 || covNone[0].Channel != "仅词法（未构建卡片）" {
+		t.Fatalf("no-card coverage = %+v", covNone)
 	}
 
-	// Nil vector behaves like card-only BuildBookChannelCoverage.
-	covNil := BuildBookChannelCoverageWithVector(ctx, st, nil, cardsOne, []string{"bk1"}, true)
-	if len(covNil) != 1 || covNil[0].VectorKnown || covNil[0].InterpretedSections != 1 || covNil[0].EligibleSections != 2 {
-		t.Fatalf("nil-vector coverage = %+v", covNil)
-	}
-	nilText := FormatCoverageSummary(covNil, true)
-	if !strings.Contains(nilText, "已抽取 1/2 节（跳过非正文 3 节）") || !strings.Contains(nilText, "抽样") {
-		t.Fatalf("nil-vector summary = %q", nilText)
-	}
-}
-
-func TestFilterSemanticEligibleBooksUnknownIDSkipsSemanticSearch(t *testing.T) {
-	ctx := context.Background()
-	st, err := sqlite.Open(filepath.Join(t.TempDir(), "meta.sqlite"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer st.Close()
-
-	doc := &model.CanonicalDocument{
-		Book:     model.Book{BookID: "bk1", Title: "政治哲学", ActiveRevID: "r1"},
-		Revision: model.Revision{RevisionID: "r1", BookID: "bk1"},
-		Sections: []model.Section{{SectionID: "s1", BookID: "bk1", RevisionID: "r1", Seq: 1, Title: "第一章", BlockIDs: []string{"b1"}}},
-		Blocks:   []model.Block{{BlockID: "b1", BookID: "bk1", RevisionID: "r1", SectionID: "s1", Seq: 1, Kind: model.BlockParagraph, RawText: "正文"}},
-	}
-	if err := st.UpsertDocument(ctx, doc); err != nil {
-		t.Fatal(err)
-	}
-
-	elig, idxCnt, err := FilterSemanticEligibleBooks(ctx, st, []string{"b_nonexistent"}, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if idxCnt != 0 || len(elig) != 0 {
-		t.Fatalf("expected empty eligible and idxCnt=0, got elig=%v idxCnt=%d", elig, idxCnt)
-	}
-	if !ShouldSkipSemanticSearch(true, elig, idxCnt) {
-		t.Fatal("expected ShouldSkipSemanticSearch=true when restricted scope matches no books")
-	}
-	eligUnres, idxUnres, err := FilterSemanticEligibleBooks(ctx, st, nil, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if eligUnres != nil || ShouldSkipSemanticSearch(false, eligUnres, idxUnres) {
-		t.Fatalf("expected unrestricted non-index_only library to allow semantic search, got elig=%v idx=%d", eligUnres, idxUnres)
+	// index_only books report lexical-only regardless of cards.
+	if got := coverageChannel(true, 5, 2, 2); got != "仅词法（index_only）" {
+		t.Fatalf("index_only channel = %q", got)
 	}
 }

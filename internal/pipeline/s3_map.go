@@ -125,7 +125,146 @@ func ClusterLouvain(ids []string, edges []model.Link) [][][]string {
 	}
 }
 
-func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concepts []model.Concept, vectors map[string][]float32) (*MapTree, error) {
+func loadHumanTaxonomyRelations(lib *library.Library) []model.ConceptRelation {
+	if lib == nil {
+		return nil
+	}
+	rels := lib.GetTaxonomy().Relations
+	if len(rels) == 0 {
+		if tax, err := library.LoadCurationTaxonomy(filepath.Join(lib.Root, "curation")); err == nil {
+			rels = tax.Relations
+		}
+	}
+	var out []model.ConceptRelation
+	for _, r := range rels {
+		src := strings.ToLower(strings.TrimSpace(r.Source))
+		if src == "" || src == model.TagSourceHuman {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func buildStructuralAffinityEdges(
+	ids []string,
+	concepts []model.Concept,
+	conceptSecondaryTags map[string]map[string]bool,
+	humanRelations []model.ConceptRelation,
+	existing map[[2]string]*model.Link,
+) []model.Link {
+	present := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		present[id] = true
+	}
+	foldedLookup := map[string]string{}
+	for _, c := range concepts {
+		if !present[c.ConceptID] {
+			continue
+		}
+		for _, s := range append([]string{c.ConceptID, c.Canonical}, c.Aliases...) {
+			if fk := fold(s); fk != "" {
+				if _, ok := foldedLookup[fk]; !ok {
+					foldedLookup[fk] = c.ConceptID
+				}
+			}
+		}
+	}
+	resolveConcept := func(term string) string {
+		term = strings.TrimSpace(term)
+		if term == "" {
+			return ""
+		}
+		if present[term] {
+			return term
+		}
+		return foldedLookup[fold(term)]
+	}
+
+	// Candidate structural affinity pairs scored by specificity (human SKOS > shared secondary tags).
+	pairScore := map[[2]string]int{}
+	addCandidate := func(a, c string, bonus int) {
+		if a == "" || c == "" || a == c || !present[a] || !present[c] {
+			return
+		}
+		if a > c {
+			a, c = c, a
+		}
+		key := [2]string{a, c}
+		if existing[key] != nil {
+			return
+		}
+		pairScore[key] += bonus
+	}
+
+	for _, rel := range humanRelations {
+		subj := resolveConcept(rel.Subject)
+		if subj == "" {
+			continue
+		}
+		for _, target := range append(append(slices.Clone(rel.Broader), rel.Narrower...), rel.Related...) {
+			if tid := resolveConcept(target); tid != "" {
+				addCandidate(subj, tid, 10)
+			}
+		}
+	}
+
+	tagMembers := map[string][]string{}
+	for cid, tags := range conceptSecondaryTags {
+		if !present[cid] {
+			continue
+		}
+		for tag := range tags {
+			tagMembers[tag] = append(tagMembers[tag], cid)
+		}
+	}
+	for _, tag := range slices.Sorted(maps.Keys(tagMembers)) {
+		members := tagMembers[tag]
+		if len(members) < 2 {
+			continue
+		}
+		slices.Sort(members)
+		for i := 0; i < len(members); i++ {
+			for j := i + 1; j < len(members); j++ {
+				addCandidate(members[i], members[j], 1)
+			}
+		}
+	}
+
+	if len(pairScore) == 0 {
+		return nil
+	}
+
+	pairs := slices.SortedFunc(maps.Keys(pairScore), func(a, c [2]string) int {
+		if diff := pairScore[c] - pairScore[a]; diff != 0 {
+			return diff
+		}
+		if a[0] != c[0] {
+			return strings.Compare(a[0], c[0])
+		}
+		return strings.Compare(a[1], c[1])
+	})
+
+	const maxAffinityPerConcept = 5
+	const affinityWeight = 0.25
+	degree := map[string]int{}
+	var out []model.Link
+	for _, p := range pairs {
+		if degree[p[0]] >= maxAffinityPerConcept || degree[p[1]] >= maxAffinityPerConcept {
+			continue
+		}
+		degree[p[0]]++
+		degree[p[1]]++
+		out = append(out, model.Link{
+			SourceSlug: p[0],
+			TargetSlug: p[1],
+			Weight:     affinityWeight,
+			Kind:       "affinity",
+		})
+	}
+	return out
+}
+
+func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concepts []model.Concept) (*MapTree, error) {
 	cards = slices.Clone(cards)
 	slices.SortFunc(cards, func(a, c model.SectionCard) int {
 		return strings.Compare(a.CardID, c.CardID)
@@ -147,6 +286,7 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 	frequency := map[string]int{}
 	summary := map[string]string{}
 	conceptTagBooks := map[string]map[string]map[string]bool{}
+	conceptSecondaryTags := map[string]map[string]bool{}
 	for _, card := range cards {
 		ids := cardConceptsWithRulesAndSplits(card, lookup, rules, b.surfaceSplits[card.BookID])
 		if len(ids) > 0 {
@@ -156,7 +296,9 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 		if workKey == "" {
 			workKey = card.BookID
 		}
-		tags := classes[card.BookID].Tags
+		cls := classes[card.BookID]
+		tags := cls.Tags
+		nonAITags := cls.TagSource != model.TagSourceAISuggested
 		for i, a := range ids {
 			frequency[a]++
 			if summary[a] == "" {
@@ -170,6 +312,15 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 					conceptTagBooks[a][tag] = map[string]bool{}
 				}
 				conceptTagBooks[a][tag][card.BookID] = true
+				if nonAITags {
+					normTag := strings.ToLower(strings.TrimSpace(tag))
+					if idx := strings.Index(normTag, "/"); idx > 0 && idx < len(normTag)-1 {
+						if conceptSecondaryTags[a] == nil {
+							conceptSecondaryTags[a] = map[string]bool{}
+						}
+						conceptSecondaryTags[a][normTag] = true
+					}
+				}
 			}
 			for _, other := range ids[i+1:] {
 				x, y := a, other
@@ -187,11 +338,17 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 			}
 		}
 	}
-	ids := slices.Sorted(maps.Keys(vectors))
-	names := map[string]string{}
+	present := make(map[string]bool, len(concepts))
+	names := make(map[string]string, len(concepts))
 	for _, c := range concepts {
+		if c.ConceptID == "" {
+			continue
+		}
+		present[c.ConceptID] = true
 		names[c.ConceptID] = c.Canonical
 	}
+	ids := slices.Sorted(maps.Keys(present))
+
 	edgeMap := map[[2]string]*model.Link{}
 	for pair, byWork := range workCounts {
 		sat := 0
@@ -202,55 +359,40 @@ func (b *build) createMap(ctx context.Context, cards []model.SectionCard, concep
 			continue
 		}
 		a, c := pair[0], pair[1]
-		if _, ok := vectors[a]; !ok {
-			continue
-		}
-		if _, ok := vectors[c]; !ok {
+		if !present[a] || !present[c] {
 			continue
 		}
 		edgeMap[pair] = &model.Link{SourceSlug: a, TargetSlug: c, Weight: min(float64(sat)/6.0, 1.0), Kind: "cooccur"}
 	}
-	idVecs := make([][]float32, len(ids))
-	for i, id := range ids {
-		idVecs[i] = vectors[id]
+	for _, aff := range buildStructuralAffinityEdges(ids, concepts, conceptSecondaryTags, loadHumanTaxonomyRelations(b.Lib), edgeMap) {
+		key := [2]string{aff.SourceSlug, aff.TargetSlug}
+		affCopy := aff
+		edgeMap[key] = &affCopy
 	}
-	neighbors, err := topKNeighbors(ctx, ids, idVecs, 8, 0.78)
-	if err != nil {
-		return nil, err
-	}
-	seenSemantic := map[[2]string]bool{}
-	for _, a := range ids {
-		for _, h := range neighbors[a] {
-			x, y := a, h.ID
-			if x == y {
-				continue
-			}
-			if x > y {
-				x, y = y, x
-			}
-			key := [2]string{x, y}
-			if seenSemantic[key] {
-				continue
-			}
-			seenSemantic[key] = true
-			if existing, ok := edgeMap[key]; ok {
-				existing.Weight += h.Sim
-			} else {
-				edgeMap[key] = &model.Link{SourceSlug: x, TargetSlug: y, Weight: h.Sim, Kind: "semantic"}
-			}
+	for _, key := range slices.SortedFunc(maps.Keys(edgeMap), func(a, c [2]string) int {
+		if a[0] != c[0] {
+			return strings.Compare(a[0], c[0])
 		}
-	}
-	for _, key := range slices.SortedFunc(maps.Keys(edgeMap), func(a, b [2]string) int {
-		if a[0] != b[0] {
-			return strings.Compare(a[0], b[0])
-		}
-		return strings.Compare(a[1], b[1])
+		return strings.Compare(a[1], c[1])
 	}) {
 		tree.Edges = append(tree.Edges, *edgeMap[key])
 	}
+
+	conceptAllTags := map[string]map[string]bool{}
+	for cid, byTag := range conceptTagBooks {
+		for tag, books := range byTag {
+			if len(books) > 0 {
+				if conceptAllTags[cid] == nil {
+					conceptAllTags[cid] = map[string]bool{}
+				}
+				conceptAllTags[cid][strings.ToLower(strings.TrimSpace(tag))] = true
+			}
+		}
+	}
+
 	levels := ClusterLouvain(ids, tree.Edges)
 	subgroups := levels[max(0, len(levels)-2)]
-	topGroups := mergeOrphanClusters(levels[len(levels)-1], vectors, frequency, summary)
+	topGroups := b.mergeOrphanClusters(ctx, levels[len(levels)-1], names, frequency, summary, conceptAllTags)
 	var priorTopics []TopicCluster
 	for _, p := range []string{b.mapPath(), b.mapPath() + ".stale"} {
 		if rawMap, mErr := os.ReadFile(p); mErr == nil {
@@ -736,34 +878,70 @@ func isInvalidTopicTitle(title string) bool {
 	return t == "" || strings.HasPrefix(t, "无法") || strings.Contains(t, "缺少聚类数据") || strings.Contains(t, "输入内容")
 }
 
-func meanCentroid(ids []string, vectors map[string][]float32) []float32 {
-	var sum []float64
-	count := 0
-	for _, id := range ids {
-		v := vectors[id]
-		if len(v) == 0 {
+func fallbackClusterForOrphan(orphan []string, keep [][]string, conceptTags map[string]map[string]bool) int {
+	if len(keep) == 0 {
+		return -1
+	}
+	orphanTags := map[string]bool{}
+	orphanTops := map[string]bool{}
+	for _, cid := range orphan {
+		for tag := range conceptTags[cid] {
+			orphanTags[tag] = true
+			if top := tagTop(tag); top != "" {
+				orphanTops[top] = true
+			}
+		}
+	}
+	bestIdx := -1
+	bestScore := 0
+	largestIdx := 0
+	for i, k := range keep {
+		if len(k) > len(keep[largestIdx]) {
+			largestIdx = i
+		}
+		if len(orphanTags) == 0 {
 			continue
 		}
-		if sum == nil {
-			sum = make([]float64, len(v))
+		clusterTags := map[string]bool{}
+		clusterTops := map[string]bool{}
+		for _, cid := range k {
+			for tag := range conceptTags[cid] {
+				clusterTags[tag] = true
+				if top := tagTop(tag); top != "" {
+					clusterTops[top] = true
+				}
+			}
 		}
-		for i := 0; i < len(sum) && i < len(v); i++ {
-			sum[i] += float64(v[i])
+		score := 0
+		for tag := range orphanTags {
+			if clusterTags[tag] {
+				score += 3
+			}
 		}
-		count++
+		for top := range orphanTops {
+			if clusterTops[top] {
+				score++
+			}
+		}
+		if score > bestScore || (score > 0 && score == bestScore && (bestIdx < 0 || len(k) > len(keep[bestIdx]))) {
+			bestScore = score
+			bestIdx = i
+		}
 	}
-	if count == 0 || len(sum) == 0 {
-		return nil
+	if bestIdx >= 0 {
+		return bestIdx
 	}
-	out := make([]float32, len(sum))
-	inv := 1.0 / float64(count)
-	for i, s := range sum {
-		out[i] = float32(s * inv)
-	}
-	return out
+	return largestIdx
 }
 
-func mergeOrphanClusters(groups [][]string, vectors map[string][]float32, frequency map[string]int, summary map[string]string) [][]string {
+func (b *build) mergeOrphanClusters(
+	ctx context.Context,
+	groups [][]string,
+	names map[string]string,
+	frequency map[string]int,
+	summary map[string]string,
+	conceptTags map[string]map[string]bool,
+) [][]string {
 	var sorted [][]string
 	for _, g := range groups {
 		if len(g) == 0 {
@@ -776,11 +954,11 @@ func mergeOrphanClusters(groups [][]string, vectors map[string][]float32, freque
 	if len(sorted) <= 1 {
 		return sorted
 	}
-	slices.SortFunc(sorted, func(a, b []string) int {
-		if diff := len(b) - len(a); diff != 0 {
+	slices.SortFunc(sorted, func(a, c []string) int {
+		if diff := len(c) - len(a); diff != 0 {
 			return diff
 		}
-		return strings.Compare(a[0], b[0])
+		return strings.Compare(a[0], c[0])
 	})
 
 	isOrphan := func(g []string) bool {
@@ -803,43 +981,138 @@ func mergeOrphanClusters(groups [][]string, vectors map[string][]float32, freque
 			keep = append(keep, g)
 		}
 	}
-	if len(keep) == 0 {
-		// All clusters were singletons/empty; keep the first as the anchor and fold the rest if any.
+	if len(keep) == 0 || len(orphans) == 0 {
 		return sorted
 	}
-	centroids := make([][]float32, len(keep))
-	for i, k := range keep {
-		centroids[i] = meanCentroid(k, vectors)
-	}
-	for _, o := range orphans {
-		oc := meanCentroid(o, vectors)
-		bestIdx := -1
-		bestSim := -2.0
-		largestIdx := 0
-		for i, kc := range centroids {
-			if len(keep[i]) > len(keep[largestIdx]) {
-				largestIdx = i
+
+	baseCount := len(keep)
+	assigned := make([]int, len(orphans))
+	decided := make([]bool, len(orphans))
+
+	if b != nil && b.Provider != nil && b.Lib != nil {
+		type clusterBrief struct {
+			Idx      int      `json:"idx"`
+			Concepts []string `json:"concepts"`
+			Tags     []string `json:"tags,omitempty"`
+		}
+		type orphanBrief struct {
+			OrphanIdx int      `json:"orphan_idx"`
+			Concepts  []string `json:"concepts"`
+			Summary   string   `json:"summary,omitempty"`
+			Tags      []string `json:"tags,omitempty"`
+		}
+		clustersPayload := make([]clusterBrief, len(keep))
+		for i, k := range keep {
+			var rep []string
+			tagSet := map[string]bool{}
+			for _, cid := range k {
+				label := names[cid]
+				if label == "" {
+					label = cid
+				}
+				if len(rep) < 8 {
+					rep = append(rep, label)
+				}
+				for t := range conceptTags[cid] {
+					tagSet[t] = true
+				}
 			}
-			if len(oc) > 0 && len(kc) > 0 {
-				sim := cosine(oc, kc)
-				if sim >= 0.50 && (sim > bestSim || (sim == bestSim && len(keep[i]) > len(keep[bestIdx]))) {
-					bestSim = sim
-					bestIdx = i
+			clustersPayload[i] = clusterBrief{
+				Idx:      i,
+				Concepts: rep,
+				Tags:     slices.Sorted(maps.Keys(tagSet)),
+			}
+		}
+		orphansPayload := make([]orphanBrief, len(orphans))
+		for i, o := range orphans {
+			var rep []string
+			var sum string
+			tagSet := map[string]bool{}
+			for _, cid := range o {
+				label := names[cid]
+				if label == "" {
+					label = cid
+				}
+				rep = append(rep, label)
+				if sum == "" && strings.TrimSpace(summary[cid]) != "" {
+					sum = strings.TrimSpace(summary[cid])
+				}
+				for t := range conceptTags[cid] {
+					tagSet[t] = true
+				}
+			}
+			orphansPayload[i] = orphanBrief{
+				OrphanIdx: i,
+				Concepts:  rep,
+				Summary:   sum,
+				Tags:      slices.Sorted(maps.Keys(tagSet)),
+			}
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"clusters": clustersPayload,
+			"orphans":  orphansPayload,
+		})
+		orphanSchema := map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"assignments": map[string]any{
+					"type": "array",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"orphan_idx":         map[string]any{"type": "integer"},
+							"target_cluster_idx": map[string]any{"type": "integer"},
+						},
+						"required": []string{"orphan_idx", "target_cluster_idx"},
+					},
+				},
+			},
+			"required": []string{"assignments"},
+		}
+		var resp struct {
+			Assignments []struct {
+				OrphanIdx        int `json:"orphan_idx"`
+				TargetClusterIdx int `json:"target_cluster_idx"`
+			} `json:"assignments"`
+		}
+		formatInstr := `将每个孤立概念簇（orphans）归入语义最契合的目标主题簇 idx（0..N-1）；若某孤立概念属于完全独立的主题，则将 target_cluster_idx 设为 -1 保留独立主题。JSON: {"assignments":[{"orphan_idx":0,"target_cluster_idx":0}]}`
+		if _, err := b.chatWithRole(ctx, roleFast, "s3_name.md", formatInstr, string(payload), orphanSchema, &resp); err == nil {
+			for _, a := range resp.Assignments {
+				if a.OrphanIdx < 0 || a.OrphanIdx >= len(orphans) || decided[a.OrphanIdx] {
+					continue
+				}
+				if a.TargetClusterIdx == -1 || (a.TargetClusterIdx >= 0 && a.TargetClusterIdx < baseCount) {
+					assigned[a.OrphanIdx] = a.TargetClusterIdx
+					decided[a.OrphanIdx] = true
 				}
 			}
 		}
-		if bestIdx < 0 {
-			bestIdx = largestIdx
-		}
-		keep[bestIdx] = append(keep[bestIdx], o...)
-		slices.Sort(keep[bestIdx])
-		centroids[bestIdx] = meanCentroid(keep[bestIdx], vectors)
 	}
-	slices.SortFunc(keep, func(a, b []string) int {
-		if diff := len(b) - len(a); diff != 0 {
+
+	var standalone [][]string
+	for i, o := range orphans {
+		target := -2
+		if decided[i] {
+			target = assigned[i]
+		} else {
+			target = fallbackClusterForOrphan(o, keep[:baseCount], conceptTags)
+		}
+		if target == -1 {
+			standalone = append(standalone, slices.Clone(o))
+			continue
+		}
+		if target < 0 || target >= baseCount {
+			target = fallbackClusterForOrphan(o, keep[:baseCount], conceptTags)
+		}
+		keep[target] = append(keep[target], o...)
+		slices.Sort(keep[target])
+	}
+	keep = append(keep, standalone...)
+	slices.SortFunc(keep, func(a, c []string) int {
+		if diff := len(c) - len(a); diff != 0 {
 			return diff
 		}
-		return strings.Compare(a[0], b[0])
+		return strings.Compare(a[0], c[0])
 	})
 	return keep
 }

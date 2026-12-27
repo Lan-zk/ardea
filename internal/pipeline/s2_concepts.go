@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"math"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -17,7 +16,6 @@ import (
 
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
-	"github.com/Lan-zk/ardea/internal/storage/hnsw"
 )
 
 func fold(s string) string {
@@ -67,18 +65,15 @@ func (g groups) join(a, b string) {
 	}
 }
 
-func cosine(a, b []float32) float64 {
-	var dot, x, y float64
-	for i, v := range a {
-		p, q := float64(v), float64(b[i])
-		dot += p * q
-		x += p * p
-		y += q * q
+func kindGroup(k string) string {
+	switch strings.ToLower(strings.TrimSpace(k)) {
+	case "", "concept", "term", "event":
+		return "concept"
+	case "org", "organization":
+		return "org"
+	default:
+		return strings.ToLower(strings.TrimSpace(k))
 	}
-	if x*y == 0 {
-		return 0
-	}
-	return dot / math.Sqrt(x*y)
 }
 
 func sameKindCompatible(k1, k2 string) bool {
@@ -87,24 +82,16 @@ func sameKindCompatible(k1, k2 string) bool {
 	if a == "" || b == "" || a == b {
 		return true
 	}
-	group := func(k string) string {
-		switch k {
-		case "concept", "term", "event":
-			return "concept"
-		case "org", "organization":
-			return "org"
-		default:
-			return k
-		}
-	}
-	return group(a) == group(b)
+	return kindGroup(a) == kindGroup(b)
 }
 
 type candidate struct {
-	A        string `json:"a"`
-	B        string `json:"b"`
-	ContextA string `json:"context_a"`
-	ContextB string `json:"context_b"`
+	A        string   `json:"a"`
+	B        string   `json:"b"`
+	ContextA string   `json:"context_a"`
+	ContextB string   `json:"context_b"`
+	TagsA    []string `json:"tags_a,omitempty"`
+	TagsB    []string `json:"tags_b,omitempty"`
 }
 
 var (
@@ -143,7 +130,7 @@ func hasHan(s string) bool {
 	return strings.IndexFunc(s, func(r rune) bool { return unicode.Is(unicode.Han, r) }) >= 0
 }
 
-// Parentheses nominate candidates even when the two scripts share no vector features.
+// Parentheses nominate candidates across scripts via inline parenthetical forms.
 func bilingualPairs(docs []*model.CanonicalDocument, cards []model.SectionCard, kinds map[string]string, g groups) map[[2]string]bool {
 	pairs := map[[2]string]bool{}
 	scan := func(text string) {
@@ -193,14 +180,14 @@ func bilingualPairs(docs []*model.CanonicalDocument, cards []model.SectionCard, 
 }
 
 type mentionOccurrence struct {
-	surface string
-	bookID  string
-	kind    string
-	summary string
-	context string
+	surface      string
+	bookID       string
+	kind         string
+	canonicalKey string
+	aliases      []string
+	summary      string
+	context      string
 }
-
-const crossDomainContextMaxSim = 0.70
 
 func tagTop(tag string) string {
 	tag = strings.TrimSpace(tag)
@@ -248,8 +235,8 @@ func domainQualifier(tags []string) string {
 }
 
 // detectDomainSplits splits same-surface concepts mentioned by books from
-// completely disjoint tag domains when their surrounding card contexts are
-// semantically far apart. Each sense gets a domain-qualified canonical name.
+// completely disjoint tag domains when a batched Fast Chat LLM adjudication
+// decides that domain groups carry distinct senses.
 func (b *build) detectDomainSplits(ctx context.Context, occs []mentionOccurrence, classes map[string]model.BookClassification) (map[string]map[string]string, error) {
 	bySurfaceBook := map[string]map[string][]string{}
 	for _, o := range occs {
@@ -257,8 +244,12 @@ func (b *build) detectDomainSplits(ctx context.Context, occs []mentionOccurrence
 			bySurfaceBook[o.surface] = map[string][]string{}
 		}
 		list := bySurfaceBook[o.surface][o.bookID]
-		if len(list) < 3 && !slices.Contains(list, o.context) {
-			bySurfaceBook[o.surface][o.bookID] = append(list, o.context)
+		text := strings.TrimSpace(o.summary)
+		if text == "" {
+			text = strings.TrimSpace(o.context)
+		}
+		if text != "" && len(list) < 3 && !slices.Contains(list, text) {
+			bySurfaceBook[o.surface][o.bookID] = append(list, text)
 		}
 	}
 	var surfaces []string
@@ -284,24 +275,23 @@ func (b *build) detectDomainSplits(ctx context.Context, occs []mentionOccurrence
 		return nil, nil
 	}
 	slices.Sort(surfaces)
-	type ctxKey struct{ surface, book string }
-	var keys []ctxKey
-	var texts []string
-	for _, s := range surfaces {
-		for _, bookID := range slices.Sorted(maps.Keys(bySurfaceBook[s])) {
-			keys = append(keys, ctxKey{s, bookID})
-			texts = append(texts, s+"\n"+strings.Join(bySurfaceBook[s][bookID], "\n"))
-		}
+
+	type domainBookEntry struct {
+		BookID    string   `json:"book_id"`
+		Tags      []string `json:"tags"`
+		Summaries []string `json:"summaries"`
 	}
-	vecs, err := b.embed(ctx, texts)
-	if err != nil {
-		return nil, err
+	type domainGroupEntry struct {
+		Domain string            `json:"domain"`
+		Books  []domainBookEntry `json:"books"`
 	}
-	vecByKey := make(map[ctxKey][]float32, len(keys))
-	for i, k := range keys {
-		vecByKey[k] = vecs[i]
+	type surfacePayload struct {
+		Surface string             `json:"surface"`
+		Domains []domainGroupEntry `json:"domains"`
 	}
-	splits := map[string]map[string]string{}
+
+	surfaceBooksByDomain := map[string]map[string][]string{}
+	var payload []surfacePayload
 	for _, s := range surfaces {
 		ids := slices.Sorted(maps.Keys(bySurfaceBook[s]))
 		parent := make([]int, len(ids))
@@ -324,26 +314,21 @@ func (b *build) detectDomainSplits(ctx context.Context, occs []mentionOccurrence
 		}
 		for i := 0; i < len(ids); i++ {
 			for j := i + 1; j < len(ids); j++ {
-				ti, tj := classes[ids[i]].Tags, classes[ids[j]].Tags
-				if !tagsDomainDisjoint(ti, tj) {
-					union(i, j)
-					continue
-				}
-				if cosine(vecByKey[ctxKey{s, ids[i]}], vecByKey[ctxKey{s, ids[j]}]) >= crossDomainContextMaxSim {
+				if !tagsDomainDisjoint(classes[ids[i]].Tags, classes[ids[j]].Tags) {
 					union(i, j)
 				}
 			}
 		}
-		groups := map[int][]int{}
+		compMembers := map[int][]int{}
 		for i := range ids {
-			root := find(i)
-			groups[root] = append(groups[root], i)
+			r := find(i)
+			compMembers[r] = append(compMembers[r], i)
 		}
-		if len(groups) <= 1 {
+		if len(compMembers) <= 1 {
 			continue
 		}
-		qualifiers := map[int]string{}
-		for root, members := range groups {
+		byDom := map[string][]string{}
+		for _, members := range compMembers {
 			var tags []string
 			for _, idx := range members {
 				tags = append(tags, classes[ids[idx]].Tags...)
@@ -352,59 +337,379 @@ func (b *build) detectDomainSplits(ctx context.Context, occs []mentionOccurrence
 			if q == "" {
 				q = "其他"
 			}
-			qualifiers[root] = q
-		}
-		byBook := map[string]string{}
-		for root, members := range groups {
-			q := qualifiers[root]
 			for _, idx := range members {
-				byBook[ids[idx]] = s + "（领域：" + q + "）"
+				byDom[q] = append(byDom[q], ids[idx])
 			}
 		}
-		splits[s] = byBook
+		if len(byDom) <= 1 {
+			continue
+		}
+		surfaceBooksByDomain[s] = byDom
+		domKeys := slices.Sorted(maps.Keys(byDom))
+		var domEntries []domainGroupEntry
+		for _, dom := range domKeys {
+			bids := byDom[dom]
+			slices.Sort(bids)
+			var bEntries []domainBookEntry
+			for _, bid := range bids {
+				bEntries = append(bEntries, domainBookEntry{
+					BookID:    bid,
+					Tags:      classes[bid].Tags,
+					Summaries: bySurfaceBook[s][bid],
+				})
+			}
+			domEntries = append(domEntries, domainGroupEntry{Domain: dom, Books: bEntries})
+		}
+		payload = append(payload, surfacePayload{Surface: s, Domains: domEntries})
+	}
+	if len(payload) == 0 || b.Provider == nil {
+		return nil, nil
+	}
+
+	splitSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"decisions": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"surface": map[string]any{"type": "string"},
+						"sense_groups": map[string]any{
+							"type":  "array",
+							"items": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						},
+					},
+					"required": []string{"surface", "sense_groups"},
+				},
+			},
+		},
+		"required": []string{"decisions"},
+	}
+	inputJSON, _ := json.Marshal(payload)
+	var verdict struct {
+		Decisions []struct {
+			Surface     string     `json:"surface"`
+			SenseGroups [][]string `json:"sense_groups"`
+		} `json:"decisions"`
+	}
+	formatInstr := `跨领域同词义项拆分判定：对每个 surface 的各 domain 组，根据其书籍上下文摘要判断它们是共享同一核心概念义项（归入同一个子数组，如 [["信仰","历史"]]），还是指代截然不同的同形异义词（拆分为多个子数组，如 [["信仰"],["哲学"]]）。JSON: {"decisions":[{"surface":"...","sense_groups":[["domainA"],["domainB"]]}]}`
+	if _, err := b.chatWithRole(ctx, roleFast, "s2_merge.md", formatInstr, string(inputJSON), splitSchema, &verdict); err != nil {
+		// Safe fallback on invalid JSON or transient refusal: do not split blindly.
+		return nil, nil
+	}
+	if len(verdict.Decisions) == 0 {
+		return nil, nil
+	}
+
+	splits := map[string]map[string]string{}
+	for _, dec := range verdict.Decisions {
+		s := strings.TrimSpace(dec.Surface)
+		byDom, ok := surfaceBooksByDomain[s]
+		if !ok || len(dec.SenseGroups) <= 1 {
+			continue
+		}
+		assigned := map[string]int{}
+		var validGroups [][]string
+		for _, grp := range dec.SenseGroups {
+			var clean []string
+			for _, dom := range grp {
+				dom = strings.TrimSpace(dom)
+				if _, exists := byDom[dom]; exists {
+					if _, seen := assigned[dom]; !seen {
+						assigned[dom] = len(validGroups)
+						clean = append(clean, dom)
+					}
+				}
+			}
+			if len(clean) > 0 {
+				slices.Sort(clean)
+				validGroups = append(validGroups, clean)
+			}
+		}
+		if len(validGroups) <= 1 {
+			continue
+		}
+		for _, dom := range slices.Sorted(maps.Keys(byDom)) {
+			if _, seen := assigned[dom]; !seen {
+				validGroups = append(validGroups, []string{dom})
+			}
+		}
+		byBook := map[string]string{}
+		for _, grp := range validGroups {
+			qualifier := grp[0]
+			for _, dom := range grp {
+				for _, bid := range byDom[dom] {
+					byBook[bid] = s + "（领域：" + qualifier + "）"
+				}
+			}
+		}
+		if len(byBook) > 0 {
+			splits[s] = byBook
+		}
 	}
 	return splits, nil
 }
 
-// filterCrossDomainPairs drops auto-merge candidates that come from disjoint
-// tag domains whose associated card contexts are semantically far apart.
-// Overlapping-domain candidates keep their normal cross-translation recall.
-func (b *build) filterCrossDomainPairs(ctx context.Context, pairs [][2]string, rootTags map[string][]string, rootContexts map[string][]string) ([][2]string, error) {
-	needed := map[string]bool{}
-	for _, p := range pairs {
-		if tagsDomainDisjoint(rootTags[p[0]], rootTags[p[1]]) {
-			needed[p[0]] = true
-			needed[p[1]] = true
+func morphologyNGrams(folded string, n int) map[string]bool {
+	rs := []rune(folded)
+	if len(rs) < n {
+		return nil
+	}
+	out := make(map[string]bool, len(rs)-n+1)
+	for i := 0; i+n <= len(rs); i++ {
+		out[string(rs[i:i+n])] = true
+	}
+	return out
+}
+
+func jaccardSet(a, b map[string]bool) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	inter := 0
+	for k := range a {
+		if b[k] {
+			inter++
 		}
 	}
-	if len(needed) == 0 {
-		return pairs, nil
+	if inter == 0 {
+		return 0
 	}
-	surfaces := slices.Sorted(maps.Keys(needed))
-	texts := make([]string, len(surfaces))
-	for i, s := range surfaces {
-		texts[i] = s + "\n" + strings.Join(rootContexts[s], "\n")
+	union := len(a) + len(b) - inter
+	return float64(inter) / float64(union)
+}
+
+func lexicalMorphologySim(fa, fb string, hanA, hanB bool) (float64, bool) {
+	if fa == "" || fb == "" || fa == fb {
+		return 0, false
 	}
-	vecs, err := b.embed(ctx, texts)
-	if err != nil {
-		return nil, err
+	ra, rb := []rune(fa), []rune(fb)
+	// Prefix or suffix containment when the shorter root is substantial enough not to over-trigger.
+	shortR, longR := ra, rb
+	shortS, longS := fa, fb
+	shortHan := hanA
+	if len(rb) < len(ra) {
+		shortR, longR = rb, ra
+		shortS, longS = fb, fa
+		shortHan = hanB
 	}
-	vecBySurface := make(map[string][]float32, len(surfaces))
-	for i, s := range surfaces {
-		vecBySurface[s] = vecs[i]
+	minContain := 4
+	if shortHan {
+		minContain = 2
 	}
-	out := make([][2]string, 0, len(pairs))
-	for _, p := range pairs {
-		if tagsDomainDisjoint(rootTags[p[0]], rootTags[p[1]]) &&
-			cosine(vecBySurface[p[0]], vecBySurface[p[1]]) < crossDomainContextMaxSim {
+	if len(shortR) >= minContain && len(longR) > len(shortR) &&
+		(strings.HasPrefix(longS, shortS) || strings.HasSuffix(longS, shortS)) {
+		ratio := float64(len(shortR)) / float64(len(longR))
+		if ratio >= 0.50 {
+			return 0.60 + 0.35*ratio, true
+		}
+	}
+	if hanA && hanB {
+		if len(ra) < 3 || len(rb) < 3 {
+			return 0, false
+		}
+		sim2 := jaccardSet(morphologyNGrams(fa, 2), morphologyNGrams(fb, 2))
+		sim3 := jaccardSet(morphologyNGrams(fa, 3), morphologyNGrams(fb, 3))
+		sim := max(sim2, sim3)
+		return sim, sim >= 0.55
+	}
+	if !hanA && !hanB {
+		if len(ra) < 5 || len(rb) < 5 {
+			return 0, false
+		}
+		sim2 := jaccardSet(morphologyNGrams(fa, 2), morphologyNGrams(fb, 2))
+		sim3 := jaccardSet(morphologyNGrams(fa, 3), morphologyNGrams(fb, 3))
+		sim := max(sim2, sim3)
+		return sim, sim >= 0.55
+	}
+	return 0, false
+}
+
+func morphologyPairs(names []string, kinds map[string]string, g groups) [][2]string {
+	type scoredHit struct {
+		other string
+		sim   float64
+	}
+	folded := make([]string, len(names))
+	isHan := make([]bool, len(names))
+	for i, n := range names {
+		folded[i] = fold(n)
+		isHan[i] = hasHan(n)
+	}
+	perRoot := make([][]scoredHit, len(names))
+	for i := 0; i < len(names); i++ {
+		if folded[i] == "" {
 			continue
 		}
-		out = append(out, p)
+		for j := i + 1; j < len(names); j++ {
+			if folded[j] == "" || !sameKindCompatible(kinds[names[i]], kinds[names[j]]) || !g.allowed(names[i], names[j]) {
+				continue
+			}
+			if sim, ok := lexicalMorphologySim(folded[i], folded[j], isHan[i], isHan[j]); ok {
+				perRoot[i] = append(perRoot[i], scoredHit{other: names[j], sim: sim})
+				perRoot[j] = append(perRoot[j], scoredHit{other: names[i], sim: sim})
+			}
+		}
+	}
+	var out [][2]string
+	seen := map[[2]string]bool{}
+	for i, hits := range perRoot {
+		if len(hits) == 0 {
+			continue
+		}
+		slices.SortFunc(hits, func(a, c scoredHit) int {
+			if a.sim != c.sim {
+				if a.sim > c.sim {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(a.other, c.other)
+		})
+		if len(hits) > 6 {
+			hits = hits[:6]
+		}
+		for _, h := range hits {
+			a, c := names[i], h.other
+			if a > c {
+				a, c = c, a
+			}
+			key := [2]string{a, c}
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, key)
+			}
+		}
+	}
+	return out
+}
+
+func (b *build) discoverBucketedLLMPairs(ctx context.Context, names []string, kinds map[string]string, rootTags map[string][]string, summaries map[string]string, g groups) ([][2]string, error) {
+	if b.Provider == nil || len(names) < 2 {
+		return nil, nil
+	}
+	buckets := map[string][]string{}
+	for _, name := range names {
+		kg := kindGroup(kinds[name])
+		topDom := domainQualifier(rootTags[name])
+		if topDom == "" {
+			topDom = "_"
+		}
+		key := kg + "\x00" + topDom
+		buckets[key] = append(buckets[key], name)
+	}
+
+	type rootEntry struct {
+		Name    string `json:"name"`
+		Summary string `json:"summary,omitempty"`
+	}
+	var batches [][]rootEntry
+	for _, key := range slices.Sorted(maps.Keys(buckets)) {
+		list := buckets[key]
+		if len(list) < 2 {
+			continue
+		}
+		slices.Sort(list)
+		for i := 0; i < len(list); i += 80 {
+			end := min(i+80, len(list))
+			chunk := list[i:end]
+			if len(chunk) < 2 {
+				continue
+			}
+			batch := make([]rootEntry, 0, len(chunk))
+			for _, n := range chunk {
+				sum := summaries[n]
+				if rs := []rune(sum); len(rs) > 120 {
+					sum = string(rs[:120])
+				}
+				batch = append(batch, rootEntry{Name: n, Summary: sum})
+			}
+			batches = append(batches, batch)
+		}
+	}
+	if len(batches) == 0 {
+		return nil, nil
+	}
+
+	validRoot := make(map[string]bool, len(names))
+	for _, n := range names {
+		validRoot[n] = true
+	}
+	discoverSchema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"candidates": map[string]any{
+				"type":  "array",
+				"items": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+		},
+		"required": []string{"candidates"},
+	}
+
+	results := make([][][]string, len(batches))
+	work, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	queue := make(chan int, len(batches))
+	for i := range batches {
+		queue <- i
+	}
+	close(queue)
+
+	var wg sync.WaitGroup
+	workers := min(max(1, b.opts.Concurrency), len(batches))
+	for range workers {
+		wg.Go(func() {
+			for idx := range queue {
+				if work.Err() != nil {
+					return
+				}
+				data, _ := json.Marshal(batches[idx])
+				var resp struct {
+					Candidates [][]string `json:"candidates"`
+				}
+				formatInstr := `从以下同类别、同领域概念列表中提名可能指代同一概念/人物/学派的跨译名或跨语种候选对（仅使用给定列表中原样存在的 name，无候选则返回空数组）。JSON: {"candidates":[["nameA","nameB"]]}`
+				if _, err := b.chatWithRole(work, roleFast, "s2_merge.md", formatInstr, string(data), discoverSchema, &resp); err != nil {
+					// Discovery channel is recall-enhancing; fail open so deterministic channels and S2 adjudication proceed.
+					continue
+				}
+				results[idx] = resp.Candidates
+			}
+		})
+	}
+	wg.Wait()
+	if err := context.Cause(work); err != nil {
+		return nil, err
+	}
+
+	var out [][2]string
+	seen := map[[2]string]bool{}
+	for _, candList := range results {
+		for _, pair := range candList {
+			if len(pair) != 2 {
+				continue
+			}
+			a, c := strings.TrimSpace(pair[0]), strings.TrimSpace(pair[1])
+			if !validRoot[a] || !validRoot[c] || a == c {
+				continue
+			}
+			if !sameKindCompatible(kinds[a], kinds[c]) || !g.allowed(a, c) {
+				continue
+			}
+			if a > c {
+				a, c = c, a
+			}
+			key := [2]string{a, c}
+			if !seen[key] {
+				seen[key] = true
+				out = append(out, key)
+			}
+		}
 	}
 	return out, nil
 }
 
-func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([]model.Concept, map[string][]float32, error) {
+func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([]model.Concept, error) {
 	b.surfaceSplits = nil
 	cards = slices.Clone(cards)
 	slices.SortFunc(cards, func(a, c model.SectionCard) int {
@@ -412,11 +717,11 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	})
 	existing, err := b.Meta.ListConcepts(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	aliases, merges, _, err := library.LoadCuration(filepath.Join(b.Lib.Root, "curation"))
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(aliases.Aliases) == 0 {
 		aliases = b.Lib.Aliases
@@ -477,15 +782,33 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 					s = matched
 				}
 			}
+			var cleanAliases []string
+			for _, al := range m.Aliases {
+				if al = strings.TrimSpace(al); al != "" && !isNoisyConceptSurface(al) {
+					cleanAliases = append(cleanAliases, al)
+					if len(cleanAliases) >= 2 {
+						break
+					}
+				}
+			}
+			ck := strings.TrimSpace(m.CanonicalKey)
+			if isNoisyConceptSurface(ck) {
+				ck = ""
+			}
 			occurrences = append(occurrences, mentionOccurrence{
-				surface: s, bookID: c.BookID, kind: m.Kind,
-				summary: strings.TrimSpace(c.Summary), context: cardText,
+				surface:      s,
+				bookID:       c.BookID,
+				kind:         m.Kind,
+				canonicalKey: ck,
+				aliases:      cleanAliases,
+				summary:      strings.TrimSpace(c.Summary),
+				context:      cardText,
 			})
 		}
 	}
 	splits, err := b.detectDomainSplits(ctx, occurrences, classes)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(splits) > 0 {
 		bookSplits := map[string]map[string]string{}
@@ -504,7 +827,8 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	surfaceSnippets := map[string][]string{}
 	surfaceBooks := map[string]map[string]bool{}
 	surfaceTags := map[string]map[string]bool{}
-	surfaceContexts := map[string][]string{}
+	surfaceCanonicalCounts := map[string]map[string]int{}
+	surfaceAliasCounts := map[string]map[string]int{}
 	for _, occ := range occurrences {
 		s := occ.surface
 		if m := splits[occ.surface]; m != nil {
@@ -522,6 +846,18 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 			}
 			kindVotes[s][k]++
 		}
+		if occ.canonicalKey != "" {
+			if surfaceCanonicalCounts[s] == nil {
+				surfaceCanonicalCounts[s] = map[string]int{}
+			}
+			surfaceCanonicalCounts[s][occ.canonicalKey]++
+		}
+		for _, al := range occ.aliases {
+			if surfaceAliasCounts[s] == nil {
+				surfaceAliasCounts[s] = map[string]int{}
+			}
+			surfaceAliasCounts[s][al]++
+		}
 		if tags := classes[occ.bookID].Tags; len(tags) > 0 {
 			if surfaceTags[s] == nil {
 				surfaceTags[s] = map[string]bool{}
@@ -529,9 +865,6 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 			for _, tag := range tags {
 				surfaceTags[s][tag] = true
 			}
-		}
-		if len(surfaceContexts[s]) < 4 && !slices.Contains(surfaceContexts[s], occ.context) {
-			surfaceContexts[s] = append(surfaceContexts[s], occ.context)
 		}
 		if sum := occ.summary; sum != "" {
 			if surfaceBooks[s] == nil {
@@ -612,50 +945,26 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		}
 		rootTags[root] = slices.Sorted(maps.Keys(set))
 	}
-	rootContexts := map[string][]string{}
-	for _, s := range slices.Sorted(maps.Keys(surfaceContexts)) {
-		root := g.root(s)
-		if len(rootContexts[root]) >= 3 {
-			continue
-		}
-		for _, ctxText := range surfaceContexts[s] {
-			if len(rootContexts[root]) >= 3 {
-				break
-			}
-			if !slices.Contains(rootContexts[root], ctxText) {
-				rootContexts[root] = append(rootContexts[root], ctxText)
-			}
-		}
-	}
+
 	names := slices.Sorted(maps.Keys(roots))
-	vecs, err := b.embed(ctx, names)
-	if err != nil {
-		return nil, nil, err
-	}
 	docs, err := b.documents(ctx, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(classes) > 0 {
 		docs = slices.DeleteFunc(docs, func(d *model.CanonicalDocument) bool {
 			return d == nil || classes[d.Book.BookID].IndexOnly
 		})
 	}
-	inline := bilingualPairs(docs, cards, kinds, g)
-	s2Schema := map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"merges": map[string]any{
-				"type":  "array",
-				"items": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-			},
-		},
-		"required": []string{"merges"},
-	}
+
 	seenPair := map[[2]string]bool{}
 	var candidatePairs [][2]string
 	addPair := func(a, c string) {
+		a, c = g.root(a), g.root(c)
 		if a == c || a == "" || c == "" {
+			return
+		}
+		if !roots[a] || !roots[c] {
 			return
 		}
 		if a > c {
@@ -668,26 +977,76 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		seenPair[key] = true
 		candidatePairs = append(candidatePairs, key)
 	}
+
+	// Channel A: Inline bilingual parenthetical expressions across docs & cards.
+	inline := bilingualPairs(docs, cards, kinds, g)
 	for p := range inline {
 		if sameKindCompatible(kinds[p[0]], kinds[p[1]]) {
 			addPair(p[0], p[1])
 		}
 	}
-	neighbors, err := topKNeighbors(ctx, names, vecs, 12, 0.80)
-	if err != nil {
-		return nil, nil, err
+
+	// Channel B: S1 CanonicalKey & Mention.Aliases bridge across same-kind roots.
+	bridgeBuckets := map[string][]string{}
+	addBridgeToken := func(token, root string) {
+		fk := fold(token)
+		if fk == "" {
+			return
+		}
+		if !slices.Contains(bridgeBuckets[fk], root) {
+			bridgeBuckets[fk] = append(bridgeBuckets[fk], root)
+		}
 	}
-	for _, a := range names {
-		for _, h := range neighbors[a] {
-			if sameKindCompatible(kinds[a], kinds[h.ID]) {
-				addPair(a, h.ID)
+	for _, n := range names {
+		addBridgeToken(n, n)
+	}
+	for s, cks := range surfaceCanonicalCounts {
+		r := g.root(s)
+		if !roots[r] {
+			continue
+		}
+		for ck := range cks {
+			addBridgeToken(ck, r)
+		}
+	}
+	for s, als := range surfaceAliasCounts {
+		r := g.root(s)
+		if !roots[r] {
+			continue
+		}
+		for al := range als {
+			addBridgeToken(al, r)
+		}
+	}
+	for _, fk := range slices.Sorted(maps.Keys(bridgeBuckets)) {
+		bRoots := bridgeBuckets[fk]
+		if len(bRoots) < 2 || len(bRoots) > 12 {
+			continue
+		}
+		slices.Sort(bRoots)
+		for i := 0; i < len(bRoots); i++ {
+			for j := i + 1; j < len(bRoots); j++ {
+				if sameKindCompatible(kinds[bRoots[i]], kinds[bRoots[j]]) {
+					addPair(bRoots[i], bRoots[j])
+				}
 			}
 		}
 	}
-	candidatePairs, err = b.filterCrossDomainPairs(ctx, candidatePairs, rootTags, rootContexts)
-	if err != nil {
-		return nil, nil, err
+
+	// Channel C: Deterministic lexical morphology similarity (n-gram Jaccard / prefix-suffix containment).
+	for _, p := range morphologyPairs(names, kinds, g) {
+		addPair(p[0], p[1])
 	}
+
+	// Channel D: Bucketed Fast LLM discovery grouped by (kindGroup, topDomainTag).
+	llmDiscovered, err := b.discoverBucketedLLMPairs(ctx, names, kinds, rootTags, summaries, g)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range llmDiscovered {
+		addPair(p[0], p[1])
+	}
+
 	slices.SortFunc(candidatePairs, func(a, c [2]string) int {
 		if a[0] != c[0] {
 			return strings.Compare(a[0], c[0])
@@ -695,13 +1054,31 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		return strings.Compare(a[1], c[1])
 	})
 
+	s2Schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"merges": map[string]any{
+				"type":  "array",
+				"items": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+		},
+		"required": []string{"merges"},
+	}
+
 	const batchSize = 16
 	var batches [][]candidate
 	for i := 0; i < len(candidatePairs); i += batchSize {
 		end := min(i+batchSize, len(candidatePairs))
 		batch := make([]candidate, 0, end-i)
 		for _, p := range candidatePairs[i:end] {
-			batch = append(batch, candidate{p[0], p[1], summaries[p[0]], summaries[p[1]]})
+			batch = append(batch, candidate{
+				A:        p[0],
+				B:        p[1],
+				ContextA: summaries[p[0]],
+				ContextB: summaries[p[1]],
+				TagsA:    rootTags[p[0]],
+				TagsB:    rootTags[p[1]],
+			})
 		}
 		batches = append(batches, batch)
 	}
@@ -741,7 +1118,7 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		}
 		wg.Wait()
 		if err := context.Cause(work); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 
 		for idx, batch := range batches {
@@ -755,7 +1132,6 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		}
 	}
 
-	vectors := map[string][]float32{}
 	index := map[string][]string{}
 	var concepts []model.Concept
 	var terms []string
@@ -765,6 +1141,30 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 			members[root] = append(members[root], s)
 		}
 	}
+
+	// Collect bounded S1 CanonicalKey and high-frequency Mention.Aliases per final root
+	// into Concept.Aliases (read-only wrt curation/aliases.yaml) for Bleve concept-bridge indexing.
+	extraCountsByRoot := map[string]map[string]int{}
+	for s, cks := range surfaceCanonicalCounts {
+		root := g.root(s)
+		if extraCountsByRoot[root] == nil {
+			extraCountsByRoot[root] = map[string]int{}
+		}
+		for ck, cnt := range cks {
+			extraCountsByRoot[root][ck] += cnt + 1 // prioritize canonical_key slightly
+		}
+	}
+	for s, als := range surfaceAliasCounts {
+		root := g.root(s)
+		if extraCountsByRoot[root] == nil {
+			extraCountsByRoot[root] = map[string]int{}
+		}
+		for al, cnt := range als {
+			extraCountsByRoot[root][al] += cnt
+		}
+	}
+	const maxExtraBridgeAliases = 6
+
 	naturalIDs := map[string]bool{}
 	for _, name := range names {
 		if g.root(name) == name {
@@ -795,7 +1195,7 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 			usedIDs[old.ConceptID] = true
 		}
 	}
-	for i, name := range names {
+	for _, name := range names {
 		if g.root(name) != name {
 			continue
 		}
@@ -819,13 +1219,52 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 		if kind == "" || kind == "term" {
 			kind = "concept"
 		}
-		concepts = append(concepts, model.Concept{ConceptID: id, Canonical: name, Kind: kind, Aliases: members[name], UpdatedAt: time.Now().UTC()})
-		vectors[id] = vecs[i]
-		index[id] = append([]string{name}, members[name]...)
+
+		conceptAliases := slices.Clone(members[name])
+		if extras := extraCountsByRoot[name]; len(extras) > 0 {
+			seenFolded := map[string]bool{}
+			if fn := fold(name); fn != "" {
+				seenFolded[fn] = true
+			}
+			for _, m := range conceptAliases {
+				if fm := fold(m); fm != "" {
+					seenFolded[fm] = true
+				}
+			}
+			candKeys := slices.Sorted(maps.Keys(extras))
+			slices.SortStableFunc(candKeys, func(a, c string) int {
+				if extras[a] != extras[c] {
+					return extras[c] - extras[a]
+				}
+				return strings.Compare(a, c)
+			})
+			added := 0
+			for _, cand := range candKeys {
+				fc := fold(cand)
+				if fc == "" || seenFolded[fc] || !g.allowed(name, cand) {
+					continue
+				}
+				seenFolded[fc] = true
+				conceptAliases = append(conceptAliases, cand)
+				added++
+				if added >= maxExtraBridgeAliases {
+					break
+				}
+			}
+		}
+
+		concepts = append(concepts, model.Concept{
+			ConceptID: id,
+			Canonical: name,
+			Kind:      kind,
+			Aliases:   conceptAliases,
+			UpdatedAt: time.Now().UTC(),
+		})
+		index[id] = append([]string{name}, conceptAliases...)
 		terms = append(terms, index[id]...)
 	}
 	if err := b.Meta.ReplaceConcepts(ctx, concepts); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if replacer, ok := b.Lexical.(interface{ ReplaceConceptAliases(map[string][]string) }); ok {
 		replacer.ReplaceConceptAliases(index)
@@ -833,10 +1272,10 @@ func (b *build) mergeConcepts(ctx context.Context, cards []model.SectionCard) ([
 	b.Lexical.AddTerms(terms)
 	for _, doc := range docs {
 		if err = b.Lexical.IndexDocument(ctx, doc, index); err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 	}
-	return concepts, vectors, nil
+	return concepts, nil
 }
 
 func conceptLookup(concepts []model.Concept) map[string]string {
@@ -931,102 +1370,4 @@ func matchDisambigSense(rule model.ConceptDisambiguateRule, text string) string 
 		return ""
 	}
 	return bestSlug
-}
-
-type neighborHit struct {
-	ID  string
-	Sim float64
-}
-
-// topKNeighbors returns up to k nearest neighbors per id with cosine >= minSim,
-// sorted deterministically by (Sim desc, ID asc).
-func topKNeighbors(ctx context.Context, ids []string, vecs [][]float32, k int, minSim float64) (map[string][]neighborHit, error) {
-	out := make(map[string][]neighborHit, len(ids))
-	if k <= 0 || len(ids) <= 1 {
-		return out, nil
-	}
-	sortHits := func(hits []neighborHit) []neighborHit {
-		slices.SortFunc(hits, func(a, b neighborHit) int {
-			if a.Sim != b.Sim {
-				if a.Sim > b.Sim {
-					return -1
-				}
-				return 1
-			}
-			return strings.Compare(a.ID, b.ID)
-		})
-		if len(hits) > k {
-			hits = hits[:k]
-		}
-		return hits
-	}
-
-	if len(ids) <= 5000 {
-		perIdx := make([][]neighborHit, len(ids))
-		for i := range ids {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			if i >= len(vecs) || len(vecs[i]) == 0 {
-				continue
-			}
-			for j := i + 1; j < len(ids) && j < len(vecs); j++ {
-				if len(vecs[j]) == 0 {
-					continue
-				}
-				sim := cosine(vecs[i], vecs[j])
-				if sim >= minSim {
-					perIdx[i] = append(perIdx[i], neighborHit{ID: ids[j], Sim: sim})
-					perIdx[j] = append(perIdx[j], neighborHit{ID: ids[i], Sim: sim})
-				}
-			}
-		}
-		for i, id := range ids {
-			if len(perIdx[i]) > 0 {
-				out[id] = sortHits(perIdx[i])
-			}
-		}
-		return out, nil
-	}
-
-	mem := hnsw.NewMemoryStore()
-	posByID := make(map[string]int, len(ids))
-	for i, id := range ids {
-		posByID[id] = i
-		if i < len(vecs) && len(vecs[i]) > 0 {
-			_ = mem.Upsert(id, vecs[i], map[string]string{"section_id": id})
-		}
-	}
-	searchK := min(k+1, len(ids))
-	for i, id := range ids {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if i >= len(vecs) || len(vecs[i]) == 0 || searchK <= 1 {
-			continue
-		}
-		hits, searchErr := mem.Search(vecs[i], searchK, nil)
-		if searchErr != nil {
-			return nil, fmt.Errorf("hnsw search %s: %w", id, searchErr)
-		}
-		var list []neighborHit
-		for _, h := range hits {
-			other := h.DocID
-			if other == "" {
-				other = h.SectionID
-			}
-			j, ok := posByID[other]
-			if !ok || other == id {
-				continue
-			}
-			sim := cosine(vecs[i], vecs[j])
-			if sim >= minSim {
-				list = append(list, neighborHit{ID: other, Sim: sim})
-			}
-		}
-		if len(list) > 0 {
-			out[id] = sortHits(list)
-		}
-	}
-	return out, nil
 }

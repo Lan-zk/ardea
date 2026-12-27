@@ -24,7 +24,7 @@ type PreflightResult struct {
 }
 
 // PreflightQuery runs a fast, local-only lexical + SQLite tag distribution probe
-// (zero remote embedding calls) to detect cross-domain ambiguity or out-of-scope hits.
+// (zero model calls) to detect cross-domain ambiguity or out-of-scope hits.
 func (s *Service) PreflightQuery(ctx context.Context, scope model.Scope, question string) (*PreflightResult, error) {
 	res := &PreflightResult{TagCounts: map[string]int{}}
 	if s.Lexical == nil || s.Meta == nil || strings.TrimSpace(question) == "" {

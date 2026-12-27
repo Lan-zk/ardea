@@ -49,15 +49,6 @@ func (e *Engine) RebuildPage(ctx context.Context, slug string) error {
 		}
 		defer unlock()
 	}
-	if e.Vector != nil && e.Vector.Len() > 0 && e.Provider != nil {
-		meta, idErr := resolveVectorSpaceFromProvider(ctx, e.Provider)
-		if idErr != nil {
-			return idErr
-		}
-		if err := storage.VerifyVectorSpace(e.Vector, meta); err != nil {
-			return err
-		}
-	}
 	tree, err := e.LoadMap(ctx)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -2701,148 +2692,214 @@ func (b *build) savePageScoped(ctx context.Context, rel string, old *model.WikiP
 	return b.syncPage(ctx, page)
 }
 
+func fallbackDeterministicCardSplit(title string, cards []model.SectionCard, maxCards int) ([][]model.SectionCard, []string) {
+	sorted := slices.Clone(cards)
+	slices.SortFunc(sorted, func(a, c model.SectionCard) int {
+		if cmp := strings.Compare(a.BookID, c.BookID); cmp != 0 {
+			return cmp
+		}
+		if cmp := strings.Compare(a.SectionID, c.SectionID); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.CardID, c.CardID)
+	})
+	chunkSize := maxCards
+	if chunkSize <= 0 || chunkSize >= len(sorted) {
+		chunkSize = max(1, (len(sorted)+1)/2)
+	}
+	var groups [][]model.SectionCard
+	var names []string
+	for i := 0; i < len(sorted); i += chunkSize {
+		end := min(i+chunkSize, len(sorted))
+		chunk := sorted[i:end]
+		groups = append(groups, chunk)
+		names = append(names, fmt.Sprintf("%s：分论 %d", title, len(groups)))
+	}
+	if len(groups) < 2 {
+		return nil, nil
+	}
+	return groups, names
+}
+
 func (b *build) splitCardsBySubdimension(ctx context.Context, title string, cards []model.SectionCard, maxCards int) ([][]model.SectionCard, []string, error) {
 	if len(cards) <= 4 {
 		return nil, nil, nil
 	}
 	sortedCards := slices.Clone(cards)
-	slices.SortFunc(sortedCards, func(a, b model.SectionCard) int {
-		return strings.Compare(a.CardID, b.CardID)
+	slices.SortFunc(sortedCards, func(a, c model.SectionCard) int {
+		if cmp := strings.Compare(a.BookID, c.BookID); cmp != 0 {
+			return cmp
+		}
+		if cmp := strings.Compare(a.SectionID, c.SectionID); cmp != 0 {
+			return cmp
+		}
+		return strings.Compare(a.CardID, c.CardID)
 	})
-	texts := make([]string, len(sortedCards))
 	cardByID := make(map[string]model.SectionCard, len(sortedCards))
-	ids := make([]string, len(sortedCards))
+	type cardBrief struct {
+		CardID  string `json:"card_id"`
+		BookID  string `json:"book_id"`
+		Heading string `json:"heading,omitempty"`
+		Summary string `json:"summary"`
+	}
+	briefs := make([]cardBrief, len(sortedCards))
 	for i, c := range sortedCards {
-		ids[i] = c.CardID
 		cardByID[c.CardID] = c
-		texts[i] = strings.Join(c.HeadingPath, " / ") + ": " + c.Summary
-	}
-	vecs, err := b.embed(ctx, texts)
-	if err != nil {
-		return nil, nil, err
-	}
-	if len(vecs) != len(sortedCards) {
-		return nil, nil, fmt.Errorf("subdimension embedding count mismatch: got %d want %d", len(vecs), len(sortedCards))
-	}
-	vecByID := make(map[string][]float32, len(sortedCards))
-	for i, id := range ids {
-		vecByID[id] = vecs[i]
-	}
-	var edges []model.Link
-	for i := range sortedCards {
-		for j := i + 1; j < len(sortedCards); j++ {
-			if sim := cosine(vecs[i], vecs[j]); sim >= 0.72 {
-				edges = append(edges, model.Link{SourceSlug: ids[i], TargetSlug: ids[j], Weight: sim, Kind: "semantic"})
-			}
+		sum := strings.TrimSpace(c.Summary)
+		if rs := []rune(sum); len(rs) > 240 {
+			sum = string(rs[:240])
+		}
+		briefs[i] = cardBrief{
+			CardID:  c.CardID,
+			BookID:  c.BookID,
+			Heading: strings.Join(c.HeadingPath, " / "),
+			Summary: sum,
 		}
 	}
-	levels := ClusterLouvain(ids, edges)
-	groups := levels[len(levels)-1]
-	for i := range groups {
-		slices.Sort(groups[i])
-	}
-	slices.SortFunc(groups, func(a, b []string) int {
-		if diff := len(b) - len(a); diff != 0 {
-			return diff
-		}
-		return strings.Compare(a[0], b[0])
-	})
 
 	targetK := 2
 	if maxCards > 0 {
 		targetK = max(2, (len(sortedCards)+maxCards-1)/maxCards)
 	}
-	for len(groups) > targetK {
-		lastIdx := len(groups) - 1
-		small := groups[lastIdx]
-		sc := meanCentroid(small, vecByID)
-		bestIdx := 0
-		bestSim := -2.0
-		for i := 0; i < lastIdx; i++ {
-			sim := -1.0
-			if gc := meanCentroid(groups[i], vecByID); len(sc) > 0 && len(gc) > 0 {
-				sim = cosine(sc, gc)
-			}
-			if sim > bestSim || (sim == bestSim && len(groups[i]) < len(groups[bestIdx])) {
-				bestSim = sim
-				bestIdx = i
-			}
-		}
-		groups[bestIdx] = append(groups[bestIdx], small...)
-		slices.Sort(groups[bestIdx])
-		groups = groups[:lastIdx]
-		slices.SortFunc(groups, func(a, b []string) int {
-			if diff := len(b) - len(a); diff != 0 {
-				return diff
-			}
-			return strings.Compare(a[0], b[0])
-		})
-	}
 
-	// Ensure every subpage strictly fits within maxCards (lossless coverage).
-	if maxCards > 0 {
-		var bounded [][]string
-		for _, grp := range groups {
-			if len(grp) <= maxCards {
-				bounded = append(bounded, grp)
-				continue
-			}
-			for i := 0; i < len(grp); i += maxCards {
-				end := min(i+maxCards, len(grp))
-				bounded = append(bounded, grp[i:end])
-			}
-		}
-		groups = bounded
+	type rawGroup struct {
+		Title   string   `json:"title"`
+		CardIDs []string `json:"card_ids"`
 	}
-
-	var subCards [][]model.SectionCard
-	var dimPrompts []string
-	for idx, grp := range groups {
-		var sc []model.SectionCard
-		var examples []string
-		for _, cid := range grp {
-			c := cardByID[cid]
-			sc = append(sc, c)
-			if len(examples) < 3 {
-				examples = append(examples, strings.Join(c.HeadingPath, " / ")+" — "+c.Summary)
-			}
-		}
-		if len(sc) == 0 {
-			continue
-		}
-		subCards = append(subCards, sc)
-		dimPrompts = append(dimPrompts, fmt.Sprintf("%d. %s", idx+1, strings.Join(examples, "；")))
-	}
-	if len(subCards) < 2 {
-		return nil, nil, nil
-	}
-
-	var label struct {
-		Titles []string `json:"titles"`
+	var resp struct {
+		Groups []rawGroup `json:"groups"`
 	}
 	schema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"titles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"groups": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"title":    map[string]any{"type": "string"},
+						"card_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					},
+					"required": []string{"title", "card_ids"},
+				},
+			},
 		},
-		"required": []string{"titles"},
-	}
-	promptInput := fmt.Sprintf("母主题：%s\n请为以下 %d 个子维度各自拟定一个简明短名（按顺序返回 %d 个元素）：\n%s",
-		title, len(subCards), len(subCards), strings.Join(dimPrompts, "\n"))
-	if _, chatErr := b.chatWithSchema(ctx, "s3_name.md", `JSON: {"titles":["维度1短名","维度2短名"]}`, promptInput, schema, &label); chatErr != nil {
-		return nil, nil, chatErr
+		"required": []string{"groups"},
 	}
 
-	subNames := make([]string, len(subCards))
-	for idx := range subCards {
-		name := ""
-		if idx < len(label.Titles) {
-			name = strings.TrimSpace(label.Titles[idx])
+	if b != nil && b.Provider != nil && b.Lib != nil {
+		payload, _ := json.Marshal(map[string]any{
+			"topic":               title,
+			"target_groups":       targetK,
+			"max_cards_per_group": maxCards,
+			"cards":               briefs,
+		})
+		formatInstr := `请将所有卡片按语义子维度无遗漏、不重复地划分为至少 2 个子维度（每组尽量不超过 max_cards_per_group 张，并为每组拟定简明中文短名）。JSON: {"groups":[{"title":"子维度短名","card_ids":["card_1","card_2"]}]}`
+		_, _ = b.chatWithSchema(ctx, "s3_name.md", formatInstr, string(payload), schema, &resp)
+	}
+
+	type parsedGroup struct {
+		title string
+		cards []model.SectionCard
+	}
+	seenID := make(map[string]bool, len(sortedCards))
+	var validGroups []parsedGroup
+	for _, g := range resp.Groups {
+		var grpCards []model.SectionCard
+		for _, id := range g.CardIDs {
+			id = strings.TrimSpace(id)
+			c, ok := cardByID[id]
+			if !ok || seenID[id] {
+				continue
+			}
+			seenID[id] = true
+			grpCards = append(grpCards, c)
 		}
-		if isInvalidTopicTitle(name) {
-			name = fmt.Sprintf("%s：维度 %d", title, idx+1)
+		if len(grpCards) == 0 {
+			continue
 		}
-		subNames[idx] = name
+		validGroups = append(validGroups, parsedGroup{
+			title: strings.TrimSpace(g.Title),
+			cards: grpCards,
+		})
+	}
+
+	if len(validGroups) < 2 {
+		fbCards, fbNames := fallbackDeterministicCardSplit(title, sortedCards, maxCards)
+		return fbCards, fbNames, nil
+	}
+
+	// Deterministically place any omitted cards into existing under-capacity groups first,
+	// or append overflow groups so coverage is 100% lossless.
+	var omitted []model.SectionCard
+	for _, c := range sortedCards {
+		if !seenID[c.CardID] {
+			omitted = append(omitted, c)
+		}
+	}
+	for _, c := range omitted {
+		placed := false
+		if maxCards > 0 {
+			bestIdx := -1
+			for idx := range validGroups {
+				if len(validGroups[idx].cards) < maxCards {
+					if bestIdx < 0 || len(validGroups[idx].cards) < len(validGroups[bestIdx].cards) {
+						bestIdx = idx
+					}
+				}
+			}
+			if bestIdx >= 0 {
+				validGroups[bestIdx].cards = append(validGroups[bestIdx].cards, c)
+				placed = true
+			}
+		} else {
+			bestIdx := 0
+			for idx := 1; idx < len(validGroups); idx++ {
+				if len(validGroups[idx].cards) < len(validGroups[bestIdx].cards) {
+					bestIdx = idx
+				}
+			}
+			validGroups[bestIdx].cards = append(validGroups[bestIdx].cards, c)
+			placed = true
+		}
+		if !placed {
+			last := &validGroups[len(validGroups)-1]
+			if maxCards > 0 && len(last.cards) < maxCards && strings.HasPrefix(last.title, title+"：补充") {
+				last.cards = append(last.cards, c)
+			} else {
+				validGroups = append(validGroups, parsedGroup{
+					title: fmt.Sprintf("%s：补充", title),
+					cards: []model.SectionCard{c},
+				})
+			}
+		}
+	}
+
+	// Split any group strictly exceeding maxCards.
+	var subCards [][]model.SectionCard
+	var subNames []string
+	for idx, g := range validGroups {
+		baseTitle := g.title
+		if isInvalidTopicTitle(baseTitle) {
+			baseTitle = fmt.Sprintf("%s：维度 %d", title, idx+1)
+		}
+		if maxCards <= 0 || len(g.cards) <= maxCards {
+			subCards = append(subCards, g.cards)
+			subNames = append(subNames, baseTitle)
+			continue
+		}
+		part := 1
+		for i := 0; i < len(g.cards); i += maxCards {
+			end := min(i+maxCards, len(g.cards))
+			chunk := g.cards[i:end]
+			subCards = append(subCards, chunk)
+			subNames = append(subNames, fmt.Sprintf("%s（%d）", baseTitle, part))
+			part++
+		}
+	}
+	if len(subCards) < 2 {
+		fbCards, fbNames := fallbackDeterministicCardSplit(title, sortedCards, maxCards)
+		return fbCards, fbNames, nil
 	}
 	return subCards, subNames, nil
 }

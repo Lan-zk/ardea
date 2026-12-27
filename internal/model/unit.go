@@ -158,7 +158,6 @@ type SupportAndAttributionStatus struct {
 type CoverageAndChannelStatus struct {
 	Parsed         bool     `json:"parsed"`
 	LexicalIndexed bool     `json:"lexical_indexed"`
-	VectorIndexed  bool     `json:"vector_indexed"`
 	Interpreted    bool     `json:"interpreted"`
 	Citable        bool     `json:"citable"`
 	IndexOnly      bool     `json:"index_only"`
@@ -293,7 +292,7 @@ func SynthesizeReaderDisplay(s FiveDimStatus, ctx ScopeDisplayContext) ReaderDis
 			label += "（" + s.Applicability.Reason + "）"
 		}
 		return ReaderDisplayBadge{"not_applicable_or_incommensurable", label}
-	case !c.Interpreted && (c.IndexOnly || c.Parsed || c.LexicalIndexed || c.VectorIndexed):
+	case !c.Interpreted && (c.IndexOnly || c.Parsed || c.LexicalIndexed):
 		return unexamined
 	case s.Anchor == AnchorActive:
 		if support.Status == "supported" {

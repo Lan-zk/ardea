@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/Lan-zk/ardea/internal/library"
-	"github.com/Lan-zk/ardea/internal/llm"
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/workspace"
 )
@@ -21,8 +20,7 @@ func TestS3PreflightVerifyPromoteAndReindexCards(t *testing.T) {
 	if _, err := library.Init(root); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
-	svc, err := Open(root, WithProvider(&llm.CompositeProvider{UseLocal: true, Local: llm.NewLocalEmbedder(512)}))
+	svc, err := Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +155,7 @@ func TestS3PreflightVerifyPromoteAndReindexCards(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(svc.Lib.Root, "build", "map.json"), []byte(`{"concepts":[{"concept_id":"c_state","canonical":"状态"}],"card_concepts":{"card_r1":["c_state"]}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.ReindexWithOptions(ctx, ReindexOptions{Reembed: true}); err != nil {
+	if _, err := svc.Reindex(ctx); err != nil {
 		t.Fatal(err)
 	}
 	restoredClaims, err := svc.Meta.ListClaimsByConcept(ctx, "c_state")

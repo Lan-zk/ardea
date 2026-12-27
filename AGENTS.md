@@ -15,7 +15,7 @@
 
 ## 3. 模型与检索契约
 
-- **强制真实模型**：正式运行构建与语义检索前，必须同时配置可用的大模型（Chat/Reasoning）与真实 Embedding 模型；禁止以本地确定性哈希向量伪装生产环境的语义检索（本地哈希仅用于离线单元测试与 `ARDEA_ALLOW_LOCAL_EMBED=1` 调试）。
+- **强制真实模型**：正式运行构建（`build`）、深度审计（`lint --deep`）、研究问答（`query` / `agent`）与可选词项扩展（`search --expand`）前，必须配置可用的真实大模型（Chat/Reasoning）；Ardea 为零向量架构，无 Embedding 模型、HNSW 或向量分片依赖。导入、解析、默认词法/概念桥接检索、原文精读与离线 `ardea reindex` 均严格零模型调用、零联网。
 - **禁止静默降级或幻觉补白**：
   - 无法在原典中逐字回投的引文不得标为 `active`；
   - `preview` 抽样未覆盖的内容不得误判为“库中空白”；
@@ -23,7 +23,7 @@
 
 ## 4. 安全与仓库卫生
 
-- **凭据隔离**：书库大模型与 Embedding API Key 只能写入书库 `<library>/.ardea.credentials.toml`（权限 `0600`），`ardea.toml` 保持无明文密钥；插件自身敏感凭据（`secret` 类型配置）必须独立隔离存放在宿主受控的本机存储目录（Unix `0600` / Windows 用户私有 ACL）中，仅在受权执行时通过任务私有 `0600` 临时文件 `ARDEA_PLUGIN_SETTINGS_FILE` 注入对应插件，严禁写入 `ardea.toml`、`plugins.toml`、日志或 HTTP 接口响应。
+- **凭据隔离**：书库大模型 API Key 只能写入书库 `<library>/.ardea.credentials.toml`（权限 `0600`），`ardea.toml` 保持无明文密钥；插件自身敏感凭据（`secret` 类型配置）必须独立隔离存放在宿主受控的本机存储目录（Unix `0600` / Windows 用户私有 ACL）中，仅在受权执行时通过任务私有 `0600` 临时文件 `ARDEA_PLUGIN_SETTINGS_FILE` 注入对应插件，严禁写入 `ardea.toml`、`plugins.toml`、日志或 HTTP 接口响应。
 - **严禁入库内容**：绝不将任何真实 API Key、私有内网/Tailscale IP、用户个人电子书或 `./test-lib/` 写入 Git 跟踪文件、代码默认值或测试用例。
 - **Git 操作边界**：允许按需自主提交与 `git push`；禁止对 `main` 执行强制推送（`--force`）。
 

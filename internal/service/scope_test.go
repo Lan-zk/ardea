@@ -115,7 +115,7 @@ func TestScopeFilteringAndHumanProtection(t *testing.T) {
 
 	searchBooks := func(scope model.Scope) map[string]bool {
 		t.Helper()
-		hits, err := svc.Search(ctx, storage.SearchQuery{Query: "恩典", Mode: storage.SearchLexical, Scope: scope})
+		hits, err := svc.Search(ctx, storage.SearchQuery{Query: "恩典", Scope: scope})
 		scopeCheck(t, err)
 		out := map[string]bool{}
 		for _, h := range hits {
@@ -296,7 +296,7 @@ func TestAPIClassificationAndScopedSearchExport(t *testing.T) {
 		t.Fatalf("classification response = %+v", classified)
 	}
 
-	q := url.Values{"q": {"恩典"}, "mode": {"lexical"}, "tag": {"历史"}}
+	q := url.Values{"q": {"恩典"}, "tag": {"历史"}}
 	rec = do(http.MethodGet, "/api/v1/search?"+q.Encode(), nil)
 	var hits []storage.SearchHit
 	scopeCheck(t, json.Unmarshal(rec.Body.Bytes(), &hits))
@@ -309,7 +309,7 @@ func TestAPIClassificationAndScopedSearchExport(t *testing.T) {
 		}
 	}
 
-	q = url.Values{"q": {"恩典"}, "mode": {"lexical"}, "tag": {"不存在"}}
+	q = url.Values{"q": {"恩典"}, "tag": {"不存在"}}
 	rec = do(http.MethodGet, "/api/v1/search?"+q.Encode(), nil)
 	var emptyHits []storage.SearchHit
 	scopeCheck(t, json.Unmarshal(rec.Body.Bytes(), &emptyHits))

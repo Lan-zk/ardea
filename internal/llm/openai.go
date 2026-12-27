@@ -8,12 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,16 +52,13 @@ func isTransientStreamError(text string) bool {
 	return false
 }
 
-// OpenAIConfig configures an OpenAI-compatible chat and embedding provider.
+// OpenAIConfig configures an OpenAI-compatible chat provider.
 type OpenAIConfig struct {
 	BaseURL          string
 	FallbackBaseURLs []string
 	APIKey           string
 	ChatModel        string
-	EmbeddingModel   string
 	Temperature      float64
-	EmbedBatchSize   int
-	MaxInputRunes    int
 	Cache            *FileCache
 	Budget           *BudgetTracker
 	HTTPClient       *http.Client
@@ -80,14 +75,10 @@ type OpenAIProvider struct {
 	resolveMu      sync.Mutex
 	apiKey         string
 	chatModel      string
-	embeddingModel string
 	temperature    float64
-	embedBatchSize int
-	maxInputRunes  int
 	cache          *FileCache
 	budget         *BudgetTracker
 	client         *http.Client
-	embedClient    *http.Client
 	maxRetries     int
 	retryBaseDelay time.Duration
 }
@@ -105,20 +96,7 @@ func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIProvider {
 	if backoff <= 0 {
 		backoff = 2 * time.Second
 	}
-	batchSize := cfg.EmbedBatchSize
-	if batchSize <= 0 {
-		batchSize = 12
-	}
-	maxRunes := cfg.MaxInputRunes
-	if maxRunes <= 0 {
-		if strings.Contains(strings.ToLower(cfg.EmbeddingModel), "qwen3-embedding") {
-			maxRunes = 1400
-		} else {
-			maxRunes = 4000
-		}
-	}
 	client := cfg.HTTPClient
-	embedClient := cfg.HTTPClient
 	if client == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		tr.DialContext = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
@@ -126,7 +104,6 @@ func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIProvider {
 		tr.ResponseHeaderTimeout = 180 * time.Second
 		tr.IdleConnTimeout = 90 * time.Second
 		client = &http.Client{Transport: tr}
-		embedClient = &http.Client{Timeout: 60 * time.Second}
 	}
 	primary := normalizeBaseURL(cfg.BaseURL)
 	urls := []string{primary}
@@ -140,43 +117,13 @@ func NewOpenAIProvider(cfg OpenAIConfig) *OpenAIProvider {
 		baseURLs:       urls,
 		apiKey:         cfg.APIKey,
 		chatModel:      cfg.ChatModel,
-		embeddingModel: cfg.EmbeddingModel,
 		temperature:    cfg.Temperature,
-		embedBatchSize: batchSize,
-		maxInputRunes:  maxRunes,
 		cache:          cfg.Cache,
 		budget:         cfg.Budget,
 		client:         client,
-		embedClient:    embedClient,
 		maxRetries:     maxRetries,
 		retryBaseDelay: backoff,
 	}
-}
-
-// EmbedIdentity reports the provider name, normalized endpoint base URL, and embedding model.
-func (p *OpenAIProvider) EmbedIdentity() (provider, baseURL, model string) {
-	if p == nil {
-		return "", "", ""
-	}
-	p.resolveMu.Lock()
-	base := p.resolvedBase
-	p.resolveMu.Unlock()
-	if base == "" {
-		base = p.baseURL
-	}
-	return "openai", base, p.embeddingModel
-}
-
-// ResolveEmbedIdentity probes fallback endpoints if needed and returns the active embedding identity.
-func (p *OpenAIProvider) ResolveEmbedIdentity(ctx context.Context) (provider, baseURL, model string, err error) {
-	if p == nil {
-		return "", "", "", nil
-	}
-	base, err := p.resolveEndpoint(ctx)
-	if err != nil {
-		return "", "", "", err
-	}
-	return "openai", base, p.embeddingModel, nil
 }
 
 // ChatModel returns the configured chat model name.
@@ -315,23 +262,6 @@ func toOpenAITools(tools []ToolDefinition) []openAITool {
 	return out
 }
 
-type embeddingRequest struct {
-	Model string   `json:"model"`
-	Input []string `json:"input"`
-}
-
-type embeddingResponse struct {
-	Model string `json:"model"`
-	Data  []struct {
-		Index     int       `json:"index"`
-		Embedding []float32 `json:"embedding"`
-	} `json:"data"`
-	Usage struct {
-		PromptTokens int `json:"prompt_tokens"`
-		TotalTokens  int `json:"total_tokens"`
-	} `json:"usage"`
-}
-
 // EstimateCost implements ModelProvider using the built-in pricing table.
 func (p *OpenAIProvider) EstimateCost(model string, promptTokens, completionTokens int) float64 {
 	return EstimateCost(model, promptTokens, completionTokens)
@@ -351,14 +281,10 @@ func (p *OpenAIProvider) WithBudget(budget *BudgetTracker) ModelProvider {
 		resolvedBase:   resolved,
 		apiKey:         p.apiKey,
 		chatModel:      p.chatModel,
-		embeddingModel: p.embeddingModel,
 		temperature:    p.temperature,
-		embedBatchSize: p.embedBatchSize,
-		maxInputRunes:  p.maxInputRunes,
 		cache:          p.cache,
 		budget:         budget,
 		client:         p.client,
-		embedClient:    p.embedClient,
 		maxRetries:     p.maxRetries,
 		retryBaseDelay: p.retryBaseDelay,
 	}
@@ -704,255 +630,6 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
-func (p *OpenAIProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	if len(texts) == 0 {
-		return [][]float32{}, nil
-	}
-	model := p.embeddingModel
-	if model == "" {
-		return nil, errors.New("llm: embedding model is required")
-	}
-
-	actualBase, err := p.resolveEndpoint(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for round := 0; round < 2; round++ {
-		out := make([][]float32, len(texts))
-		var missIdx []int
-		var missTexts []string
-		hasCacheHits := false
-		for i, text := range texts {
-			if strings.TrimSpace(text) == "" {
-				return nil, errors.New("llm: empty embedding input")
-			}
-			if p.cache != nil {
-				key := EmbeddingFingerprintWithBaseURL(actualBase, model, p.maxInputRunes, text)
-				if entry, ok := p.cache.Get(key); ok && entry.Kind == "embedding" && len(entry.Vector) > 0 {
-					out[i] = append([]float32(nil), entry.Vector...)
-					hasCacheHits = true
-					continue
-				}
-			}
-			missIdx = append(missIdx, i)
-			missTexts = append(missTexts, text)
-		}
-		if len(missTexts) == 0 {
-			if err := validateUniformEmbeddingDims(out); err != nil {
-				return nil, err
-			}
-			return out, nil
-		}
-
-		type chunkSpan struct {
-			start int
-			count int
-		}
-		var flatChunks []string
-		spans := make([]chunkSpan, len(missTexts))
-		for i, text := range missTexts {
-			chunks := chunkRunes(text, p.maxInputRunes, 100)
-			spans[i] = chunkSpan{start: len(flatChunks), count: len(chunks)}
-			flatChunks = append(flatChunks, chunks...)
-		}
-
-		flatVecs := make([][]float32, len(flatChunks))
-		usedBase := ""
-		for start := 0; start < len(flatChunks); start += p.embedBatchSize {
-			end := start + p.embedBatchSize
-			if end > len(flatChunks) {
-				end = len(flatChunks)
-			}
-			batch := flatChunks[start:end]
-			vectors, batchBase, err := p.embedBatch(ctx, model, batch)
-			if err != nil {
-				return nil, err
-			}
-			if usedBase == "" {
-				usedBase = batchBase
-			} else if batchBase != usedBase {
-				return nil, fmt.Errorf("llm: embedding endpoint switched mid-call (%s -> %s)", usedBase, batchBase)
-			}
-			for j, vec := range vectors {
-				flatVecs[start+j] = vec
-			}
-		}
-		if usedBase != "" && usedBase != actualBase && hasCacheHits && round == 0 {
-			actualBase = usedBase
-			continue
-		}
-		cacheBase := usedBase
-		if cacheBase == "" {
-			cacheBase = actualBase
-		}
-
-		for i, sp := range spans {
-			vec, err := l2NormalizeAverage(flatVecs[sp.start : sp.start+sp.count])
-			if err != nil {
-				return nil, err
-			}
-			idx := missIdx[i]
-			out[idx] = vec
-			if p.cache != nil {
-				key := EmbeddingFingerprintWithBaseURL(cacheBase, model, p.maxInputRunes, missTexts[i])
-				if err := p.cache.Put(key, &CacheEntry{
-					Fingerprint: key,
-					Kind:        "embedding",
-					Model:       model,
-					Vector:      vec,
-				}); err != nil {
-					return nil, err
-				}
-			}
-		}
-		if err := validateUniformEmbeddingDims(out); err != nil {
-			return nil, err
-		}
-		return out, nil
-	}
-	return nil, errors.New("llm: embedding endpoint failover did not stabilize")
-}
-
-func validateUniformEmbeddingDims(vecs [][]float32) error {
-	dim := 0
-	for i, v := range vecs {
-		if len(v) == 0 {
-			return fmt.Errorf("llm: empty embedding vector at index %d", i)
-		}
-		if dim == 0 {
-			dim = len(v)
-		} else if len(v) != dim {
-			return fmt.Errorf("llm: mixed embedding dimensions (%d != %d)", len(v), dim)
-		}
-	}
-	return nil
-}
-
-func chunkRunes(text string, maxRunes, overlap int) []string {
-	if maxRunes <= 0 {
-		return []string{text}
-	}
-	r := []rune(strings.TrimSpace(text))
-	if len(r) <= maxRunes {
-		return []string{string(r)}
-	}
-	if overlap < 0 || overlap >= maxRunes {
-		overlap = 0
-	}
-	step := maxRunes - overlap
-	var chunks []string
-	for start := 0; start < len(r); start += step {
-		end := min(len(r), start+maxRunes)
-		if chunk := strings.TrimSpace(string(r[start:end])); chunk != "" {
-			chunks = append(chunks, chunk)
-		}
-		if end == len(r) {
-			break
-		}
-	}
-	return chunks
-}
-
-func l2NormalizeAverage(vecs [][]float32) ([]float32, error) {
-	if len(vecs) == 0 {
-		return nil, errors.New("llm: empty embedding chunk list")
-	}
-	dim := len(vecs[0])
-	if dim == 0 {
-		return nil, errors.New("llm: zero-dimension embedding vector")
-	}
-	sum := make([]float64, dim)
-	for _, v := range vecs {
-		if len(v) != dim {
-			return nil, fmt.Errorf("llm: inconsistent embedding chunk dimensions (%d != %d)", len(v), dim)
-		}
-		for i := 0; i < dim; i++ {
-			f := float64(v[i])
-			if math.IsNaN(f) || math.IsInf(f, 0) {
-				return nil, errors.New("llm: non-finite embedding value")
-			}
-			sum[i] += f
-		}
-	}
-	var normSq float64
-	for i := range sum {
-		sum[i] /= float64(len(vecs))
-		normSq += sum[i] * sum[i]
-	}
-	if normSq == 0 {
-		return nil, errors.New("llm: zero-norm embedding vector")
-	}
-	out := make([]float32, dim)
-	inv := 1.0 / math.Sqrt(normSq)
-	for i := range sum {
-		out[i] = float32(sum[i] * inv)
-	}
-	return out, nil
-}
-
-func (p *OpenAIProvider) embedBatch(ctx context.Context, model string, batch []string) ([][]float32, string, error) {
-	promptEst := 0
-	for _, t := range batch {
-		promptEst += EstimateTokens(t)
-	}
-	estCost := EstimateCost(model, promptEst, 0)
-
-	recorded := false
-	var resID uint64
-	if p.budget != nil {
-		var err error
-		resID, err = p.budget.Reserve(estCost)
-		if err != nil {
-			return nil, "", err
-		}
-		defer func() {
-			if !recorded {
-				p.budget.ReleaseReservation(resID)
-			}
-		}()
-	}
-
-	var resp embeddingResponse
-	usedBase, err := p.postJSON(ctx, "/embeddings", embeddingRequest{Model: model, Input: batch}, &resp)
-	if err != nil {
-		return nil, "", err
-	}
-	if len(resp.Data) != len(batch) {
-		return nil, "", fmt.Errorf("llm: embedding response returned %d vectors for %d inputs", len(resp.Data), len(batch))
-	}
-
-	sort.SliceStable(resp.Data, func(i, j int) bool { return resp.Data[i].Index < resp.Data[j].Index })
-	vectors := make([][]float32, len(resp.Data))
-	expectedDim := 0
-	for i, item := range resp.Data {
-		if item.Index != i {
-			return nil, "", fmt.Errorf("llm: embedding response index mismatch at %d (got %d)", i, item.Index)
-		}
-		if len(item.Embedding) == 0 {
-			return nil, "", fmt.Errorf("llm: embedding response returned empty vector at index %d", i)
-		}
-		if expectedDim == 0 {
-			expectedDim = len(item.Embedding)
-		} else if len(item.Embedding) != expectedDim {
-			return nil, "", fmt.Errorf("llm: embedding response mixed dimensions (%d != %d)", len(item.Embedding), expectedDim)
-		}
-		vectors[i] = item.Embedding
-	}
-
-	if p.budget != nil {
-		tokens := resp.Usage.PromptTokens
-		if tokens <= 0 {
-			tokens = promptEst
-		}
-		recorded = true
-		if err := p.budget.RecordReservation(resID, EstimateCost(model, tokens, 0)); err != nil {
-			return nil, "", err
-		}
-	}
-
-	return vectors, usedBase, nil
-}
-
 func (p *OpenAIProvider) resolveEndpoint(ctx context.Context) (string, error) {
 	if len(p.baseURLs) <= 1 {
 		return p.baseURL, nil
@@ -969,7 +646,7 @@ func (p *OpenAIProvider) resolveEndpoint(ctx context.Context) (string, error) {
 			return base, nil
 		}
 	}
-	return "", fmt.Errorf("llm: all embedding endpoints unreachable (%s); check service status (e.g. qwen3-embedding-ctl status)", strings.Join(p.baseURLs, ", "))
+	return "", fmt.Errorf("llm: all chat endpoints unreachable (%s); check service status", strings.Join(p.baseURLs, ", "))
 }
 
 func allowCredentialForBase(primary, target string) bool {
@@ -1034,92 +711,6 @@ func (p *OpenAIProvider) probeHealth(ctx context.Context, client *http.Client, b
 		return false
 	}
 	return false
-}
-
-func (p *OpenAIProvider) postJSON(ctx context.Context, path string, payload any, out any) (string, error) {
-	body, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("llm: marshal request: %w", err)
-	}
-	httpClient := p.client
-	if path == "/embeddings" && p.embedClient != nil {
-		httpClient = p.embedClient
-	}
-	attempts := p.maxRetries + 1
-	backoff := p.retryBaseDelay
-	var lastErr error
-
-	for attempt := 0; attempt < attempts; attempt++ {
-		base, err := p.resolveEndpoint(ctx)
-		if err != nil {
-			return "", err
-		}
-		endpoint := base + path
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-		if err != nil {
-			return "", fmt.Errorf("llm: build request: %w", err)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		if p.apiKey != "" && allowCredentialForBase(p.baseURL, base) {
-			req.Header.Set("Authorization", "Bearer "+p.apiKey)
-		}
-
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			lastErr = fmt.Errorf("llm: request failed: %w", err)
-			if len(p.baseURLs) > 1 {
-				p.resolveMu.Lock()
-				p.resolvedBase = ""
-				p.resolveMu.Unlock()
-			}
-			if ctx.Err() != nil {
-				return "", ctx.Err()
-			}
-			if attempt+1 < attempts {
-				if err := sleepCtx(ctx, backoff); err != nil {
-					return "", err
-				}
-				backoff *= 2
-				continue
-			}
-			return "", lastErr
-		}
-
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
-		resp.Body.Close()
-		if readErr != nil {
-			lastErr = fmt.Errorf("llm: read response: %w", readErr)
-			if attempt+1 < attempts {
-				if err := sleepCtx(ctx, backoff); err != nil {
-					return "", err
-				}
-				backoff *= 2
-				continue
-			}
-			return "", lastErr
-		}
-
-		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-			if err := json.Unmarshal(respBody, out); err != nil {
-				return "", fmt.Errorf("llm: decode response: %w", err)
-			}
-			return base, nil
-		}
-
-		lastErr = fmt.Errorf("llm: %s returned HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(respBody)))
-		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && p.apiKey != "" && !allowCredentialForBase(p.baseURL, base) {
-			lastErr = fmt.Errorf("%w (cross-origin fallback endpoint did not receive primary API key; update base_url to the active endpoint)", lastErr)
-		}
-		retryable := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
-		if !retryable || attempt+1 >= attempts {
-			return "", lastErr
-		}
-		if err := sleepCtx(ctx, backoff); err != nil {
-			return "", err
-		}
-		backoff *= 2
-	}
-	return "", lastErr
 }
 
 func (p *OpenAIProvider) postChat(ctx context.Context, payload chatCompletionRequest) (*chatCompletionResponse, error) {
@@ -1294,6 +885,9 @@ func (p *OpenAIProvider) postChatWithStream(ctx context.Context, payload chatCom
 		}
 
 		lastErr = fmt.Errorf("llm: /chat/completions returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
+		if (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && p.apiKey != "" && !allowCredentialForBase(p.baseURL, base) {
+			lastErr = fmt.Errorf("%w (cross-origin fallback endpoint did not receive primary API key; update base_url to the active endpoint)", lastErr)
+		}
 		retryable := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
 		attempt++
 		if !retryable || attempt >= attempts {
@@ -1536,30 +1130,3 @@ var (
 	_ ModelProvider  = (*OpenAIProvider)(nil)
 	_ StreamProvider = (*OpenAIProvider)(nil)
 )
-
-// ConfiguredEmbedIdentity never resolves fallback endpoints or probes /models.
-func (p *OpenAIProvider) ConfiguredEmbedIdentity() (provider, baseURL, model string) {
-	if p == nil {
-		return "", "", ""
-	}
-	return "openai", p.baseURL, p.embeddingModel
-}
-
-func (p *CompositeProvider) ConfiguredEmbedIdentity() (provider, baseURL, model string) {
-	if p == nil {
-		return "", "", ""
-	}
-	if p.UseLocal && p.Local != nil {
-		return "local", "local://hash", "local-hash"
-	}
-	target := p.Embedder
-	if target == nil {
-		target = p.Chat
-	}
-	if id, ok := target.(interface {
-		ConfiguredEmbedIdentity() (string, string, string)
-	}); ok {
-		return id.ConfiguredEmbedIdentity()
-	}
-	return "", "", ""
-}

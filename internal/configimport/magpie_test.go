@@ -124,8 +124,8 @@ func TestDiscoverAndApplyMagpie(t *testing.T) {
 	if reopened.Config.LLM.BaseURL != srv.URL+"/v1" || reopened.Config.LLM.APIKey != "sk-gw-secret-1234" {
 		t.Fatalf("unexpected saved LLM config: %+v", reopened.Config.LLM)
 	}
-	if reopened.Config.Embedding.Provider != "local" || reopened.Config.Embedding.Dimension != 256 {
-		t.Fatalf("expected local fallback embedding config, got %+v", reopened.Config.Embedding)
+	if strings.Contains(string(rawToml), "[embedding]") || strings.Contains(string(rawCreds), "embedding") {
+		t.Fatalf("legacy embedding sections must not be written:\n%s\n%s", rawToml, rawCreds)
 	}
 }
 

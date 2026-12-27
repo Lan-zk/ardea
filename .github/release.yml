@@ -1,0 +1,18 @@
+changelog:
+  categories:
+    - title: ✨ 新功能 / Features
+      labels:
+        - enhancement
+        - feature
+    - title: 🐛 修复 / Bug Fixes
+      labels:
+        - bug
+        - fix
+    - title: 🧰 优化与重构 / Maintenance
+      labels:
+        - refactor
+        - chore
+        - documentation
+    - title: 📦 其他变更 / Other Changes
+      labels:
+        - "*"

@@ -3,8 +3,7 @@ package service_test
 import (
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,7 +16,6 @@ import (
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/service"
 	"github.com/Lan-zk/ardea/internal/storage"
-	"github.com/Lan-zk/ardea/internal/storage/hnsw"
 	"github.com/Lan-zk/ardea/internal/wiki"
 )
 
@@ -44,6 +42,9 @@ func TestZeroLLMAddSearchReadReindex(t *testing.T) {
 	}
 	defer svc.Close()
 
+	// Keyless Search succeeds even when Provider is explicitly cleared to nil.
+	svc.Provider = nil
+
 	r1, err := svc.AddBook(ctx, book1, service.AddOptions{})
 	if err != nil {
 		t.Fatalf("AddBook 1: %v", err)
@@ -66,13 +67,25 @@ func TestZeroLLMAddSearchReadReindex(t *testing.T) {
 		t.Fatalf("expected distinct book IDs")
 	}
 
-	// 2-char Chinese word lexical search
-	hits, err := svc.Search(ctx, storage.SearchQuery{Query: "恩典", Mode: storage.SearchLexical})
+	// 2-char Chinese word lexical search with nil Provider (zero LLM calls)
+	hits, err := svc.Search(ctx, storage.SearchQuery{Query: "恩典"})
 	if err != nil {
 		t.Fatalf("Search 恩典: %v", err)
 	}
 	if len(hits) == 0 {
 		t.Fatalf("expected hits for 恩典")
+	}
+
+	// Limit and MaxPerBook enforcement on keyless Search
+	capped, err := svc.Search(ctx, storage.SearchQuery{Query: "恩典", MaxPerBook: 1, Limit: 1})
+	if err != nil || len(capped) != 1 {
+		t.Fatalf("expected 1 capped hit for 恩典, got %d, err=%v", len(capped), err)
+	}
+
+	// Expand: true with nil Provider fails open to lexical search
+	expKeyless, err := svc.Search(ctx, storage.SearchQuery{Query: "恩典", Expand: true})
+	if err != nil || len(expKeyless) == 0 {
+		t.Fatalf("expected keyless Expand:true to fail open to lexical hits, got %d, err=%v", len(expKeyless), err)
 	}
 
 	// Read with AttributionWindow + Footnote
@@ -87,7 +100,7 @@ func TestZeroLLMAddSearchReadReindex(t *testing.T) {
 		t.Fatalf("expected footnote in attribution window, got %+v", win.Footnotes)
 	}
 
-	// Reindex from scratch
+	// Offline Reindex from scratch with nil Provider
 	reRes, err := svc.Reindex(ctx)
 	if err != nil {
 		t.Fatalf("Reindex: %v", err)
@@ -96,13 +109,38 @@ func TestZeroLLMAddSearchReadReindex(t *testing.T) {
 		t.Fatalf("expected 2 books reindexed, got %d", reRes.BooksIndexed)
 	}
 
-	hitsAfter, err := svc.Search(ctx, storage.SearchQuery{Query: "主权", Mode: storage.SearchLexical})
+	hitsAfter, err := svc.Search(ctx, storage.SearchQuery{Query: "主权"})
 	if err != nil || len(hitsAfter) == 0 {
 		t.Fatalf("expected hits for 主权 after reindex, got %d, err=%v", len(hitsAfter), err)
 	}
 }
 
-func TestHybridRRFAndChannelIsolation(t *testing.T) {
+type expandMockProvider struct {
+	calls atomic.Int32
+	terms []string
+	err   error
+}
+
+func (p *expandMockProvider) ChatText(context.Context, llm.ChatRequest) (*llm.ChatResponse, error) {
+	p.calls.Add(1)
+	return nil, errors.New("unexpected ChatText")
+}
+
+func (p *expandMockProvider) ChatJSON(_ context.Context, _ llm.ChatRequest, target any) (*llm.ChatResponse, error) {
+	p.calls.Add(1)
+	if p.err != nil {
+		return nil, p.err
+	}
+	raw, err := json.Marshal(map[string]any{"terms": p.terms})
+	if err != nil {
+		return nil, err
+	}
+	return &llm.ChatResponse{Content: string(raw)}, json.Unmarshal(raw, target)
+}
+
+func (p *expandMockProvider) EstimateCost(string, int, int) float64 { return 0 }
+
+func TestSearchExpandBoundedWeightRRFAndFailOpen(t *testing.T) {
 	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	ctx := context.Background()
 	libDir := filepath.Join(t.TempDir(), "lib")
@@ -110,90 +148,85 @@ func TestHybridRRFAndChannelIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/embeddings" {
-			var req struct {
-				Input []string `json:"input"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&req)
-			data := make([]map[string]any, 0, len(req.Input))
-			for i, txt := range req.Input {
-				vec := []float32{0.0, 1.0, 0.0}
-				if strings.Contains(txt, "暗夜") || strings.Contains(txt, "隐喻") || strings.Contains(txt, "metaphor") {
-					vec = []float32{1.0, 0.0, 0.0}
-				}
-				data = append(data, map[string]any{"index": i, "embedding": vec})
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
-
-	provider := llm.NewOpenAIProvider(llm.OpenAIConfig{
-		BaseURL:        srv.URL,
-		EmbeddingModel: "mock-embed",
-	})
-
-	svc, err := service.Open(libDir, service.WithProvider(provider))
+	mock := &expandMockProvider{
+		terms: []string{"caritas", "agape", "白白的恩赐"},
+	}
+	svc, err := service.Open(libDir, service.WithProvider(mock))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer svc.Close()
 
-	book := filepath.Join(t.TempDir(), "poem.md")
-	if err := os.WriteFile(book, []byte("# 第一章\n\n他在风暴与暗夜中独自前行，却始终相信黎明会到来。\n"), 0o644); err != nil {
+	bOrig := filepath.Join(t.TempDir(), "orig.md")
+	bExp := filepath.Join(t.TempDir(), "exp.md")
+	if err := os.WriteFile(bOrig, []byte("# 第一章\n\n此处专门讨论救赎恩典的教义。\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res, err := svc.AddBook(ctx, book, service.AddOptions{})
+	if err := os.WriteFile(bExp, []byte("# 第二章\n\n奥古斯丁以拉丁语 caritas 阐释神圣之爱与 agape 的关联。\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rOrig, err := svc.AddBook(ctx, bOrig, service.AddOptions{Title: "OrigBook"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rExp, err := svc.AddBook(ctx, bExp, service.AddOptions{Title: "ExpBook"})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	secs, err := svc.Meta.ListSections(ctx, res.BookID, res.RevisionID)
-	if err != nil || len(secs) == 0 {
-		t.Fatalf("ListSections: %v", err)
-	}
-	vecs, err := provider.Embed(ctx, []string{"他在风暴与暗夜中独自前行"})
+	// Default Search (!Expand) must make zero LLM calls and only hit rOrig.
+	plainHits, err := svc.Search(ctx, storage.SearchQuery{Query: "救赎恩典"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := svc.Vector.Upsert(secs[0].SectionID, vecs[0], map[string]string{
-		"book_id":    res.BookID,
-		"section_id": secs[0].SectionID,
-	}); err != nil {
-		t.Fatal(err)
+	if mock.calls.Load() != 0 {
+		t.Fatalf("expected 0 LLM calls when Expand=false, got %d", mock.calls.Load())
 	}
-	exp := svc.ExpectedVectorSpace()
-	exp.Dim = len(vecs[0])
-	if err := svc.Vector.SetProvenance(exp); err != nil {
-		t.Fatal(err)
+	if len(plainHits) == 0 || plainHits[0].BookID != rOrig.BookID {
+		t.Fatalf("expected plain lexical hit from rOrig, got %+v", plainHits)
 	}
 
-	// Channel isolation: semantic finds "隐喻" (no keyword overlap) while lexical does not
-	lexHits, err := svc.Search(ctx, storage.SearchQuery{Query: "隐喻", Mode: storage.SearchLexical})
+	// Expand: true calls Fast LLM once, fuses via bounded RRF (1.0 vs 0.45) so rank-1 original
+	// outranks rank-1 expanded-only hit, and tags expanded-only hits with Source="lexical_expanded".
+	expHits, err := svc.Search(ctx, storage.SearchQuery{Query: "救赎恩典", Expand: true, Limit: 10, MaxPerBook: 5})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(lexHits) != 0 {
-		t.Fatalf("expected 0 lexical hits for 隐喻, got %d", len(lexHits))
+	if mock.calls.Load() != 1 {
+		t.Fatalf("expected 1 LLM call when Expand=true, got %d", mock.calls.Load())
+	}
+	if len(expHits) < 2 {
+		t.Fatalf("expected both original and expanded hits, got %+v", expHits)
+	}
+	if expHits[0].BookID != rOrig.BookID || expHits[0].Source != "lexical" {
+		t.Fatalf("expected bounded RRF (1.0 > 0.45) to rank original lexical hit first, got %+v", expHits[0])
+	}
+	foundExpanded := false
+	for _, h := range expHits {
+		if h.BookID == rExp.BookID && h.Source == "lexical_expanded" {
+			foundExpanded = true
+			if h.Score >= expHits[0].Score {
+				t.Fatalf("expected expanded hit score (%f) < original hit score (%f)", h.Score, expHits[0].Score)
+			}
+		}
+	}
+	if !foundExpanded {
+		t.Fatalf("expected expanded hit from %s tagged lexical_expanded, got %+v", rExp.BookID, expHits)
 	}
 
-	semHits, err := svc.Search(ctx, storage.SearchQuery{Query: "隐喻", Mode: storage.SearchSemantic})
-	if err != nil || len(semHits) == 0 {
-		t.Fatalf("expected semantic hit for 隐喻, got %d, err=%v", len(semHits), err)
+	// Fail-open when LLM errors: still returns original lexical hits without error.
+	mock.err = errors.New("upstream llm failure")
+	fallbackHits, err := svc.Search(ctx, storage.SearchQuery{Query: "救赎恩典", Expand: true})
+	if err != nil {
+		t.Fatalf("expected fail-open on LLM error, got %v", err)
 	}
-
-	hybHits, err := svc.Search(ctx, storage.SearchQuery{Query: "隐喻", Mode: storage.SearchHybrid})
-	if err != nil || len(hybHits) == 0 {
-		t.Fatalf("expected hybrid hit for 隐喻, got %d, err=%v", len(hybHits), err)
+	if len(fallbackHits) == 0 || fallbackHits[0].BookID != rOrig.BookID {
+		t.Fatalf("expected original hits on fail-open, got %+v", fallbackHits)
 	}
 }
 
-func TestRemoveBookVerifyVectorSpaceAndReindexArchive(t *testing.T) {
+func TestRemoveBookAndReindexArchive(t *testing.T) {
 	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
-	t.Setenv("ARDEA_ALLOW_LOCAL_EMBED", "1")
 	root := t.TempDir()
 	if _, err := library.Init(root); err != nil {
 		t.Fatal(err)
@@ -212,29 +245,6 @@ func TestRemoveBookVerifyVectorSpaceAndReindexArchive(t *testing.T) {
 	res, err := svc.AddBook(ctx, src, service.AddOptions{Title: "Sample"})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if err := svc.Vector.SetProvenance(storage.VectorSpaceMeta{
-		Provider:     "openai",
-		BaseURL:      "https://api.example.com/v1",
-		Model:        "other-embed-model",
-		InputVersion: model.EmbedInputVersion,
-		Dim:          3,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Vector.Upsert(res.BookID+"_s1", []float32{1, 0, 0}, map[string]string{"book_id": res.BookID}); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.Vector.Save(); err != nil {
-		t.Fatal(err)
-	}
-	svc.Provider = llm.NewOpenAIProvider(llm.OpenAIConfig{
-		BaseURL:        "https://api.example.com/v1",
-		APIKey:         "k",
-		EmbeddingModel: "text-embedding-3-small",
-	})
-	if err := svc.VerifyVectorSpace(); err == nil || !strings.Contains(err.Error(), "ardea reindex") {
-		t.Fatalf("expected vector space mismatch error, got %v", err)
 	}
 
 	// Write a machine-only source wiki page and an archived page; .archive must be skipped by Reindex.
@@ -280,37 +290,6 @@ func TestRemoveBookVerifyVectorSpaceAndReindexArchive(t *testing.T) {
 	if _, err := svc.Meta.GetBook(ctx, res.BookID); err == nil {
 		t.Fatal("expected book to be deleted from SQLite")
 	}
-	if svc.Vector.Len() != 0 {
-		t.Fatalf("expected vectors deleted, got %d", svc.Vector.Len())
-	}
-
-	// VerifyVectorSpace rejects non-empty store lacking provenance metadata.
-	if err := svc.Vector.Upsert("orphan_vec", []float32{1, 0, 0}, map[string]string{"book_id": "x"}); err == nil {
-		// Force a fresh store without provenance to simulate legacy index.
-	}
-	rawVecDir := t.TempDir()
-	rawVec, err := hnsw.Open(filepath.Join(rawVecDir, "vectors.hnsw"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rawVec.Upsert("v1", []float32{1, 0, 0}, map[string]string{"book_id": "b"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := rawVec.Save(); err != nil {
-		t.Fatal(err)
-	}
-	_ = rawVec.Close()
-	// Remove .space.json and .manifest.json to simulate a legacy un-provenanced non-empty store.
-	_ = os.Remove(filepath.Join(rawVecDir, "vectors.hnsw.space.json"))
-	_ = os.Remove(filepath.Join(rawVecDir, "vectors.hnsw.manifest.json"))
-	legacyVec, err := hnsw.Open(filepath.Join(rawVecDir, "vectors.hnsw"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer legacyVec.Close()
-	if err := storage.VerifyVectorSpace(legacyVec, storage.VectorSpaceMeta{Model: "text-embedding-3-small"}); err == nil || !strings.Contains(err.Error(), "provenance metadata") {
-		t.Fatalf("expected un-provenanced non-empty store rejection, got %v", err)
-	}
 }
 
 func TestLibraryLockTombstonesReimportAndEmptyAnchorReindex(t *testing.T) {
@@ -350,21 +329,7 @@ func TestLibraryLockTombstonesReimportAndEmptyAnchorReindex(t *testing.T) {
 		t.Fatalf("expected max 1 concurrent holder, got %d", maxActive.Load())
 	}
 
-	// 2. Partial provenance rejection (only Dim set).
-	vecDir := t.TempDir()
-	vec, err := hnsw.Open(filepath.Join(vecDir, "vectors.hnsw"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := vec.Upsert("v1", []float32{1, 0}, map[string]string{"book_id": "b1"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := storage.VerifyVectorSpace(vec, storage.VectorSpaceMeta{Model: "m"}); err == nil || !strings.Contains(err.Error(), "complete provenance") {
-		t.Fatalf("expected partial provenance rejection, got %v", err)
-	}
-	_ = vec.Close()
-
-	// 3. Interrupted RemoveBook tombstone -> re-import same file -> Reindex preserves new import.
+	// 2. Interrupted RemoveBook tombstone -> re-import same file -> Reindex preserves new import.
 	svc, err := service.Open(libDir)
 	if err != nil {
 		t.Fatal(err)
@@ -396,7 +361,7 @@ func TestLibraryLockTombstonesReimportAndEmptyAnchorReindex(t *testing.T) {
 		t.Fatalf("expected Reindex to keep re-imported book, got %+v err=%v", reidx, err)
 	}
 
-	// 4. Empty-status anchor with bad quote is downgraded to orphaned on Reindex.
+	// 3. Empty-status anchor with bad quote is downgraded to orphaned on Reindex.
 	secs, err := svc.Meta.ListSections(ctx, added.BookID, "")
 	if err != nil || len(secs) == 0 {
 		t.Fatalf("ListSections: %v", err)
@@ -412,7 +377,7 @@ func TestLibraryLockTombstonesReimportAndEmptyAnchorReindex(t *testing.T) {
 	emptyStatusAnchor := model.Anchor{
 		AnchorID:   "a_1111222233334444",
 		BookID:     added.BookID,
-		RevisionID: "", // matches
+		RevisionID: "",
 		SectionID:  secs[0].SectionID,
 		BlockID:    blks[0].BlockID,
 		Exact:      "nonexistent verbatim quote",
@@ -433,7 +398,7 @@ func TestLibraryLockTombstonesReimportAndEmptyAnchorReindex(t *testing.T) {
 		t.Fatalf("expected empty-status anchor with bad quote to become orphaned, got %q", gotAnchor.Status)
 	}
 
-	// 5. SyncWikiPage and Reindex both index ONLY AnchorActive backlinks (skipping needs_review and orphaned).
+	// 4. SyncWikiPage and Reindex both index ONLY AnchorActive backlinks (skipping needs_review and orphaned).
 	nrAnchor := model.Anchor{
 		AnchorID: "a_2222333344445555", BookID: added.BookID, SectionID: secs[0].SectionID,
 		BlockID: blks[0].BlockID, Exact: blks[0].RawText, Status: model.AnchorNeedsReview,
@@ -471,7 +436,7 @@ func TestLibraryLockTombstonesReimportAndEmptyAnchorReindex(t *testing.T) {
 		t.Fatalf("expected 1 backlink for active anchor, got %+v err=%v", bls, err)
 	}
 
-	// 6. Corrupted tombstone JSON fails Reindex instead of being silently ignored.
+	// 5. Corrupted tombstone JSON fails Reindex instead of being silently ignored.
 	corruptTB := filepath.Join(tbDir, "corrupt.json")
 	if err := os.WriteFile(corruptTB, []byte(`{bad json`), 0o644); err != nil {
 		t.Fatal(err)
@@ -481,7 +446,7 @@ func TestLibraryLockTombstonesReimportAndEmptyAnchorReindex(t *testing.T) {
 	}
 	_ = os.Remove(corruptTB)
 
-	// 7. RemoveBook prunes legacy map.json (without CardConcepts) and clears SQLite concepts when 0 books remain.
+	// 6. RemoveBook prunes legacy map.json (without CardConcepts) and clears SQLite concepts when 0 books remain.
 	legacyMap := map[string]any{
 		"topics":   []map[string]any{{"topic_id": "t_1", "title": "T1", "concept_ids": []string{"c_1"}}},
 		"concepts": []map[string]any{{"concept_id": "c_1", "canonical": "Title", "kind": "concept"}},
@@ -500,7 +465,7 @@ func TestLibraryLockTombstonesReimportAndEmptyAnchorReindex(t *testing.T) {
 		t.Fatalf("expected 0 SQLite concepts after last book removal, got %+v err=%v", conceptsLeft, err)
 	}
 
-	// 8. service.Open restores .ardea.old when .ardea is missing (interrupted Reindex swap recovery).
+	// 7. service.Open restores .ardea when .ardea.old exists (interrupted Reindex swap recovery).
 	_ = svc.Close()
 	ardeaDir := filepath.Join(libDir, ".ardea")
 	oldDir := filepath.Join(libDir, ".ardea.old")
@@ -518,9 +483,29 @@ func TestLibraryLockTombstonesReimportAndEmptyAnchorReindex(t *testing.T) {
 }
 
 func TestRemoveBookPreservesMapClassification(t *testing.T) {
-	s := scopeOpen(t, scopeRoot(t))
-	live := addScopeBook(t, s, "live", "# Live\n\nLive concept.", "")
-	dead := addScopeBook(t, s, "dead", "# Dead\n\nDead concept.", "")
+	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
+	root := filepath.Join(t.TempDir(), "lib")
+	if _, err := library.Init(root); err != nil {
+		t.Fatal(err)
+	}
+	s, err := service.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	addBook := func(title, text string) string {
+		p := filepath.Join(t.TempDir(), title+".md")
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		res, err := s.AddBook(context.Background(), p, service.AddOptions{Title: title})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.BookID
+	}
+	live := addBook("live", "# Live\n\nLive concept.")
+	dead := addBook("dead", "# Dead\n\nDead concept.")
 	tree := model.MapTree{
 		Topics:           []model.TopicCluster{{TopicID: "t", ConceptIDs: []string{"a", "b"}, TagCounts: map[string]int{"history": 2}}},
 		Concepts:         []model.Concept{{ConceptID: "a", Canonical: "Live"}, {ConceptID: "b", Canonical: "Dead"}},
@@ -530,15 +515,26 @@ func TestRemoveBookPreservesMapClassification(t *testing.T) {
 	}
 	path := filepath.Join(s.Lib.Root, "build", "map.json")
 	data, err := json.Marshal(tree)
-	scopeCheck(t, err)
-	scopeCheck(t, os.WriteFile(path, data, 0600))
-	scopeCheck(t, os.WriteFile(s.Lib.CardsPath(live), []byte("{\"card_id\":\"card\"}\n"), 0600))
-	_, err = s.RemoveBook(t.Context(), dead)
-	scopeCheck(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.Lib.CardsPath(live), []byte("{\"card_id\":\"card\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RemoveBook(t.Context(), dead); err != nil {
+		t.Fatal(err)
+	}
 	data, err = os.ReadFile(path)
-	scopeCheck(t, err)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var got model.MapTree
-	scopeCheck(t, json.Unmarshal(data, &got))
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
 	if len(got.Topics) != 1 || got.Topics[0].TagCounts["history"] != 2 || len(got.ConceptTagCounts) != 1 || got.ConceptTagCounts["a"]["history"] != 1 || len(got.DomainSplits) != 1 || len(got.DomainSplits[live]) != 1 || got.DomainSplits[live]["term"] != "Live" {
 		t.Fatalf("pruned map: %+v", got)
 	}

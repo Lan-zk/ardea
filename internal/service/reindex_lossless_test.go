@@ -3,11 +3,9 @@ package service_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -19,41 +17,26 @@ import (
 	"github.com/Lan-zk/ardea/internal/storage"
 )
 
-type embedOnlyProvider struct {
-	mu    sync.Mutex
-	calls int
+type panicProvider struct{}
+
+func (panicProvider) ChatText(context.Context, llm.ChatRequest) (*llm.ChatResponse, error) {
+	panic("unexpected LLM ChatText during offline Reindex")
 }
 
-func (p *embedOnlyProvider) ChatText(context.Context, llm.ChatRequest) (*llm.ChatResponse, error) {
-	return &llm.ChatResponse{Content: "{}"}, nil
+func (panicProvider) ChatJSON(context.Context, llm.ChatRequest, any) (*llm.ChatResponse, error) {
+	panic("unexpected LLM ChatJSON during offline Reindex")
 }
 
-func (p *embedOnlyProvider) ChatJSON(context.Context, llm.ChatRequest, any) (*llm.ChatResponse, error) {
-	return &llm.ChatResponse{Content: "{}"}, nil
-}
+func (panicProvider) EstimateCost(string, int, int) float64 { return 0 }
 
-func (p *embedOnlyProvider) EstimateCost(string, int, int) float64 { return 0 }
-
-func (p *embedOnlyProvider) Embed(_ context.Context, texts []string) ([][]float32, error) {
-	p.mu.Lock()
-	p.calls++
-	p.mu.Unlock()
-	out := make([][]float32, len(texts))
-	for i := range out {
-		out[i] = []float32{1, 0, 0}
-	}
-	return out, nil
-}
-
-func TestReindexRestoresAnchorsConceptsWikiLinksAndVectors(t *testing.T) {
+func TestReindexRestoresAnchorsConceptsAndWikiLinksOffline(t *testing.T) {
 	t.Setenv("ARDEA_PLUGINS_CONFIG", filepath.Join(t.TempDir(), "plugins.toml"))
 	ctx := context.Background()
 	libDir := filepath.Join(t.TempDir(), "lib")
 	if _, err := library.Init(libDir); err != nil {
 		t.Fatal(err)
 	}
-	provider := &embedOnlyProvider{}
-	svc, err := service.Open(libDir, service.WithProvider(provider))
+	svc, err := service.Open(libDir, service.WithProvider(panicProvider{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,12 +123,6 @@ func TestReindexRestoresAnchorsConceptsWikiLinksAndVectors(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := svc.Reindex(ctx); !errors.Is(err, service.ErrReplayMissingShards) || provider.calls != 0 {
-		t.Fatalf("legacy replay: %v, calls=%d", err, provider.calls)
-	}
-	if _, err := svc.ReindexWithOptions(ctx, service.ReindexOptions{Reembed: true}); err != nil {
-		t.Fatal(err)
-	}
 	reRes, err := svc.Reindex(ctx)
 	if err != nil {
 		t.Fatalf("Reindex: %v", err)
@@ -169,7 +146,7 @@ func TestReindexRestoresAnchorsConceptsWikiLinksAndVectors(t *testing.T) {
 	if len(concepts) != 1 || concepts[0].ConceptID != "c_grace" || concepts[0].Canonical != "恩典" {
 		t.Fatalf("concepts not restored: %+v", concepts)
 	}
-	hits, err := svc.Search(ctx, storage.SearchQuery{ConceptIDs: []string{"c_grace"}, Mode: storage.SearchLexical, Limit: 10})
+	hits, err := svc.Search(ctx, storage.SearchQuery{ConceptIDs: []string{"c_grace"}, Limit: 10})
 	if err != nil || len(hits) == 0 {
 		t.Fatalf("bleve concept ids not refreshed: hits=%d err=%v", len(hits), err)
 	}
@@ -188,16 +165,6 @@ func TestReindexRestoresAnchorsConceptsWikiLinksAndVectors(t *testing.T) {
 	if len(backlinks) != 1 || backlinks[0].WikiSlug != "c_grace" || backlinks[0].BlockID != a.BlockID {
 		t.Fatalf("backlinks not restored: %+v", backlinks)
 	}
-
-	if svc.Vector.Len() != 1 {
-		t.Fatalf("vector count = %d, want 1", svc.Vector.Len())
-	}
-	provider.mu.Lock()
-	calls := provider.calls
-	provider.mu.Unlock()
-	if calls != 1 {
-		t.Fatalf("expected one explicit embed only, got %d", calls)
-	}
 }
 
 func TestWithSkipBleveGuardsAndReparseCleanup(t *testing.T) {
@@ -214,7 +181,7 @@ func TestWithSkipBleveGuardsAndReparseCleanup(t *testing.T) {
 	if skip.Lexical != nil {
 		t.Fatal("expected Lexical to be nil with WithSkipBleve")
 	}
-	if _, err := skip.Search(ctx, storage.SearchQuery{Query: "恩典", Mode: storage.SearchLexical}); err == nil {
+	if _, err := skip.Search(ctx, storage.SearchQuery{Query: "恩典"}); err == nil {
 		t.Fatal("expected lexical search error with skip bleve")
 	}
 	if _, err := skip.Reindex(ctx); err == nil {
@@ -242,7 +209,7 @@ func TestWithSkipBleveGuardsAndReparseCleanup(t *testing.T) {
 	if _, err := svc.AddBook(ctx, bookPath, service.AddOptions{Reparse: true}); err != nil {
 		t.Fatal(err)
 	}
-	hits, err := svc.Search(ctx, storage.SearchQuery{Query: "恩典", Mode: storage.SearchLexical, Limit: 50})
+	hits, err := svc.Search(ctx, storage.SearchQuery{Query: "恩典", Limit: 50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,7 +225,7 @@ func TestReindexAnchorFallbackFromCards(t *testing.T) {
 	if _, err := library.Init(libDir); err != nil {
 		t.Fatal(err)
 	}
-	svc, err := service.Open(libDir, service.WithProvider(&embedOnlyProvider{}))
+	svc, err := service.Open(libDir, service.WithProvider(panicProvider{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +268,7 @@ func TestReindexAnchorFallbackFromCards(t *testing.T) {
 	if err := os.WriteFile(cardsPath, append(cardData, '\n'), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.ReindexWithOptions(ctx, service.ReindexOptions{Reembed: true}); err != nil {
+	if _, err := svc.Reindex(ctx); err != nil {
 		t.Fatal(err)
 	}
 	got, err := svc.Meta.GetAnchor(ctx, a.AnchorID)

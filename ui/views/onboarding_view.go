@@ -77,10 +77,10 @@ func RenderOnboarding(tok Tokens, st *OnboardingState, act OnboardingActions) {
 				case 2:
 					status := "尚未配置 AI 模型（可随时在设置中开启）"
 					if st.HasModels {
-						status = "已连接对话模型与语义向量模型"
+						status = "已连接对话与推理模型"
 					}
 					v.Text("2. 连接 AI 模型（可选，随时可配）").FontSize(15).Bold().Color(tok.Text)
-					v.Wrap("对话模型负责归纳与问答，向量模型负责按意思检索原典。暂不配置也可直接导入读书、做批注与关键词搜索。").FontSize(12.5).Color(tok.TextMuted)
+					v.Wrap("对话模型负责知识归纳、跨书问答与可选 AI 扩词检索。暂不配置也可直接导入读书、做批注与本地全文搜索。").FontSize(12.5).Color(tok.TextMuted)
 					v.Row().Background(tok.CardAlt).Radius(8).PadX(14).PadY(11).Items(v.Center).Children(func() {
 						v.Text(status).FontSize(13).Color(tok.Text)
 					})

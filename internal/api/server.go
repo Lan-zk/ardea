@@ -63,7 +63,7 @@ func (s *Server) engine() *pipeline.Engine {
 	if p, ok := provider.(budgetedProvider); ok {
 		provider = p.WithBudget(budget)
 	}
-	return pipeline.NewEngine(v.Lib, v.Meta, v.Lexical, v.Vector, provider, budget)
+	return pipeline.NewEngine(v.Lib, v.Meta, v.Lexical, provider, budget)
 }
 
 func (s *Server) ListenAndServe(ctx context.Context, addr, unixSock string) error {
@@ -253,6 +253,17 @@ func number(q url.Values, key string, fallback int) (int, error) {
 	return n, nil
 }
 
+func boolean(q url.Values, key string) (bool, error) {
+	if !q.Has(key) {
+		return false, nil
+	}
+	v, err := strconv.ParseBool(q.Get(key))
+	if err != nil {
+		return false, invalid("invalid " + key)
+	}
+	return v, nil
+}
+
 func localOrigin(origin string) bool {
 	u, err := url.Parse(origin)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
@@ -291,7 +302,8 @@ func (s *Server) Handler() http.Handler {
 				}
 			}
 			importing := pattern == "POST /api/v1/books"
-			if !importing && (r.Method == "POST" || r.Method == "PUT" || r.Method == "DELETE") {
+			readOnlyPost := pattern == "POST /api/v1/search"
+			if !importing && !readOnlyPost && (r.Method == "POST" || r.Method == "PUT" || r.Method == "DELETE") {
 				if !s.writer.TryLock() {
 					fail(w, 409, "library is busy")
 					return
@@ -334,23 +346,6 @@ func (s *Server) Handler() http.Handler {
 					status = 400
 				default:
 					status = 500
-				}
-				if pattern == "POST /api/v1/reindex" {
-					code := ""
-					switch {
-					case errors.Is(err, service.ErrReplayMissingShards):
-						code = "replay_missing_shards"
-					case errors.Is(err, service.ErrReplayCorruptShard):
-						code = "replay_corrupt_shard"
-					case errors.Is(err, service.ErrVectorSpaceMismatch):
-						code = "vector_space_mismatch"
-					case errors.Is(err, service.ErrMissingEmbedInputs):
-						code = "missing_embed_inputs"
-					}
-					if code != "" {
-						respond(w, http.StatusConflict, map[string]string{"code": code, "error": err.Error()})
-						return
-					}
 				}
 				fail(w, status, err.Error())
 				return
@@ -583,25 +578,83 @@ func (s *Server) Handler() http.Handler {
 		return svc.Read(r.Context(), ref, window)
 	})
 	route("GET /api/v1/anchors/{id}", func(r *http.Request) (any, error) { return svc.Read(r.Context(), r.PathValue("id"), 1) })
-	route("GET /api/v1/search", func(r *http.Request) (any, error) {
+	searchHandler := func(r *http.Request) (any, error) {
 		q := r.URL.Query()
+		if q.Has("mode") {
+			return nil, invalid("search mode is not supported")
+		}
 		limit, err := number(q, "limit", 20)
 		if err != nil {
 			return nil, err
 		}
-		if strings.TrimSpace(q.Get("q")) == "" {
+		expand, err := boolean(q, "expand")
+		if err != nil {
+			return nil, err
+		}
+		explain, err := boolean(q, "explain")
+		if err != nil {
+			return nil, err
+		}
+		var in struct {
+			ScopeFields
+			Q       string     `json:"q"`
+			Query   string     `json:"query"`
+			BookIDs []string   `json:"book_ids"`
+			Book    stringList `json:"book"`
+			Genres  []string   `json:"genres"`
+			Genre   stringList `json:"genre"`
+			Limit   *int       `json:"limit"`
+			Expand  *bool      `json:"expand"`
+			Explain *bool      `json:"explain"`
+		}
+		if r.Body != nil {
+			if err := decodeOptional(r, &in); err != nil {
+				return nil, err
+			}
+		}
+		queryText := q.Get("q")
+		if strings.TrimSpace(queryText) == "" {
+			queryText = in.Q
+		}
+		if strings.TrimSpace(queryText) == "" {
+			queryText = in.Query
+		}
+		if strings.TrimSpace(queryText) == "" {
 			return nil, invalid("missing q")
 		}
-		mode := storage.SearchMode(q.Get("mode"))
-		switch mode {
-		case "", storage.SearchLexical, storage.SearchHybrid, storage.SearchSemantic:
-		default:
-			return nil, invalid("invalid search mode")
+		if in.Limit != nil {
+			if *in.Limit < 0 {
+				return nil, invalid("invalid limit")
+			}
+			limit = *in.Limit
 		}
-		return svc.Search(r.Context(), storage.SearchQuery{
-			Query: q.Get("q"), Mode: mode, BookIDs: q["book"], Genres: q["genre"], Scope: queryScope(q), Limit: limit,
+		if in.Expand != nil {
+			expand = *in.Expand
+		}
+		if in.Explain != nil {
+			explain = *in.Explain
+		}
+		bookIDs := append([]string{}, q["book"]...)
+		bookIDs = append(bookIDs, in.BookIDs...)
+		bookIDs = append(bookIDs, in.Book...)
+		genres := append([]string{}, q["genre"]...)
+		genres = append(genres, in.Genres...)
+		genres = append(genres, in.Genre...)
+		sc := queryScope(q)
+		bodyScope := in.scope()
+		sc = model.NormalizeScope(model.Scope{
+			BookIDs:     append(sc.BookIDs, bodyScope.BookIDs...),
+			TagsAll:     append(sc.TagsAll, bodyScope.TagsAll...),
+			TagsAny:     append(sc.TagsAny, bodyScope.TagsAny...),
+			ExcludeTags: append(sc.ExcludeTags, bodyScope.ExcludeTags...),
+			Profiles:    append(sc.Profiles, bodyScope.Profiles...),
 		})
-	})
+		return svc.Search(r.Context(), storage.SearchQuery{
+			Query: queryText, BookIDs: bookIDs, Genres: genres, Scope: sc, Limit: limit, Expand: expand, Explain: explain,
+		})
+	}
+	route("GET /api/v1/search", searchHandler)
+	route("POST /api/v1/search", searchHandler)
 	route("POST /api/v1/query", func(r *http.Request) (any, error) {
 		var in struct {
 			ScopeFields
@@ -685,7 +738,6 @@ func (w errorWriter) Write(p []byte) (int, error) { return len(p), nil }
 
 func publicConfig(cfg model.LibraryConfig) model.LibraryConfig {
 	cfg.LLM.APIKey = ""
-	cfg.Embedding.APIKey = ""
 	cfg.Plugins = nil
 	return cfg
 }
@@ -795,9 +847,6 @@ func (s *Server) updateConfig(r *http.Request) (any, error) {
 		LLM struct {
 			APIKey string `toml:"api_key"`
 		} `toml:"llm"`
-		Embedding struct {
-			APIKey string `toml:"api_key"`
-		} `toml:"embedding"`
 	}
 	if credData, credErr := os.ReadFile(credPath); credErr == nil {
 		if err = toml.Unmarshal(credData, &stored); err != nil {
@@ -806,17 +855,13 @@ func (s *Server) updateConfig(r *http.Request) (any, error) {
 	} else if !errors.Is(credErr, os.ErrNotExist) {
 		return nil, credErr
 	}
-	llmKey, embedKey := cfg.LLM.APIKey, cfg.Embedding.APIKey
+	llmKey := cfg.LLM.APIKey
 	if stored.LLM.APIKey != "" {
 		llmKey = stored.LLM.APIKey
 	}
-	if stored.Embedding.APIKey != "" {
-		embedKey = stored.Embedding.APIKey
-	}
 	oldLLMProv, oldLLMBase, oldLLMEnv := cfg.LLM.Provider, cfg.LLM.BaseURL, cfg.LLM.APIKeyEnv
-	oldEmbProv, oldEmbBase, oldEmbEnv := cfg.Embedding.Provider, cfg.Embedding.BaseURL, cfg.Embedding.APIKeyEnv
-	cfg.LLM.APIKey, cfg.Embedding.APIKey = "", ""
-	cfg.LLM.APIKeyEnv, cfg.Embedding.APIKeyEnv = "", ""
+	cfg.LLM.APIKey = ""
+	cfg.LLM.APIKeyEnv = ""
 	// Decode into fresh maps so a request cannot mutate legacy commands in place.
 	legacy := cfg.Plugins
 	cfg.Plugins = nil
@@ -833,16 +878,6 @@ func (s *Server) updateConfig(r *http.Request) (any, error) {
 		}
 	} else if oldLLMEnv != "" && cfg.LLM.APIKeyEnv == oldLLMEnv {
 		cfg.LLM.APIKeyEnv = ""
-	}
-	if sameProviderEndpoint(oldEmbProv, oldEmbBase, cfg.Embedding.Provider, cfg.Embedding.BaseURL) {
-		if cfg.Embedding.APIKey == "" && cfg.Embedding.APIKeyEnv == "" {
-			cfg.Embedding.APIKey = embedKey
-			cfg.Embedding.APIKeyEnv = oldEmbEnv
-		} else if cfg.Embedding.APIKey == "" && cfg.Embedding.APIKeyEnv == oldEmbEnv {
-			cfg.Embedding.APIKey = embedKey
-		}
-	} else if oldEmbEnv != "" && cfg.Embedding.APIKeyEnv == oldEmbEnv {
-		cfg.Embedding.APIKeyEnv = ""
 	}
 	if err = configimport.SaveConfigAtomic(lib.Root, cfg); err != nil {
 		return nil, err
@@ -917,18 +952,12 @@ func (s *Server) importMagpie(r *http.Request) (any, error) {
 			LLM struct {
 				APIKey string `toml:"api_key"`
 			} `toml:"llm"`
-			Embedding struct {
-				APIKey string `toml:"api_key"`
-			} `toml:"embedding"`
 		}
 		if err := toml.Unmarshal(credData, &creds); err != nil {
 			return nil, err
 		}
 		if creds.LLM.APIKey != "" {
 			cfg.LLM.APIKey = creds.LLM.APIKey
-		}
-		if creds.Embedding.APIKey != "" {
-			cfg.Embedding.APIKey = creds.Embedding.APIKey
 		}
 	} else if !errors.Is(credErr, os.ErrNotExist) {
 		return nil, credErr
@@ -971,7 +1000,7 @@ func (s *Server) testConfig(r *http.Request) (any, error) {
 
 // Reindex removes .ardea, which may also contain the live listener.
 func (s *Server) reindex(r *http.Request) (result any, err error) {
-	var opts service.ReindexOptions
+	var opts struct{}
 	if err = decodeOptional(r, &opts); err != nil {
 		return nil, err
 	}
@@ -990,7 +1019,7 @@ func (s *Server) reindex(r *http.Request) (result any, err error) {
 		}()
 	}
 	s.latest.Store(nil)
-	return s.svc.ReindexWithOptions(r.Context(), opts)
+	return s.svc.Reindex(r.Context())
 }
 
 // Keep the latest progress and terminal event. Slow clients can skip intermediate

@@ -309,7 +309,7 @@ func structuralGroupStatus(doc *model.CanonicalDocument, childDisplays []model.R
 	}
 	status := model.FiveDimStatus{
 		Support:       model.SupportAndAttributionStatus{LogicMode: "all"},
-		Coverage:      model.CoverageAndChannelStatus{Parsed: true, LexicalIndexed: true, VectorIndexed: true, Interpreted: true, Citable: verified},
+		Coverage:      model.CoverageAndChannelStatus{Parsed: true, LexicalIndexed: true, Interpreted: true, Citable: verified},
 		Applicability: model.ApplicabilityAndComparabilityStatus{State: "applicable"},
 	}
 	if verified {
@@ -536,7 +536,7 @@ func unitAnchorIDs(ru readingUnit) []string {
 func unitStatusForDisplay(doc *model.CanonicalDocument, units []readingUnit) (model.FiveDimStatus, model.ScopeDisplayContext) {
 	status := model.FiveDimStatus{}
 	status.Coverage = model.CoverageAndChannelStatus{
-		Parsed: true, LexicalIndexed: true, VectorIndexed: true, Interpreted: true,
+		Parsed: true, LexicalIndexed: true, Interpreted: true,
 		Citable: len(units) > 0,
 	}
 	status.Applicability = model.ApplicabilityAndComparabilityStatus{State: "applicable"}

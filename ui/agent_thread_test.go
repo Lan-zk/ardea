@@ -85,10 +85,6 @@ func (p *uiScriptStreamProvider) ChatJSON(ctx context.Context, req llm.ChatReque
 	return &llm.ChatResponse{Content: "{}", Model: "ui-test-model"}, nil
 }
 
-func (p *uiScriptStreamProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	return nil, nil
-}
-
 func (p *uiScriptStreamProvider) EstimateCost(model string, promptTokens, completionTokens int) float64 {
 	return 0
 }
@@ -160,7 +156,7 @@ func TestThreadStreamingAgentMultiTurnHistoryAndStop(t *testing.T) {
 		},
 	}
 
-	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Vector, prov, a.svc.Budget)
+	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, prov, a.svc.Budget)
 	a.sendThreadQueryAsync("第一轮：什么是原典溯源？", "chat", "ui-stream-model", "")
 	a.bgWG.Wait()
 	a.onWake()
@@ -243,7 +239,7 @@ func TestThreadStreamingAgentMultiTurnHistoryAndStop(t *testing.T) {
 			close(blockCh)
 		},
 	}
-	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, a.svc.Vector, blockingProv, a.svc.Budget)
+	a.engine = pipeline.NewEngine(a.svc.Lib, a.svc.Meta, a.svc.Lexical, blockingProv, a.svc.Budget)
 	a.sendThreadQueryAsync("第三轮：请长篇论述", "chat", "ui-stream-model", "")
 	<-blockCh
 	// Give the 40ms/immediate flush a moment, then stop.
@@ -274,10 +270,6 @@ func (p *blockingStreamProvider) ChatText(ctx context.Context, req llm.ChatReque
 
 func (p *blockingStreamProvider) ChatJSON(ctx context.Context, req llm.ChatRequest, target any) (*llm.ChatResponse, error) {
 	return &llm.ChatResponse{Content: "{}"}, nil
-}
-
-func (p *blockingStreamProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	return nil, nil
 }
 
 func (p *blockingStreamProvider) EstimateCost(model string, promptTokens, completionTokens int) float64 {

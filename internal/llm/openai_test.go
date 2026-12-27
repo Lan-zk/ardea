@@ -425,10 +425,9 @@ func TestOpenAIProviderCrossOriginFallback401Hint(t *testing.T) {
 		BaseURL:          "http://127.0.0.1:1/v1",
 		FallbackBaseURLs: []string{srv.URL + "/v1"},
 		APIKey:           "secret-key",
-		EmbeddingModel:   "m1",
 		HTTPClient:       &http.Client{Timeout: 2 * time.Second},
 	})
-	_, err := p.Embed(context.Background(), []string{"hello"})
+	_, err := p.ChatText(context.Background(), ChatRequest{Model: "m1", Messages: []Message{{Role: "user", Content: "hello"}}})
 	if err == nil {
 		t.Fatal("expected error from cross-origin 401 fallback")
 	}

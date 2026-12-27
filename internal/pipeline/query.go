@@ -594,44 +594,95 @@ func (e *Engine) queryBlockIDsScoped(ctx context.Context, rawQuestion, lexicalQu
 	return ids, nil
 }
 
+func (e *Engine) extractQueryExpansionTerms(ctx context.Context, rawQuestion string) []string {
+	if e.Provider == nil || strings.TrimSpace(rawQuestion) == "" {
+		return nil
+	}
+	modelName := ""
+	temp := 0.0
+	if e.Lib != nil {
+		modelName = strings.TrimSpace(e.Lib.Config.LLM.FastModel)
+		if modelName == "" {
+			modelName = strings.TrimSpace(e.Lib.Config.LLM.StrongModel)
+		}
+		temp = e.Lib.Config.LLM.Temperature
+	}
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"terms": map[string]any{
+				"type":     "array",
+				"items":    map[string]any{"type": "string"},
+				"maxItems": 6,
+			},
+		},
+		"required": []string{"terms"},
+	}
+	var out struct {
+		Terms []string `json:"terms"`
+	}
+	req := llm.ChatRequest{
+		Model:       modelName,
+		Temperature: temp,
+		MaxTokens:   256,
+		JSONSchema:  schema,
+		Messages: []llm.Message{
+			{
+				Role:    "system",
+				Content: `Extract 3-6 concise domain, synonym, alternate-translation, or bilingual (Chinese/English/original-language) search terms for retrieving primary-source book passages relevant to the question. Return strict JSON only: {"terms":["..."]}`,
+			},
+			{
+				Role:    "user",
+				Content: rawQuestion,
+			},
+		},
+	}
+	resp, err := e.Provider.ChatJSON(ctx, req, &out)
+	if err != nil {
+		return nil
+	}
+	if len(out.Terms) == 0 && resp != nil && strings.TrimSpace(resp.Content) != "" {
+		_ = json.Unmarshal([]byte(resp.Content), &out)
+	}
+	seen := map[string]bool{strings.ToLower(strings.TrimSpace(rawQuestion)): true}
+	var clean []string
+	for _, t := range out.Terms {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		low := strings.ToLower(t)
+		if seen[low] {
+			continue
+		}
+		seen[low] = true
+		clean = append(clean, t)
+		if len(clean) >= 6 {
+			break
+		}
+	}
+	return clean
+}
+
 func (e *Engine) queryBlockCandidatesScoped(ctx context.Context, rawQuestion, lexicalQuery string, bookIDs []string, restricted bool) ([]queryBlockCandidate, error) {
 	if restricted && len(bookIDs) == 0 {
 		return nil, nil
 	}
-	var lexHits, semHits []storage.SearchHit
+	var primaryHits, expandedHits []storage.SearchHit
 	if e.Lexical != nil {
 		hits, err := e.Lexical.Search(ctx, storage.SearchQuery{Query: lexicalQuery, BookIDs: bookIDs, Limit: 10})
 		if err != nil {
 			return nil, err
 		}
-		lexHits = hits
-	}
-	if e.Vector != nil && e.Vector.Len() > 0 && e.Provider != nil {
-		if err := retrieval.CheckSemanticGate(ctx, e.Lib, e.Vector, e.Provider); err != nil {
-			return nil, err
-		}
-		eligible, idxOnlyCount, err := retrieval.FilterSemanticEligibleBooks(ctx, e.Meta, bookIDs, restricted)
-		if err != nil {
-			return nil, err
-		}
-		if !retrieval.ShouldSkipSemanticSearch(restricted, eligible, idxOnlyCount) {
-			vecs, err := e.Provider.Embed(ctx, []string{rawQuestion})
-			if err != nil {
-				return nil, err
-			}
-			if len(vecs) > 0 {
-				if err := retrieval.VerifyEmbeddedSpace(ctx, e.Vector, e.Provider, len(vecs[0])); err != nil {
-					return nil, err
+		primaryHits = hits
+		if e.Provider != nil && strings.TrimSpace(rawQuestion) != "" {
+			if expTerms := e.extractQueryExpansionTerms(ctx, rawQuestion); len(expTerms) > 0 {
+				if expHits, expErr := retrieval.InterleavedMultiTermSearch(ctx, e.Lexical, storage.SearchQuery{BookIDs: bookIDs}, expTerms, nil, 10); expErr == nil {
+					for i := range expHits {
+						expHits[i].Source = "lexical_expanded"
+					}
+					expandedHits = expHits
 				}
-				filterIDs := bookIDs
-				if eligible != nil {
-					filterIDs = eligible
-				}
-				hits, err := e.Vector.Search(vecs[0], 10, filterIDs)
-				if err != nil {
-					return nil, err
-				}
-				semHits = hits
 			}
 		}
 	}
@@ -649,7 +700,11 @@ func (e *Engine) queryBlockCandidatesScoped(ctx context.Context, rawQuestion, le
 				Matched:   true,
 			}
 			if (id == "" || h.Kind == "section") && h.SectionID != "" {
-				match = retrieval.ResolveSectionBlockMatch(ctx, e.Meta, h.SectionID, rawQuestion, 1)
+				qForMatch := rawQuestion
+				if strings.TrimSpace(h.MatchedTerm) != "" {
+					qForMatch = rawQuestion + " " + h.MatchedTerm
+				}
+				match = retrieval.ResolveSectionBlockMatch(ctx, e.Meta, h.SectionID, qForMatch, 1)
 				if len(match.Blocks) > 0 {
 					id = match.Blocks[0].BlockID
 				}
@@ -681,18 +736,14 @@ func (e *Engine) queryBlockCandidatesScoped(ctx context.Context, rawQuestion, le
 		}
 		return out
 	}
-	semWeight := e.Lib.Config.Search.SemanticWeight
-	if semWeight <= 0 {
-		semWeight = 1.0
-	}
-	k := e.Lib.Config.Search.RRFK
-	if k <= 0 {
-		k = 60
+	k := 60
+	if e.Lib != nil && e.Lib.Config.Search.RRFK > 0 {
+		k = e.Lib.Config.Search.RRFK
 	}
 	fused := storage.RRFMergeWeighted(
-		[][]storage.SearchHit{resolveBlockHits(lexHits), resolveBlockHits(semHits)},
-		[]float64{1.0, semWeight},
-		k, 6, 0,
+		[][]storage.SearchHit{resolveBlockHits(primaryHits), resolveBlockHits(expandedHits)},
+		[]float64{1.0, 0.45},
+		k, 10, 0,
 	)
 	seen := map[string]bool{}
 	var candidates []queryBlockCandidate
@@ -859,7 +910,7 @@ func navOnlyBlocksFromContext(ctx context.Context) map[string]string {
 func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs []string, restricted bool, allCards []model.SectionCard, wikiSections []string, cards []model.SectionCard, windows []*storage.AttributionWindow, ephemeralQRefs map[string]workspace.QueryRef, qrefTitles map[string]string) string {
 	var b strings.Builder
 	if e.Meta != nil {
-		items := retrieval.BuildBookChannelCoverageWithVector(ctx, e.Meta, e.Vector, allCards, bookIDs, restricted)
+		items := retrieval.BuildBookChannelCoverage(ctx, e.Meta, allCards, bookIDs, restricted)
 		if len(items) > 0 || restricted {
 			b.WriteString(retrieval.FormatCoverageSummary(items, restricted))
 		}

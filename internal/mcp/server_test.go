@@ -63,7 +63,6 @@ func TestStdioEndToEnd(t *testing.T) {
 	ctx := t.Context()
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
-			Input    []string      `json:"input"`
 			Messages []llm.Message `json:"messages"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -72,14 +71,6 @@ func TestStdioEndToEnd(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		enc := json.NewEncoder(w)
-		if strings.HasSuffix(r.URL.Path, "/embeddings") {
-			var data []any
-			for i := range req.Input {
-				data = append(data, map[string]any{"index": i, "embedding": []float32{1, 0}})
-			}
-			_ = enc.Encode(map[string]any{"data": data, "usage": map[string]int{"prompt_tokens": 10}})
-			return
-		}
 		if len(req.Messages) < 2 {
 			t.Errorf("missing messages: %v", req.Messages)
 			return
@@ -87,6 +78,8 @@ func TestStdioEndToEnd(t *testing.T) {
 		prompt, input := req.Messages[0].Content, req.Messages[1].Content
 		var content string
 		switch {
+		case strings.Contains(prompt, "search terms"):
+			content = `{"terms":["Grace","恩典"]}`
 		case strings.Contains(prompt, "S1"):
 			content = `{"summary":"Grace","mentions":[{"surface":"Grace","kind":"concept"}],"claims":[{"proposition":"Grace is a gift","proposer":"author","author_stance":"endorse","evidence_quote":"Grace is a gift."}]}`
 		case strings.Contains(prompt, "S2"):
@@ -127,8 +120,7 @@ func TestStdioEndToEnd(t *testing.T) {
 	_, err := library.Init(root)
 	check(t, err)
 	svc, err := service.Open(root, service.WithProvider(llm.NewOpenAIProvider(llm.OpenAIConfig{
-		BaseURL:        mock.URL,
-		EmbeddingModel: "text-embedding-3-small",
+		BaseURL: mock.URL,
 	})))
 	check(t, err)
 	defer func() { check(t, svc.Close()) }()
@@ -137,7 +129,7 @@ func TestStdioEndToEnd(t *testing.T) {
 	check(t, os.WriteFile(bookPath, []byte("# Chapter One\n\n恩典 Grace is a gift. 虽然很多人质疑，但是 Grace remains a gift.\n"), 0o644))
 	added, err := svc.AddBook(ctx, bookPath, service.AddOptions{Title: "Gift"})
 	check(t, err)
-	engine := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, svc.Provider, svc.Budget)
+	engine := pipeline.NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Provider, svc.Budget)
 	_, err = engine.RunBuild(ctx, pipeline.BuildOptions{Concurrency: 1})
 	check(t, err)
 
@@ -266,14 +258,19 @@ func TestStdioEndToEnd(t *testing.T) {
 		}
 	}
 
-	text, isErr := callTool("search_library", map[string]any{"query": "恩典", "mode": "lexical", "limit": 2})
+	text, isErr := callTool("search_library", map[string]any{"query": "恩典", "expand": true, "explain": true, "limit": 2})
 	if isErr {
 		t.Fatalf("search_library: %s", text)
 	}
 	var hits []storage.SearchHit
 	check(t, json.Unmarshal([]byte(text), &hits))
-	if len(hits) == 0 || hits[0].BookID != added.BookID {
+	if len(hits) == 0 || hits[0].BookID != added.BookID || hits[0].Evidence == "" || len(hits[0].Explain) == 0 {
 		t.Fatalf("search_library hits: %s", text)
+	}
+
+	text, isErr = callTool("search_library", map[string]any{"query": "恩典", "mode": "hybrid"})
+	if !isErr {
+		t.Fatalf("expected legacy mode parameter to fail, got: %s", text)
 	}
 
 	text, isErr = callTool("get_knowledge_map", map[string]any{"depth": 2})

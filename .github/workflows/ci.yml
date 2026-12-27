@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-15
+          - name: Windows amd64
+            os: windows-latest
+          - name: Linux amd64
+            os: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libpango-1.0-0 libpangocairo-1.0-0 libfontconfig1 fonts-dejavu-core
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check gofmt
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          unformatted="$(gofmt -l cmd internal ui assets)"
+          if [ -n "$unformatted" ]; then echo "gofmt needed:"; echo "$unformatted"; exit 1; fi
+
+      - name: Vet
+        run: |
+          go vet ./...
+          go vet -tags dev ./...
+
+      - name: Test
+        run: |
+          go test ./... -count=1
+          go test -tags dev ./internal/buildinfo -count=1
+
+      - name: Build CLI (CGO_ENABLED=0)
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            CGO_ENABLED=0 go build -o "$RUNNER_TEMP/ardea.exe" ./cmd/ardea
+          else
+            CGO_ENABLED=0 go build -o /tmp/ardea ./cmd/ardea
+          fi
+
+      - name: Build desktop (macOS arm64, CGO_ENABLED=1)
+        if: runner.os == 'macOS'
+        run: CGO_ENABLED=1 go build -o /tmp/ardea-desktop ./cmd/ardea-desktop
+
+      - name: Build desktop (Windows amd64, CGO_ENABLED=0)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: CGO_ENABLED=0 go build -ldflags "-H=windowsgui" -o "$env:RUNNER_TEMP\ardea-desktop.exe" ./cmd/ardea-desktop
+
+      - name: Build desktop (Linux amd64, CGO_ENABLED=0)
+        if: runner.os == 'Linux'
+        run: CGO_ENABLED=0 go build -o /tmp/ardea-desktop ./cmd/ardea-desktop
+
+      - name: Release verification (Linux)
+        if: runner.os == 'Linux'
+        run: bash scripts/verify_release.sh

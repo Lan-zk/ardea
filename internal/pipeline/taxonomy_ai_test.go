@@ -31,21 +31,12 @@ func taxAIRoot(t *testing.T) string {
 	return root
 }
 
-func taxAIVector(s string) []float32 {
-	if strings.Contains(s, "哲学") {
-		return []float32{0, 1}
-	}
-	return []float32{1, 0}
-}
-
 type taxAIProv struct {
-	mu          sync.Mutex
-	chatTextFn  func(llm.ChatRequest) (string, error)
-	chatJSONFn  func(llm.ChatRequest) (string, error)
-	embedFn     func([]string) ([][]float32, error)
-	textReqs    []llm.ChatRequest
-	jsonReqs    []llm.ChatRequest
-	embedInputs [][]string
+	mu         sync.Mutex
+	chatTextFn func(llm.ChatRequest) (string, error)
+	chatJSONFn func(llm.ChatRequest) (string, error)
+	textReqs   []llm.ChatRequest
+	jsonReqs   []llm.ChatRequest
 }
 
 func (p *taxAIProv) record(mu *sync.Mutex, dst *[]llm.ChatRequest, req llm.ChatRequest) {
@@ -69,14 +60,29 @@ func (p *taxAIProv) ChatText(_ context.Context, req llm.ChatRequest) (*llm.ChatR
 func (p *taxAIProv) ChatJSON(_ context.Context, req llm.ChatRequest, target any) (*llm.ChatResponse, error) {
 	p.record(&p.mu, &p.jsonReqs, req)
 	content := `{"merges":[]}`
+	if len(req.Messages) > 0 {
+		sys := req.Messages[0].Content
+		switch {
+		case strings.Contains(sys, "Extract 3-6 concise domain"):
+			content = `{"terms":[]}`
+		case strings.Contains(sys, `JSON: {"candidates":`):
+			content = `{"candidates":[]}`
+		case strings.Contains(sys, `JSON: {"decisions":`):
+			content = `{"decisions":[]}`
+		case strings.Contains(sys, `JSON: {"assignments":`):
+			content = `{"assignments":[]}`
+		case strings.Contains(sys, `JSON: {"groups":`):
+			content = `{"groups":[]}`
+		case strings.Contains(sys, "S3"):
+			content = `{"title":"主题","intro":"导语"}`
+		}
+	}
 	if p.chatJSONFn != nil {
 		var err error
 		content, err = p.chatJSONFn(req)
 		if err != nil {
 			return nil, err
 		}
-	} else if len(req.Messages) > 0 && strings.Contains(req.Messages[0].Content, "S3") {
-		content = `{"title":"主题","intro":"导语"}`
 	}
 	if target != nil {
 		if err := json.Unmarshal([]byte(content), target); err != nil {
@@ -84,21 +90,6 @@ func (p *taxAIProv) ChatJSON(_ context.Context, req llm.ChatRequest, target any)
 		}
 	}
 	return &llm.ChatResponse{Content: content, CostUSD: 0.001}, nil
-}
-
-func (p *taxAIProv) Embed(_ context.Context, texts []string) ([][]float32, error) {
-	p.mu.Lock()
-	p.embedInputs = append(p.embedInputs, append([]string(nil), texts...))
-	fn := p.embedFn
-	p.mu.Unlock()
-	if fn != nil {
-		return fn(texts)
-	}
-	out := make([][]float32, len(texts))
-	for i, s := range texts {
-		out[i] = taxAIVector(s)
-	}
-	return out, nil
 }
 
 func (p *taxAIProv) EstimateCost(string, int, int) float64 { return 0 }
@@ -116,7 +107,7 @@ func taxAISetup(t *testing.T, prov llm.ModelProvider) (*Engine, *service.Service
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = svc.Close() })
-	taxAI := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, prov, budget)
+	taxAI := NewEngine(svc.Lib, svc.Meta, svc.Lexical, prov, budget)
 	return taxAI, svc, budget
 }
 
@@ -173,7 +164,7 @@ func TestTaxonomyAIS1ProfilePromptContextAndClassification(t *testing.T) {
 		t.Fatalf("context input = %q", gotInput)
 	}
 	b := e.newBuild(BuildOptions{Mode: "full"})
-	if _, _, _, err := b.extractOne(ctx, task); err != nil {
+	if _, _, err := b.extractOne(ctx, task); err != nil {
 		t.Fatal(err)
 	}
 	if len(prov.jsonReqs) == 0 {
@@ -244,19 +235,33 @@ func TestTaxonomyAIS1ProfilePromptContextAndClassification(t *testing.T) {
 
 func TestTaxonomyAIS2CrossDomainSplitAndMerge(t *testing.T) {
 	ctx := t.Context()
-	prov := &taxAIProv{}
+	prov := &taxAIProv{
+		chatJSONFn: func(req llm.ChatRequest) (string, error) {
+			sys := req.Messages[0].Content
+			if strings.Contains(sys, `JSON: {"decisions":`) {
+				if strings.Contains(req.Messages[1].Content, "哲学") && strings.Contains(req.Messages[1].Content, "信仰") {
+					return `{"decisions":[{"surface":"Grace","sense_groups":[["信仰"],["哲学"]]}]}`, nil
+				}
+				return `{"decisions":[{"surface":"Grace","sense_groups":[["信仰","历史"]]}]}`, nil
+			}
+			if strings.Contains(sys, `JSON: {"candidates":`) {
+				return `{"candidates":[]}`, nil
+			}
+			return `{"merges":[]}`, nil
+		},
+	}
 	e, svc, _ := taxAISetup(t, prov)
 	faith := taxAIAddBook(t, svc, "信仰之书", "# 信仰之书\n\n神的恩典是礼物。\n", []string{"信仰"}, "nonfiction")
 	phil := taxAIAddBook(t, svc, "哲学之书", "# 哲学之书\n\n哲学讨论优雅范畴。\n", []string{"哲学"}, "nonfiction")
 	history := taxAIAddBook(t, svc, "历史之书", "# 历史之书\n\n恩典在近代历史中的变迁。\n", []string{"历史/近代史"}, "nonfiction")
 
-	// Cross-domain same-name concepts with far contexts split into qualified senses.
+	// Cross-domain same-name concepts with distinct senses split into qualified senses.
 	cards := []model.SectionCard{
 		{CardID: "card_faith", BookID: faith.BookID, Summary: "恩典是神赐给信仰者的礼物。", Mentions: []model.Mention{{Surface: "Grace", Kind: "concept"}}, Claims: []model.Claim{{Proposition: "恩典是礼物", AuthorStance: model.StanceEndorse}}},
 		{CardID: "card_phil", BookID: phil.BookID, Summary: "哲学语境中的优雅与伦理范畴。", Mentions: []model.Mention{{Surface: "Grace", Kind: "concept"}}, Claims: []model.Claim{{Proposition: "优雅是伦理范畴", AuthorStance: model.StanceEndorse}}},
 	}
 	b := e.newBuild(BuildOptions{Mode: "full"})
-	concepts, _, err := b.mergeConcepts(ctx, cards)
+	concepts, err := b.mergeConcepts(ctx, cards)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,31 +280,34 @@ func TestTaxonomyAIS2CrossDomainSplitAndMerge(t *testing.T) {
 		t.Fatalf("surface splits = %+v", b.surfaceSplits)
 	}
 
-	// Same-domain mentions with close contexts merge normally into one node.
+	// Cross-domain mentions where LLM judges shared sense merge normally into one node.
 	sameCards := []model.SectionCard{
 		{CardID: "card_faith2", BookID: faith.BookID, Summary: "神的恩典塑造信仰共同体。", Mentions: []model.Mention{{Surface: "Grace", Kind: "concept"}}},
 		{CardID: "card_history", BookID: history.BookID, Summary: "恩典概念在历史中的延续。", Mentions: []model.Mention{{Surface: "Grace", Kind: "concept"}}},
 	}
-	// 历史 and 信仰 are disjoint tags, but contexts are close ([1,0] both) → keep merged.
-	concepts, _, err = b.mergeConcepts(ctx, sameCards)
+	concepts, err = b.mergeConcepts(ctx, sameCards)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(concepts) != 1 || concepts[0].Canonical != "Grace" {
-		t.Fatalf("expected close cross-tag concepts to merge normally, got %+v", concepts)
+		t.Fatalf("expected shared-sense cross-tag concepts to merge normally, got %+v", concepts)
 	}
 
-	// Overlapping hierarchical tags ([历史/近代史] vs [历史]) keep normal merge recall.
+	// Overlapping hierarchical tags ([历史/近代史] vs [历史]) keep normal merge recall with 0 domain-split LLM calls.
+	beforeCalls := len(prov.jsonReqs)
 	overlapCards := []model.SectionCard{
 		{CardID: "card_h1", BookID: history.BookID, Summary: "近代历史中的恩典叙事。", Mentions: []model.Mention{{Surface: "Agape", Kind: "concept"}}},
 		{CardID: "card_h2", BookID: fastBookID(t, svc, "另一历史书", "历史"), Summary: "哲学语境下的恩典叙事。", Mentions: []model.Mention{{Surface: "Agape", Kind: "concept"}}},
 	}
-	concepts, _, err = b.mergeConcepts(ctx, overlapCards)
+	concepts, err = b.mergeConcepts(ctx, overlapCards)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(concepts) != 1 || concepts[0].Canonical != "Agape" {
 		t.Fatalf("expected overlapping tag domains to merge normally, got %+v", concepts)
+	}
+	if len(prov.jsonReqs) != beforeCalls {
+		t.Fatalf("expected 0 LLM calls when only 1 concept root and no disjoint domain split, got %d -> %d", beforeCalls, len(prov.jsonReqs))
 	}
 }
 
@@ -322,9 +330,8 @@ func TestTaxonomyAIS3MapTagDistribution(t *testing.T) {
 		{ConceptID: "c_grace_tax", Canonical: "恩典", Kind: "concept"},
 		{ConceptID: "c_exist_tax", Canonical: "存在", Kind: "concept"},
 	}
-	vectors := map[string][]float32{"c_grace_tax": {1, 0}, "c_exist_tax": {0, 1}}
 	b := e.newBuild(BuildOptions{Mode: "full"})
-	tree, err := b.createMap(ctx, cards, concepts, vectors)
+	tree, err := b.createMap(ctx, cards, concepts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -489,7 +496,6 @@ type taxAIMockAPI struct {
 
 func (m *taxAIMockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Input    []string
 		Messages []llm.Message
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -498,14 +504,6 @@ func (m *taxAIMockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	enc := json.NewEncoder(w)
-	if strings.HasSuffix(r.URL.Path, "/embeddings") {
-		var data []any
-		for i, s := range req.Input {
-			data = append(data, map[string]any{"index": i, "embedding": taxAIVector(s)})
-		}
-		_ = enc.Encode(map[string]any{"data": data, "usage": map[string]int{"prompt_tokens": 10}})
-		return
-	}
 	if len(req.Messages) != 2 {
 		m.t.Errorf("unexpected messages: %v", req.Messages)
 		return
@@ -513,6 +511,8 @@ func (m *taxAIMockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	prompt, input := req.Messages[0].Content, req.Messages[1].Content
 	var content string
 	switch {
+	case strings.Contains(prompt, "Extract 3-6 concise domain"):
+		content = `{"terms":["恩典","哲学"]}`
 	case strings.Contains(prompt, "Query") || strings.Contains(prompt, "Answer the reader's question"):
 		m.mu.Lock()
 		m.queryInput = input
@@ -535,9 +535,21 @@ func (m *taxAIMockAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			content = `{"summary":"神的恩典是礼物","mentions":[{"surface":"Grace","kind":"concept"}],"claims":[{"proposition":"恩典是神的礼物","proposer":"author","author_stance":"endorse","modality":"certain","evidence_quote":"恩典是神的礼物"}]}`
 		}
 	case strings.Contains(prompt, "S2"):
-		content = `{"merges":[]}`
+		if strings.Contains(prompt, `JSON: {"decisions":`) {
+			content = `{"decisions":[{"surface":"Grace","sense_groups":[["信仰"],["哲学"]]}]}`
+		} else if strings.Contains(prompt, `JSON: {"candidates":`) {
+			content = `{"candidates":[]}`
+		} else {
+			content = `{"merges":[]}`
+		}
 	case strings.Contains(prompt, "S3"):
-		content = `{"title":"主题","intro":"导语"}`
+		if strings.Contains(prompt, `JSON: {"assignments":`) {
+			content = `{"assignments":[]}`
+		} else if strings.Contains(prompt, `JSON: {"groups":`) {
+			content = `{"groups":[]}`
+		} else {
+			content = `{"title":"主题","intro":"导语"}`
+		}
 	case strings.Contains(prompt, "S4"):
 		content = "## 概述\n\n这是基于证据的编译正文。\n"
 	default:
@@ -557,7 +569,7 @@ func taxAIMockSetup(t *testing.T) (*Engine, *service.Service, *taxAIMockAPI, *se
 	t.Cleanup(server.Close)
 	root := taxAIRoot(t)
 	budget := llm.NewBudgetTracker(10)
-	provider := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: server.URL, Budget: budget, EmbeddingModel: "text-embedding-3-small"})
+	provider := llm.NewOpenAIProvider(llm.OpenAIConfig{BaseURL: server.URL, Budget: budget})
 	svc, err := service.Open(root, service.WithProvider(provider))
 	if err != nil {
 		t.Fatal(err)
@@ -565,7 +577,7 @@ func taxAIMockSetup(t *testing.T) (*Engine, *service.Service, *taxAIMockAPI, *se
 	t.Cleanup(func() { _ = svc.Close() })
 	faith := taxAIAddBook(t, svc, "信仰之书", "# 信仰之书\n\n神的恩典是礼物，恩典是神的礼物。\n", []string{"信仰"}, "nonfiction")
 	phil := taxAIAddBook(t, svc, "哲学之书", "# 哲学之书\n\n哲学追问存在的意义，优雅是伦理范畴。\n", []string{"哲学"}, "nonfiction")
-	eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, svc.Vector, provider, budget)
+	eng := NewEngine(svc.Lib, svc.Meta, svc.Lexical, provider, budget)
 	return eng, svc, api, faith, phil
 }
 
@@ -623,7 +635,14 @@ func TestTaxonomyAIScopedBuildPreservesLibraryConceptsAndPages(t *testing.T) {
 			}
 			return `{"summary":"恩典是礼物","mentions":[{"surface":"恩典","kind":"concept"}],"claims":[{"proposition":"恩典是礼物","proposer":"author","author_stance":"endorse","modality":"certain","evidence_quote":"恩典是礼物"}]}`, nil
 		case strings.Contains(system, "S3"):
+			if strings.Contains(system, `JSON: {"assignments":`) {
+				return `{"assignments":[]}`, nil
+			}
 			return `{"title":"主题","intro":"导语"}`, nil
+		case strings.Contains(system, `JSON: {"decisions":`):
+			return `{"decisions":[]}`, nil
+		case strings.Contains(system, `JSON: {"candidates":`):
+			return `{"candidates":[]}`, nil
 		default:
 			return `{"merges":[]}`, nil
 		}

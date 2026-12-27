@@ -6,66 +6,10 @@ import (
 	"time"
 )
 
-// CompositeProvider routes Chat requests to ChatProvider and Embed requests
-// either to EmbedProvider or to a local deterministic LocalEmbedder.
+// CompositeProvider routes Chat requests to the configured chat ModelProvider.
 type CompositeProvider struct {
 	Chat      ModelProvider
-	Embedder  ModelProvider
-	Local     *LocalEmbedder
-	UseLocal  bool
 	ChatModel string
-}
-
-// Embed delegates to LocalEmbedder when UseLocal is true, otherwise to Embedder/Chat.
-func (p *CompositeProvider) Embed(ctx context.Context, texts []string) ([][]float32, error) {
-	if p.UseLocal && p.Local != nil {
-		return p.Local.EmbedTexts(texts), nil
-	}
-	if p.Embedder != nil {
-		return p.Embedder.Embed(ctx, texts)
-	}
-	return p.Chat.Embed(ctx, texts)
-}
-
-// EmbedIdentity reports the active embedding provider identity for vector-space provenance.
-func (p *CompositeProvider) EmbedIdentity() (provider, baseURL, model string) {
-	if p == nil {
-		return "", "", ""
-	}
-	if p.UseLocal && p.Local != nil {
-		return "local", "local://hash", "local-hash"
-	}
-	target := p.Embedder
-	if target == nil {
-		target = p.Chat
-	}
-	if id, ok := target.(interface {
-		EmbedIdentity() (string, string, string)
-	}); ok {
-		return id.EmbedIdentity()
-	}
-	return "", "", ""
-}
-
-// ResolveEmbedIdentity resolves fallback endpoints if needed and returns the active embedding identity.
-func (p *CompositeProvider) ResolveEmbedIdentity(ctx context.Context) (provider, baseURL, model string, err error) {
-	if p == nil {
-		return "", "", "", nil
-	}
-	if p.UseLocal && p.Local != nil {
-		return "local", "local://hash", "local-hash", nil
-	}
-	target := p.Embedder
-	if target == nil {
-		target = p.Chat
-	}
-	if rid, ok := target.(interface {
-		ResolveEmbedIdentity(context.Context) (string, string, string, error)
-	}); ok {
-		return rid.ResolveEmbedIdentity(ctx)
-	}
-	prov, baseURL, model := p.EmbedIdentity()
-	return prov, baseURL, model, nil
 }
 
 func (p *CompositeProvider) ChatText(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
@@ -102,8 +46,8 @@ func (p *CompositeProvider) EstimateCost(model string, promptTokens, completionT
 	return p.Chat.EstimateCost(model, promptTokens, completionTokens)
 }
 
-// WithBudget returns a shallow copy whose chat and embedding providers are bound
-// to a fresh budget tracker when they support rebinding.
+// WithBudget returns a shallow copy whose chat provider is bound to a fresh
+// budget tracker when it supports rebinding.
 func (p *CompositeProvider) WithBudget(budget *BudgetTracker) ModelProvider {
 	if p == nil {
 		return nil
@@ -113,11 +57,6 @@ func (p *CompositeProvider) WithBudget(budget *BudgetTracker) ModelProvider {
 		WithBudget(*BudgetTracker) ModelProvider
 	}); ok {
 		cp.Chat = rebind.WithBudget(budget)
-	}
-	if rebind, ok := p.Embedder.(interface {
-		WithBudget(*BudgetTracker) ModelProvider
-	}); ok {
-		cp.Embedder = rebind.WithBudget(budget)
 	}
 	return &cp
 }

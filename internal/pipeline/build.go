@@ -52,15 +52,14 @@ type Engine struct {
 	Lib      *library.Library
 	Meta     storage.MetaStore
 	Lexical  storage.LexicalIndex
-	Vector   storage.VectorIndex
 	Provider llm.ModelProvider
 	Budget   *llm.BudgetTracker
 	// DeepReadingHook runs between S1 cards and S4 when Mode is "deep".
 	DeepReadingHook func(ctx context.Context, docs []*model.CanonicalDocument) error
 }
 
-func NewEngine(lib *library.Library, meta storage.MetaStore, lex storage.LexicalIndex, vec storage.VectorIndex, provider llm.ModelProvider, budget *llm.BudgetTracker) *Engine {
-	return &Engine{Lib: lib, Meta: meta, Lexical: lex, Vector: vec, Provider: provider, Budget: budget}
+func NewEngine(lib *library.Library, meta storage.MetaStore, lex storage.LexicalIndex, provider llm.ModelProvider, budget *llm.BudgetTracker) *Engine {
+	return &Engine{Lib: lib, Meta: meta, Lexical: lex, Provider: provider, Budget: budget}
 }
 
 type build struct {
@@ -151,19 +150,6 @@ func (e *Engine) requireRealModels() error {
 	cp, ok := e.Provider.(*llm.CompositeProvider)
 	if !ok {
 		return nil
-	}
-	if cp.UseLocal && os.Getenv("ARDEA_ALLOW_LOCAL_EMBED") != "1" {
-		return errors.New("build requires a configured real embedding model (local/none is disabled; configure [embedding] in ardea.toml)")
-	}
-	if !cp.UseLocal {
-		if id, ok := e.Provider.(interface {
-			EmbedIdentity() (string, string, string)
-		}); ok {
-			_, _, mdl := id.EmbedIdentity()
-			if strings.TrimSpace(mdl) == "" {
-				return errors.New("build requires a configured embedding model in [embedding]")
-			}
-		}
 	}
 	if cp.Chat == nil {
 		return errors.New("build requires a configured chat/reasoning model in [llm]")
@@ -341,14 +327,14 @@ func (e *Engine) RunBuild(ctx context.Context, opts BuildOptions) (*BuildResult,
 	if err := e.suggestClassifications(ctx, docs, allCards); err != nil {
 		return b.result, fmt.Errorf("S1 classification: %w", err)
 	}
-	concepts, vectors, err := b.mergeConcepts(ctx, allCards)
+	concepts, err := b.mergeConcepts(ctx, allCards)
 	if err != nil {
 		return b.result, fmt.Errorf("S2: %w", err)
 	}
 	b.result.ConceptsCount = len(concepts)
 	b.opts.ProgressFn("S2", 1, 1, "归并完成")
 	b.opts.ProgressFn("S3", 0, 1, "构建知识地图")
-	tree, err := b.createMap(ctx, allCards, concepts, vectors)
+	tree, err := b.createMap(ctx, allCards, concepts)
 	if err != nil {
 		return b.result, fmt.Errorf("S3: %w", err)
 	}
@@ -431,17 +417,11 @@ func (b *build) estimate(books int, tasks []sectionTask, cards []model.SectionCa
 		r.SectionsSelected++
 		promptFile := s1PromptFile(b.Lib.Prompts, bookProfile(t.doc.Book))
 		add(cfg.LLM.FastModel, 1, llm.EstimateTokens(b.Lib.Prompts[promptFile]+cardFormat+t.input()), 512)
-		if b.paidEmbedding() {
-			add(cfg.Embedding.Model, 1, llm.EstimateTokens(t.input())+128, 0)
-		}
 	}
 	// Before extraction, assume one new surface per section, one candidate
 	// per surface, and roughly ten concepts per topic. Ignore retries and cache hits.
 	terms := len(surfaces) + r.SectionsSelected
 	topics := (terms + 9) / 10
-	if b.paidEmbedding() {
-		add(cfg.Embedding.Model, terms, 8, 0)
-	}
 	if terms > 1 {
 		add(cfg.LLM.FastModel, (terms+15)/16, llm.EstimateTokens(b.Lib.Prompts["s2_merge.md"])+min(terms, 16)*256, 256)
 	}
@@ -538,50 +518,6 @@ func (b *build) chatWithRole(ctx context.Context, role llmRole, file, format, in
 	return resp.Content, nil
 }
 
-func (b *build) embed(ctx context.Context, texts []string) ([][]float32, error) {
-	if len(texts) == 0 {
-		return nil, nil
-	}
-	inputs := make([]string, len(texts))
-	for i, text := range texts {
-		r := []rune(text)
-		inputs[i] = string(r[:min(len(r), 32000)])
-	}
-	var cost float64
-	var resID uint64
-	recorded := false
-	if b.paidEmbedding() && !b.providerTracksBudget {
-		cost = llm.EstimateCost(b.Lib.Config.Embedding.Model, llm.EstimateTokens(strings.Join(inputs, " ")), 0)
-		var err error
-		resID, err = b.ledger.Reserve(cost)
-		if err != nil {
-			return nil, err
-		}
-		defer func() {
-			if !recorded {
-				b.ledger.ReleaseReservation(resID)
-			}
-		}()
-	}
-	vecs, err := b.Provider.Embed(ctx, inputs)
-	if b.paidEmbedding() && !b.providerTracksBudget && err == nil {
-		recorded = true
-		err = b.ledger.RecordReservation(resID, cost)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if len(vecs) != len(texts) {
-		return nil, errors.New("embedding count mismatch")
-	}
-	for _, v := range vecs {
-		if len(v) == 0 || len(v) != len(vecs[0]) {
-			return nil, errors.New("invalid embedding dimension")
-		}
-	}
-	return vecs, nil
-}
-
 func shortID(prefix, s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return fmt.Sprintf("%s_%x", prefix, sum[:8])
@@ -602,11 +538,6 @@ func writeAtomic(path string, data []byte) error {
 		return err
 	}
 	return os.Rename(f.Name(), path)
-}
-
-func (b *build) paidEmbedding() bool {
-	provider := b.Lib.Config.Embedding.Provider
-	return provider != "local" && provider != "none"
 }
 
 // RunBuild holds the library lock. Persist suggestions together before S2 refreshes Bleve.

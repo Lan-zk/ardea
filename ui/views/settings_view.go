@@ -368,10 +368,6 @@ type SettingsViewState struct {
 	MaxConcurrency string
 	CacheEnabled   bool
 	ChatAPIKey     string
-	EmbedProvider  string
-	EmbedBaseURL   string
-	EmbedModel     string
-	EmbedAPIKey    string
 	DefaultMode    string // "preview" | "full"
 	MaxPageTokens  string
 	BudgetUSD      string
@@ -384,12 +380,19 @@ type SettingsViewState struct {
 	ExportLastPath string
 	SaveStatus     string
 
-	AppVersion        string
-	AppDisplayVersion string
-	UpdateStatus      string
-	UpdateLatest      string
-	UpdateMessage     string
-	UpdateProgress    float32
+	AppVersion           string
+	AppDisplayVersion    string
+	UpdateSource         string // "auto" | "cnb" | "github"
+	AutoCheckUpdates     bool
+	SkippedUpdateVersion string
+	UpdateStatus         string
+	UpdateLatest         string
+	UpdateMessage        string
+	UpdateProgress       float32
+	UpdateSourceLabel    string
+	UpdateNotesURL       string
+	UpdateAssetName      string
+	UpdateAssetSize      int64
 
 	FontPreview MarkdownBlockState
 
@@ -461,6 +464,11 @@ type SettingsActions struct {
 	OnOpenOnboarding       func()
 	OnCheckUpdates         func()
 	OnInstallUpdate        func()
+	OnSetUpdateSource      func(string)
+	OnSetAutoCheckUpdates  func(bool)
+	OnSkipUpdate           func()
+	OnCancelUpdateDownload func()
+	OnOpenUpdateNotes      func()
 
 	OnSavePageType   func(pt model.PageTypeSchema)
 	OnDeletePageType func(typeName string)
@@ -616,17 +624,6 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 							v.Switch(&st.CacheEnabled, "启用本地响应缓存（节省重复费用）")
 						})
 
-						v.Text("向量嵌入模型").FontSize(12).Bold().Color(tok.TextMuted)
-						settingRow(tok, "服务商", "向量服务商", func() {
-							v.TextField(&st.EmbedProvider, "", "openai").Width(300)
-						})
-						settingRow(tok, "向量模型", "用于语义检索的向量模型", func() {
-							v.TextField(&st.EmbedModel, "", "text-embedding-3-small").Width(300)
-						})
-						settingRow(tok, "向量接口地址", "留空复用对话接口地址", func() {
-							v.TextField(&st.EmbedBaseURL, "", "留空复用对话接口地址").Width(300)
-						})
-
 					case "build":
 						st.DefaultMode = NormalizeBuildMode(st.DefaultMode)
 						settingRow(tok, "默认整理深度", "书库 AI 整理的默认方式", func() {
@@ -693,8 +690,18 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 								v.Row().Gap(8).Items(v.Center).Children(func() {
 									v.Text("Ardea Desktop").FontSize(14.5).Bold().Color(tok.Text)
 									Pill(verText, tok.AccentSoft, tok.AccentText)
+									if st.UpdateSourceLabel != "" {
+										Pill("更新源: "+st.UpdateSourceLabel, tok.CardAlt, tok.TextMuted)
+									}
 								})
 								v.Text(orDefault(st.UpdateMessage, "检查并安装应用更新")).FontSize(12).Color(tok.TextMuted)
+								if st.UpdateStatus == "available" && st.UpdateAssetName != "" {
+									detail := st.UpdateAssetName
+									if st.UpdateAssetSize > 0 {
+										detail += " · " + humanByteSize(st.UpdateAssetSize)
+									}
+									v.Text(detail).FontSize(11).Mono().Color(tok.TextMuted)
+								}
 								if st.UpdateStatus == "downloading" {
 									v.Progress(st.UpdateProgress).Width(220)
 								}
@@ -705,11 +712,41 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 									act.OnCheckUpdates()
 								}
 								if st.UpdateStatus == "available" {
+									if st.UpdateNotesURL != "" && v.Button("更新日志").Small().Outline().Clicked() && act.OnOpenUpdateNotes != nil {
+										act.OnOpenUpdateNotes()
+									}
+									if v.Button("跳过此版本").Small().Outline().Clicked() && act.OnSkipUpdate != nil {
+										act.OnSkipUpdate()
+									}
 									if v.Button("安装 "+st.UpdateLatest).Small().Clicked() && act.OnInstallUpdate != nil {
 										act.OnInstallUpdate()
 									}
 								}
+								if st.UpdateStatus == "downloading" {
+									if v.Button("取消下载").Small().Outline().Clicked() && act.OnCancelUpdateDownload != nil {
+										act.OnCancelUpdateDownload()
+									}
+								}
 							})
+						})
+						settingRow(tok, "启动自动检查更新", "启动时从更新源检查签名发布（默认开启）", func() {
+							if v.Switch(&st.AutoCheckUpdates, "").Changed() && act.OnSetAutoCheckUpdates != nil {
+								act.OnSetAutoCheckUpdates(st.AutoCheckUpdates)
+							}
+						})
+						settingRow(tok, "更新源", "优先 CNB 镜像，失败时自动回退 GitHub", func() {
+							if v.Choice(&st.UpdateSource, []string{"auto", "cnb", "github"}, func(s string) string {
+								switch s {
+								case "cnb":
+									return "CNB"
+								case "github":
+									return "GitHub"
+								default:
+									return "自动"
+								}
+							}).Changed() && act.OnSetUpdateSource != nil {
+								act.OnSetUpdateSource(st.UpdateSource)
+							}
 						})
 
 						settingRow(tok, "新手引导", "重新浏览书房初始化与使用介绍", func() {

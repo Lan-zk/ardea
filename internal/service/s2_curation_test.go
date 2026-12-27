@@ -9,7 +9,6 @@ import (
 
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
-	"github.com/Lan-zk/ardea/internal/pipeline"
 	"github.com/Lan-zk/ardea/internal/storage"
 )
 
@@ -131,7 +130,7 @@ book_overrides:
 	}
 
 	// IndexOnly book remains searchable via Bleve lexical search.
-	hits, err := svc.Search(ctx, storage.SearchQuery{Query: "脚注引用", Mode: storage.SearchLexical})
+	hits, err := svc.Search(ctx, storage.SearchQuery{Query: "脚注引用"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +150,4 @@ book_overrides:
 	if len(rrf) != 2 || rrf[0].BlockID != "b2" {
 		t.Fatalf("expected higher-weighted second list first, got %+v", rrf)
 	}
-
-	// Suppress unused import warning if pipeline is used below.
-	_ = pipeline.LintOptions{}
 }
