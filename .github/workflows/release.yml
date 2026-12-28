@@ -260,7 +260,7 @@ jobs:
             --format tar.gz,deb \
             --program ./dist-bin/ardea-desktop
           cp build/*-linux-amd64.tar.gz desktop-dist/
-          cp build/*-linux-amd64.deb desktop-dist/
+          cp build/*_amd64.deb desktop-dist/
           ls -lh desktop-dist/
 
       - name: Build Linux CLI (amd64 + arm64)
@@ -356,13 +356,14 @@ jobs:
       - name: Build bilingual release notes & CNB release metadata
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
+          APP_VERSION: ${{ needs.prepare.outputs.app_version }}
           CHANNEL: ${{ needs.prepare.outputs.channel }}
           CNB_REPOSITORY: ${{ env.CNB_REPOSITORY }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
-          python3 - "$TAG" "$CNB_REPOSITORY" "$COMMIT_SHA" <<'PY'
+          python3 - "$TAG" "$APP_VERSION" "$CNB_REPOSITORY" "$COMMIT_SHA" <<'PY'
           import json, pathlib, re, sys, textwrap
-          tag, cnb_repo, sha = sys.argv[1], sys.argv[2], sys.argv[3]
+          tag, app_ver, cnb_repo, sha = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
           notes = []
           cl = pathlib.Path("CHANGELOG.md")
           if cl.is_file():
@@ -377,9 +378,9 @@ jobs:
 
           | 平台 / Platform | 桌面端 / Desktop | 命令行 / CLI |
           |---|---|---|
-          | macOS (Apple Silicon `arm64`) | `Ardea-{tag}-darwin-arm64.zip` / `.dmg` | `ardea-cli-{tag}-darwin-arm64.tar.gz` |
-          | Windows (`amd64`) | `Ardea-{tag}-windows-amd64-setup.exe` / `.zip` | `ardea-cli-{tag}-windows-amd64.zip` |
-          | Linux (`amd64`) | `Ardea-{tag}-linux-amd64.tar.gz` / `.deb` | `ardea-cli-{tag}-linux-amd64.tar.gz` |
+          | macOS (Apple Silicon `arm64`) | `ardea-desktop-{app_ver}-darwin-arm64.zip` / `.dmg` | `ardea-cli-{tag}-darwin-arm64.tar.gz` / `amd64` |
+          | Windows (`amd64`) | `ardea-desktop-{app_ver}-windows-amd64-setup.exe` / `.zip` | `ardea-cli-{tag}-windows-amd64.zip` |
+          | Linux (`amd64`) | `ardea-desktop-{app_ver}-linux-amd64.tar.gz` / `ardea-desktop_{app_ver}_amd64.deb` | `ardea-cli-{tag}-linux-amd64.tar.gz` / `arm64` |
 
           > 国内镜像下载（CNB）：https://cnb.cool/{cnb_repo}/-/releases/tag/{tag}
           > 校验文件：`SHA256SUMS.txt` · 应用内更新优先走 CNB 镜像并自动回退 GitHub，校验 SHA-256。
