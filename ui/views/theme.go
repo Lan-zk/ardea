@@ -3,9 +3,19 @@ package views
 import (
 	"hash/fnv"
 	"strings"
+	"time"
 
 	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
+)
+
+// Unified motion tokens matching DESIGN.md (cubic-bezier(0.22, 1, 0.36, 1)).
+// Viva's gfx.EaseEmphasized is exactly cubic-bezier(0.22, 1, 0.36, 1).
+var (
+	MotionMicro         = gfx.Motion{Duration: 170 * time.Millisecond, Easing: gfx.EaseEmphasized}
+	MotionPanel         = gfx.Motion{Duration: 300 * time.Millisecond, Easing: gfx.EaseEmphasized}
+	MotionCover         = gfx.Motion{Duration: 420 * time.Millisecond, Easing: gfx.EaseEmphasized}
+	EaseCurveEmphasized = gfx.CubicBezier(0.22, 1, 0.36, 1)
 )
 
 // Tokens holds Ardea's Apple Books × Vibrancy semantic palette, spacing,
@@ -47,6 +57,19 @@ type Tokens struct {
 	HighlightWarm  gfx.Color
 	HighlightFocus gfx.Color
 	Scrim          gfx.Color
+
+	// Hardcover & utility material tokens (keep view files free of RGB literals).
+	Clear         gfx.Color
+	OnPrimary     gfx.Color
+	PageEdgeLight gfx.Color
+	PageEdgeDark  gfx.Color
+	CoverScrim    gfx.Color
+	CoverBadgeBg  gfx.Color
+	CoverBadgeFg  gfx.Color
+	CoverShadow   gfx.Color
+	SheenColor    gfx.Color
+	SpineLight    gfx.Color
+	SpineDark     gfx.Color
 
 	DirectBg gfx.Color
 	DirectFg gfx.Color
@@ -125,6 +148,18 @@ func LightTokens(density string, fontSize float32) Tokens {
 		HighlightFocus: gfx.RGBA(43, 76, 111, 0.14),
 		Scrim:          gfx.RGBA(18, 20, 24, 0.32),
 
+		Clear:         gfx.RGBA(0, 0, 0, 0),
+		OnPrimary:     gfx.RGB(255, 255, 255),
+		PageEdgeLight: gfx.RGB(239, 236, 228),
+		PageEdgeDark:  gfx.RGB(223, 219, 208),
+		CoverScrim:    gfx.RGBA(0, 0, 0, 0.26),
+		CoverBadgeBg:  gfx.RGBA(252, 251, 248, 0.88),
+		CoverBadgeFg:  gfx.RGB(138, 90, 18),
+		CoverShadow:   gfx.RGBA(15, 18, 24, 0.22),
+		SheenColor:    gfx.RGBA(255, 255, 255, 0.24),
+		SpineLight:    gfx.RGBA(255, 255, 255, 0.18),
+		SpineDark:     gfx.RGBA(0, 0, 0, 0.24),
+
 		DirectBg: soft(46, 125, 96, 0.11),
 		DirectFg: gfx.RGB(46, 125, 96),
 		SynthBg:  soft(43, 76, 111, 0.10),
@@ -200,6 +235,18 @@ func DarkTokens(density string, fontSize float32) Tokens {
 		HighlightWarm:  gfx.RGBA(204, 166, 102, 0.20),
 		HighlightFocus: gfx.RGBA(134, 168, 204, 0.18),
 		Scrim:          gfx.RGBA(8, 9, 12, 0.55),
+
+		Clear:         gfx.RGBA(0, 0, 0, 0),
+		OnPrimary:     gfx.RGB(255, 255, 255),
+		PageEdgeLight: gfx.RGB(224, 220, 210),
+		PageEdgeDark:  gfx.RGB(196, 191, 180),
+		CoverScrim:    gfx.RGBA(0, 0, 0, 0.34),
+		CoverBadgeBg:  gfx.RGBA(24, 26, 31, 0.84),
+		CoverBadgeFg:  gfx.RGB(212, 156, 73),
+		CoverShadow:   gfx.RGBA(0, 0, 0, 0.42),
+		SheenColor:    gfx.RGBA(255, 255, 255, 0.18),
+		SpineLight:    gfx.RGBA(255, 255, 255, 0.16),
+		SpineDark:     gfx.RGBA(0, 0, 0, 0.32),
 
 		DirectBg: soft(84, 168, 135, 0.15),
 		DirectFg: gfx.RGB(84, 168, 135),
@@ -286,7 +333,7 @@ func IconButton(tok Tokens, icon gfx.Icon, label string) v.Box {
 
 func Interactive(tok Tokens, box v.Box) v.Box {
 	ring := tok.Accent.WithAlpha(0.45)
-	return box.Transition().
+	return box.TransitionWith(MotionMicro).
 		Hover(v.Look{}.Background(tok.Hover)).
 		Pressed(v.Look{}.Background(tok.Active)).
 		Focus(v.Look{}.Ring(2, ring))
@@ -300,12 +347,18 @@ func GlassSurface(tok Tokens, box v.Box, bg gfx.Color, radius float32) v.Box {
 		if d.Rect.Width <= 0 || d.Rect.Height <= 0 {
 			return
 		}
-		line := d.Rect
-		line.X += radius * 0.6
-		line.Y += 0.5
-		line.Width -= radius * 1.2
-		line.Height = 1
-		d.Canvas.Rounded(line, 0.5, tok.BorderSpec.WithAlpha(0.9))
+		inset := radius
+		if inset < 8 {
+			inset = 8
+		}
+		alpha := float32(0.55)
+		if tok.Dark {
+			alpha = 0.28
+		}
+		if d.Rect.Width > inset*2 {
+			line := gfx.Rect{X: d.Rect.X + inset, Y: d.Rect.Y + 0.5, Width: d.Rect.Width - inset*2, Height: 1}
+			d.Canvas.Rounded(line, 0.5, tok.BorderSpec.WithAlpha(alpha))
+		}
 	})
 }
 
@@ -315,17 +368,23 @@ func PaperSurface(tok Tokens, box v.Box, radius float32) v.Box {
 	if radius <= 0 {
 		radius = tok.RadiusCard
 	}
-	box = box.Background(tok.Paper).Border(1, tok.Border).Radius(radius).Shadow(gfx.ShadowSM)
+	box = box.Background(tok.Paper).Border(1, tok.BorderSub).Radius(radius).Shadow(gfx.ShadowSM)
 	return box.Draw(func(d *v.DrawContext) {
 		if d.Rect.Width <= 0 || d.Rect.Height <= 0 {
 			return
 		}
-		line := d.Rect
-		line.X += radius * 0.5
-		line.Y += 0.5
-		line.Width -= radius
-		line.Height = 1
-		d.Canvas.Rounded(line, 0.5, tok.BorderSpec.WithAlpha(0.75))
+		inset := radius
+		if inset < 8 {
+			inset = 8
+		}
+		alpha := float32(0.45)
+		if tok.Dark {
+			alpha = 0.22
+		}
+		if d.Rect.Width > inset*2 {
+			line := gfx.Rect{X: d.Rect.X + inset, Y: d.Rect.Y + 0.5, Width: d.Rect.Width - inset*2, Height: 1}
+			d.Canvas.Rounded(line, 0.5, tok.BorderSpec.WithAlpha(alpha))
+		}
 	})
 }
 
@@ -374,7 +433,14 @@ func CiteChip(tok Tokens, key, anchorID string, active bool) bool {
 // CiteChipLabeled renders a provenance citation badge with a human-readable label
 // while keeping anchorID as the hit label for stable lookups and tooltip provenance.
 func CiteChipLabeled(tok Tokens, key, anchorID, label string, active bool, tooltip string) bool {
-	cBg, cFg, cBd := gfx.RGBA(0, 0, 0, 0), tok.AccentText, gfx.RGBA(0, 0, 0, 0)
+	_, clicked := CiteChipBox(tok, key, anchorID, label, active, tooltip)
+	return clicked
+}
+
+// CiteChipBox renders a provenance citation badge and returns its Box so callers
+// can attach hover cards or popovers directly to the rendered chip.
+func CiteChipBox(tok Tokens, key, anchorID, label string, active bool, tooltip string) (v.Box, bool) {
+	cBg, cFg, cBd := tok.Clear, tok.AccentText, tok.Clear
 	if active {
 		cBg, cFg, cBd = tok.WarnBg, tok.WarnFg, tok.WarnFg
 	}
@@ -382,18 +448,18 @@ func CiteChipLabeled(tok Tokens, key, anchorID, label string, active bool, toolt
 		label = "[^" + TruncateLabel(anchorID, 12) + "]"
 	}
 	v.Key(key)
-	chip := v.Row().Background(cBg).Border(1, cBd).Radius(6).PadX(6).PadY(1).Items(v.Center).Hit(v.ID(), anchorID)
+	chip := v.Row().Background(cBg).Border(1, cBd).Radius(999).PadX(7).PadY(1.5).Items(v.Center).Hit(v.ID(), anchorID)
 	if strings.TrimSpace(tooltip) != "" {
 		chip = chip.Tooltip(tooltip)
 	}
-	chip = chip.Transition().
+	chip = chip.TransitionWith(MotionMicro).
 		Hover(v.Look{}.Background(tok.AccentSoft)).
 		Pressed(v.Look{}.Background(tok.Active)).
 		Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.45)))
 	chip.Children(func() {
 		v.Text(label).FontSize(11).Weight(gfx.WeightMedium).Color(cFg)
 	})
-	return chip.Clicked()
+	return chip, chip.Clicked()
 }
 
 // StatusDot renders a compact 6px circular status indicator.
@@ -401,16 +467,54 @@ func StatusDot(color gfx.Color) v.Box {
 	return v.Row().Size(6, 6).Radius(999).Background(color)
 }
 
+func iconsEqual(a, b gfx.Icon) bool {
+	if a.ViewBox != b.ViewBox || a.Stroke != b.Stroke || len(a.Commands) != len(b.Commands) {
+		return false
+	}
+	for i := range a.Commands {
+		if a.Commands[i] != b.Commands[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // EmptyState renders a calm, centered empty-state panel with optional action controls.
+// For the Library empty state (IconLibrary), it renders a subtle 3D stacked-book silhouette.
 func EmptyState(tok Tokens, icon gfx.Icon, title, desc string, actions func()) {
-	box := PaperSurface(tok, v.Column().Pad(32).Gap(12).Grow(1).Justify(v.Center).Items(v.Center), tok.RadiusCard)
-	box.Border(1, tok.BorderSub).Dashed()
+	box := v.Column().Background(tok.GlassCard).Border(1, tok.Border).Dashed().Radius(tok.RadiusStage).
+		Pad(40).Gap(14).Grow(1).FillWidth().Justify(v.Center).Items(v.Center)
 	box.Children(func() {
-		v.Row().Size(48, 48).Radius(24).Background(tok.AccentSoft).Items(v.Center).Justify(v.Center).Children(func() {
-			v.Icon(icon).Size(20, 20).Color(tok.Accent)
-		})
-		v.Text(title).FontSize(16).Weight(gfx.WeightSemibold).Color(tok.Text).TextCenter()
-		v.Wrap(desc).FontSize(13).Color(tok.TextMuted).MaxWidth(540).TextCenter()
+		if iconsEqual(icon, IconLibrary) {
+			v.Slot().Size(108, 84).Draw(func(d *v.DrawContext) {
+				if d == nil || d.Rect.Width <= 0 {
+					return
+				}
+				cx := d.Rect.X + d.Rect.Width*0.5
+				cy := d.Rect.Y + d.Rect.Height*0.5
+				// Back tilted silhouette book.
+				back := gfx.Rect{X: cx - 34, Y: cy - 30, Width: 44, Height: 60}
+				d.Canvas.RoundedBorder(back, 5, 1, tok.Border, tok.CardAlt)
+				// Middle book silhouette.
+				mid := gfx.Rect{X: cx - 18, Y: cy - 26, Width: 46, Height: 62}
+				d.Canvas.Elevate(mid, 5, gfx.ShadowXS)
+				d.Canvas.RoundedBorder(mid, 5, 1, tok.Border, tok.Paper)
+				// Front accent hardcover silhouette with spine crease & page edge.
+				front := gfx.Rect{X: cx - 2, Y: cy - 32, Width: 46, Height: 64}
+				d.Canvas.Elevate(front, 6, gfx.ShadowSM)
+				d.Canvas.RoundedBorder(front, 6, 1, tok.Accent.WithAlpha(0.28), tok.AccentSoft)
+				d.Canvas.Fill(gfx.Rect{X: front.X + 7, Y: front.Y + 4, Width: 1, Height: front.Height - 8}, tok.Accent.WithAlpha(0.22))
+				d.Canvas.Rounded(gfx.Rect{X: front.X + front.Width - 5, Y: front.Y + 3, Width: 3.5, Height: front.Height - 6}, 1, tok.PageEdgeLight)
+				d.Canvas.Rounded(gfx.Rect{X: front.X + 13, Y: front.Y + 18, Width: 20, Height: 2.5}, 1.2, tok.Accent.WithAlpha(0.35))
+				d.Canvas.Rounded(gfx.Rect{X: front.X + 13, Y: front.Y + 25, Width: 14, Height: 2}, 1, tok.Accent.WithAlpha(0.22))
+			})
+		} else {
+			v.Row().Size(48, 48).Radius(24).Background(tok.AccentSoft).Items(v.Center).Justify(v.Center).Children(func() {
+				v.Icon(icon).Size(20, 20).Color(tok.Accent)
+			})
+		}
+		v.Text(title).FontSize(17).Weight(gfx.WeightSemibold).Color(tok.Text).TextCenter()
+		v.Wrap(desc).FontSize(13).Color(tok.TextMuted).MaxWidth(480).TextCenter()
 		if actions != nil {
 			v.Row().Gap(8).PadTop(6).Items(v.Center).Children(actions)
 		}
@@ -420,12 +524,105 @@ func EmptyState(tok Tokens, icon gfx.Icon, title, desc string, actions func()) {
 // BookCoverStyle describes the deterministic editorial cover styling for a book.
 type BookCoverStyle struct {
 	Bg          gfx.Color
+	CoverFrom   gfx.Color
+	CoverTo     gfx.Color
+	AmbientC1   gfx.Color
+	AmbientC2   gfx.Color
 	TitleColor  gfx.Color
 	AuthorColor gfx.Color
 	LineColor   gfx.Color
 	PillBg      gfx.Color
 	PillFg      gfx.Color
 	ArtworkKind int // 0..4
+}
+
+// MindmapBranchColors returns theme-backed stroke and soft fill colors for a mindmap branch index.
+func MindmapBranchColors(tok Tokens, idx int) (stroke, soft gfx.Color) {
+	if idx < 0 {
+		idx = -idx
+	}
+	if tok.Dark {
+		switch idx % 6 {
+		case 0:
+			c := gfx.RGB(134, 168, 204)
+			return c, c.WithAlpha(0.16)
+		case 1:
+			c := gfx.RGB(84, 168, 135)
+			return c, c.WithAlpha(0.16)
+		case 2:
+			c := gfx.RGB(212, 156, 73)
+			return c, c.WithAlpha(0.16)
+		case 3:
+			c := gfx.RGB(184, 163, 217)
+			return c, c.WithAlpha(0.16)
+		case 4:
+			c := gfx.RGB(127, 168, 181)
+			return c, c.WithAlpha(0.16)
+		default:
+			c := gfx.RGB(212, 108, 117)
+			return c, c.WithAlpha(0.16)
+		}
+	}
+	switch idx % 6 {
+	case 0:
+		c := gfx.RGB(43, 76, 111)
+		return c, c.WithAlpha(0.10)
+	case 1:
+		c := gfx.RGB(46, 125, 96)
+		return c, c.WithAlpha(0.10)
+	case 2:
+		c := gfx.RGB(184, 122, 36)
+		return c, c.WithAlpha(0.10)
+	case 3:
+		c := gfx.RGB(109, 90, 142)
+		return c, c.WithAlpha(0.10)
+	case 4:
+		c := gfx.RGB(63, 111, 122)
+		return c, c.WithAlpha(0.10)
+	default:
+		c := gfx.RGB(181, 69, 78)
+		return c, c.WithAlpha(0.10)
+	}
+}
+
+// MindmapRootGradient returns high-contrast gradient and text colors for the central mindmap node.
+func MindmapRootGradient(tok Tokens) (from, to, fg, subFg gfx.Color) {
+	if tok.Dark {
+		return gfx.RGB(58, 92, 128), gfx.RGB(38, 66, 98), gfx.RGB(244, 246, 250), gfx.RGBA(232, 238, 246, 0.82)
+	}
+	return gfx.RGB(56, 94, 134), gfx.RGB(43, 76, 111), gfx.RGB(255, 255, 255), gfx.RGBA(240, 246, 252, 0.84)
+}
+
+// MapClusterColor returns a theme-backed cluster color for a Knowledge Map node.
+func MapClusterColor(tok Tokens, cluster int) gfx.Color {
+	var palette [8]gfx.Color
+	if tok.Dark {
+		palette = [8]gfx.Color{
+			gfx.RGB(134, 168, 204),
+			gfx.RGB(84, 168, 135),
+			gfx.RGB(212, 156, 73),
+			gfx.RGB(184, 163, 217),
+			gfx.RGB(127, 168, 181),
+			gfx.RGB(212, 108, 117),
+			gfx.RGB(154, 178, 208),
+			gfx.RGB(197, 188, 174),
+		}
+	} else {
+		palette = [8]gfx.Color{
+			gfx.RGB(43, 76, 111),
+			gfx.RGB(46, 125, 96),
+			gfx.RGB(184, 122, 36),
+			gfx.RGB(109, 90, 142),
+			gfx.RGB(63, 111, 122),
+			gfx.RGB(181, 69, 78),
+			gfx.RGB(75, 107, 138),
+			gfx.RGB(138, 120, 82),
+		}
+	}
+	if cluster < 0 {
+		cluster = -cluster
+	}
+	return palette[cluster%len(palette)]
 }
 
 // BookCoverColor returns a deterministic editorial cover background and spine accent for a book ID.
@@ -442,58 +639,82 @@ func BookCoverStyleFor(bookID string) BookCoverStyle {
 // BookCoverStyleByIndex returns a distinct editorial cover palette for shelf index idx (or hashes bookID if idx < 0).
 func BookCoverStyleByIndex(bookID string, idx int) BookCoverStyle {
 	styles := []BookCoverStyle{
-		{ // 控制论 · Deep Navy + Steel Blue
+		{ // 控制论 · Deep Prussian Navy
 			Bg:          gfx.RGB(37, 64, 92),
-			TitleColor:  gfx.RGB(243, 241, 235),
-			AuthorColor: gfx.RGB(185, 200, 216),
-			LineColor:   gfx.RGB(107, 140, 174),
-			PillBg:      gfx.RGB(27, 48, 71),
-			PillFg:      gfx.RGB(168, 194, 220),
+			CoverFrom:   gfx.RGB(37, 64, 92),
+			CoverTo:     gfx.RGB(23, 42, 62),
+			AmbientC1:   gfx.RGB(37, 64, 92),
+			AmbientC2:   gfx.RGB(107, 140, 174),
+			TitleColor:  gfx.RGB(244, 241, 234),
+			AuthorColor: gfx.RGB(194, 209, 224),
+			LineColor:   gfx.RGB(122, 154, 188),
+			PillBg:      gfx.RGBA(0, 0, 0, 0.24),
+			PillFg:      gfx.RGB(220, 232, 244),
 			ArtworkKind: 0,
 		},
-		{ // 模式语言 · Terracotta + Linen
+		{ // 模式语言 · Terracotta Linen
 			Bg:          gfx.RGB(158, 82, 63),
-			TitleColor:  gfx.RGB(251, 245, 241),
-			AuthorColor: gfx.RGB(227, 195, 181),
-			LineColor:   gfx.RGB(200, 149, 126),
-			PillBg:      gfx.RGB(122, 63, 50),
-			PillFg:      gfx.RGB(240, 200, 184),
+			CoverFrom:   gfx.RGB(158, 82, 63),
+			CoverTo:     gfx.RGB(115, 55, 40),
+			AmbientC1:   gfx.RGB(158, 82, 63),
+			AmbientC2:   gfx.RGB(200, 149, 126),
+			TitleColor:  gfx.RGB(250, 246, 240),
+			AuthorColor: gfx.RGB(234, 207, 195),
+			LineColor:   gfx.RGB(214, 166, 144),
+			PillBg:      gfx.RGBA(0, 0, 0, 0.22),
+			PillFg:      gfx.RGB(246, 222, 210),
 			ArtworkKind: 1,
 		},
-		{ // 科学革命的结构 · Deep Forest + Sage
+		{ // 科学革命的结构 · Deep Forest Sage
 			Bg:          gfx.RGB(49, 84, 71),
-			TitleColor:  gfx.RGB(241, 246, 242),
-			AuthorColor: gfx.RGB(183, 208, 198),
-			LineColor:   gfx.RGB(124, 161, 146),
-			PillBg:      gfx.RGB(36, 63, 53),
-			PillFg:      gfx.RGB(176, 208, 194),
+			CoverFrom:   gfx.RGB(49, 84, 71),
+			CoverTo:     gfx.RGB(31, 56, 47),
+			AmbientC1:   gfx.RGB(49, 84, 71),
+			AmbientC2:   gfx.RGB(124, 161, 146),
+			TitleColor:  gfx.RGB(243, 245, 241),
+			AuthorColor: gfx.RGB(194, 216, 207),
+			LineColor:   gfx.RGB(134, 174, 158),
+			PillBg:      gfx.RGBA(0, 0, 0, 0.24),
+			PillFg:      gfx.RGB(208, 228, 219),
 			ArtworkKind: 2,
 		},
-		{ // 扫描件 · Warm Umber + Parchment
-			Bg:          gfx.RGB(92, 82, 70),
-			TitleColor:  gfx.RGB(243, 238, 228),
-			AuthorColor: gfx.RGB(203, 190, 168),
-			LineColor:   gfx.RGB(168, 148, 118),
-			PillBg:      gfx.RGB(70, 62, 53),
-			PillFg:      gfx.RGB(205, 187, 160),
+		{ // 扫描件 · Warm Umber Parchment
+			Bg:          gfx.RGB(58, 54, 50),
+			CoverFrom:   gfx.RGB(58, 54, 50),
+			CoverTo:     gfx.RGB(35, 32, 29),
+			AmbientC1:   gfx.RGB(92, 82, 70),
+			AmbientC2:   gfx.RGB(168, 148, 118),
+			TitleColor:  gfx.RGB(229, 213, 181),
+			AuthorColor: gfx.RGB(204, 188, 160),
+			LineColor:   gfx.RGB(178, 158, 126),
+			PillBg:      gfx.RGBA(255, 255, 255, 0.10),
+			PillFg:      gfx.RGB(229, 213, 181),
 			ArtworkKind: 3,
 		},
-		{ // 建筑的复杂性 · Slate + Mist
+		{ // 建筑的复杂性 · Slate Mist
 			Bg:          gfx.RGB(110, 116, 124),
-			TitleColor:  gfx.RGB(245, 246, 248),
-			AuthorColor: gfx.RGB(182, 188, 196),
-			LineColor:   gfx.RGB(162, 169, 178),
-			PillBg:      gfx.RGB(85, 91, 99),
-			PillFg:      gfx.RGB(208, 213, 219),
+			CoverFrom:   gfx.RGB(110, 116, 124),
+			CoverTo:     gfx.RGB(74, 79, 86),
+			AmbientC1:   gfx.RGB(110, 116, 124),
+			AmbientC2:   gfx.RGB(162, 169, 178),
+			TitleColor:  gfx.RGB(245, 246, 247),
+			AuthorColor: gfx.RGB(208, 212, 218),
+			LineColor:   gfx.RGB(186, 193, 202),
+			PillBg:      gfx.RGBA(0, 0, 0, 0.22),
+			PillFg:      gfx.RGB(228, 232, 236),
 			ArtworkKind: 4,
 		},
-		{ // 系统之美 · Sand + Stone
-			Bg:          gfx.RGB(156, 146, 126),
-			TitleColor:  gfx.RGB(247, 244, 237),
-			AuthorColor: gfx.RGB(211, 203, 187),
-			LineColor:   gfx.RGB(197, 188, 174),
-			PillBg:      gfx.RGB(124, 116, 100),
-			PillFg:      gfx.RGB(225, 217, 202),
+		{ // 系统之美 · Warm Cream Linen
+			Bg:          gfx.RGB(223, 217, 204),
+			CoverFrom:   gfx.RGB(223, 217, 204),
+			CoverTo:     gfx.RGB(203, 195, 178),
+			AmbientC1:   gfx.RGB(156, 146, 126),
+			AmbientC2:   gfx.RGB(197, 188, 174),
+			TitleColor:  gfx.RGB(36, 34, 30),
+			AuthorColor: gfx.RGB(94, 89, 80),
+			LineColor:   gfx.RGB(108, 100, 86),
+			PillBg:      gfx.RGBA(36, 34, 30, 0.10),
+			PillFg:      gfx.RGB(58, 54, 48),
 			ArtworkKind: 0,
 		},
 	}

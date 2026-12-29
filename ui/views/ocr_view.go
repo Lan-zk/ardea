@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
 
@@ -109,15 +110,15 @@ func RenderBookOCRPanel(tok Tokens, ocr *BookOCRState, act BookOCRActions) {
 		return
 	}
 	v.Key("book-ocr-panel")
-	v.Column().Background(tok.Card).Border(1, tok.Accent).Radius(10).PadX(14).PadY(12).Gap(8).Children(func() {
-		title := "文字识别"
+	GlassSurface(tok, v.Column().Pad(18).Gap(12), tok.GlassCard, 18).Children(func() {
+		title := "OCR 识别升级预览"
 		if strings.TrimSpace(ocr.BookTitle) != "" {
 			title += " · " + TruncateLabel(ocr.BookTitle, 28)
 		}
 		v.Row().Gap(8).Items(v.Center).Children(func() {
-			v.Text(title).FontSize(13).Bold().Color(tok.Text).Grow(1)
+			v.Text(title).FontSize(15).Weight(gfx.WeightSemibold).Color(tok.Text).Grow(1)
 			if strings.TrimSpace(ocr.ParserName) != "" {
-				v.Text("使用：" + ocr.ParserName).FontSize(11.5).Color(tok.TextMuted)
+				Pill(ocr.ParserName, tok.AccentSoft, tok.AccentText)
 			}
 		})
 		if ocr.Busy {
@@ -140,21 +141,45 @@ func RenderBookOCRPanel(tok Tokens, ocr *BookOCRState, act BookOCRActions) {
 				}
 			})
 		}
-		if ocr.Preview != nil {
-			v.Wrap(ocr.ImpactLine()).FontSize(12.5).Color(tok.Text)
-			if !ocr.Preview.QualityOK {
-				reason := strings.TrimSpace(ocr.Preview.QualityReason)
+		if p := ocr.Preview; p != nil {
+			v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(12).Pad(14).Gap(8).Children(func() {
+				v.Row().Gap(12).Children(func() {
+					v.Column().Grow(1).Gap(2).Children(func() {
+						v.Text("新增可检索文本").FontSize(11).Color(tok.TextMuted)
+						v.Text(fmt.Sprintf("+%d 页 · %d 字", p.AddedTextPages, p.AddedTextChars)).FontSize(13.5).Mono().Weight(gfx.WeightSemibold).Color(tok.Text)
+					})
+					v.Column().Grow(1).Gap(2).Children(func() {
+						v.Text("准确保留引文").FontSize(11).Color(tok.TextMuted)
+						v.Text(fmt.Sprintf("%d 条 active", p.ExactAnchors)).FontSize(13.5).Mono().Weight(gfx.WeightSemibold).Color(tok.DirectFg)
+					})
+				})
+				v.Row().Gap(12).Children(func() {
+					v.Column().Grow(1).Gap(2).Children(func() {
+						v.Text("需人工复核批注").FontSize(11).Color(tok.TextMuted)
+						v.Text(fmt.Sprintf("%d 处 needs_review", p.NeedsReviewAnchors)).FontSize(13.5).Mono().Weight(gfx.WeightSemibold).Color(tok.WarnFg)
+					})
+					v.Column().Grow(1).Gap(2).Children(func() {
+						v.Text("无法定位批注").FontSize(11).Color(tok.TextMuted)
+						v.Text(fmt.Sprintf("%d 处", p.OrphanedAnchors+p.UnmappedSectionAnnotations)).FontSize(13.5).Mono().Weight(gfx.WeightSemibold).Color(tok.Text)
+					})
+				})
+				if line := ocr.ImpactLine(); line != "" {
+					v.Wrap(line).FontSize(12).Color(tok.TextMuted)
+				}
+			})
+			if !p.QualityOK {
+				reason := strings.TrimSpace(p.QualityReason)
 				if reason == "" {
 					reason = "识别结果未达到默认采纳标准"
 				}
 				v.Wrap("质量提示：" + reason + "。仍可采用，但请复核内容。").FontSize(11.5).Color(tok.WarnFg)
 			}
-			v.Row().Gap(8).Children(func() {
-				if v.Button("采用新版本").Icon(IconCheck).Small().Clicked() && act.OnAdopt != nil {
-					act.OnAdopt()
-				}
+			v.Row().Gap(8).Justify(v.End).Children(func() {
 				if v.Button("保留当前版本").Small().Outline().Clicked() && act.OnKeep != nil {
 					act.OnKeep()
+				}
+				if v.Button("采用新版本").Icon(IconCheck).Small().Primary().Clicked() && act.OnAdopt != nil {
+					act.OnAdopt()
 				}
 			})
 		}

@@ -57,11 +57,32 @@ type OutputsViewState struct {
 	Verify         *OutputVerifyState
 	ExportFeedback *OutputExportFeedback
 	PinboardCount  int
+	Pinboard       []PinboardItem
+	LeftTab        string // "list" | "pinboard"
 
 	RenameOpen  bool
 	RenameTitle string
 	DeleteID    string
 	DeleteTitle string
+
+	// Emerald citation verification light-sweep animation (900ms one-shot).
+	verifySweepActive bool
+	verifySweepStart  float64
+	verifySweepHas    bool
+}
+
+// TriggerVerifySweep starts the one-shot 900ms emerald verification light sweep over the studio paper.
+func (st *OutputsViewState) TriggerVerifySweep() {
+	if st == nil {
+		return
+	}
+	st.verifySweepActive = true
+	st.verifySweepHas = false
+}
+
+// IsSweepAnimating reports whether the verification light sweep is currently running.
+func (st *OutputsViewState) IsSweepAnimating() bool {
+	return st != nil && st.verifySweepActive
 }
 
 // OutputsActions wires Outputs Studio interactions to the app controller.
@@ -79,6 +100,7 @@ type OutputsActions struct {
 	OnDeleteDoc            func(id string)
 	OnRevealPath           func(path string)
 	OnGenerateFromPinboard func(kind string)
+	OnRemovePin            func(id string)
 }
 
 var outputKindFilters = []struct {
@@ -106,33 +128,136 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 	}
 
 	v.Row().Grow(1).FillHeight().Children(func() {
-		// Left list (236px, hairline right border).
-		v.Column().Width(236).Shrink(0).Background(tok.Paper).PadX(14).PadY(14).Gap(8).FillHeight().Children(func() {
-			v.TextField(&st.FilterQuery, "筛选产出", "筛选产出标题...").FillWidth()
-			v.Flow().Gap(4).Children(func() {
-				for _, kf := range outputKindFilters {
-					item := kf
-					active := st.FilterKind == item.Key
-					bg, fg := tok.CardAlt, tok.TextMuted
+		// Left studio rail (296px glass rail with Output List / Evidence Pinboard toggle).
+		v.Column().Width(296).Shrink(0).Background(tok.GlassSidebar).PadX(14).PadY(16).Gap(10).FillHeight().Children(func() {
+			if st.LeftTab == "" {
+				st.LeftTab = "list"
+			}
+			v.Row().Background(tok.CardAlt).Radius(9).Pad(2).Gap(2).Children(func() {
+				for _, lt := range []struct {
+					key   string
+					label string
+				}{
+					{"list", fmt.Sprintf("产出列表 (%d)", len(st.Items))},
+					{"pinboard", fmt.Sprintf("证据板 (%d)", st.PinboardCount)},
+				} {
+					tab := lt
+					active := st.LeftTab == tab.key
+					bg, fg := tok.Clear, tok.TextMuted
 					if active {
-						bg, fg = tok.AccentSoft, tok.AccentText
+						bg, fg = tok.Elevated, tok.Text
 					}
-					v.Key("of:" + item.Key)
-					chip := Interactive(tok, v.Row().Background(bg).Radius(999).PadX(9).PadY(4).Hit(v.ID(), item.Label)).Children(func() {
-						t := v.Text(item.Label).FontSize(11).Color(fg)
+					v.Key("out-ltab:" + tab.key)
+					b := v.Row().Grow(1).Justify(v.Center).Items(v.Center).Background(bg).Radius(7).PadY(5).Hit(v.ID(), tab.label)
+					if active {
+						b = b.Shadow(gfx.ShadowXS)
+					}
+					b = Interactive(tok, b)
+					b.Children(func() {
+						t := v.Text(tab.label).FontSize(11.5).Color(fg)
 						if active {
 							t.Weight(gfx.WeightSemibold)
 						}
 					})
-					if chip.Clicked() {
-						st.FilterKind = item.Key
+					if b.Clicked() {
+						st.LeftTab = tab.key
 					}
 				}
 			})
-			v.Row().Height(1).FillWidth().Background(tok.BorderSub)
 
-			v.Column().Gap(4).Children(func() {
-				v.Text(fmt.Sprintf("证据板 (%d)", st.PinboardCount)).FontSize(11).Color(tok.TextMuted)
+			if st.LeftTab == "pinboard" {
+				v.Scroll().Grow(1).Children(func() {
+					v.Column().Gap(8).FillWidth().Children(func() {
+						if len(st.Pinboard) == 0 {
+							v.Wrap("在精读器或 Wiki 点击引文即可固定至此，方便一键汇总生成综述、大纲或演示文稿。").FontSize(12).Color(tok.TextMuted).Pad(8)
+							return
+						}
+						for pi, p := range st.Pinboard {
+							item := p
+							v.Key("out-pin:" + orDefault(item.ID, strconv.Itoa(pi)))
+							GlassSurface(tok, v.Column().Pad(12).Gap(5).FillWidth(), tok.GlassCard, 13).Children(func() {
+								v.Row().Gap(6).Items(v.Center).Children(func() {
+									v.Text(TruncateLabel(orDefault(item.BookTitle, item.Ref.BookID), 18)).FontSize(11.5).Weight(gfx.WeightSemibold).Color(tok.TextMuted).Grow(1).Ellipsis()
+									if item.Ref.PageLabel != "" {
+										v.Text("p." + item.Ref.PageLabel).FontSize(10.5).Mono().Color(tok.TextFaint)
+									}
+									if act.OnRemovePin != nil {
+										if IconButton(tok, IconClose, "移出证据板").Clicked() {
+											act.OnRemovePin(item.ID)
+										}
+									}
+								})
+								v.Wrap(TruncateLabel(orDefault(item.Ref.Exact, item.Note), 96)).FontSize(12.5).Color(tok.Text)
+							})
+						}
+					})
+				})
+			} else {
+				v.TextField(&st.FilterQuery, "筛选产出", "筛选产出标题...").FillWidth()
+				kindKeys := make([]string, 0, len(outputKindFilters))
+				kindLabels := make(map[string]string, len(outputKindFilters))
+				for _, kf := range outputKindFilters {
+					kindKeys = append(kindKeys, kf.Key)
+					lbl := kf.Label
+					if kf.Key == "all" {
+						lbl = "全部类型"
+					}
+					kindLabels[kf.Key] = lbl
+				}
+				v.Select(&st.FilterKind, kindKeys, func(k string) string { return kindLabels[k] }).FillWidth()
+				v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+
+				v.Scroll().Grow(1).Children(func() {
+					v.Column().Gap(2).Children(func() {
+						fq := strings.ToLower(strings.TrimSpace(st.FilterQuery))
+						count := 0
+						for i := range st.Items {
+							doc := st.Items[i]
+							if st.FilterKind != "all" && doc.Kind != st.FilterKind {
+								continue
+							}
+							if fq != "" && !strings.Contains(strings.ToLower(doc.Title), fq) && !strings.Contains(strings.ToLower(doc.Summary), fq) {
+								continue
+							}
+							count++
+							isSel := doc.ID == st.SelectedID
+							bg, fg := tok.Clear, tok.TextMuted
+							if isSel {
+								bg, fg = tok.AccentSoft, tok.Text
+							}
+							kBg, kFg := outputKindBadgeColors(tok, doc.Kind)
+							v.KeyInt(i)
+							row := Interactive(tok, v.Row().Background(bg).Radius(9).PadX(9).PadY(8).Gap(6).Items(v.Center).Hit(v.ID(), doc.ID)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.45)))
+							if !isSel {
+								row = row.Hover(v.Look{}.Background(tok.Hover))
+							}
+							row.Children(func() {
+								Pill(outputKindShort(doc.Kind), kBg, kFg)
+								lbl := v.Text(TruncateLabel(doc.Title, 18)).FontSize(12.5).Color(fg).Grow(1)
+								if isSel {
+									lbl.Weight(gfx.WeightSemibold)
+								}
+							})
+							if row.Clicked() {
+								st.SelectedID = doc.ID
+								st.SlideIndex = 0
+								st.EditingMD = false
+								st.EditingStruct = false
+								if act.OnSelectDoc != nil {
+									act.OnSelectDoc(doc.ID)
+								}
+							}
+						}
+						if count == 0 {
+							v.Wrap("暂无产出内容。可在「问答」中生成 MD / PPT / 对比大纲。").FontSize(12).Color(tok.TextMuted).Pad(8)
+						}
+					})
+				})
+			}
+
+			// Compact pinboard generation actions remain reachable in both tabs.
+			v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+			v.Column().Gap(5).Children(func() {
 				disabled := st.PinboardCount == 0
 				if v.Button("基于证据板生成综述").Small().Outline().FillWidth().Disabled(disabled).Clicked() && act.OnGenerateFromPinboard != nil {
 					act.OnGenerateFromPinboard("md")
@@ -141,62 +266,17 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 					act.OnGenerateFromPinboard("outline")
 				}
 			})
-			v.Row().Height(1).FillWidth().Background(tok.BorderSub)
-
-			v.Scroll().Grow(1).Children(func() {
-				v.Column().Gap(2).Children(func() {
-					fq := strings.ToLower(strings.TrimSpace(st.FilterQuery))
-					count := 0
-					for i := range st.Items {
-						doc := st.Items[i]
-						if st.FilterKind != "all" && doc.Kind != st.FilterKind {
-							continue
-						}
-						if fq != "" && !strings.Contains(strings.ToLower(doc.Title), fq) && !strings.Contains(strings.ToLower(doc.Summary), fq) {
-							continue
-						}
-						count++
-						isSel := doc.ID == st.SelectedID
-						bg, fg := gfx.RGBA(0, 0, 0, 0), tok.TextMuted
-						if isSel {
-							bg, fg = tok.AccentSoft, tok.Text
-						}
-						kBg, kFg := outputKindBadgeColors(tok, doc.Kind)
-						v.KeyInt(i)
-						row := Interactive(tok, v.Row().Background(bg).Radius(9).PadX(9).PadY(8).Gap(6).Items(v.Center).Hit(v.ID(), doc.ID)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.45)))
-						if !isSel {
-							row = row.Hover(v.Look{}.Background(tok.Hover))
-						}
-						row.Children(func() {
-							Pill(outputKindShort(doc.Kind), kBg, kFg)
-							lbl := v.Text(TruncateLabel(doc.Title, 18)).FontSize(12.5).Color(fg).Grow(1)
-							if isSel {
-								lbl.Weight(gfx.WeightSemibold)
-							}
-						})
-						if row.Clicked() {
-							st.SelectedID = doc.ID
-							st.SlideIndex = 0
-							st.EditingMD = false
-							st.EditingStruct = false
-							if act.OnSelectDoc != nil {
-								act.OnSelectDoc(doc.ID)
-							}
-						}
-					}
-					if count == 0 {
-						v.Wrap("暂无产出内容。可在「问答」中生成 MD / PPT / 对比大纲。").FontSize(12).Color(tok.TextMuted).Pad(8)
-					}
-				})
-			})
 		})
 
 		v.Row().Width(1).FillHeight().Background(tok.BorderSub)
 
-		// Right presentation / markdown stage.
+		// Right presentation / markdown stage with emerald citation-verification light sweep.
 		v.Scroll().Grow(1).FillHeight().Children(func() {
-			v.Column().FillWidth().Items(v.Center).PadY(24).PadX(28).Children(func() {
-				paper := PaperSurface(tok, v.Column().MaxWidth(840).FillWidth().PadX(40).PadY(32).Gap(16), tok.RadiusCard)
+			v.Column().FillWidth().Items(v.Center).PadY(26).PadX(32).Children(func() {
+				paper := PaperSurface(tok, v.Column().MaxWidth(840).FillWidth().PadX(48).PadY(36).Gap(18).Clip(), tok.RadiusCard)
+				paper.DrawOver(func(dc *v.DrawContext) {
+					drawVerifyLightSweep(tok, dc, st)
+				})
 				paper.Children(func() {
 					if selected == nil {
 						EmptyState(tok, IconOutputs, "选择左侧产出查看或导出",
@@ -216,15 +296,13 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 					v.Column().Gap(8).Children(func() {
 						v.Row().Gap(8).Items(v.Center).Children(func() {
 							Pill(outputKindShort(docCopy.Kind), kBg, kFg)
-							v.Text(TruncateLabel(docCopy.Title, 32)).FontSize(21).Weight(gfx.WeightSemibold).Color(tok.Text).Grow(1).Shrink(1).Ellipsis()
-						})
-						v.Flow().Gap(6).Items(v.Center).Children(func() {
+							v.Spacer()
 							if docCopy.Kind == "md" {
 								editLabel := "编辑"
 								if st.EditingMD {
 									editLabel = "预览"
 								}
-								if v.Button(editLabel).Small().Outline().Clicked() {
+								if v.Button(editLabel).XSmall().Ghost().Clicked() {
 									st.EditingMD = !st.EditingMD
 									if st.EditingMD {
 										st.EditBody = docCopy.Markdown
@@ -235,35 +313,23 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 								if st.EditingStruct {
 									editLabel = "预览"
 								}
-								if v.Button(editLabel).Small().Outline().Clicked() {
+								if v.Button(editLabel).XSmall().Ghost().Clicked() {
 									st.EditingStruct = !st.EditingStruct
 									if st.EditingStruct {
 										loadOutputStructEditor(st, docCopy)
 									}
 								}
 							}
-							if v.Button("重命名").Icon(IconEdit).Small().Outline().Clicked() {
+							if v.Button("重命名").Icon(IconEdit).XSmall().Ghost().Clicked() {
 								st.RenameTitle = docCopy.Title
 								st.RenameOpen = true
 							}
-							if v.Button("核验引文").Small().Outline().Clicked() && act.OnVerifyDoc != nil {
-								act.OnVerifyDoc(docCopy)
-							}
-							if docCopy.Kind == "ppt" {
-								if v.Button("导出 .pptx").Icon(IconDownload).Small().Clicked() && act.OnExportPPTX != nil {
-									act.OnExportPPTX(docCopy)
-								}
-								if v.Button("导出幻灯片原稿 (.md)").Small().Outline().Clicked() && act.OnExportMarp != nil {
-									act.OnExportMarp(docCopy)
-								}
-							} else if v.Button("导出文件").Icon(IconDownload).Small().Clicked() && act.OnExportDoc != nil {
-								act.OnExportDoc(docCopy)
-							}
-							if v.Button("删除").Small().DangerOutline().Clicked() {
+							if v.Button("删除").XSmall().Ghost().Clicked() {
 								st.DeleteID = docCopy.ID
 								st.DeleteTitle = docCopy.Title
 							}
 						})
+						SerifText(tok, TruncateLabel(docCopy.Title, 36), 22, 30, gfx.WeightBold, tok.Text, 2)
 					})
 
 					if fb := st.ExportFeedback; fb != nil && fb.OutputID == docCopy.ID {
@@ -690,6 +756,40 @@ func renderOutputExportFeedback(tok Tokens, fb *OutputExportFeedback, onReveal f
 			v.Wrap(fb.Warning).FontSize(11.5).Color(tok.WarnFg)
 		}
 	})
+}
+
+func drawVerifyLightSweep(tok Tokens, dc *v.DrawContext, st *OutputsViewState) {
+	if dc == nil || st == nil || !st.verifySweepActive || dc.Rect.Width <= 0 || dc.Rect.Height <= 0 {
+		return
+	}
+	if dc.Canvas.ReduceMotion() {
+		st.verifySweepActive = false
+		return
+	}
+	now := dc.Canvas.Now().Seconds()
+	if !st.verifySweepHas || st.verifySweepStart > now {
+		st.verifySweepStart = now
+		st.verifySweepHas = true
+	}
+	elapsed := float32(now - st.verifySweepStart)
+	const dur = 0.9
+	if elapsed >= dur {
+		st.verifySweepActive = false
+		return
+	}
+	p := EaseCurveEmphasized(elapsed / dur)
+	bandW := dc.Rect.Width * 0.34
+	if bandW < 140 {
+		bandW = 140
+	}
+	x := dc.Rect.X - bandW + (dc.Rect.Width+bandW)*p
+	band := gfx.Rect{X: x, Y: dc.Rect.Y, Width: bandW, Height: dc.Rect.Height}
+	dc.Canvas.FillGradient(band, 0, 105, []gfx.GradientStop{
+		gfx.Stop(0, tok.Clear),
+		gfx.Stop(0.5, tok.Green.WithAlpha(0.18)),
+		gfx.Stop(1, tok.Clear),
+	})
+	dc.Canvas.RequestFrame()
 }
 
 func renderOutputVerification(tok Tokens, ver *OutputVerifyState) {

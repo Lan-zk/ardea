@@ -145,76 +145,29 @@
 
 ---
 
-## 5. 光学材质、3D 书封与动效（Apple Books × Vibrancy 重构）
+## 5. 光学材质、3D 书封与动效（Apple Books × Vibrancy 精修）
 
-本节记录按 `ardea_design_md.md` 的「Apple Books 质感 × Vibrancy 光学玻璃 × 微 3D 精装书」重构 UI 时，Viva 页面层实际无法原生提供的视觉效果、当前 Ardea 的近似方案，以及其中属于“Viva 已有但本次未采用”的能力，避免把实现取舍误记为框架缺失。
+本节记录在 **Viva `v0.7.1`** 上落地 Apple Books × Vibrancy 视觉系统后，**已原生采用的能力**以及**真实阻塞更好效果的 Viva 框架边界**（含精确源码位置与上游 API 建议），便于后续在 Viva 仓库补齐。
 
-| 设计稿效果 | Viva v0.7.1 原生支持 | 当前 Ardea 处理 |
-| :--- | :--- | :--- |
-| 面板级 `backdrop-filter: blur(28px) saturate(185%)` | 缺失（无跨端半透明背景采样/模糊/饱和度滤镜） | 半透明 Token + 细边框/内高光/投影近似 |
-| `blur(95px)` 超大半径环境光球 | 缺失（仅有位图离线高斯模糊，无矢量/区域实时模糊） | `FillGradient` 透明度衰减光斑近似 |
-| 600ms 环境光随当前书封 900ms 平滑过渡 | 无主题/渐变自动补间 | 按深浅主题静态取色，书封联动过渡未实现 |
-| 3D 书封 `perspective + rotateY/rotateX` 侧转与悬停抬升 | 缺失（仅有 2D `Pose.Rotate` + 等比 `Scale`） | 2D 自绘书脊/页边条纹/高光 + 悬停斜向流光 |
-| 书页切面 `rotateY(72deg)` 真实厚度面 | 缺失（同上） | 右侧 9px 静态竖纹条近似 |
-| `box-shadow: inset 0 1px 0` 与多层自定义外阴影 | 部分缺失（Box 只有四档 elevation；`Canvas.Shadow` 支持单层外阴影，无 inset） | Draw 中画 1px 顶部高光线 + `ShadowSM/MD` |
-| 引文核验翠绿光扫 | 可用 `Canvas.PlayOnce`/`RequestFrame` 自绘，无内置现成组件 | 未接入产出核验流程 |
-| 滑出式磨砂抽屉、绝对定位悬浮顶栏 | **已有** `ui.Drawer`（`base/drawer.go:30-59`）、`Box.Absolute`、`Box.Pose/Glide` | 沿用 Inspector Splitter 分栏与普通 Row 顶栏（实现取舍，非框架缺失） |
+### 5.1 已原生采用的 Viva `v0.7.1` 能力（已从缺口移除）
+- `ui.Drawer`（`base/drawer.go`）：暂态模态的**维护抽屉**已迁入原生滑出抽屉（`Inset: gfx.Insets{Top: 56}` 避让顶部栏）；伴读抽屉则因缺口 #9（`NonModal: true` 仍强制铺全屏暗色遮罩）改为自绘无遮罩磨砂侧栏。
+- `Box.Pose`（`base/style.go`、`gfx/pose.go:10-21`）：书库微 3D 书封悬停抬升与轻微放大已接入 `Pose`。
+- `gfx.EaseEmphasized` 与 `gfx.CubicBezier(0.22, 1, 0.36, 1)`（`gfx/motion.go:25,153`）：全应用微交互、抽屉、光球过渡与流光动画已统一缓动曲线。
+- `ui/hovercard` 与 `ui.Popover`：Wiki 引文胶囊悬停微缩预览卡（含微型书封）与精读器 `AA` 字号/行距浮层已原生接入。
+- `gfx.GaussianBlurBitmap` + 缓存 GPU 位图 + `900ms` 补间：环境光球已改用真实高斯模糊径向遮罩着色位图，并支持随当前书封平滑过渡（静止后零分配、零帧请求）。
+- 单次限时 `RequestFrame()` 动画：书封悬停流光（`650ms`）、原典跳转光学对焦（`2.2s`）与产出引文核验翠绿光扫（`900ms`）均已实现并在结束后立即停帧。
 
-### 5.1 逐面板背景滤镜（`backdrop-filter: blur(...) saturate(...)`）
-- **现象与源码依据**：
-  - Viva 没有 `backdrop-filter`、面板级背景采样模糊或底层像素饱和度滤镜。
-  - `gfx.GaussianBlurBitmap`（`gfx/bitmap_blur.go:19`）只对离线 `Bitmap` 做高斯模糊；`gfx.Canvas.DrawBackdrop`（`gfx/canvas.go:1432-1468`）只是把位图垫在所有图元下方，不做实时背景模糊。
-  - 系统材质仅 Windows 专属的整窗 `app.Config.WindowBackdrop`（`app/app.go:147-174`、`app/backdrop.go:11-39`：`BackdropMica` / `BackdropMicaAlt` / `BackdropAcrylic`），非跨平台、不能作用于单个面板，也不支持 `saturate(185%)` 一类的色彩矩阵调节。
-- **影响**：
-  - `--glass-sidebar`、`--glass-bar`、`--glass-drawer`、模态框与引文预览卡无法对下方滚动内容做真实模糊透底；顶栏下方滚过的内容、滑出抽屉下的正文都不会产生「玻璃透底景深」；玻璃后方的颜色不会被提亮饱和。
-  - 3D 光学玻璃图谱节点同样无法折射后方的连线与背景光球。
-- **Ardea 绕过方案**：
-  - `GlassSurface` / `DrawAmbient`：半透明 RGBA 底色 + 1px 边框 + Draw 顶部 1px 内高光线 + `ShadowSM/MD`，并在根画布绘制两团 `FillGradient` 环境光晕提供视觉景深。
-  - 不采样真实背景像素，因此滚动内容在玻璃下方时只是颜色叠加而非模糊。
-- **期望上游支持**：
-  - 为 `base.Box` 提供 `BackdropFilter(blur, saturation)`，或在 `gfx.Canvas` 提供跨端的区域背景模糊/颜色矩阵滤镜原语（macOS `NSVisualEffectView` / Windows backdrop / Linux 合成回退）。
+### 5.2 真实框架限制与期望上游支持
 
-### 5.2 超大半径 `blur(95px)` 高斯环境光球
-- **现象与源码依据**：
-  - Viva 没有对任意矢量图形/区域施加 `filter: blur(95px)` 的实时高斯模糊图层；`GaussianBlurBitmap` 只作用于离线位图，`gfx.Canvas.Shadow` 只生成圆角矩形的投影，均不能给大尺寸彩色渐变形状做 95px 级柔化。
-  - 主题 Token 是 `BuildTheme` 生成的静态调色板快照，`Box.Transition()` 只过渡 `Look` 的状态属性（Background / Border / Color / Ring / Opacity / Shadow，见 `base/style.go:218-236`）；Canvas 渐变与主题 Token 不会自动随选中书封做 `900ms` 补间。
-- **影响**：
-  - 两团环境光球无法获得真正高斯衰减的光学扩散，只能用渐变透明度衰减近似，边缘观感偏硬。
-  - 选中/正在精读书籍的封面主色变化时，环境光无法自动在 `900ms` 内平滑过渡到对应 `--ambient-c1/--ambient-c2`。
-- **Ardea 绕过方案**：
-  - `ui/views/ambient.go` 用两次 `Canvas.FillGradient`（大半径圆角填充 + 透明度衰减）模拟光晕；当前按深浅主题取固定环境色，书封联动过渡尚未实现（后续可用 `Canvas.Animate` + `RequestFrame` 手动补间）。
-- **期望上游支持**：
-  - 提供 Canvas 区域高斯模糊，或对渐变停靠色/主题色做可动画过渡的辅助 API。
-
-### 5.3 真正的 CSS 3D 透视变换（`perspective` + `rotateY` / `rotateX` / `preserve-3d`）
-- **现象与源码依据**：
-  - `gfx.Pose`（`gfx/pose.go:10-22`）与 `Box.Pose`（`base/style.go:~267`）仅支持 `Offset`、等比 `Scale`、`Fade` 与平面 Z 轴 `Rotate`（弧度）；没有 X/Y 轴旋转、透视投影矩阵或非等比缩放。
-  - `gfx.LabelQuad` 的透视变形仅在 macOS 后端支持，Windows 会退回轴对齐绘制（参见本文 §4.2）。
-- **影响**：
-  - 设计稿的展台书封 `154×220 rotateY(-12deg) rotateX(2deg)`、网格书封 `146×210 rotateY(-5deg) rotateX(1deg)`、悬停 `translateY(-7px) rotateY(-12deg) rotateX(2.5deg)`、右侧书页切面 `rotateY(72deg)` 无法以真实 3D 透视渲染。
-  - 书本缺少真正的透视缩短、厚度面与悬停侧转抬升过渡。
-- **Ardea 绕过方案**：
-  - `drawBookCoverDepth` 在 `DrawOver` 中 2D 自绘：14px 书脊渐变、9px 书页竖纹、顶部高光、底部圆角阴影；悬停时用 `Canvas.Now()` 驱动 650ms 斜向光泽扫过并调用 `RequestFrame()`（仅悬停扫光期间请求帧）。
-  - 未实现真实位移抬升；Viva 的 `Box.Pose` 可做 2D 位移与轻微平面旋转，本次未接入。
-- **期望上游支持**：
-  - `Pose` / Canvas 支持 3D 透视变换（至少 `RotateX` / `RotateY` + perspective，或完整 3D 矩阵）。
-
-### 5.4 CSS `inset` 内阴影与自由多层投影参数
-- **现象与源码依据**：
-  - `Box.Shadow(level)`（`base/box.go:349`）只接受四档 `gfx.ShadowLevel` 预设（`gfx/canvas.go:99-125`）。
-  - `gfx.Canvas.Shadow`（`gfx/canvas.go:1496`）可以传单层 `ShadowStyle{OffsetX, OffsetY, Blur, Spread}`，但仍是外阴影，`ShadowStyle` 没有 `inset` 参数；声明式 Box 不能直接声明多层自定义外阴影，只能手动在 Draw 里多次调用。
-- **影响**：
-  - 设计稿要求的 `inset 0 1px 0` 玻璃边缘内高光、多层柔和长投影（如 `0 12px 32px + 0 2px 6px`）无法作为真实内阴影/多层阴影渲染；内壁缺少柔和下沉渐变。
-- **Ardea 绕过方案**：
-  - `GlassSurface` / `PaperSurface` 在 `Draw` 中画 1px 顶部 `BorderSpec` 高光线并叠加 `ShadowSM` / `ShadowMD` 档位；卡片内边高光为硬 1px 线而非内阴影渐变。
-- **期望上游支持**：
-  - `Box.InsetShadow(...)` 或多层/自定义 `ShadowStyle` 列表；支持 inset 阴影绘制。
-
-### 5.5 需应用层手动补间、本次未实现的效果（非底层缺失）
-- **环境光 900ms 随书封平滑过渡**：需在应用层做颜色混合 + `Canvas.Now()`/`RequestFrame()` 补间；当前 Token 按深浅主题静态取值。
-- **引文核验翠绿柔光带从左向右扫过纸面**：可用 `Canvas.PlayOnce`（`gfx/motion.go:737`）或 `Now()/RequestFrame()` 自绘，当前未接入「核验全部引文」流程。
-- **Viva 已有但本次重构未采用的能力**（属于实现取舍，不是框架缺失）：
-  - `ui.Drawer`（`ui/facade.go:333`、`base/drawer.go:30-59`）原生支持侧边覆盖式抽屉、遮罩与滑入动画；当前检视器仍使用分栏 Splitter，右侧面板会压缩正文宽度而非覆盖滑出。
-  - `Box.Absolute`（`base/absolute.go:30`）支持绝对定位悬浮顶栏；当前顶栏位于正常布局行中，主画布内容从其下方开始而非滚动穿过玻璃栏下方。
-  - `Box.Pose` / `Box.Glide`（`base/style.go`）可用于悬停抬升与布局变动滑动；当前未用于书封悬停位移。
-  - `Box.TransitionWith(gfx.Motion)` + `gfx.CubicBezier(0.22,1,0.36,1)` 可统一设计稿缓动曲线与时长分级；当前 `Interactive()` 使用默认主题 Transition 时长。
+| # | 缺失能力 | Viva v0.7.1 源码依据 | 当前 Ardea 绕过方案 | 期望上游 API |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | 逐面板实时背景滤镜 `backdrop-filter: blur(28px) saturate(185%)` | `gfx/canvas.go:1432-1468` `DrawBackdrop` 仅把离线位图垫在所有图元下方，无区域实时背景采样/模糊/饱和度滤镜；Windows 专属整窗 `app.Config.WindowBackdrop`（`app/app.go:147-174`、`app/backdrop.go:11-39`：`BackdropMica` / `BackdropMicaAlt` / `BackdropAcrylic`）非跨平台、不能作用于单个面板，也不支持 `saturate(185%)` | 半透明玻璃 Token + `BorderSpec` 1px 顶部高光 + 高斯模糊环境光球背景 | `base.Box.BackdropFilter(blur, saturation)`（跨端采样下方图元做模糊与饱和度提亮） |
+| 2 | GPU 原生径向渐变与实时区域模糊图层 | `gfx/` 仅提供 `FillGradient`（线性渐变），无 `FillRadialGradient` 或实时 Blur Shader | 启动时 CPU 生成一次 `96×96` 高斯模糊径向 Alpha 遮罩，按需着色为位图缩放绘制 | `gfx.Canvas.FillRadialGradient(bounds, stops)` 与轻量模糊图层 |
+| 3 | `DrawBitmap` 着色/Alpha 遮罩参数 | `gfx/canvas.go:1369` `DrawBitmap(bitmap, bounds)` 无 `Tint` 参数 | 颜色变化时在 CPU 端重新乘以 RGB+Opacity 并递增 `Bitmap.Version` 上传新纹理 | `gfx.Canvas.DrawBitmapTinted(bitmap, bounds, tint)`（单张灰度遮罩 GPU 零重建变色） |
+| 4 | 真 3D 透视变换（`rotateY` / `rotateX` / `perspective`） | `gfx/pose.go:10-21` 仅支持 `Offset`、等比 `Scale`、`Fade` 与平面 Z 轴 `Rotate`；`LabelQuad` 透视仅 macOS 后端支持 | 2D 自绘多段书脊折痕 + 右侧 10px 竖纹书页叠层 + 悬停抬升与斜向流光 | `gfx.Pose` 扩展 `RotateX`/`RotateY`/`Perspective`，并让 `LabelQuad` 跨端一致 |
+| 5 | `Look` 内声明式 `Pose` 与 `Motion` 自定义 `Curve` | `base/style.go:67-108` 的 `Look` 无 `Offset`/`Scale`/`Pose`；`gfx/motion.go:42` `Motion` 仅接受枚举 `Easing` 而非 `Curve` 函数 | 悬停抬升需维护 `coverHoverAnim` 状态并在下一次重绘切 `Box.Pose` | `Look.Pose(gfx.Pose)` / `Look.TranslateY` / `Look.Scale` 与 `Motion.Curve` 字段 |
+| 6 | CSS `inset` 内阴影与多层自定义阴影 | `gfx/canvas.go:61` `ShadowStyle` 无 `Inset` 字段；`gfx.Canvas.Shadow`（`gfx/canvas.go:1496`）仅支持单层外阴影；`Box.Shadow` 仅支持四档 `ShadowLevel`（`base/box.go:349`） | 在 `Draw` 中画 1px 顶部 `BorderSpec` 高光线 + `ShadowSM`/`ShadowMD` 近似 | `Box.InsetShadow(...)` 与支持多层 `[]ShadowStyle` |
+| 7 | 比例字体的 OpenType `tabular-nums`（`tnum`）开关 | `gfx/canvas.go:169` `TextStyle` 无 OpenType feature tag 字段（全文检索无 `tabular`/`tnum`） | 数字徽章、页码、计数显式切换 `.Mono()` 等宽字体 | `TextStyle.TabularNums bool` / `Box.TabularNums()` |
+| 8 | 滚动容器 `ContentInset`（悬浮顶栏透底滚动） | `base/scroll.go` 无独立于滚动条轨道的顶部 `ContentInset` | 顶栏置于独立 56px 布局行，避免内容与滚动条穿透顶栏导致视觉冲突 | `Scroll().ContentInset(gfx.Insets{Top: 56})`（内容可滚至半透明顶栏之下，滚动条轨道从 56px 下方起算） |
+| 9 | `DrawerSpec.NonModal` 仍无条件绘制全屏暗色遮罩（Scrim）并在点击外部时关闭 | `components/drawer.go:130-135` 固定绘制 `overlayBackdrop(drawer.theme)`；`base/drawer.go:24-26` 文档确认 `NonModal` 仍保留点击外部关闭 | 伴读抽屉已改为右侧无遮罩自绘磨砂停靠面板，保持主阅读纸面与侧栏明亮通透；暂态模态的维护抽屉仍使用原生 `ui.Drawer` | `DrawerSpec.NoBackdrop bool` 与 `DrawerSpec.NoDismissOnOutside bool`（使 `NonModal` 抽屉真正不压暗主阅读纸面、支持点选正文与抽屉并行对照） |
+| 10 | `ui.Drawer` 与 `ui.Popover` 浮层层级固定冲突 | 当 `ui.Drawer` 与 `ui.Popover` 同帧打开时（如精读器顶栏 `AA` 浮层与右侧伴读抽屉），实测 `AA` 浮层被绘于 Drawer 下方且产生文字/命中重叠 | 在业务层对 `AA` 浮层与右侧伴读抽屉做互斥关闭，避免同时出现 | 按最近打开顺序动态排序浮层 Z 轴，或在 `PopoverSpec` / `DrawerSpec` 中提供明确层级（如 `Popover > NonModal Drawer`） |

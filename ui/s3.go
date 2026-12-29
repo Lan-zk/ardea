@@ -567,6 +567,7 @@ func (a *App) askPinboard() {
 	if !a.startNewThread() {
 		return
 	}
+	a.m.inspector.Open = false
 	a.m.thread.SelectedEvidence = refs
 	a.m.thread.Preflight = nil
 	a.persistCurrentThreadContext()

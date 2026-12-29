@@ -264,4 +264,32 @@ var (
 			gfx.MoveTo(12, 19), gfx.LineTo(20, 19),
 		},
 	}
+	IconLock = gfx.Icon{
+		ViewBox: 24, Stroke: 1.7, Cap: gfx.CapRound, Join: gfx.JoinRound,
+		Commands: []gfx.PathCommand{
+			gfx.MoveTo(6, 11), gfx.LineTo(18, 11), gfx.QuadTo(20, 11, 20, 13), gfx.LineTo(20, 19), gfx.QuadTo(20, 21, 18, 21), gfx.LineTo(6, 21), gfx.QuadTo(4, 21, 4, 19), gfx.LineTo(4, 13), gfx.QuadTo(4, 11, 6, 11), gfx.ClosePath(),
+			gfx.MoveTo(8, 11), gfx.LineTo(8, 7), gfx.QuadTo(8, 3, 12, 3), gfx.QuadTo(16, 3, 16, 7), gfx.LineTo(16, 11),
+		},
+	}
+	IconUnlock = gfx.Icon{
+		ViewBox: 24, Stroke: 1.7, Cap: gfx.CapRound, Join: gfx.JoinRound,
+		Commands: []gfx.PathCommand{
+			gfx.MoveTo(6, 11), gfx.LineTo(18, 11), gfx.QuadTo(20, 11, 20, 13), gfx.LineTo(20, 19), gfx.QuadTo(20, 21, 18, 21), gfx.LineTo(6, 21), gfx.QuadTo(4, 21, 4, 19), gfx.LineTo(4, 13), gfx.QuadTo(4, 11, 6, 11), gfx.ClosePath(),
+			gfx.MoveTo(8, 11), gfx.LineTo(8, 7), gfx.QuadTo(8, 3, 12, 3), gfx.QuadTo(15.5, 3, 15.8, 6.2),
+		},
+	}
+	IconArrowLeft = gfx.Icon{
+		ViewBox: 24, Stroke: 1.8, Cap: gfx.CapRound, Join: gfx.JoinRound,
+		Commands: []gfx.PathCommand{
+			gfx.MoveTo(19, 12), gfx.LineTo(5, 12),
+			gfx.MoveTo(11, 6), gfx.LineTo(5, 12), gfx.LineTo(11, 18),
+		},
+	}
+	IconArrowRight = gfx.Icon{
+		ViewBox: 24, Stroke: 1.8, Cap: gfx.CapRound, Join: gfx.JoinRound,
+		Commands: []gfx.PathCommand{
+			gfx.MoveTo(5, 12), gfx.LineTo(19, 12),
+			gfx.MoveTo(13, 6), gfx.LineTo(19, 12), gfx.LineTo(13, 18),
+		},
+	}
 )

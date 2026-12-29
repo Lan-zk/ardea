@@ -18,11 +18,12 @@ type PaletteItem struct {
 
 // PaletteState holds Command Palette state.
 type PaletteState struct {
-	Open      bool
-	Query     string
-	LastQuery string
-	Results   []PaletteItem
-	Selected  int
+	Open         bool
+	Query        string
+	LastQuery    string
+	Results      []PaletteItem
+	Selected     int
+	SearchExpand *bool
 }
 
 // RenderPalette renders the modal Command Palette overlay when Open is true.
@@ -58,7 +59,27 @@ func RenderPalette(tok Tokens, st *PaletteState, onPick func(PaletteItem), onClo
 	title := "命令面板 (" + ShortcutHint(ActionCommandPalette) + ")"
 	v.Modal(&st.Open, title, v.ModalSpec{Width: 540}, func() {
 		col := v.Column().FillWidth().Gap(10).Children(func() {
-			v.TextField(&st.Query, "", "搜索视图、书目、Wiki 条目、产出或操作...")
+			v.Row().Gap(8).Items(v.Center).FillWidth().Children(func() {
+				v.TextField(&st.Query, "", "离线词法 + 概念桥接检索书籍、原典与 Wiki...").Grow(1)
+				if st.SearchExpand != nil {
+					active := *st.SearchExpand
+					bg, fg, bd := tok.CardAlt, tok.TextMuted, tok.BorderSub
+					if active {
+						bg, fg, bd = tok.AccentSoft, tok.AccentText, tok.Accent.WithAlpha(0.35)
+					}
+					v.Key("palette-expand-toggle")
+					chip := Interactive(tok, v.Row().Background(bg).Border(1, bd).Radius(999).PadX(10).PadY(5).Shrink(0).Hit(v.ID(), "有界扩词"))
+					chip.Children(func() {
+						t := v.Text("有界扩词").FontSize(11.5).Color(fg)
+						if active {
+							t.Weight(gfx.WeightSemibold)
+						}
+					})
+					if chip.Clicked() {
+						*st.SearchExpand = !*st.SearchExpand
+					}
+				}
+			})
 			v.Column().Gap(3).Children(func() {
 				maxShow := len(filtered)
 				if maxShow > 10 {

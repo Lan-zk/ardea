@@ -4,10 +4,21 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
+	"github.com/vivaui/viva/ui/hovercard"
 )
+
+// CitePreview holds metadata shown in a Wiki citation hover card.
+type CitePreview struct {
+	BookID       string
+	BookTitle    string
+	SectionTitle string
+	Excerpt      string
+	Status       string // "active" | "needs_review" | "orphaned"
+}
 
 // WikiItem summarizes a Wiki page for the left multi-type directory inside the Wiki space.
 type WikiItem struct {
@@ -43,6 +54,7 @@ type WikiHeading struct {
 // WikiViewState holds the state of the standalone 2-column Obsidian/Waitforit Wiki knowledge base.
 type WikiViewState struct {
 	AnchorLabels map[string]string
+	CitePreviews map[string]CitePreview
 	FilterQuery  string
 	TypeFilter   string // "all" | "concept" | "topic" | "person" | "place" | "event" | "claim" | custom
 	Items        []WikiItem
@@ -165,8 +177,8 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 	}
 
 	v.Row().Grow(1).FillHeight().Children(func() {
-		// Left inner directory (256px, hairline right border).
-		v.Column().Width(236).Shrink(0).Background(tok.Paper).PadX(14).PadY(14).Gap(8).FillHeight().Children(func() {
+		// Left inner directory (232px, subtle glass rail).
+		v.Column().Width(232).Shrink(0).Background(tok.GlassSidebar).PadX(14).PadY(14).Gap(8).FillHeight().Children(func() {
 			v.Row().Gap(6).Items(v.Center).Children(func() {
 				v.TextField(&st.FilterQuery, "", "筛选 Wiki...").Grow(1)
 				if IconButton(tok, IconPlus, "新建 Wiki 页面").Clicked() {
@@ -178,35 +190,23 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 					st.NewPageBody = ""
 				}
 			})
-			v.Flow().Gap(4).Children(func() {
-				for _, tf := range typeFilters {
-					item := tf
-					active := st.TypeFilter == item.Key
-					bg := tok.CardAlt
-					fg := tok.TextMuted
-					if active {
-						bg = tok.AccentSoft
-						fg = tok.AccentText
-					}
-					v.Key("wt:" + item.Key)
-					chip := Interactive(tok, v.Row().Background(bg).Radius(999).PadX(9).PadY(4).Hit(v.ID(), item.Label)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.45)))
-					if active {
-						chip = chip.Border(1, tok.Accent.WithAlpha(0.25))
-					}
-					chip.Children(func() {
-						t := v.Text(item.Label).FontSize(11).Color(fg)
-						if active {
-							t.Weight(gfx.WeightSemibold)
-						}
-					})
-					if chip.Clicked() {
-						st.TypeFilter = item.Key
-						if act.OnSelectType != nil {
-							act.OnSelectType(item.Key)
-						}
-					}
+			typeKeys := make([]string, 0, len(typeFilters))
+			typeLabels := make(map[string]string, len(typeFilters))
+			for _, tf := range typeFilters {
+				typeKeys = append(typeKeys, tf.Key)
+				lbl := tf.Label
+				if tf.Key == "all" {
+					lbl = "全部类型"
 				}
-			})
+				typeLabels[tf.Key] = lbl
+			}
+			nextType := st.TypeFilter
+			if v.Select(&nextType, typeKeys, func(k string) string { return typeLabels[k] }).FillWidth().Changed() && nextType != st.TypeFilter {
+				st.TypeFilter = nextType
+				if act.OnSelectType != nil {
+					act.OnSelectType(nextType)
+				}
+			}
 			v.Row().Height(1).FillWidth().Background(tok.BorderSub)
 
 			v.Scroll().Grow(1).Children(func() {
@@ -218,7 +218,7 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 					for i, it := range filtered {
 						item := it
 						selected := item.Slug == st.Slug
-						bg := gfx.RGBA(0, 0, 0, 0)
+						bg := tok.Clear
 						fg := tok.TextMuted
 						if selected {
 							bg = tok.AccentSoft
@@ -423,13 +423,13 @@ func renderWikiReading(tok Tokens, st *WikiViewState, act WikiActions, openWiki 
 	paneMaxW := float32(760)
 
 	paneMaxW += 60
-	v.Column().Grow(1).FillHeight().PadX(28).PadY(20).Items(v.Center).Children(func() {
-		paper := v.Column().PadX(42).PadY(32).Gap(14).MaxWidth(paneMaxW).FillWidth().Grow(1).FillHeight()
+	v.Column().Grow(1).FillHeight().PadX(28).PadY(22).Items(v.Center).Children(func() {
+		paper := v.Column().PadX(48).PadY(38).Gap(16).MaxWidth(paneMaxW).FillWidth().Grow(1).FillHeight()
 		paper = PaperSurface(tok, paper, tok.RadiusCard)
 		paper.Children(func() {
 			tBg, tFg := WikiTypeBadgeColors(tok, st.PageType)
-			v.Wrap(orDefault(st.Title, st.Slug)).FontSize(28).Weight(gfx.WeightSemibold).Color(tok.Text)
-			v.Flow().Gap(6).Children(func() {
+			SerifText(tok, orDefault(st.Title, st.Slug), 26, 35, gfx.WeightBold, tok.Text, 3)
+			v.Row().Gap(6).Items(v.Center).Children(func() {
 				Pill(WikiTypeLabel(st.PageType), tBg, tFg)
 				if st.Locked {
 					Pill("含手动编辑", tok.DirectBg, tok.DirectFg)
@@ -440,15 +440,13 @@ func renderWikiReading(tok Tokens, st *WikiViewState, act WikiActions, openWiki 
 				if st.Status == "needs_review" {
 					Pill("含待复核引文", tok.DangerBg, tok.DangerFg)
 				}
-			})
-			v.Flow().Gap(8).Children(func() {
-				renderWikiModeToggle(tok, st, act)
-				if v.Button("围绕提问").Small().Secondary().Clicked() && act.OnAskAboutPage != nil {
+				v.Spacer()
+				if v.Button("围绕提问").XSmall().Ghost().Clicked() && act.OnAskAboutPage != nil {
 					act.OnAskAboutPage(st.Slug)
 				}
 				renderWikiPageMenuButton(st, act, "wiki-read-more")
 			})
-			if len(headings) > 0 {
+			if len(headings) >= 3 {
 				v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(12).PadX(12).PadY(9).Gap(6).Children(func() {
 					v.Row().Gap(6).Items(v.Center).Children(func() {
 						v.Text("目录").FontSize(11).Bold().Color(tok.TextMuted).Grow(1)
@@ -530,11 +528,48 @@ func renderWikiCitationStrip(tok Tokens, st *WikiViewState, cites []string, act 
 							lbl = custom
 						}
 					}
-					if CiteChipLabeled(tok, "cite:"+anchorID+strconv.Itoa(ci), anchorID, lbl, active, anchorID) {
+					chipKey := "cite:" + anchorID + strconv.Itoa(ci)
+					chipBox, clicked := CiteChipBox(tok, chipKey, anchorID, lbl, active, anchorID)
+					if clicked {
 						st.ActiveCite = anchorID
 						if act.OnSelectCite != nil {
 							act.OnSelectCite(anchorID)
 						}
+					}
+					if prev, ok := st.CitePreviews[anchorID]; ok {
+						cs := BookCoverStyleFor(prev.BookID)
+						dotCol := tok.Green
+						switch prev.Status {
+						case "needs_review":
+							dotCol = tok.Amber
+						case "orphaned", "missing":
+							dotCol = tok.Red
+						}
+						hc := &hovercard.Card{
+							Anchor: chipBox,
+							Body: func() {
+								v.Row().Gap(12).Items(v.Start).FillWidth().Children(func() {
+									v.Row().Size(36, 52).Radius(4).Shrink(0).Draw(func(dc *v.DrawContext) {
+										if dc == nil {
+											return
+										}
+										drawMiniHardcover(tok, dc.Canvas, dc.Rect, cs)
+									})
+									v.Column().Gap(4).Grow(1).Shrink(1).Width(0).Children(func() {
+										v.Row().Gap(5).Items(v.Center).Children(func() {
+											StatusDot(dotCol)
+											v.Text(TruncateLabel(orDefault(prev.BookTitle, "原典"), 18)).FontSize(11.5).Weight(gfx.WeightSemibold).Color(tok.Text).Ellipsis()
+										})
+										if strings.TrimSpace(prev.SectionTitle) != "" {
+											v.Text(TruncateLabel(prev.SectionTitle, 24)).FontSize(10.5).Color(tok.TextFaint).Ellipsis()
+										}
+										v.Wrap("“" + TruncateLabel(orDefault(prev.Excerpt, "点击前往精读查看原典上下文"), 68) + "”").FontSize(11.5).Color(tok.TextMuted)
+									})
+								})
+							},
+						}
+						hc.Width(316).Delays(220*time.Millisecond, 150*time.Millisecond)
+						hovercard.View("hc:"+chipKey, hc)
 					}
 					pinBtn := v.Button("＋证据板").XSmall().Ghost().Tooltip("钉入证据板").Hit(v.ID(), "钉入证据板")
 					if pinBtn.Clicked() && act.OnPinCite != nil {

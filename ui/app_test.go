@@ -505,6 +505,38 @@ func TestRenderVisualAudit(t *testing.T) {
 	a.m.sidebarOpen = false
 	a.titlebarInsetsFn = func() (float32, float32) { return 70, 0 }
 	shot("16-macos-collapsed-sidebar.png")
+
+	// Additional Apple Books × Vibrancy polish shots (Light).
+	a.m.sidebarOpen = true
+	a.titlebarInsetsFn = nil
+	a.activateTab("reader")
+	a.m.inspector.Open = false
+	a.m.reader.AAPopoverOpen = true
+	shot("17-reader-aa-popover.png")
+	a.m.reader.AAPopoverOpen = false
+	a.m.inspector.Open = true
+	a.m.companionTab = "agent"
+	shot("17b-reader-agent-drawer.png")
+	a.m.inspector.Open = false
+
+	a.activateTab("map")
+	a.m.atlasSub = "matrix"
+	shot("18-atlas-matrix.png")
+	a.m.atlasSub = "graph"
+
+	a.activateTab("library")
+	a.m.health.ReviewItems = []views.HealthReviewItem{
+		{AnchorID: "anc-demo-1", BookID: "b-mill", BookTitle: "论自由", Exact: "人的意志若没有白白的恩典扶持。", CandidateExact: "真正的自由是更新后的自由。"},
+	}
+	a.m.maintDrawerOpen = true
+	shot("19-maint-drawer.png")
+	a.m.maintDrawerOpen = false
+
+	savedBooks := a.m.library.Books
+	a.m.library.Books = nil
+	a.activateTab("library")
+	shot("20-library-empty.png")
+	a.m.library.Books = savedBooks
 }
 
 func TestAppIconAndBrandBitmap(t *testing.T) {
@@ -549,7 +581,7 @@ func TestCrossPlatformTitlebarAndWindowControls(t *testing.T) {
 			checkLayoutZero(t, d, fmt.Sprintf("win-%dx%d-sb-%v", sz.w, sz.h, sb))
 			snap := d.Snapshot()
 			for _, h := range snap.Hits {
-				if h.MovesWindow || h.Bounds.Y >= 40 || isWindowControlHit(h) {
+				if h.MovesWindow || h.Bounds.Y >= 56 || isWindowControlHit(h) {
 					continue
 				}
 				if h.Bounds.X+h.Bounds.Width > float32(sz.w)-138+0.5 {
@@ -565,7 +597,7 @@ func TestCrossPlatformTitlebarAndWindowControls(t *testing.T) {
 		checkLayoutZero(t, d, fmt.Sprintf("mac-collapsed-%dx%d", sz.w, sz.h))
 		snap := d.Snapshot()
 		for _, h := range snap.Hits {
-			if h.MovesWindow || h.Bounds.Y >= 40 {
+			if h.MovesWindow || h.Bounds.Y >= 56 {
 				continue
 			}
 			if h.Bounds.X < 70-0.5 {
@@ -1750,6 +1782,7 @@ func TestWave4BFocusScopeAndClassification(t *testing.T) {
 	defer d.Close()
 	a.m.active = "library"
 	a.m.library.ViewMode = "list"
+	a.m.library.FilterOpen = true
 	a.selectLibraryBook("")
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "library-focus-initial")
@@ -2062,9 +2095,12 @@ func TestWave4BReaderAnnotationsAndPDFPreview(t *testing.T) {
 	a.m.inspector.Open = false
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "reader-pdf-target")
+	clickHitLabel(t, d, "阅读工具")
+	repaint(t, a, d)
 	if !hasHitLabel(d, "查看原页对照") {
 		t.Fatalf("expected 查看原页对照 button for PDF passage with locations")
 	}
+	a.m.reader.ToolsOpen = false
 
 	a.renderReaderPageAsync(a.m.reader.PDFPageIndex)
 	a.bgWG.Wait()
@@ -2215,8 +2251,12 @@ func TestFirstLookReaderPassageSelectionAndPreviewControls(t *testing.T) {
 	if len(a.m.reader.Passages) < 2 {
 		t.Fatalf("expected >= 2 passages, got %d", len(a.m.reader.Passages))
 	}
+	if a.m.reader.SelectedPassage != -1 {
+		t.Fatalf("expected calm normal open with no pre-selected passage, got %d", a.m.reader.SelectedPassage)
+	}
+	a.selectPassage(0, "")
 	if a.m.reader.SelectionQuote == "" || a.m.inspector.SelectedPassageNum != 1 {
-		t.Fatalf("expected initial passage synced: quote=%q num=%d", a.m.reader.SelectionQuote, a.m.inspector.SelectedPassageNum)
+		t.Fatalf("expected selected passage synced: quote=%q num=%d", a.m.reader.SelectionQuote, a.m.inspector.SelectedPassageNum)
 	}
 
 	d, err := app.NewDriver(a.Config(), &gfx.Canvas{})
@@ -2226,6 +2266,10 @@ func TestFirstLookReaderPassageSelectionAndPreviewControls(t *testing.T) {
 	defer d.Close()
 
 	a.activateTab("reader")
+	a.selectPassage(0, "")
+	if a.m.reader.SelectionQuote == "" || a.m.inspector.SelectedPassageNum != 1 {
+		t.Fatalf("expected selected passage synced: quote=%q num=%d", a.m.reader.SelectionQuote, a.m.inspector.SelectedPassageNum)
+	}
 	a.m.inspector.Open = true
 	a.m.inspector.Tab = "annotations"
 	repaint(t, a, d)
@@ -2234,7 +2278,7 @@ func TestFirstLookReaderPassageSelectionAndPreviewControls(t *testing.T) {
 		t.Fatalf("reader must not expose raw internal rev_ BlockID")
 	}
 	if !hasSnapshotText(d, "已选为批注段落 · 第 1 段") {
-		t.Fatalf("expected clean passage label 第 1 段")
+		t.Fatalf("expected clean passage label 第 1 段 (selected=%d)", a.m.reader.SelectedPassage)
 	}
 
 	// Switch selection to passage 2 via OnSelectPassage semantics.
@@ -2881,10 +2925,12 @@ func TestPhase4PureUserPluginCenterAndOCRContinuation(t *testing.T) {
 		t.Fatalf("library supported formats missing DOCX: %v", a.m.library.SupportedFormats)
 	}
 	a.activateTab("library")
+	a.m.library.FilterOpen = true
 	repaint(t, a, d)
 	if !hasSnapshotText(d, "DOCX") {
 		t.Fatalf("library drag hint missing DOCX")
 	}
+	a.m.library.FilterOpen = false
 	// Consume any stale open-files response and inspect the dynamic request.
 	clickHitLabel(t, d, "导入电子书")
 	a.bgWG.Wait()
@@ -4002,6 +4048,7 @@ func TestFocusTagKeysUniqueBeyondTenItems(t *testing.T) {
 		Tags:     tags,
 	}}
 	a.m.active = "library"
+	a.m.library.FilterOpen = true
 	d, err := app.NewDriver(a.Config(), &gfx.Canvas{})
 	if err != nil {
 		t.Fatalf("app.NewDriver: %v", err)
@@ -4183,7 +4230,7 @@ func TestWaveS2WikiBacklinksTOCAndTypes(t *testing.T) {
 	wikiDir := a.svc.Lib.WikiDir()
 	_ = os.MkdirAll(filepath.Join(wikiDir, "concepts"), 0o755)
 	// Provenance links out to other; incoming links to provenance; source page is a source type.
-	prov := "---\ntitle: 原典溯源\nslug: concepts/provenance\npage_type: concept\nlocked: false\n---\n\n## 共识\n\n知识处理引擎必须保证原典溯源可靠 [^anc-demo-1]，并参见 [[concepts/other]]。\n\n## 分歧\n\n不同学者对溯源边界存在分歧，需要逐字回投。\n"
+	prov := "---\ntitle: 原典溯源\nslug: concepts/provenance\npage_type: concept\nlocked: false\n---\n\n## 共识\n\n知识处理引擎必须保证原典溯源可靠 [^anc-demo-1]，并参见 [[concepts/other]]。\n\n## 分歧\n\n不同学者对溯源边界存在分歧，需要逐字回投。\n\n## 延展\n\n跨书对比需保持立场归属清晰。\n"
 	if err := os.WriteFile(filepath.Join(wikiDir, "concepts", "provenance.md"), []byte(prov), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -4248,18 +4295,23 @@ func TestWaveS2WikiBacklinksTOCAndTypes(t *testing.T) {
 		t.Fatalf("TOC jump did not scroll to heading: pending=%v y=%v", a.m.wiki.TOCJumpPending, a.m.wiki.LastTOCJumpY)
 	}
 
-	// Type filters include work/source and dynamic custom schema types.
-	for _, chip := range []string{"著作", "来源", "论证"} {
-		if !hasHitLabel(d, chip) {
-			t.Fatalf("wiki filter chips missing %q", chip)
-		}
-	}
-	clickHitLabel(t, d, "来源")
+	// Type filters include work/source and dynamic custom schema types via Select dropdown.
+	a.m.wiki.TypeFilter = "work"
 	repaint(t, a, d)
-	if a.m.wiki.TypeFilter != "source" {
-		t.Fatalf("expected type filter source, got %q", a.m.wiki.TypeFilter)
+	if !hasSnapshotText(d, "著作") || !hasSnapshotText(d, "相邻著作") {
+		t.Fatalf("expected work type filter 著作 to narrow list to 相邻著作")
 	}
-	clickHitLabel(t, d, "全部")
+	a.m.wiki.TypeFilter = "source"
+	repaint(t, a, d)
+	if !hasSnapshotText(d, "来源") || !hasSnapshotText(d, "引用溯源") {
+		t.Fatalf("expected source type filter 来源 to narrow list to 引用溯源")
+	}
+	a.m.wiki.TypeFilter = "argument"
+	repaint(t, a, d)
+	if !hasSnapshotText(d, "论证") {
+		t.Fatalf("expected custom type filter label 论证")
+	}
+	a.m.wiki.TypeFilter = "all"
 	repaint(t, a, d)
 
 	// Clicking incoming link navigates to that page.
@@ -4414,8 +4466,8 @@ func TestWaveS2ReaderErgonomics(t *testing.T) {
 	}
 	a.m.reader.BookID = ""
 	a.loadReaderBook(bookID, "", "")
-	if a.m.reader.SectionID != secs[1].SectionID || a.m.reader.SelectedPassage != wantSeq {
-		t.Fatalf("reading position not resumed: sec=%q selected=%d want sec=%q seq=%d", a.m.reader.SectionID, a.m.reader.SelectedPassage, secs[1].SectionID, wantSeq)
+	if a.m.reader.SectionID != secs[1].SectionID || a.m.reader.ScrollPassage != wantSeq {
+		t.Fatalf("reading position not resumed: sec=%q scroll=%d want sec=%q seq=%d", a.m.reader.SectionID, a.m.reader.ScrollPassage, secs[1].SectionID, wantSeq)
 	}
 	repaint(t, a, d)
 
@@ -4496,7 +4548,9 @@ func TestWaveS2LibraryDossierShelvesAndHealthReview(t *testing.T) {
 		t.Fatalf("expected real extraction coverage %q on library view", cov)
 	}
 
-	// Focus bar collapse / expand.
+	// Focus bar collapse / expand (revealed via topbar 筛选 toggle).
+	clickHitLabel(t, d, "筛选")
+	repaint(t, a, d)
 	if !hasHitLabel(d, "收起筛选") {
 		t.Fatalf("expected 收起筛选 toggle")
 	}

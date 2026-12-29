@@ -305,7 +305,9 @@ func TestWaveS4TabsAndSynopticDualPaneReader(t *testing.T) {
 	a.m.reader.FindQuery = "原典"
 	repaint(t, a, d)
 
-	// Toggle the synoptic compare pane via its visible control.
+	// Toggle the synoptic compare pane via the Reader tools popover.
+	clickHitLabel(t, d, "阅读工具")
+	repaint(t, a, d)
 	if !hasHitLabel(d, "对照分栏") {
 		t.Fatalf("对照分栏 button missing; labels=%v", hitLabels(d))
 	}

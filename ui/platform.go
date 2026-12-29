@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/vivaui/viva/app"
-	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
 
@@ -30,7 +29,7 @@ func (a *App) WindowControlsStyle() app.WindowControlsStyle {
 		Hover:           tok.Hover,
 		Pressed:         tok.Active,
 		Close:           tok.Red,
-		CloseForeground: gfx.RGB(255, 255, 255),
+		CloseForeground: tok.OnPrimary,
 		Minimize:        "最小化",
 		Maximize:        "最大化",
 		Restore:         "还原",

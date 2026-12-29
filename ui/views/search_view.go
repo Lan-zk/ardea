@@ -241,7 +241,7 @@ func RenderSearch(tok Tokens, st *SearchViewState, act SearchActions) {
 					case "thread", "output":
 						kBg, kFg = tok.SynthBg, tok.SynthFg
 					}
-					card := v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(14).PadX(16).PadY(12).Gap(5).Shadow(gfx.ShadowXS).Hit(v.ID(), hitLabel).Transition().Hover(v.Look{}.Background(tok.Elevated)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.4))).Children(func() {
+					card := v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(14).PadX(16).PadY(12).Gap(5).Shadow(gfx.ShadowXS).Hit(v.ID(), hitLabel).TransitionWith(MotionMicro).Hover(v.Look{}.Background(tok.Elevated)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.4))).Children(func() {
 						v.Row().Gap(8).Items(v.Center).Children(func() {
 							Pill(searchHitKindLabel(hit.Kind), kBg, kFg)
 							v.Text(TruncateLabel(hitLabel, 44)).FontSize(13).Bold().Color(tok.Text).Grow(1).Ellipsis()

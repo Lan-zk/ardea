@@ -691,12 +691,12 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 					}
 					if len(st.SelectedEvidence) > 0 {
 						v.Key("thread-evidence-banner")
-						v.Row().Gap(6).Items(v.Center).Children(func() {
+						v.Flow().Gap(6).Items(v.Center).Children(func() {
 							Pill(fmt.Sprintf("仅基于证据板提问 (%d 条)", len(st.SelectedEvidence)), tok.AccentSoft, tok.AccentText)
-							v.Text("已限定证据片段，回答仅依据所选证据").FontSize(11).Color(tok.TextMuted).Grow(1).Ellipsis()
 							if v.Button("清除证据限定").XSmall().Ghost().Clicked() && act.OnClearEvidence != nil {
 								act.OnClearEvidence()
 							}
+							v.Text("已限定证据片段，回答仅依据所选证据").FontSize(11).Color(tok.TextMuted)
 						})
 					}
 					if st.Preflight != nil {

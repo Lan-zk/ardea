@@ -212,9 +212,12 @@ func TestLibraryOrganizeBannerUnmatchedAndUnifiedScope(t *testing.T) {
 	a.m.active = "reader"
 	repaint(t, a, d)
 	checkLayoutZero(t, d, "reader-organize-1340")
+	clickHitLabel(t, d, "阅读工具")
+	repaint(t, a, d)
 	if !hasHitLabel(d, "AI 整理本书") {
 		t.Fatal("expected AI 整理本书 button in Reader when book is unorganized")
 	}
+	a.m.reader.ToolsOpen = false
 
 	// Ensure DryRun call without models safely populates helpful estimate message.
 	a.m.onboarding.HasModels = false

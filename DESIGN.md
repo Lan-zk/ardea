@@ -1,188 +1,120 @@
 ---
-name: Ardea Desktop — Heron Study
-description: Personal knowledge & editorial research workbench pairing Codex/Orca operational clarity with warm archival paper neutrals and deep heron slate-teal accents.
+name: Ardea Desktop — Apple Books × Vibrancy Study
+description: Local-first personal book knowledge workbench combining calm porcelain paper reading surfaces, optical frosted chrome, micro-3D hardcover books, and strict verbatim provenance.
 colors:
-  bg-light: "#fcfbf8"
-  rail-light: "#f4f1ea"
-  surface-light: "#ffffff"
-  card-alt-light: "#f1ede4"
-  active-light: "#e4dfd4"
-  border-light: "#e3ded3"
-  text-light: "#1b2327"
-  text-muted-light: "#5a656b"
-  accent-light: "#335868"
-  accent-soft-light: "#e6eff1"
-  direct-fg-light: "#2f6e61"
-  direct-bg-light: "#edf5f2"
-  synth-fg-light: "#375b78"
-  synth-bg-light: "#eef3f8"
-  gap-fg-light: "#9e6319"
-  gap-bg-light: "#fbf3e4"
-  danger-fg-light: "#b93b3b"
-  danger-bg-light: "#fceeee"
-  bg-dark: "#14181b"
-  rail-dark: "#1a1f23"
-  surface-dark: "#1e2429"
-  card-alt-dark: "#232a30"
-  active-dark: "#2e3840"
-  border-dark: "#2d353c"
-  text-dark: "#eceae4"
-  text-muted-dark: "#9ba5ac"
-  accent-dark: "#6ba99f"
-  accent-soft-dark: "#1d3131"
+  bg-light: "#F2F1EC"
+  paper-light: "#FCFBF8"
+  elevated-light: "#FFFFFF"
+  text-light: "#1C1D20"
+  text-muted-light: "#686B72"
+  text-faint-light: "#94979E"
+  primary-light: "#2B4C6F"
+  active-light: "#2E7D60"
+  review-light: "#B87A24"
+  orphan-light: "#B5454E"
+  bg-dark: "#111215"
+  paper-dark: "#181A1F"
+  elevated-dark: "#1E2027"
+  text-dark: "#EAE8E2"
+  text-muted-dark: "#9B9DA5"
+  text-faint-dark: "#6C6F78"
+  primary-dark: "#86A8CC"
+  active-dark: "#54A887"
+  review-dark: "#D49C49"
+  orphan-dark: "#D46C75"
 typography:
-  headline:
-    fontFamily: "system-ui, PingFang SC, Segoe UI, sans-serif"
-    fontSize: "23px"
-    fontWeight: 700
-    lineHeight: 1.25
-  title:
-    fontFamily: "system-ui, PingFang SC, Segoe UI, sans-serif"
-    fontSize: "18px"
-    fontWeight: 700
-    lineHeight: 1.3
-  body:
-    fontFamily: "system-ui, PingFang SC, Segoe UI, sans-serif"
-    fontSize: "13.5px"
-    fontWeight: 400
-    lineHeight: 1.55
-  label:
-    fontFamily: "system-ui, PingFang SC, Segoe UI, sans-serif"
-    fontSize: "11px"
-    fontWeight: 600
-    lineHeight: 1.3
-  mono:
-    fontFamily: "SF Mono, JetBrains Mono, Cascadia Mono, monospace"
-    fontSize: "11px"
-    fontWeight: 600
-    lineHeight: 1.3
+  sans: "-apple-system, BlinkMacSystemFont, SF Pro Text, PingFang SC, Noto Sans SC, sans-serif"
+  serif: "ET Book, Newsreader, Noto Serif SC, Songti SC, Georgia, serif"
+  mono: "SF Mono, ui-monospace, Menlo, Consolas, monospace"
 rounded:
-  xs: "4px"
-  sm: "6px"
-  md: "8px"
-  lg: "10px"
-  xl: "12px"
+  control: "8px–10px"
+  card: "14px–16px"
+  stage: "20px–22px"
   pill: "999px"
-spacing:
-  xs: "4px"
-  sm: "8px"
-  md: "12px"
-  lg: "16px"
-  xl: "24px"
-  reading-gutter: "36px"
-components:
-  cite-chip:
-    backgroundColor: "{colors.accent-soft-light}"
-    textColor: "{colors.accent-light}"
-    rounded: "5px"
-    padding: "2px 7px"
-  keycap:
-    backgroundColor: "{colors.card-alt-light}"
-    textColor: "{colors.text-muted-light}"
-    rounded: "5px"
-    padding: "2px 6px"
-  sidebar-nav-active:
-    backgroundColor: "{colors.active-light}"
-    textColor: "{colors.text-light}"
-    rounded: "7px"
-    padding: "6px 10px"
 ---
 
 # Design System: Ardea Desktop
 
-## Overview
+> **基准**：Apple Books 质感 × Apple Vibrancy 光学柔玻 × 微 3D 精装书工艺  
+> **目标**：彻底告别运维后台感与框中套框，打造沉静、通透、高对比、可久读的私人数字书房与知识编研工作台。
 
-**Creative North Star: "Heron Study — 苍鹭编研室"**
+## 1. 设计哲学
 
-Ardea Desktop is an **Operate + Read** knowledge workbench. Its chrome takes the spatial discipline and keyboard velocity of Codex/Orca-style desktop tools, while its colors, surfaces, and reading columns draw directly from the Ardea heron mark ([assets/brand/ardea.svg](assets/brand/ardea.svg)) and archival book craft.
+1. **90 / 10 材质分工（工具走玻璃，读写归纸面）**
+   - 磨砂玻璃（`GlassSidebar` / `GlassBar` / `GlassDrawer` / `GlassCard` / `GlassPill`）仅用于空间导航、顶栏、伴读/维护抽屉与浮层。
+   - 精读器、Wiki 正文、产出文稿严格落在**不透明温润纸面（`Paper`）**上，保障长文阅读零眩光、高对比。
+2. **渐进披露（Progressive Disclosure）**
+   - 首屏聚焦书封、章节正文与核心概念，底层校对状态（锚点 diff、S1–S4 编译进度、离线重建索引、全库 Lint）收口到右侧滑出式**维护与校准**抽屉；段落操作（页标、摘录）在悬停或选中时才显现。
+3. **去框线化与单一抬升**
+   - 避免连续堆叠多层硬描边大框。优先通过基底明暗差、`BorderSub` 极细分割线、`BorderSpec` 1px 顶部受光高光线与克制的 `ShadowSM` / `ShadowMD` 拉开景深。
+4. **品牌承诺**
+   - 保留 Ardea 正式苍鹭图标（[assets/brand/ardea.svg](file:///Users/linzhikai/Dev/Github/ardea/assets/brand/ardea.svg) / `views.BrandBitmap()`），全界面配色统一遵循深普鲁士蓝（Light `#2B4C6F`）/ 雾钢蓝（Dark `#86A8CC`）体系。
 
-The shell stays warm, structured, and unobtrusive so long reading sessions in Wiki, Reader, Q&A Thread, and Knowledge Map never fight harsh pure-white glare or saturated neon dark themes.
+## 2. 色彩系统与 Design Tokens
 
-**Key Characteristics:**
-- **Warm archival neutrals**: `#fcfbf8` ground and `#f4f1ea` navigation rail in Light mode; `#14181b` slate ink and `#1a1f23` rail in Dark mode.
-- **Deep Heron Teal authority**: `#335868` (Light) and `#6ba99f` (Dark) reserved for primary actions, active focus indicators, and primary graph clusters.
-- **Provenance-first semantics**: Green (`#2f6e61`), Steel Blue (`#375b78`), Warm Ochre (`#9e6319`), and Red (`#b93b3b`) distinguish direct quotes, cross-book synthesis, stance conflicts/gaps, and broken anchors consistently across every view.
-- **Editorial Typography & Waitforit Bundled Fonts**: Pairs the OS sans stack for workbench chrome with bundled open-source serif typography (`ET Book` MIT + `Newsreader` SIL OFL + `Noto Serif SC` SIL OFL in [assets/fonts](file:///Users/linzhikai/Dev/Github/ardea/assets/fonts/fonts.go)) for Wiki, Reader, Thread answers, and MD Outputs, selectable in Settings.
-- **Native cross-platform chrome**: Adapts titlebar insets, window controls, live border color, and keyboard shortcut labels per OS.
+所有颜色、圆角、材质与动效 Token 均定义于 [theme.go](file:///Users/linzhikai/Dev/Github/ardea/ui/views/theme.go)，**禁止在视图文件中手写 `gfx.RGB(...)` 固定颜色**。
 
-## Colors
+### 基础表面与玻璃层级
 
-The palette pairs warm parchment / slate-ink grounds with one primary brand accent and four semantic provenance tones.
+| Token | 浅色模式（白瓷柔玻） | 深色模式（深焙黑曜石） | 用途 |
+| :--- | :--- | :--- | :--- |
+| `Bg` | `#F2F1EC` | `#111215` | 窗口底层画布 |
+| `Paper` | `#FCFBF8` | `#181A1F` | 精读器、Wiki、产出纸面 |
+| `Elevated` | `#FFFFFF` | `#1E2027` | 激活态导航胶囊、分段控件滑块 |
+| `GlassSidebar` | `rgba(248, 247, 243, 0.72)` | `rgba(24, 26, 32, 0.74)` | 左侧边栏与内目录 |
+| `GlassBar` | `rgba(248, 247, 243, 0.76)` | `rgba(24, 26, 32, 0.78)` | 顶部 56px 悬浮栏 |
+| `GlassDrawer` | `rgba(250, 249, 245, 0.82)` | `rgba(26, 28, 34, 0.84)` | 右侧 380px 滑出抽屉 |
+| `GlassCard` | `rgba(255, 255, 255, 0.68)` | `rgba(34, 37, 45, 0.68)` | 「正在精读」展台、证据卡、图谱悬浮卡 |
+| `Border` / `BorderSub` | `rgba(28, 29, 32, 0.08 / 0.05)` | `rgba(255, 255, 255, 0.08 / 0.05)` | 外轮廓与内部分割线 |
+| `BorderSpec` | `rgba(255, 255, 255, 0.88)` | `rgba(255, 255, 255, 0.11)` | 玻璃顶缘 1px 受光高光线 |
 
-### Primary
-- **Deep Heron Teal** (`#335868` light / `#6ba99f` dark): Primary CTAs (`导入电子书`, `保存配置`, `发送`), active sidebar indicator bar, progress bars, and primary focus rings.
-- **Heron Soft Wash** (`#e6eff1` light / `#1d3131` dark): Resting surface for `CiteChip` provenance badges, update pills, and active selection tints.
+### 文字、主色与知识真相语义色
 
-### Neutrals
-- **Parchment Ground / Slate Ink** (`#fcfbf8` light / `#14181b` dark): Main reading and workspace canvas (`Bg`).
-- **Warm Rail** (`#f4f1ea` light / `#1a1f23` dark): Left navigation sidebar, top tab strip, and bottom status bar (`Rail`).
-- **Card & Elevated Surface** (`#ffffff` / `#1e2429` dark) and **Alt Surface** (`#f1ede4` / `#232a30` dark): Segmented controls, keycaps, inspector quote blocks, and subtle toolbars.
-- **Ink Text** (`#1b2327` light / `#eceae4` dark), **Muted** (`#5a656b` / `#9ba5ac`), **Faint** (`#869096` / `#68737a`).
+| Token | 浅色模式 | 深色模式 | 语义映射 |
+| :--- | :--- | :--- | :--- |
+| `Text` / `TextMuted` / `TextFaint` | `#1C1D20` / `#686B72` / `#94979E` | `#EAE8E2` / `#9B9DA5` / `#6C6F78` | 正文主字、次级说明、辅助信息 |
+| `Accent` | `#2B4C6F` | `#86A8CC` | 主 CTA、焦点环、引文角标 |
+| `Green` (`DirectFg`) | `#2E7D60` | `#54A887` | `active` 锚点、原典逐字回投通过、索引正常 |
+| `Amber` (`WarnFg` / `GapFg`) | `#B87A24` | `#D49C49` | `needs_review` 待复核、扫描件提示 |
+| `Red` (`DangerFg`) | `#B5454E` | `#D46C75` | `orphaned` 失锚隔离、待核实无效引用 |
+| `HighlightWarm` | `rgba(214, 173, 108, 0.24)` | `rgba(204, 166, 102, 0.20)` | 精读器暖金原文高亮 |
+| `HighlightFocus` | `rgba(43, 76, 111, 0.14)` | `rgba(134, 168, 204, 0.18)` | 引文回溯光学对焦底色 |
 
-### Semantic Provenance
-- **Direct / Verified (`Direct`)**: `#2f6e61` on `#edf5f2` (light) / `#6ec2ac` on `#182c27` (dark).
-- **Cross-book Synthesis (`Synth`)**: `#375b78` on `#eef3f8` (light) / `#7cb0d6` on `#1b2734` (dark).
-- **Contrast / Needs Review / Library Gap (`Gap`/`Warn`)**: `#9e6319` on `#fbf3e4` (light) / `#dfa255` on `#33281a` (dark).
-- **Broken / Missing (`Danger`)**: `#b93b3b` on `#fceeee` (light) / `#e57373` on `#341e20` (dark).
+### 动态环境漫射（Ambient Vibrancy）
 
-## Typography
+[ambient.go](file:///Users/linzhikai/Dev/Github/ardea/ui/views/ambient.go) 在进程内预生成一次 `96×96` 高斯模糊径向 Alpha 遮罩（`gfx.GaussianBlurBitmap`），按当前精读/选中书封主色（`BookCoverStyle.AmbientC1` / `AmbientC2`）着色并缓存为 GPU 位图。切换书籍时以 `900ms`（`EaseCurveEmphasized`）平滑过渡，静止后**零分配、零帧请求**。
 
-Ardea separates **Workbench Chrome** typography from **Editorial Reading** typography ([ui/views/fonts.go](file:///Users/linzhikai/Dev/Github/ardea/ui/views/fonts.go)):
-- **Workbench UI Chrome**: Native UI sans by default (switchable via `app.SetInterfaceFontFamily` in Settings -> `通用与外观`), keeping sidebar, tabs, inputs, and status bar sharp at dense sizes.
-- **Editorial Reading (`tok.ReadingFace`)**: Defaults to a Waitforit-inspired bundled serif stack (`ET Book` + `Noto Serif SC` fallback), switchable between `Waitforit 经典衬线`, `Newsreader + 思源宋体`, `思源宋体`, `跟随界面`, or any installed prose family, with a live Markdown preview in Settings.
-- **Monospace (`tok.MonoFace`)**: Used for anchor IDs (`[^anc-…]`), keyboard shortcuts, config/schema TOML/prompt editors, Markdown source, and code blocks.
+## 3. 空间骨架（三域一抽屉）
 
-| Role | Size | Weight | Usage |
-| --- | --- | --- | --- |
-| Page Headline | `23–26px` | Bold (`700`) | Wiki article titles, Onboarding welcome, PPT slide titles |
-| Section Title | `18–19px` | Bold (`700`) | Library name, Reader book title, Settings category title, Health header |
-| Body (Reading) | `14.5–15px` | Regular (`400`) | Rendered Markdown articles in Wiki (`阅读`/`分栏`), Thread answers, MD Outputs, Reader passages (`MaxWidth(720–760)`) |
-| Body (UI) | `13–13.5px` | Regular / Bold | Navigation rows, setting labels, card titles |
-| Secondary / Caption | `11.5–12px` | Regular / Bold | Subtitles, filter hints, sort selectors, status bar items |
-| Mono Badge | `10.5–11px` | SemiBold (`600`) | `CiteChip`, `Keycap`, config keys, anchor IDs |
+- **左侧磨砂边栏（`224px`，`Primary+B` 可收起）**：
+  - 顶部 56px 品牌栏（苍鹭图标 + `Ardea` + 跨端 `TitlebarInsets` 避让；Windows/Linux 同行放置 `⌘K` 触发键，macOS 在品牌栏下方放置轻盈搜索条以避免与红绿灯拥挤）。
+  - 5 大主导航：`书库`、`精读`、`Wiki`、`图谱`、`产出`（激活态使用 `Elevated` 胶囊与柔和投影，无左侧竖条）。
+  - 书架列表（Scope 入口）：`全部藏书`、自定义书架、`扫描待识别`（有低文本书时自动显现）；多书库时显示切换浮层。
+  - 对话列表：扁平 `对话` 标题 + `+` 新建问答 + 搜索筛选 + 可折叠 `已归档 (N)`。
+  - 单行底部页脚：健康状态点（`索引正常 · N 锚点` / `N 处引文待复核`，点击滑出**维护与校准**抽屉）+ 深浅模式切换 + 设置图标。
+- **顶部 56px 悬浮栏（`TitlebarHeight: 56`）**：
+  - 左侧：侧栏展开键、后退/前进、视图标题与激活 Scope 胶囊（带清除按钮）。
+  - 右侧：仅保留当前视图最核心的 2–3 个操作（书库：`书架/列表` + `导入电子书`；精读：`AA` 排版浮层 + `单书导图` + `证据与问答`；Wiki：锁状态 + `编辑/完成保存` + `从原典重建`；图谱：`全库主题图谱` / `单书棱镜导图` / `跨书主题矩阵`；产出：`核验全部引文` + `导出文稿`）。
+- **右侧滑出式磨砂抽屉（`v.Drawer`, `380px`, `Inset{Top: 56}`）**：
+  - **伴读抽屉**（`NonModal: true`，不挤压精读纸面）：精读器内提供 `溯源与批注` / `研究问答` 分段切换。
+  - **维护与校准抽屉**：集成 S1–S4 编译进度、待复核锚点队列一键采纳、离线重建索引、全库 Lint 体检及完整维护页入口。
 
-## Layout
+## 4. 字体排版与动效
 
-- **Minimum Window**: `1080 × 680` (default `1340 × 860`), 1px hairline borders separating structural panes (`Sidebar 232px` | `Top Tabs 40px` + `Main Workspace` | optional `Companion Inspector` via `v.Splitter` | `Status Bar 28px`).
-- **Cross-Platform Titlebar Insets (`app.TitlebarInsets()`)**:
-  - **macOS (`leading ≈ 70, trailing = 0`)**: Sidebar top 40px bar reserves `leading + 8` on the left for system traffic lights; when the sidebar is collapsed, `drawTopTabsBar` shifts left padding to `leading + 12`.
-  - **Windows & Linux (`leading = 0, trailing ≈ 138`)**: Sidebar top bar sits flush (`12px` left pad, zero wasted gap); `drawTopTabsBar` reserves `trailing + 12` on the right so the Companion Inspector button and tabs never collide with Viva's minimize/maximize/close buttons, and `WindowControlsStyle` tracks Light/Dark theme changes dynamically.
-- **Tab Overflow**: `drawTopTabsBar` displays up to 5 open tabs centered around the active tab plus a `+N` cycle pill when more tabs are open, preventing clipping at `1080px`.
-- **Reading Measure**: Editorial columns (Wiki, Reader, Thread, Outputs, Settings) cap width at `720–780px` with `36px` horizontal padding.
+- **字体栈**：界面无衬线跟随系统；长文阅读支持打包的开源衬线字体（[assets/fonts](file:///Users/linzhikai/Dev/Github/ardea/assets/fonts/fonts.go)：`ET Book` / `Newsreader` + `Noto Serif SC`）；ID、页码、计数使用等宽字体。
+- **精读正文**：默认 `16.5px` / 行高 `1.92`，支持顶栏 `AA` 浮层（`14–20px` 字号与 `1.70 / 1.92 / 2.05` 行距），单栏阅读宽限制在 `720px`。
+- **动效物理**：统一使用 Viva 原生 `gfx.EaseEmphasized`（即 `cubic-bezier(0.22, 1, 0.36, 1)`）：
+  - `MotionMicro`: `170ms`（按钮、胶囊、悬停与显隐）
+  - `MotionPanel`: `300ms`（抽屉与浮层）
+  - `MotionCover`: `420ms`（3D 书封悬停抬升 `Box.Pose`）
+  - 三项标志性单次反馈动画（结束后停止 `RequestFrame`）：书封悬停斜向流光 `650ms`、原典跳转光学对焦 `2.2s`、产出引文核验翠绿光扫 `900ms`。
 
-## Elevation & Depth
+## 5. 关键视图规范
 
-Ardea uses **tonal layering and 1px hairline borders** (`tok.Border`, `tok.BorderSub`) rather than heavy drop shadows:
-- Level 0 (`Rail`): `#f4f1ea` / `#1a1f23` — shell chrome (sidebar, tab strip, status bar).
-- Level 1 (`Bg`): `#fcfbf8` / `#14181b` — active workspace & reading ground (visually continuous with the active top tab).
-- Level 2 (`Card` / `Surface`): `#ffffff` / `#1e2429` — interactive cards, book covers, PPT stage, settings cards.
-- Level 3 (`Modal` / `Popover`): Command Palette (`v.Modal`) and Knowledge Map Display/Physics drawer.
+- **书库（[library_view.go](file:///Users/linzhikai/Dev/Github/ardea/ui/views/library_view.go)）**：顶部「正在精读」展台 + 去外框微 3D 精装书封网格（`146×210`，多段书脊折痕、右侧竖纹书页叠层、悬停抬升与流光、扫描件胶囊直达 OCR 预览）；空状态居中展示虚线热区 + 3D 叠放书封轮廓 + 单一主按钮。
+- **精读（[reader_view.go](file:///Users/linzhikai/Dev/Github/ardea/ui/views/reader_view.go)）**：左可折叠磨砂目录 + 居中 `720px` 温润纸面 + 悬停渐显段落操作 + `AA` 浮层。
+- **Wiki（[wiki_view.go](file:///Users/linzhikai/Dev/Github/ardea/ui/views/wiki_view.go)）**：左磨砂目录 + 右温润纸面；引文胶囊接入 `ui/hovercard` 悬停微缩预览卡（含微型精装书封、状态点与原典摘录）。
+- **图谱与多视图（[map_view.go](file:///Users/linzhikai/Dev/Github/ardea/ui/views/map_view.go) / [book_mindmap_view.go](file:///Users/linzhikai/Dev/Github/ardea/ui/views/book_mindmap_view.go)）**：支持 `全库主题图谱`（同心虚线轨道 + 3D 光学玻璃球节点 + 右下角悬浮详情卡）、`单书棱镜导图`（保留 XMind 画布与 6 种阅读棱镜）与 `跨书主题矩阵`（学术表格 + 溯源弹窗）。
+- **产出工作室（[outputs_view.go](file:///Users/linzhikai/Dev/Github/ardea/ui/views/outputs_view.go)）**：左栏集成 `产出列表 / 证据板` 切换，右栏纸面在核验引文时触发 `900ms` 翠绿光扫。
 
-## Shapes
-
-- `4–5px`: `CiteChip`, `Keycap`, format badges (`EPUB`, `PDF`, `MD`).
-- `6–7px`: Sidebar nav items, top tab pills, segmented toggles, filter chips.
-- `8–10px`: Standard cards, inputs, drawers, library book cards.
-- `12px`: Thread composer, PPT slide stage, empty state panels.
-- `999px`: Status dots and `Pill` badges.
-
-## Components
-
-- **`CiteChip`**: Signature provenance anchor (`[^anchor_id]`). Resting state uses `AccentSoft` + `AccentText`; active/inspected state switches to `WarnBg` + `WarnFg` with matching border.
-- **`Keycap`**: Monospace keyboard shortcut badge formatted natively per OS via `views.FormatChord` (`⌘K`, `⇧⌘I`, `⌃Tab` on macOS vs `Ctrl+K`, `Ctrl+Shift+I`, `Ctrl+Tab` on Windows/Linux).
-- **Library Shelf & Sorting**: Deterministic 5-palette publisher covers with 3px spine strip, geometric line artwork, import date metadata, and sort presets (`imported_desc` default, `imported_asc`, `title_asc`, `author_asc`, `sections_desc`, `anchors_desc`).
-- **Markdown Wiki Reader & Split Editor**: Continuous `components.MarkdownView` prose rendering (`RenderMarkdownBlock`) converting `[^anchor_id]` citations, `[[wikilinks]]`, and `> [!callout]` callouts, paired with `阅读` / `分栏` / `源码` editor modes and Markdown formatting toolbar.
-- **Codex-Style Q&A Thread**: Centered `760px` stream with floating rounded composer (`Model` + `Book scope` pickers, `Cmd/Ctrl+Enter` send) and a left vertical turn-rhythm bar for click-to-jump turn navigation.
-- **Knowledge Map & Context Menu**: GPU `gfx.Canvas` force-directed graph (Barnes-Hut quadtree repulsion + Hooke springs + cluster centroids + node pinning) with zoom-LOD collision-free labels, hover neighborhood spotlight, bidirectional arrows, collapsible Display/Physics drawer, and right-click context menu (`v.ContextMenuAt`) for node and canvas actions.
-- **Editable Schema & Prompts**: In Settings -> `Schema 与提示词`, manage `schema/page-types/*.toml`, `schema/prompts/*.md`, and `schema/wiki.toml` with default-template reset and atomic reload.
-- **Companion Inspector**: Context-aware right split pane showing **原文 / 观点** (with `needs_review` old/new diff) outside Reader, and **反链 / 批注** inside Reader.
-
-For Viva framework capability limits and workarounds discovered on `v0.7.1`, see [docs/viva-gaps.md](file:///Users/linzhikai/Dev/Github/ardea/docs/viva-gaps.md).
-
-## Do's and Don'ts
-
-- **Do** use `views.CiteChip`, `views.Keycap`, `views.Pill`, `views.StatusDot`, and `views.EmptyState` instead of one-off badges or empty panels.
-- **Do** read `app.TitlebarInsets()` and use `views.ShortcutHint(...)` for all chrome spacing and shortcut labels — never hardcode macOS traffic-light padding or `"⌘K"`.
-- **Do** keep Wiki `consensus`/`neutral` paragraphs calm directly on `tok.Bg`, reserving tinted callouts (`GapBg`) for stance conflicts and library gaps.
-- **Don't** wrap every Reader paragraph in bordered cards.
-- **Don't** introduce heavy shadows, gradient text, or emoji icons in place of `ui/views/icons.go` vector strokes.
+关于当前在 Viva `v0.7.1` 上遇到的真实框架边界与上游增强建议，详见 [docs/viva-gaps.md](file:///Users/linzhikai/Dev/Github/ardea/docs/viva-gaps.md)。

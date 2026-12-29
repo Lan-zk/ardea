@@ -95,6 +95,16 @@ type uiState struct {
 	deleteThreadID      string
 	deleteThreadTitle   string
 
+	// Apple Books × Vibrancy shell state.
+	ambient          views.AmbientState
+	maintDrawerOpen  bool
+	scanOnlyFilter   bool
+	atlasSub         string // "graph" | "mindmap" | "matrix"
+	libSwitchOpen    bool
+	companionTab     string // "trace" | "agent"
+	readerAgentInput string
+	readerAgentScope string // "book" | "shelf"
+
 	// Global back/forward navigation history.
 	navBack      []navSnapshot
 	navForward   []navSnapshot
@@ -187,8 +197,12 @@ func newUIState(lib *library.Library) uiState {
 			BuildMode: "inspect",
 		},
 		reader: views.ReaderViewState{
-			Window:      2,
-			CompareMode: "book",
+			Window:           2,
+			TOCCollapsed:     true,
+			SelectedPassage:  -1,
+			CompareMode:      "book",
+			ReaderFontSize:   16.5,
+			ReaderLineHeight: 1.92,
 		},
 		thread: views.ThreadViewState{
 			Title:      "新对话",
@@ -223,6 +237,9 @@ func newUIState(lib *library.Library) uiState {
 			Pos:   760,
 			Ratio: 0.70,
 		},
+		atlasSub:         "graph",
+		companionTab:     "trace",
+		readerAgentScope: "book",
 	}
 
 	if lib != nil {
@@ -373,6 +390,42 @@ func (a *App) resolveAnchorLabels(ctx context.Context, anchorIDs []string) map[s
 			out[aid] = fmt.Sprintf("[%d] 《%s》 p.%s", idx, shortTitle, anc.PageLabel)
 		} else {
 			out[aid] = fmt.Sprintf("[%d] 《%s》", idx, shortTitle)
+		}
+	}
+	return out
+}
+
+func (a *App) resolveAnchorPreviews(ctx context.Context, anchorIDs []string) map[string]views.CitePreview {
+	if len(anchorIDs) == 0 || a.svc == nil || a.svc.Meta == nil {
+		return nil
+	}
+	titleByBook := make(map[string]string, len(a.m.library.Books))
+	for _, b := range a.m.library.Books {
+		titleByBook[b.ID] = b.Title
+	}
+	out := make(map[string]views.CitePreview, len(anchorIDs))
+	for _, aid := range anchorIDs {
+		aid = strings.TrimSpace(aid)
+		if aid == "" {
+			continue
+		}
+		if _, exists := out[aid]; exists {
+			continue
+		}
+		anc, err := a.svc.Meta.GetAnchor(ctx, aid)
+		if err != nil || anc == nil {
+			continue
+		}
+		secLabel := anc.SectionID
+		if anc.PageLabel != "" {
+			secLabel = "p." + anc.PageLabel
+		}
+		out[aid] = views.CitePreview{
+			BookID:       anc.BookID,
+			BookTitle:    orDefaultStr(titleByBook[anc.BookID], anc.BookID),
+			SectionTitle: secLabel,
+			Excerpt:      anc.Exact,
+			Status:       string(anc.Status),
 		}
 	}
 	return out
@@ -960,6 +1013,7 @@ func (a *App) selectWikiPage(slug string) {
 	}
 	wikiAnchorIDs = append(wikiAnchorIDs, wiki.ExtractAnchorIDs(pg.Body)...)
 	a.m.wiki.AnchorLabels = a.resolveAnchorLabels(context.Background(), wikiAnchorIDs)
+	a.m.wiki.CitePreviews = a.resolveAnchorPreviews(context.Background(), wikiAnchorIDs)
 	a.m.wiki.EditBody = pg.Body
 	a.m.wiki.Editing = false
 	a.m.wiki.Mode = "read"
@@ -1423,27 +1477,31 @@ func (a *App) loadReaderBookCore(bookID, sectionID, highlight, targetBlockID str
 			}
 		}
 	}
-	selected := -1
+	scrollIdx := -1
 	if targetIdx >= 0 {
-		selected = targetIdx
-	}
-	if selected < 0 && highlightIdx >= 0 {
-		selected = highlightIdx
-	}
-	if selected < 0 && resumeSeq >= 0 && resumeSeq < len(passages) {
-		selected = resumeSeq
-	}
-	if selected < 0 {
-		selected = 0
+		scrollIdx = targetIdx
+	} else if highlightIdx >= 0 {
+		scrollIdx = highlightIdx
+	} else if resumeSeq >= 0 && resumeSeq < len(passages) {
+		scrollIdx = resumeSeq
+	} else {
+		scrollIdx = 0
 		for i, meta := range metas {
 			if firstPageIndex(meta.Locations) > 0 {
-				selected = i
+				scrollIdx = i
 				break
 			}
 		}
 	}
-	if len(metas) == 0 {
-		selected = 0
+	if len(passages) == 0 {
+		scrollIdx = 0
+	}
+	// Leave passage unselected on calm normal opens; pre-select only for explicit jumps.
+	selected := -1
+	if targetIdx >= 0 {
+		selected = targetIdx
+	} else if highlightIdx >= 0 {
+		selected = highlightIdx
 	}
 
 	// Chapter footnotes with labels resolved from footnote references.
@@ -1508,7 +1566,7 @@ func (a *App) loadReaderBookCore(bookID, sectionID, highlight, targetBlockID str
 	if highlightTarget {
 		a.m.reader.TargetBlockID = strings.TrimSpace(targetBlockID)
 	}
-	a.m.reader.ScrollPassage = selected
+	a.m.reader.ScrollPassage = scrollIdx
 	a.m.reader.ScrollToPassage = len(passages) > 0
 	fnTargetIdx := -1
 	if strings.TrimSpace(targetBlockID) != "" {

@@ -529,8 +529,8 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 	}
 
 	v.Row().Grow(1).FillHeight().Children(func() {
-		// Left category rail (204px, hairline right border).
-		v.Column().Width(220).Shrink(0).Background(tok.Paper).PadX(14).PadY(14).Gap(2).FillHeight().Children(func() {
+		// Left category rail (220px, frosted glass rail).
+		v.Column().Width(220).Shrink(0).Background(tok.GlassSidebar).PadX(14).PadY(14).Gap(2).FillHeight().Children(func() {
 			drawnAdvHeader := false
 			for _, cat := range settingsCategories {
 				if cat.ProOnly && !drawnAdvHeader {
@@ -542,7 +542,7 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 				}
 				item := cat
 				active := st.Category == item.Key
-				bg, fg := gfx.RGBA(0, 0, 0, 0), tok.TextMuted
+				bg, fg := tok.Clear, tok.TextMuted
 				if active {
 					bg, fg = tok.AccentSoft, tok.AccentText
 				}

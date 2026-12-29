@@ -135,6 +135,19 @@ type LibraryViewState struct {
 	OCRPluginHint    string
 	OCRNeedsConfig   bool
 	OCR              *BookOCRState
+
+	// Apple Books × Vibrancy shelf polish state.
+	ActiveBookID   string
+	ScanOnlyFilter bool
+	FilterOpen     bool
+	hoverAnims     map[string]*coverHoverAnim
+}
+
+type coverHoverAnim struct {
+	wasHovered bool
+	startSec   float64
+	hasStart   bool
+	active     bool
 }
 
 // LibraryActions wires Library view interactions to the app controller.
@@ -208,7 +221,15 @@ func RenderLibrary(tok Tokens, st *LibraryViewState, act LibraryActions) {
 		st.shelfMenuID = ""
 	}
 	scoped := st.Books
-	if st.FocusActive {
+	if st.ScanOnlyFilter {
+		tmp := make([]BookCard, 0)
+		for _, b := range scoped {
+			if b.LowText {
+				tmp = append(tmp, b)
+			}
+		}
+		scoped = tmp
+	} else if st.FocusActive {
 		if len(st.FocusBookIDs) == 0 {
 			scoped = nil
 		} else {
@@ -226,373 +247,348 @@ func RenderLibrary(tok Tokens, st *LibraryViewState, act LibraryActions) {
 	}
 	filtered := SortBooks(filterBooks(scoped, st.Query), st.SortBy)
 
-	v.Column().Gap(16).PadX(28).PadY(20).Grow(1).Children(func() {
-		// Row 1: Single-library heading + book-level actions.
-		v.Row().Gap(10).Items(v.Center).Children(func() {
-			v.Text("书库").FontSize(20).Weight(gfx.WeightSemibold).Color(tok.Text)
-			if st.FocusActive {
-				Pill(fmt.Sprintf("%d / %d 本", len(scoped), len(st.Books)), tok.AccentSoft, tok.AccentText)
-			} else {
-				Pill(fmt.Sprintf("%d 本", len(st.Books)), tok.CardAlt, tok.TextMuted)
-			}
-			v.Spacer()
-			if len(st.UnmatchedWorks) > 0 {
-				if v.Button(fmt.Sprintf("延伸书单 (%d)", len(st.UnmatchedWorks))).Small().Ghost().Clicked() {
-					st.ShowUnmatched = true
-				}
-			}
-			if v.Button("导入电子书").Icon(IconUpload).Small().Primary().Clicked() && act.OnImport != nil {
-				act.OnImport()
-			}
-			v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(9).Pad(2).Gap(2).Children(func() {
-				if segBtn(tok, "书封网格", st.ViewMode == "shelf") && act.OnToggleView != nil {
-					act.OnToggleView("shelf")
-				}
-				if segBtn(tok, "列表", st.ViewMode == "list") && act.OnToggleView != nil {
-					act.OnToggleView("list")
-				}
-			})
-		})
-
-		// Row 2: Filter + Sort selector + drag-and-drop hint.
-		toolbar := v.Row().Background(tok.Paper).Border(1, tok.BorderSub).Radius(12).PadX(14).PadY(8).Gap(10).Items(v.Center).Shadow(gfx.ShadowXS)
-		toolbar = toolbar.Draw(func(d *v.DrawContext) {
-			if d == nil || d.Rect.Width <= 0 || d.Rect.Height <= 0 {
-				return
-			}
-			d.Canvas.Rounded(gfx.Rect{X: d.Rect.X + 1, Y: d.Rect.Y + 1, Width: d.Rect.Width - 2, Height: 1}, 0.5, tok.BorderSpec.WithAlpha(0.75))
-		})
-		toolbar.Children(func() {
-			v.Icon(IconSearch).Size(13, 13).Color(tok.TextFaint)
-			v.TextField(&st.Query, "", "筛选书名 / 作者 / 格式...").Width(220)
-			if strings.TrimSpace(st.Query) != "" {
-				if IconButton(tok, IconClose, "清空筛选").Clicked() {
-					st.Query = ""
-				}
-			}
-			v.Text("排序").FontSize(11.5).Color(tok.TextMuted)
-			if v.Select(&st.SortBy, librarySortKeys, librarySortLabel).Width(176).Changed() && act.OnSortChange != nil {
-				act.OnSortChange(st.SortBy)
-			}
-			v.Spacer()
-			dragFormats := st.SupportedFormats
-			if len(dragFormats) == 0 {
-				dragFormats = []string{"EPUB", "PDF", "Markdown", "TXT"}
-			}
-			v.Text("拖入 " + strings.Join(dragFormats, " / ")).FontSize(11.5).Color(tok.TextMuted).Shrink(1).Ellipsis()
-		})
-
-		ocrAct := BookOCRActions{
-			OnStart:       act.OnStartBookOCR,
-			OnAdopt:       act.OnAdoptBookOCR,
-			OnCancel:      act.OnCancelBookOCR,
-			OnKeep:        act.OnKeepBookOCR,
-			OnOpenPlugins: act.OnOpenOCRPlugins,
+	showFilters := st.FilterOpen || st.FocusActive || strings.TrimSpace(st.Query) != ""
+	var unorganizedIDs []string
+	for _, b := range st.Books {
+		if b.Sections > 0 && b.CardCount == 0 && !b.IndexOnly {
+			unorganizedIDs = append(unorganizedIDs, b.ID)
 		}
-		if st.OCR != nil && st.OCR.Active() {
-			RenderBookOCRPanel(tok, st.OCR, ocrAct)
-		}
+	}
 
-		renderLibraryOrganizeBanner(tok, st, act)
-
-		renderLibraryFocusBar(tok, st, scoped, act)
-
-		if len(filtered) == 0 {
-			emptyTitle := "空书架"
-			emptyMsg := "书库中还没有书籍，点击右上角「导入电子书」或将 EPUB / PDF / Markdown 拖入窗口。"
-			if st.FocusActive && len(st.Books) > 0 {
-				emptyTitle = "筛选范围内无书籍"
-				emptyMsg = "当前筛选没有匹配书籍，可点击上方「全部藏书」清除筛选或调整分类。"
-			} else if len(st.Books) > 0 {
-				emptyTitle = "无匹配书籍"
-				emptyMsg = "没有匹配当前筛选条件的书籍，请尝试清空或调整搜索关键词。"
-			}
-			EmptyState(tok, IconLibrary, emptyTitle, emptyMsg, func() {
-				if v.Button("导入电子书").Icon(IconUpload).Primary().Clicked() && act.OnImport != nil {
-					act.OnImport()
+	outerGap := float32(26)
+	outerPadY := float32(26)
+	if showFilters {
+		outerGap = 14
+		outerPadY = 16
+	}
+	v.Scroll().Grow(1).FillHeight().Children(func() {
+		v.Column().FillWidth().Items(v.Center).PadX(36).PadY(outerPadY).Children(func() {
+			v.Column().Gap(outerGap).MaxWidth(1160).FillWidth().Children(func() {
+				// Progressive-disclosure filter/sort strip + focus bar (hidden on calm default shelf).
+				if len(st.Books) > 0 && showFilters {
+					v.Row().Gap(10).Items(v.Center).Children(func() {
+						v.Row().Background(tok.GlassPill).Border(1, tok.Border).Radius(10).PadX(11).PadY(5).Gap(7).Items(v.Center).Width(240).Children(func() {
+							v.Icon(IconSearch).Size(13, 13).Color(tok.TextFaint)
+							v.TextField(&st.Query, "", "筛选书名 / 作者 / 格式...").Grow(1)
+							if strings.TrimSpace(st.Query) != "" {
+								if IconButton(tok, IconClose, "清空筛选").Clicked() {
+									st.Query = ""
+								}
+							}
+						})
+						if v.Select(&st.SortBy, librarySortKeys, librarySortLabel).Width(168).Changed() && act.OnSortChange != nil {
+							act.OnSortChange(st.SortBy)
+						}
+						v.Spacer()
+						dragFormats := st.SupportedFormats
+						if len(dragFormats) == 0 {
+							dragFormats = []string{"EPUB", "PDF", "Markdown", "TXT"}
+						}
+						v.Text("支持拖入 " + strings.Join(dragFormats, " / ")).FontSize(11.5).Color(tok.TextFaint).Shrink(1).Ellipsis()
+					})
 				}
-			})
-			renderBookModals(tok, st, act)
-			return
-		}
 
-		if st.ViewMode == "list" {
-			v.Scroll().Grow(1).Children(func() {
-				v.Column().Gap(6).Children(func() {
-					for i, b := range filtered {
-						book := b
-						cs := BookCoverStyleFor(book.ID)
-						covText := bookCoverageText(book)
-						v.Key("book-row:" + book.ID)
-						row := v.Row().Background(tok.Card).Border(1, tok.BorderSub).Radius(14).PadX(12).PadY(10).Gap(12).Items(v.Center).Hit(v.ID(), book.Title).Shadow(gfx.ShadowXS).
-							Transition().
-							Hover(v.Look{}.Background(tok.Elevated)).
-							Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.45)))
-						row.Children(func() {
-							badge := v.Row().Background(cs.Bg).Radius(6).PadX(8).PadY(5).Children(func() {
-								v.Text(strings.ToUpper(orDefault(book.Format, "MD"))).FontSize(10).Weight(gfx.WeightMedium).Color(cs.LineColor)
-							})
-							_ = badge
-							v.Column().Gap(2).Grow(1).Shrink(1).Width(0).Children(func() {
-								v.Row().Gap(6).Items(v.Center).Children(func() {
-									v.Text(FormatBookTitle(TruncateLabel(book.Title, 42))).FontSize(13).Bold().Color(tok.Text).Shrink(1).Ellipsis()
-									if book.LowText {
-										Pill("文字过少", tok.WarnBg, tok.WarnFg)
+				ocrAct := BookOCRActions{
+					OnStart:       act.OnStartBookOCR,
+					OnAdopt:       act.OnAdoptBookOCR,
+					OnCancel:      act.OnCancelBookOCR,
+					OnKeep:        act.OnKeepBookOCR,
+					OnOpenPlugins: act.OnOpenOCRPlugins,
+				}
+				if st.OCR != nil && st.OCR.Active() {
+					RenderBookOCRPanel(tok, st.OCR, ocrAct)
+				}
+
+				renderLibraryOrganizeBanner(tok, st, act)
+
+				if len(st.Books) > 0 && showFilters {
+					renderLibraryFocusBar(tok, st, scoped, act)
+				}
+
+				if len(filtered) == 0 {
+					emptyTitle := "书库还是空的"
+					emptyMsg := "将 EPUB / PDF / Markdown / TXT 文件拖入窗口，或点击下方按钮离线导入你的第一本书。"
+					if st.ScanOnlyFilter {
+						emptyTitle = "没有待识别扫描件"
+						emptyMsg = "当前书库中的所有书籍均已提取足够文字。"
+					} else if st.FocusActive && len(st.Books) > 0 {
+						emptyTitle = "筛选范围内无书籍"
+						emptyMsg = "当前筛选没有匹配书籍，可点击顶部范围胶囊清除筛选或调整分类。"
+					} else if len(st.Books) > 0 {
+						emptyTitle = "无匹配书籍"
+						emptyMsg = "没有匹配当前筛选条件的书籍，请尝试清空或调整搜索关键词。"
+					}
+					v.Column().FillWidth().MinHeight(380).Children(func() {
+						EmptyState(tok, IconLibrary, emptyTitle, emptyMsg, func() {
+							if v.Button("导入电子书").Icon(IconUpload).Primary().Clicked() && act.OnImport != nil {
+								act.OnImport()
+							}
+						})
+					})
+					renderBookModals(tok, st, act)
+					return
+				}
+
+				// "正在精读" featured 3D showcase stage (shown whenever at least 1 book is visible).
+				cur := filtered[0]
+				curIdx := 0
+				if strings.TrimSpace(st.ActiveBookID) != "" {
+					for fi, fb := range filtered {
+						if fb.ID == st.ActiveBookID {
+							cur = fb
+							curIdx = fi
+							break
+						}
+					}
+				}
+				if st.ViewMode == "shelf" {
+					renderLibraryFeaturedStage(tok, st, cur, curIdx, act)
+				}
+
+				// Section heading matching Apple Books cadence, with quiet inline utilities.
+				v.Row().Items(v.Center).Gap(10).Children(func() {
+					v.Text(fmt.Sprintf("藏书 (%d)", len(filtered))).FontSize(17).Weight(gfx.WeightSemibold).Color(tok.Text)
+					v.Spacer()
+					if len(st.UnmatchedWorks) > 0 {
+						if v.Button(fmt.Sprintf("延伸书单 (%d)", len(st.UnmatchedWorks))).XSmall().Ghost().Clicked() {
+							st.ShowUnmatched = true
+						}
+					}
+					if st.HasModels && !st.Building && len(unorganizedIDs) > 0 {
+						if v.Button("AI 整理未处理书籍").Icon(IconSparkles).XSmall().Ghost().Clicked() {
+							openOrganizeModal(st, unorganizedIDs, fmt.Sprintf("%d 本未整理书籍", len(unorganizedIDs)))
+						}
+					}
+				})
+
+				if st.ViewMode == "list" {
+					v.Column().Gap(4).Background(tok.GlassCard).Border(1, tok.Border).Radius(tok.RadiusCard).PadY(4).Children(func() {
+						for i, b := range filtered {
+							book := b
+							cs := BookCoverStyleByIndex(book.ID, i)
+							covText := bookCoverageText(book)
+							v.Key("book-row:" + book.ID)
+							row := v.Row().Radius(10).PadX(16).PadY(11).Gap(12).Items(v.Center).Hit(v.ID(), book.Title)
+							row = Interactive(tok, row)
+							row.Children(func() {
+								v.Row().Size(28, 38).Radius(4).Shrink(0).Draw(func(dc *v.DrawContext) {
+									if dc == nil {
+										return
 									}
-									if sugLabel := bookSuggestionBadgeLabel(book); sugLabel != "" {
-										v.Key("list-sug:" + book.ID)
-										sugChip := v.Row().Background(tok.WarnBg).Radius(999).PadX(8).PadY(2).Items(v.Center).
-											Hit(v.ID(), sugLabel).
-											Tooltip("点击查看并采纳或忽略 AI 建议").
-											Children(func() {
-												v.Text(sugLabel).FontSize(10.5).Bold().Color(tok.WarnFg)
-											})
-										if sugChip.Clicked() && act.OnSelectBook != nil {
-											act.OnSelectBook(book.ID)
-										}
-									}
+									drawMiniHardcover(tok, dc.Canvas, dc.Rect, cs)
 								})
-								meta := TruncateLabel(orDefault(book.Author, "未知作者"), 28) + " · " + fmt.Sprintf("%d 章节 · %s", book.Sections, covText)
-								if book.NeedsReviewCount > 0 {
-									meta += fmt.Sprintf(" · 待复核 %d", book.NeedsReviewCount)
-								}
-								if !book.CreatedAt.IsZero() {
-									meta += " · 导入 " + book.CreatedAt.Format("2006-01-02")
-								}
-								v.Text(meta).FontSize(11).Color(tok.TextMuted).Ellipsis()
-							})
-							if book.LowText {
-								if st.OCRNeedsConfig {
-									if v.Button("待配置 · 前往配置").XSmall().Outline().Clicked() && act.OnOpenOCRPlugins != nil {
+								v.Column().Gap(2).Grow(1).Shrink(1).Width(0).Children(func() {
+									v.Row().Gap(6).Items(v.Center).Children(func() {
+										v.Text(FormatBookTitle(TruncateLabel(book.Title, 42))).FontSize(13.5).Weight(gfx.WeightSemibold).Color(tok.Text).Shrink(1).Ellipsis()
+										if book.LowText {
+											Pill("扫描件 · 可升级识别", tok.WarnBg, tok.WarnFg)
+										}
+										if sugLabel := bookSuggestionBadgeLabel(book); sugLabel != "" {
+											v.Key("list-sug:" + book.ID)
+											sugChip := v.Row().Background(tok.WarnBg).Radius(999).PadX(8).PadY(2).Items(v.Center).
+												Hit(v.ID(), sugLabel).
+												Tooltip("点击查看并采纳或忽略 AI 建议").
+												Children(func() {
+													v.Text(sugLabel).FontSize(10.5).Weight(gfx.WeightMedium).Color(tok.WarnFg)
+												})
+											if sugChip.Clicked() && act.OnSelectBook != nil {
+												act.OnSelectBook(book.ID)
+											}
+										}
+									})
+									meta := TruncateLabel(orDefault(book.Author, "未知作者"), 28) + " · " + fmt.Sprintf("%d 章节 · %s", book.Sections, covText)
+									if book.NeedsReviewCount > 0 {
+										meta += fmt.Sprintf(" · 待复核 %d", book.NeedsReviewCount)
+									}
+									if !book.CreatedAt.IsZero() {
+										meta += " · 导入 " + book.CreatedAt.Format("2006-01-02")
+									}
+									v.Text(meta).FontSize(11.5).Color(tok.TextMuted).Ellipsis()
+								})
+								if book.LowText {
+									if st.OCRNeedsConfig {
+										if v.Button("待配置").XSmall().Outline().Clicked() && act.OnOpenOCRPlugins != nil {
+											act.OnOpenOCRPlugins()
+										}
+									} else if strings.TrimSpace(st.OCRPluginName) != "" {
+										if v.Button("升级识别").XSmall().Outline().Clicked() && act.OnStartBookOCR != nil {
+											act.OnStartBookOCR(book.ID)
+										}
+									} else if v.Button("安装识别插件").XSmall().Outline().Clicked() && act.OnOpenOCRPlugins != nil {
 										act.OnOpenOCRPlugins()
 									}
-								} else if strings.TrimSpace(st.OCRPluginName) != "" {
-									if v.Button("重新识别文字").XSmall().Outline().Clicked() && act.OnStartBookOCR != nil {
-										act.OnStartBookOCR(book.ID)
-									}
-								} else if v.Button("安装识别插件").XSmall().Outline().Clicked() && act.OnOpenOCRPlugins != nil {
-									act.OnOpenOCRPlugins()
 								}
-							}
-							if v.Button("精读").Small().Secondary().Clicked() && act.OnReadBook != nil {
+								v.Text(strings.ToUpper(orDefault(book.Format, "MD"))).FontSize(11).Mono().Color(tok.TextFaint)
+								if v.Button("精读").XSmall().Secondary().Clicked() && act.OnReadBook != nil {
+									act.OnReadBook(book.ID)
+								}
+								if v.Button("导图").XSmall().Ghost().Clicked() && act.OnOpenMindmap != nil {
+									act.OnOpenMindmap(book.ID)
+								}
+								v.Key("list-edit:" + strconv.Itoa(i))
+								if v.Button("编辑").XSmall().Ghost().Clicked() && act.OnSelectBook != nil {
+									act.OnSelectBook(book.ID)
+								}
+								v.Key("list-more:" + book.ID)
+								moreBtn := IconButton(tok, IconMore, "更多操作")
+								if moreBtn.Clicked() {
+									if st.bookMenuOpen && st.bookMenuID == book.ID {
+										st.bookMenuOpen = false
+										st.bookMenuID = ""
+									} else {
+										st.bookMenuID = book.ID
+										st.bookMenuOpen = true
+									}
+								}
+								if st.bookMenuID == book.ID {
+									v.Menu(moreBtn, &st.bookMenuOpen, func(menu *v.MenuItems) {
+										renderBookActionMenu(menu, st, book, act)
+									})
+								}
+							})
+							if row.Clicked() && act.OnReadBook != nil {
 								act.OnReadBook(book.ID)
 							}
-							if v.Button("导图").Small().Ghost().Clicked() && act.OnOpenMindmap != nil {
-								act.OnOpenMindmap(book.ID)
-							}
-							v.Key("list-edit:" + strconv.Itoa(i))
-							if v.Button("编辑").Small().Outline().Clicked() && act.OnSelectBook != nil {
-								act.OnSelectBook(book.ID)
-							}
-							if v.Button("提问").Small().Ghost().Clicked() && act.OnAskBook != nil {
-								act.OnAskBook(book.ID)
-							}
-							v.Key("list-more:" + book.ID)
-							moreBtn := IconButton(tok, IconMore, "更多操作")
-							if moreBtn.Clicked() {
-								if st.bookMenuOpen && st.bookMenuID == book.ID {
-									st.bookMenuOpen = false
-									st.bookMenuID = ""
-								} else {
-									st.bookMenuID = book.ID
-									st.bookMenuOpen = true
-								}
-							}
-							if st.bookMenuID == book.ID {
-								v.Menu(moreBtn, &st.bookMenuOpen, func(menu *v.MenuItems) {
-									renderBookActionMenu(menu, st, book, act)
-								})
-							}
-						})
-						v.ContextMenu(row, func(menu *v.MenuItems) {
-							renderBookActionMenu(menu, st, book, act)
-						})
-					}
-				})
-			})
-			renderBookModals(tok, st, act)
-			return
-		}
-
-		// "正在精读" spotlight: a compact 3D hardcover with progress and the next
-		// three actions, sized to leave the shelf grid visible above the fold.
-		if len(filtered) >= 4 {
-			cur := filtered[0]
-			cs := BookCoverStyleByIndex(cur.ID, 0)
-			stage := PaperSurface(tok, v.Row().PadX(20).PadY(14).Gap(22).Items(v.Center), tok.RadiusStage)
-			stage.Children(func() {
-				cover := v.Column().Width(96).Height(136).Shrink(0).Background(cs.Bg).Radius(8).
-					PadSides(9, 12, 12, 24).PadY(12).Gap(4).Hit(v.ID(), "打开正在精读："+cur.Title)
-				cover = cover.Transition().Hover(v.Look{}.Background(cs.Bg)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.55)))
-				cover.Children(func() {
-					v.Text("ARDEA · 精装").FontSize(7).Weight(gfx.WeightMedium).Color(cs.AuthorColor.WithAlpha(0.72)).Shrink(0)
-					v.Wrap(TruncateLabel(cur.Title, 14)).FontSize(12).Weight(gfx.WeightSemibold).Color(cs.TitleColor).LineHeight(15)
-					v.Text(TruncateLabel(orDefault(cur.Author, "未知作者"), 12)).FontSize(8.5).Color(cs.AuthorColor)
-					v.Spacer()
-					v.Row().Items(v.Center).Children(func() {
-						v.Row().Background(cs.PillBg).Radius(3).PadX(4).PadY(1).Children(func() {
-							v.Text(strings.ToUpper(orDefault(cur.Format, "BOOK"))).FontSize(7.5).Weight(gfx.WeightMedium).Color(cs.PillFg)
-						})
-						v.Spacer()
-						v.Text(fmt.Sprintf("%d 章", cur.Sections)).FontSize(8).Color(cs.AuthorColor)
+							v.ContextMenu(row, func(menu *v.MenuItems) {
+								renderBookActionMenu(menu, st, book, act)
+							})
+						}
 					})
-				})
-				cover.DrawOver(func(dc *v.DrawContext) {
-					drawBookCoverDepth(tok, dc, cs, dc.State.Hovered)
-					drawBookArtwork(dc.Canvas, gfx.Rect{X: dc.Rect.X + 18, Y: dc.Rect.Y + 50, Width: dc.Rect.Width - 28, Height: dc.Rect.Height - 64}, cs.ArtworkKind, cs.LineColor.WithAlpha(0.42))
-				})
-				if cover.Clicked() && act.OnReadBook != nil {
-					act.OnReadBook(cur.ID)
+					renderBookModals(tok, st, act)
+					return
 				}
 
-				v.Column().Grow(1).Shrink(1).Gap(5).Children(func() {
-					v.Row().Gap(6).Items(v.Center).Children(func() {
-						Pill("正在精读", tok.AccentSoft, tok.AccentText)
-						if cur.LowText {
-							Pill("扫描件", tok.AmberSoft, tok.Amber)
-						}
-						v.Text(TruncateLabel(orDefault(cur.Author, "未知作者"), 22) + "  ·  " + orDefault(strings.ToUpper(cur.Format), "BOOK")).FontSize(11.5).Color(tok.TextMuted).Shrink(1).Ellipsis()
-					})
-					v.Wrap(TruncateLabel(cur.Title, 46)).FontSize(20).Weight(gfx.WeightSemibold).Color(tok.Text).LineHeight(25)
-					pct := 0
-					if cur.Sections > 0 {
-						pct = int(float32(cur.CardCount) / float32(cur.Sections) * 100)
-						if pct > 100 {
-							pct = 100
-						}
-					}
-					v.Row().Items(v.Center).Gap(10).Children(func() {
-						v.Row().Width(160).Height(4).Radius(2).Background(tok.CardAlt).Draw(func(d *v.DrawContext) {
-							if d == nil || d.Rect.Width <= 0 {
-								return
+				// De-boxed Apple Books 3D hardcover grid (generous breathing room, zero outer card box).
+				v.Grid(176).Gap(30).Children(func() {
+					for i, b := range filtered {
+						book := b
+						cs := BookCoverStyleByIndex(book.ID, i)
+						pctFrac := float32(0)
+						if book.Sections > 0 {
+							pctFrac = float32(book.CardCount) / float32(book.Sections)
+							if pctFrac > 1 {
+								pctFrac = 1
 							}
-							w := d.Rect.Width * float32(pct) / 100
-							if w > 0 {
-								d.Canvas.Rounded(gfx.Rect{X: d.Rect.X, Y: d.Rect.Y, Width: w, Height: d.Rect.Height}, 2, tok.Accent)
+							if pctFrac < 0 {
+								pctFrac = 0
 							}
-						})
-						v.Text(fmt.Sprintf("%d%% 已整理 · %d/%d 章", pct, cur.CardCount, cur.Sections)).FontSize(11).Color(tok.TextFaint)
-					})
-					v.Row().Gap(6).Items(v.Center).Children(func() {
-						if v.Button("继续精读").XSmall().Primary().Clicked() && act.OnReadBook != nil {
-							act.OnReadBook(cur.ID)
 						}
-						if v.Button("单书导图").XSmall().Outline().Clicked() && act.OnOpenMindmap != nil {
-							act.OnOpenMindmap(cur.ID)
-						}
-						if v.Button("向本书提问").XSmall().Ghost().Clicked() && act.OnAskBook != nil {
-							act.OnAskBook(cur.ID)
-						}
-					})
-				})
-			})
-		}
-
-		v.Scroll().Grow(1).Children(func() {
-			v.Grid(188).Gap(20).Children(func() {
-				for i, b := range filtered {
-					book := b
-					cs := BookCoverStyleByIndex(book.ID, i)
-					covText := bookCoverageText(book)
-					pctFrac := float32(0)
-					if book.Sections > 0 {
-						pctFrac = float32(book.CardCount) / float32(book.Sections)
-						if pctFrac > 1 {
-							pctFrac = 1
-						}
-						if pctFrac < 0 {
-							pctFrac = 0
-						}
-					}
-					sugLabel := bookSuggestionBadgeLabel(book)
-					sugClicked := false
-					v.Key("book:" + book.ID)
-					card := v.Column().Background(tok.Card).Border(1, tok.Border).Radius(tok.RadiusCard).Pad(12).Gap(10).Shadow(gfx.ShadowSM)
-					card = card.Draw(func(d *v.DrawContext) {
-						if d == nil || d.Rect.Width <= 4 {
-							return
-						}
-						d.Canvas.Rounded(gfx.Rect{X: d.Rect.X + 8, Y: d.Rect.Y + 1, Width: d.Rect.Width - 16, Height: 1}, 0.5, tok.BorderSpec.WithAlpha(0.7))
-					})
-					card.Children(func() {
-						// Portrait 3D hardcover: spine, page-edge stripes, gloss and hover sheen are painted
-						// in DrawOver so the hit target stays the real book title used by tests and a11y.
-						cover := v.Column().Background(cs.Bg).Radius(8).PadSides(10, 12, 12, 24).PadY(14).Gap(5).Height(208).Hit(v.ID(), book.Title)
-						cover = cover.Transition().
-							Hover(v.Look{}.Background(cs.Bg)).
-							Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.55)))
-						cover.Children(func() {
-							v.Text("ARDEA · 精装").FontSize(8).Weight(gfx.WeightMedium).Color(cs.AuthorColor.WithAlpha(0.72)).Shrink(0)
-							if book.LowText || sugLabel != "" {
-								v.Flow().Gap(4).Children(func() {
+						sugLabel := bookSuggestionBadgeLabel(book)
+						sugClicked := false
+						ocrClicked := false
+						v.Key("book:" + book.ID)
+						tile := v.Column().Gap(10).Items(v.Center).HitWith(v.ID(), "", gfx.HitOptions{Presentational: true})
+						tile.Children(func() {
+							// 146x210 micro-3D hardcover cover (lifts subtly on hover via Pose).
+							pose := gfx.Pose{}
+							if anim := st.hoverAnims[book.ID]; anim != nil && anim.wasHovered {
+								pose = gfx.Pose{Offset: gfx.Point{Y: -6}, Scale: 1.015}
+							}
+							cover := v.Column().Width(146).Height(210).Shrink(0).Radius(8).
+								PadSides(16, 17, 14, 21).Gap(6).Hit(v.ID(), book.Title).
+								Background(cs.Bg).Shadow(gfx.ShadowMD).
+								TransitionWith(MotionCover).
+								Hover(v.Look{}.Shadow(gfx.ShadowLG)).
+								Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.55))).
+								Pose(pose, MotionCover)
+							// Background diagonal hardcover gradient + spine crease + vertical page edge.
+							cover.Draw(func(dc *v.DrawContext) {
+								drawBookCoverBase(dc.Canvas, dc.Rect, cs)
+							})
+							cover.DrawOver(func(dc *v.DrawContext) {
+								anim := st.ensureHoverAnim(book.ID)
+								drawBookCoverDepth(tok, dc, cs, dc.State.Hovered, anim)
+								drawBookArtwork(dc.Canvas, gfx.Rect{X: dc.Rect.X + 24, Y: dc.Rect.Y + 86, Width: dc.Rect.Width - 42, Height: dc.Rect.Height - 108}, cs.ArtworkKind, cs.LineColor.WithAlpha(0.36))
+							})
+							cover.Children(func() {
+								v.Row().Items(v.Center).Gap(4).Children(func() {
+									v.Text(strings.ToUpper(orDefault(book.Format, "BOOK"))).FontSize(8.5).Mono().Color(cs.AuthorColor.WithAlpha(0.76)).Shrink(0)
+									v.Spacer()
 									if book.LowText {
-										v.Row().Background(gfx.RGBA(0, 0, 0, 0.24)).Radius(999).PadX(7).PadY(2).Hit(v.ID(), "扫描件提示").Tooltip("扫描件文字较少，可打开卡片下方按钮升级识别").Children(func() {
-											v.Text("扫描件").FontSize(9.5).Weight(gfx.WeightMedium).Color(cs.TitleColor)
-										})
-									}
-									if sugLabel != "" {
-										v.Key("book-sug:" + book.ID)
-										sugChip := v.Row().Background(gfx.RGBA(0, 0, 0, 0.24)).Radius(999).PadX(7).PadY(2).Items(v.Center).
-											Hit(v.ID(), sugLabel).
-											Tooltip("点击查看并采纳或忽略 AI 建议").
+										v.Key("ocr-pill:" + book.ID)
+										pillLbl := "扫描件 · 可升级识别"
+										ocrPill := v.Row().Background(tok.CoverBadgeBg).Radius(999).PadX(6).PadY(2).
+											Hit(v.ID(), pillLbl).Tooltip("点击预览并升级文字识别").
 											Children(func() {
-												v.Text(sugLabel).FontSize(9.5).Weight(gfx.WeightMedium).Color(cs.TitleColor)
+												v.Text("扫描件").FontSize(9).Weight(gfx.WeightSemibold).Color(tok.CoverBadgeFg)
 											})
-										if sugChip.Clicked() {
-											sugClicked = true
-											if act.OnSelectBook != nil {
-												act.OnSelectBook(book.ID)
+										if ocrPill.Clicked() {
+											ocrClicked = true
+											if st.OCRNeedsConfig || strings.TrimSpace(st.OCRPluginName) == "" {
+												if act.OnOpenOCRPlugins != nil {
+													act.OnOpenOCRPlugins()
+												}
+											} else if act.OnStartBookOCR != nil {
+												act.OnStartBookOCR(book.ID)
 											}
 										}
 									}
 								})
-							}
-							v.Wrap(TruncateLabel(book.Title, 22)).FontSize(14.5).Weight(gfx.WeightSemibold).Color(cs.TitleColor).LineHeight(19)
-							v.Text(TruncateLabel(orDefault(book.Author, "未知作者"), 18)).FontSize(10.5).Color(cs.AuthorColor)
-							v.Spacer()
-							v.Row().Items(v.Center).Children(func() {
-								v.Row().Background(cs.PillBg).Radius(4).PadX(6).PadY(2).Children(func() {
-									v.Text(strings.ToUpper(orDefault(book.Format, "BOOK"))).FontSize(9.5).Weight(gfx.WeightMedium).Color(cs.PillFg)
-								})
-								v.Spacer()
-								v.Text(fmt.Sprintf("%d 章", book.Sections)).FontSize(10).Color(cs.AuthorColor)
-							})
-						})
-						cover.DrawOver(func(dc *v.DrawContext) {
-							drawBookCoverDepth(tok, dc, cs, dc.State.Hovered)
-							drawBookArtwork(dc.Canvas, gfx.Rect{X: dc.Rect.X + 24, Y: dc.Rect.Y + 70, Width: dc.Rect.Width - 36, Height: dc.Rect.Height - 92}, cs.ArtworkKind, cs.LineColor.WithAlpha(0.42))
-						})
-						if cover.Clicked() && !sugClicked && act.OnReadBook != nil {
-							act.OnReadBook(book.ID)
-						}
-						v.ContextMenu(cover, func(menu *v.MenuItems) {
-							renderBookActionMenu(menu, st, book, act)
-						})
-
-						v.Column().Gap(6).Children(func() {
-							sub := covText
-							if book.NeedsReviewCount > 0 {
-								sub += fmt.Sprintf(" · 待复核 %d", book.NeedsReviewCount)
-							}
-							if !book.CreatedAt.IsZero() {
-								sub += " · " + book.CreatedAt.Format("01-02")
-							}
-							if len(book.Tags) > 0 {
-								sub += " · " + TruncateLabel(book.Tags[0], 10)
-							}
-							v.Text(sub).FontSize(11).Color(tok.TextMuted).Ellipsis()
-							v.Row().Gap(4).Items(v.Center).Children(func() {
-								v.KeyInt(i)
-								editBtn := v.Button("编辑").XSmall()
-								if st.ClassBookID == book.ID {
-									editBtn = editBtn.Secondary()
-								} else {
-									editBtn = editBtn.Outline()
+								if sugLabel != "" {
+									v.Key("book-sug:" + book.ID)
+									sugChip := v.Row().Background(tok.CoverScrim).Radius(999).PadX(7).PadY(2).Items(v.Center).
+										Hit(v.ID(), sugLabel).
+										Tooltip("点击查看并采纳或忽略 AI 建议").
+										Children(func() {
+											v.Text(sugLabel).FontSize(9).Weight(gfx.WeightMedium).Color(cs.TitleColor)
+										})
+									if sugChip.Clicked() {
+										sugClicked = true
+										if act.OnSelectBook != nil {
+											act.OnSelectBook(book.ID)
+										}
+									}
 								}
-								if editBtn.Grow(1).Clicked() && act.OnSelectBook != nil {
+								SerifText(tok, TruncateLabel(book.Title, 20), 14.5, 19.5, gfx.WeightBold, cs.TitleColor, 3)
+								v.Text(TruncateLabel(orDefault(book.Author, "未知作者"), 16)).FontSize(10.5).Color(cs.AuthorColor).Ellipsis()
+								v.Spacer()
+								v.Row().Items(v.Center).Children(func() {
+									v.Text(fmt.Sprintf("%d 章", book.Sections)).FontSize(9.5).Mono().Color(cs.AuthorColor.WithAlpha(0.75))
+									v.Spacer()
+									if book.CardCount > 0 {
+										v.Text(fmt.Sprintf("%d%%", int(pctFrac*100))).FontSize(9.5).Mono().Color(cs.AuthorColor.WithAlpha(0.75))
+									}
+								})
+							})
+							if cover.Clicked() && !sugClicked && !ocrClicked && act.OnReadBook != nil {
+								st.SelectedBookID = book.ID
+								act.OnReadBook(book.ID)
+							}
+							v.ContextMenu(cover, func(menu *v.MenuItems) {
+								renderBookActionMenu(menu, st, book, act)
+							})
+
+							// Centered Apple Books title + author + subtle status.
+							v.Column().Gap(2).Items(v.Center).FillWidth().Children(func() {
+								v.Text(TruncateLabel(book.Title, 18)).FontSize(13.5).Weight(gfx.WeightSemibold).Color(tok.Text).TextCenter().Ellipsis()
+								v.Text(TruncateLabel(orDefault(book.Author, "未知作者"), 18)).FontSize(12).Color(tok.TextMuted).TextCenter().Ellipsis()
+								if book.CardCount == 0 {
+									v.Text(bookCoverageText(book)).FontSize(10.5).Color(tok.TextFaint)
+								} else if pctFrac > 0 {
+									v.Row().Width(72).Height(3).Radius(2).Background(tok.BorderSub).MarginTop(3).Draw(func(dc *v.DrawContext) {
+										if dc == nil || pctFrac <= 0 {
+											return
+										}
+										dc.Canvas.Rounded(gfx.Rect{X: dc.Rect.X, Y: dc.Rect.Y, Width: dc.Rect.Width * pctFrac, Height: dc.Rect.Height}, 1.5, tok.Accent)
+									})
+								}
+							})
+
+							// Hover/focus-revealed micro actions keep the shelf completely serene at rest.
+							quickRow := v.Row().Gap(4).Items(v.Center).Opacity(0).
+								StateFrom(tile).
+								TransitionWith(MotionMicro).
+								Hover(v.Look{}.Opacity(1)).
+								Focus(v.Look{}.Opacity(1))
+							quickRow.Children(func() {
+								v.KeyInt(i)
+								if v.Button("编辑").XSmall().Ghost().Clicked() && act.OnSelectBook != nil {
 									act.OnSelectBook(book.ID)
 								}
-								if v.Button("提问").XSmall().Outline().Grow(1).Clicked() && act.OnAskBook != nil {
+								if v.Button("导图").XSmall().Ghost().Clicked() && act.OnOpenMindmap != nil {
+									act.OnOpenMindmap(book.ID)
+								}
+								if v.Button("提问").XSmall().Ghost().Clicked() && act.OnAskBook != nil {
 									act.OnAskBook(book.ID)
 								}
 								v.Key("card-more:" + book.ID)
@@ -612,97 +608,210 @@ func RenderLibrary(tok Tokens, st *LibraryViewState, act LibraryActions) {
 									})
 								}
 							})
-							if book.LowText {
-								if st.OCRNeedsConfig {
-									if v.Button("待配置 · 前往配置").XSmall().Outline().Grow(1).Clicked() && act.OnOpenOCRPlugins != nil {
-										act.OnOpenOCRPlugins()
-									}
-								} else if strings.TrimSpace(st.OCRPluginName) != "" {
-									if v.Button("重新识别文字").XSmall().Outline().Grow(1).Clicked() && act.OnStartBookOCR != nil {
-										act.OnStartBookOCR(book.ID)
-									}
-								} else if v.Button("安装识别插件").XSmall().Outline().Grow(1).Clicked() && act.OnOpenOCRPlugins != nil {
-									act.OnOpenOCRPlugins()
-								}
-								if !st.OCRNeedsConfig && strings.TrimSpace(st.OCRPluginHint) != "" {
-									v.Text(TruncateLabel(st.OCRPluginHint, 32)).FontSize(10.5).Color(tok.TextMuted).Ellipsis()
-								}
-							}
-							// Subtle 3px reading progress bar.
-							track := v.Row().Height(3).FillWidth().Background(tok.BorderSub).Radius(2).Draw(func(dc *v.DrawContext) {
-								if dc == nil || pctFrac <= 0 {
-									return
-								}
-								fillRect := gfx.Rect{X: dc.Rect.X, Y: dc.Rect.Y, Width: dc.Rect.Width * pctFrac, Height: dc.Rect.Height}
-								dc.Canvas.Rounded(fillRect, 1.5, tok.Accent)
-							})
-							_ = track
 						})
-					})
-				}
+					}
+				})
+				renderBookModals(tok, st, act)
 			})
 		})
-		renderBookModals(tok, st, act)
 	})
 }
 
-// drawBookCoverDepth paints the spine, page edge, gloss and hover sheen that
-// turn a flat editorial cover into a small hardcover lying on the shelf.
-func drawBookCoverDepth(tok Tokens, dc *v.DrawContext, cs BookCoverStyle, hovered bool) {
+func (st *LibraryViewState) ensureHoverAnim(bookID string) *coverHoverAnim {
+	if st.hoverAnims == nil {
+		st.hoverAnims = make(map[string]*coverHoverAnim)
+	}
+	a := st.hoverAnims[bookID]
+	if a == nil {
+		a = &coverHoverAnim{}
+		st.hoverAnims[bookID] = a
+	}
+	return a
+}
+
+func renderLibraryFeaturedStage(tok Tokens, st *LibraryViewState, cur BookCard, curIdx int, act LibraryActions) {
+	cs := BookCoverStyleByIndex(cur.ID, curIdx)
+	stage := GlassSurface(tok, v.Row().PadX(34).PadY(26).Gap(34).Items(v.Center), tok.GlassCard, tok.RadiusStage)
+	stage.Children(func() {
+		cover := v.Column().Width(154).Height(220).Shrink(0).Radius(8).
+			PadSides(18, 19, 16, 22).Gap(6).Hit(v.ID(), "打开正在精读："+cur.Title).
+			Background(cs.Bg).Shadow(gfx.ShadowMD).
+			TransitionWith(MotionCover).
+			Hover(v.Look{}.Shadow(gfx.ShadowLG)).
+			Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.55)))
+		cover.Draw(func(dc *v.DrawContext) {
+			drawBookCoverBase(dc.Canvas, dc.Rect, cs)
+		})
+		cover.DrawOver(func(dc *v.DrawContext) {
+			anim := st.ensureHoverAnim("stage:" + cur.ID)
+			drawBookCoverDepth(tok, dc, cs, dc.State.Hovered, anim)
+			drawBookArtwork(dc.Canvas, gfx.Rect{X: dc.Rect.X + 24, Y: dc.Rect.Y + 94, Width: dc.Rect.Width - 42, Height: dc.Rect.Height - 118}, cs.ArtworkKind, cs.LineColor.WithAlpha(0.36))
+		})
+		cover.Children(func() {
+			v.Text(strings.ToUpper(orDefault(cur.Format, "BOOK"))).FontSize(8.5).Mono().Color(cs.AuthorColor.WithAlpha(0.76)).Shrink(0)
+			SerifText(tok, TruncateLabel(cur.Title, 18), 15.5, 21, gfx.WeightBold, cs.TitleColor, 3)
+			v.Text(TruncateLabel(orDefault(cur.Author, "未知作者"), 14)).FontSize(10.5).Color(cs.AuthorColor).Ellipsis()
+			v.Spacer()
+			v.Text(fmt.Sprintf("%d 章", cur.Sections)).FontSize(9.5).Mono().Color(cs.AuthorColor.WithAlpha(0.75))
+		})
+		if cover.Clicked() && act.OnReadBook != nil {
+			act.OnReadBook(cur.ID)
+		}
+
+		v.Column().Grow(1).Shrink(1).Gap(10).Children(func() {
+			v.Row().Gap(8).Items(v.Center).Children(func() {
+				v.Text("正在精读").FontSize(11.5).Weight(gfx.WeightSemibold).Color(tok.AccentText)
+				if cur.LowText {
+					Pill("扫描件 · 可升级识别", tok.WarnBg, tok.WarnFg)
+				}
+			})
+			v.Column().Gap(4).Children(func() {
+				SerifText(tok, TruncateLabel(cur.Title, 44), 25, 32, gfx.WeightBold, tok.Text, 2)
+				v.Text(TruncateLabel(orDefault(cur.Author, "未知作者"), 28) + " · " + orDefault(strings.ToUpper(cur.Format), "BOOK")).FontSize(13.5).Color(tok.TextMuted).Ellipsis()
+			})
+			pct := 0
+			if cur.Sections > 0 {
+				pct = int(float32(cur.CardCount) / float32(cur.Sections) * 100)
+				if pct > 100 {
+					pct = 100
+				}
+			}
+			covText := bookCoverageText(cur)
+			v.Row().Items(v.Center).Gap(12).Children(func() {
+				v.Row().Width(200).Height(3).Radius(2).Background(tok.Border).Draw(func(d *v.DrawContext) {
+					if d == nil || d.Rect.Width <= 0 || pct <= 0 {
+						return
+					}
+					w := d.Rect.Width * float32(pct) / 100
+					d.Canvas.Rounded(gfx.Rect{X: d.Rect.X, Y: d.Rect.Y, Width: w, Height: d.Rect.Height}, 1.5, tok.Accent)
+				})
+				if cur.CardCount == 0 {
+					v.Text(covText).FontSize(11.5).Color(tok.TextFaint)
+				} else {
+					v.Text(fmt.Sprintf("%d%% · %s", pct, covText)).FontSize(11.5).Mono().Color(tok.TextFaint)
+				}
+			})
+			v.Row().Gap(10).PadTop(2).Items(v.Center).Children(func() {
+				if v.Button("继续精读").Small().Primary().Clicked() && act.OnReadBook != nil {
+					act.OnReadBook(cur.ID)
+				}
+				if v.Button("单书导图").Small().Outline().Clicked() && act.OnOpenMindmap != nil {
+					act.OnOpenMindmap(cur.ID)
+				}
+				if v.Button("向本书提问").Small().Ghost().Clicked() && act.OnAskBook != nil {
+					act.OnAskBook(cur.ID)
+				}
+			})
+		})
+	})
+}
+
+func drawMiniHardcover(tok Tokens, canvas *gfx.Canvas, r gfx.Rect, cs BookCoverStyle) {
+	drawBookCoverBase(canvas, r, cs)
+	canvas.Fill(gfx.Rect{X: r.X + 4, Y: r.Y + 2, Width: 1, Height: r.Height - 4}, tok.SpineLight)
+	canvas.Rounded(gfx.Rect{X: r.X + r.Width - 3, Y: r.Y + 2, Width: 2.5, Height: r.Height - 4}, 1, tok.PageEdgeLight)
+}
+
+func drawBookCoverBase(canvas *gfx.Canvas, r gfx.Rect, cs BookCoverStyle) {
+	if r.Width <= 0 || r.Height <= 0 {
+		return
+	}
+	from := cs.CoverFrom
+	to := cs.CoverTo
+	if from.Alpha == 0 {
+		from = cs.Bg
+	}
+	if to.Alpha == 0 {
+		to = cs.Bg
+	}
+	canvas.FillGradient(r, 8, 150, []gfx.GradientStop{
+		gfx.Stop(0, from),
+		gfx.Stop(1, to),
+	})
+}
+
+// drawBookCoverDepth paints authentic hardcover spine creasing, vertical paper
+// page-stack edges, top bevel highlight, and a one-shot 650ms sheen sweep on hover.
+func drawBookCoverDepth(tok Tokens, dc *v.DrawContext, cs BookCoverStyle, hovered bool, anim *coverHoverAnim) {
 	if dc == nil || dc.Rect.Width <= 0 || dc.Rect.Height <= 0 {
 		return
 	}
 	r := dc.Rect
-	// Top gloss: light catches the upper-left cover bevel.
-	dc.Canvas.FillGradient(gfx.Rect{X: r.X, Y: r.Y, Width: r.Width, Height: r.Height * 0.42}, 7, 135, []gfx.GradientStop{
-		gfx.Stop(0, gfx.RGBA(255, 255, 255, 0.13)),
-		gfx.Stop(1, gfx.RGBA(255, 255, 255, 0)),
+	// Top bevel highlight across the front cover.
+	dc.Canvas.Rounded(gfx.Rect{X: r.X + 2, Y: r.Y + 0.5, Width: r.Width - 13, Height: 1}, 0.5, tok.BorderSpec.WithAlpha(0.32))
+	// Left spine crease shading (multi-band: dark edge -> ridge sheen -> crease -> highlight).
+	dc.Canvas.FillLinearGradient(gfx.Rect{X: r.X, Y: r.Y + 1, Width: 5, Height: r.Height - 2}, gfx.LinearGradient{
+		Start: gfx.Point{X: r.X, Y: r.Y},
+		End:   gfx.Point{X: r.X + 5, Y: r.Y},
+		From:  tok.SpineDark,
+		To:    tok.SpineLight,
 	})
-	// Left spine: 14px dark-to-sheen strip.
-	spine := gfx.Rect{X: r.X, Y: r.Y + 1, Width: 14, Height: r.Height - 2}
-	dc.Canvas.FillLinearGradient(spine, gfx.LinearGradient{
-		Start: gfx.Point{X: spine.X, Y: spine.Y},
-		End:   gfx.Point{X: spine.X + spine.Width, Y: spine.Y},
-		From:  gfx.RGBA(0, 0, 0, 0.30),
-		To:    gfx.RGBA(255, 255, 255, 0.14),
+	dc.Canvas.FillLinearGradient(gfx.Rect{X: r.X + 5, Y: r.Y + 1, Width: 5, Height: r.Height - 2}, gfx.LinearGradient{
+		Start: gfx.Point{X: r.X + 5, Y: r.Y},
+		End:   gfx.Point{X: r.X + 10, Y: r.Y},
+		From:  tok.SpineLight,
+		To:    tok.SpineDark.WithAlpha(tok.SpineDark.Alpha * 0.72),
 	})
-	dc.Canvas.Fill(gfx.Rect{X: r.X + 14, Y: r.Y + 3, Width: 1, Height: r.Height - 6}, gfx.RGBA(255, 255, 255, 0.16))
-	dc.Canvas.Fill(gfx.Rect{X: r.X + 15, Y: r.Y + 3, Width: 1, Height: r.Height - 6}, gfx.RGBA(0, 0, 0, 0.16))
-	// Right page block: alternating paper stripes.
-	const edgeW float32 = 9
-	edge := gfx.Rect{X: r.X + r.Width - edgeW - 2, Y: r.Y + 3, Width: edgeW, Height: r.Height - 6}
-	dc.Canvas.Rounded(edge, 1.5, gfx.RGBA(239, 236, 228, 0.95))
-	for sy := edge.Y + 2; sy < edge.Y+edge.Height-1; sy += 3 {
-		dc.Canvas.Fill(gfx.Rect{X: edge.X, Y: sy, Width: edge.Width, Height: 1}, gfx.RGBA(214, 209, 197, 0.9))
+	dc.Canvas.FillLinearGradient(gfx.Rect{X: r.X + 10, Y: r.Y + 1, Width: 4, Height: r.Height - 2}, gfx.LinearGradient{
+		Start: gfx.Point{X: r.X + 10, Y: r.Y},
+		End:   gfx.Point{X: r.X + 14, Y: r.Y},
+		From:  tok.SpineLight.WithAlpha(tok.SpineLight.Alpha * 0.75),
+		To:    tok.Clear,
+	})
+	// Right page block: authentic VERTICAL alternating paper stripes (no horizontal lines).
+	const edgeW float32 = 10
+	edge := gfx.Rect{X: r.X + r.Width - edgeW - 1, Y: r.Y + 3, Width: edgeW, Height: r.Height - 6}
+	dc.Canvas.Rounded(edge, 1.5, tok.PageEdgeLight)
+	for sx := edge.X + 1.5; sx < edge.X+edge.Width-0.5; sx += 2.5 {
+		dc.Canvas.Fill(gfx.Rect{X: sx, Y: edge.Y + 1, Width: 1.0, Height: edge.Height - 2}, tok.PageEdgeDark)
 	}
-	dc.Canvas.Fill(gfx.Rect{X: edge.X - 1, Y: edge.Y, Width: 1, Height: edge.Height}, gfx.RGBA(0, 0, 0, 0.14))
-	// Bottom rounding shadow.
-	dc.Canvas.FillGradient(gfx.Rect{X: r.X + 15, Y: r.Y + r.Height - 22, Width: r.Width - 27, Height: 20}, 0, 180, []gfx.GradientStop{
-		gfx.Stop(0, gfx.RGBA(0, 0, 0, 0)),
-		gfx.Stop(1, gfx.RGBA(0, 0, 0, 0.15)),
+	// Cover overhang lip separating the front board from the paper stack.
+	dc.Canvas.Fill(gfx.Rect{X: edge.X - 1, Y: r.Y + 1, Width: 1, Height: r.Height - 2}, tok.CoverShadow)
+	// Subtle bottom rounding shadow.
+	dc.Canvas.FillGradient(gfx.Rect{X: r.X + 14, Y: r.Y + r.Height - 20, Width: r.Width - 25, Height: 18}, 0, 180, []gfx.GradientStop{
+		gfx.Stop(0, tok.Clear),
+		gfx.Stop(1, tok.CoverShadow.WithAlpha(tok.CoverShadow.Alpha*0.6)),
 	})
-	if !hovered || dc.Canvas.ReduceMotion() {
+
+	if anim == nil {
 		return
 	}
-	// 650ms sheen sweep once per hover-pause window; only requests frames during the sweep.
-	now := float32(dc.Canvas.Now().Seconds())
-	cycle := now - float32(int(now/4))*4
-	if cycle < 0 {
-		cycle = 0
+	if !hovered {
+		anim.wasHovered = false
+		anim.active = false
+		anim.hasStart = false
+		return
 	}
-	const sweep = 0.65
-	if cycle < sweep {
-		p := cycle / sweep
-		bandW := float32(28)
-		bandX := r.X + (r.Width-bandW)*p
-		band := gfx.Rect{X: bandX, Y: r.Y + 6, Width: bandW, Height: r.Height - 12}
-		dc.Canvas.FillGradient(band, 0, 28, []gfx.GradientStop{
-			gfx.Stop(0, gfx.RGBA(255, 255, 255, 0)),
-			gfx.Stop(0.5, gfx.RGBA(255, 255, 255, 0.24)),
-			gfx.Stop(1, gfx.RGBA(255, 255, 255, 0)),
-		})
-		dc.Canvas.RequestFrame()
+	if !anim.wasHovered {
+		anim.wasHovered = true
+		anim.active = true
+		anim.hasStart = false
 	}
+	if !anim.active || dc.Canvas.ReduceMotion() {
+		return
+	}
+	// One-shot 650ms sheen sweep per hover entry; zero frames requested once complete.
+	now := dc.Canvas.Now().Seconds()
+	if !anim.hasStart || anim.startSec > now {
+		anim.startSec = now
+		anim.hasStart = true
+	}
+	elapsed := float32(now - anim.startSec)
+	const sweepDur = 0.65
+	if elapsed >= sweepDur {
+		anim.active = false
+		return
+	}
+	p := EaseCurveEmphasized(elapsed / sweepDur)
+	bandW := float32(34)
+	bandX := r.X - bandW + (r.Width+bandW)*p
+	band := gfx.Rect{X: bandX, Y: r.Y + 3, Width: bandW, Height: r.Height - 6}
+	dc.Canvas.FillGradient(band, 0, 120, []gfx.GradientStop{
+		gfx.Stop(0, tok.Clear),
+		gfx.Stop(0.5, tok.SheenColor),
+		gfx.Stop(1, tok.Clear),
+	})
+	dc.Canvas.RequestFrame()
 }
 
 func renderBookActionMenu(menu *v.MenuItems, st *LibraryViewState, book BookCard, act LibraryActions) {
@@ -801,16 +910,7 @@ func renderLibraryOrganizeBanner(tok Tokens, st *LibraryViewState, act LibraryAc
 		})
 		return
 	}
-	v.Flow().Background(tok.AccentSoft).Border(1, tok.Border).Radius(9).PadX(14).PadY(9).Gap(8).Items(v.Center).Children(func() {
-		v.Icon(IconSparkles).Size(14, 14).Color(tok.AccentText)
-		v.Text(fmt.Sprintf("有 %d 本书尚未由 AI 整理，整理后可自动生成 Wiki 与知识地图。", len(unorganized))).FontSize(12).Color(tok.AccentText).Grow(1)
-		if v.Button("AI 整理未处理书籍").XSmall().Secondary().Clicked() {
-			openOrganizeModal(st, unorganized, fmt.Sprintf("%d 本未整理书籍", len(unorganized)))
-		}
-		if IconButton(tok, IconClose, "暂不提示").Clicked() {
-			st.OrganizeBannerDismissed = true
-		}
-	})
+	// When models are configured and idle, organization sits quietly on the 藏书 heading row.
 }
 
 func renderOrganizeModal(tok Tokens, st *LibraryViewState, act LibraryActions) {
@@ -1201,7 +1301,8 @@ func renderLibraryFocusBar(tok Tokens, st *LibraryViewState, scoped []BookCard, 
 				act.OnClearFocus()
 			}
 			if st.FocusActive {
-				Pill(fmt.Sprintf("已按「%s」筛选（%d 本，同步生效）", orDefault(st.FocusLabel, "当前条件"), len(scoped)), tok.AccentSoft, tok.AccentText)
+				Pill(fmt.Sprintf("%d / %d 本", len(scoped), len(st.Books)), tok.AccentSoft, tok.AccentText)
+				Pill(fmt.Sprintf("已按「%s」筛选（同步生效）", orDefault(st.FocusLabel, "当前条件")), tok.AccentSoft, tok.AccentText)
 				if v.Button("清除筛选").XSmall().Ghost().Clicked() && act.OnClearFocus != nil {
 					act.OnClearFocus()
 				}
