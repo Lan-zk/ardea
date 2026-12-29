@@ -3,6 +3,7 @@ package views
 import (
 	"fmt"
 
+	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
 
@@ -30,12 +31,12 @@ func RenderOnboarding(tok Tokens, st *OnboardingState, act OnboardingActions) {
 		st.Step = 1
 	}
 
-	v.Column().Background(tok.Bg).Grow(1).Fill().Justify(v.Center).Items(v.Center).Pad(24).Children(func() {
-		v.Column().Width(640).Gap(16).Children(func() {
+	v.Column().Grow(1).Fill().Justify(v.Center).Items(v.Center).Pad(24).Children(func() {
+		v.Column().Width(660).Gap(18).Children(func() {
 			v.Row().Items(v.Center).Gap(12).Children(func() {
-				v.Image(BrandBitmap()).Size(40, 40).Radius(9)
+				v.Image(BrandBitmap()).Size(42, 42).Radius(10)
 				v.Column().Gap(2).Grow(1).Children(func() {
-					v.Text("欢迎使用 Ardea").FontSize(22).Bold().Color(tok.Text)
+					v.Text("欢迎使用 Ardea").FontSize(24).Weight(gfx.WeightSemibold).Color(tok.Text)
 					v.Text("三步开启你的个人书房").FontSize(12.5).Color(tok.TextMuted)
 				})
 				v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).Pad(3).Gap(2).Children(func() {
@@ -53,7 +54,8 @@ func RenderOnboarding(tok Tokens, st *OnboardingState, act OnboardingActions) {
 				})
 			})
 
-			v.Column().Background(tok.Card).Border(1, tok.Border).Radius(12).Pad(22).Gap(14).Children(func() {
+			card := PaperSurface(tok, v.Column().Pad(28).Gap(16), 18)
+			card.Children(func() {
 				switch st.Step {
 				case 1:
 					v.Text("1. 选择个人书库目录").FontSize(15).Bold().Color(tok.Text)
@@ -70,7 +72,7 @@ func RenderOnboarding(tok Tokens, st *OnboardingState, act OnboardingActions) {
 						if v.Button("跳过引导").Small().Ghost().Clicked() && act.OnFinish != nil {
 							act.OnFinish()
 						}
-						if v.Button("下一步 →").Small().Clicked() {
+						if v.Button("下一步 →").Small().Primary().Clicked() {
 							st.Step = 2
 						}
 					})
@@ -106,7 +108,7 @@ func RenderOnboarding(tok Tokens, st *OnboardingState, act OnboardingActions) {
 					v.Text("3. 导入电子书，开始阅读").FontSize(15).Bold().Color(tok.Text)
 					v.Wrap("支持 EPUB、PDF、Markdown 与 TXT。导入后立即可精读、做批注与关键词搜索；需要自动生成 Wiki 与知识地图时，在书库点击「AI 整理」即可。").FontSize(12.5).Color(tok.TextMuted)
 					v.Flow().Gap(8).Items(v.Center).Children(func() {
-						if v.Button("导入电子书...").Icon(IconUpload).Small().Clicked() && act.OnImportBook != nil {
+						if v.Button("导入电子书...").Icon(IconUpload).Small().Primary().Clicked() && act.OnImportBook != nil {
 							act.OnImportBook()
 						}
 						v.Spacer()

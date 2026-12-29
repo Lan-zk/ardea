@@ -746,14 +746,12 @@ func RenderMap(tok Tokens, st *MapViewState, act MapActions) {
 
 		// Main Canvas + Optional Side Drawer (display/physics or SKOS relations).
 		v.Row().Gap(10).Grow(1).Height(0).Children(func() {
-			canvasBg := tok.Bg
-			if !tok.Dark {
-				canvasBg = gfx.RGB(249, 247, 242)
-			}
+			canvasBg := tok.Paper
 			canvasBox := v.Control("知识地图画布", &st.handlers).
 				Background(canvasBg).
-				Border(1, tok.Border).
-				Radius(10).
+				Border(1, tok.BorderSub).
+				Radius(16).
+				Shadow(gfx.ShadowSM).
 				Clip().
 				Grow(1).
 				FillHeight().
@@ -906,7 +904,7 @@ func renderMapRelationsDrawer(tok Tokens, st *MapViewState, act MapActions) {
 	v.Column().Width(276).Shrink(0).Background(tok.Rail).Border(1, tok.Border).Radius(10).Pad(12).Gap(10).FillHeight().Children(func() {
 		v.Row().Items(v.Center).Children(func() {
 			v.Text("主题层级关系").FontSize(12.5).Bold().Color(tok.Text).Grow(1)
-			if v.Button("关闭关系面板").Icon(IconClose).IconOnly().XSmall().Ghost().Clicked() {
+			if IconButton(tok, IconClose, "关闭关系面板").Clicked() {
 				st.ShowRelations = false
 			}
 		})
@@ -924,7 +922,7 @@ func renderMapRelationsDrawer(tok Tokens, st *MapViewState, act MapActions) {
 						continue
 					}
 					rel := rel
-					v.Column().Background(tok.Card).Border(1, tok.BorderSub).Radius(7).Pad(8).Gap(4).Children(func() {
+					v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(10).Pad(10).Gap(4).Children(func() {
 						v.Row().Items(v.Center).Gap(5).Children(func() {
 							v.Text(TruncateLabel(orDefault(rel.Subject, "（未命名）"), 20)).FontSize(12).Bold().Color(tok.Text).Grow(1)
 							if strings.EqualFold(strings.TrimSpace(rel.Source), model.TagSourceHuman) {
@@ -934,6 +932,7 @@ func renderMapRelationsDrawer(tok Tokens, st *MapViewState, act MapActions) {
 						renderRelationRows := func(kindKey, kindLabel string, targets []string) {
 							for _, target := range targets {
 								t := target
+								v.Key(kindKey + ":" + t)
 								v.Row().Items(v.Center).Gap(4).Children(func() {
 									v.Text(fmt.Sprintf("%s → %s", kindLabel, t)).FontSize(11).Color(tok.TextMuted).Grow(1).Ellipsis()
 									if v.Button("删除关系").XSmall().Ghost().Clicked() && act.OnRemoveRelation != nil {
@@ -1457,25 +1456,25 @@ func obsidianClusterColor(tok Tokens, n MapNode) gfx.Color {
 	var palette [8]gfx.Color
 	if tok.Dark {
 		palette = [8]gfx.Color{
-			gfx.RGB(107, 169, 159), // Heron Teal
-			gfx.RGB(124, 176, 214), // Slate Blue
-			gfx.RGB(223, 162, 85),  // Warm Ochre
-			gfx.RGB(185, 149, 236), // Soft Plum
-			gfx.RGB(110, 194, 172), // Sage Wing
-			gfx.RGB(224, 128, 120), // Terracotta
-			gfx.RGB(142, 194, 214), // Mist Sky
-			gfx.RGB(212, 180, 117), // Brass Sand
+			gfx.RGB(134, 168, 204),
+			gfx.RGB(84, 168, 135),
+			gfx.RGB(212, 156, 73),
+			gfx.RGB(184, 163, 217),
+			gfx.RGB(127, 168, 181),
+			gfx.RGB(212, 108, 117),
+			gfx.RGB(154, 178, 208),
+			gfx.RGB(197, 188, 174),
 		}
 	} else {
 		palette = [8]gfx.Color{
-			gfx.RGB(51, 88, 104),  // Heron Teal
-			gfx.RGB(55, 91, 120),  // Slate Blue
-			gfx.RGB(178, 115, 34), // Warm Ochre
-			gfx.RGB(109, 74, 158), // Muted Plum
-			gfx.RGB(47, 110, 97),  // Sage Wing
-			gfx.RGB(176, 82, 74),  // Terracotta
-			gfx.RGB(48, 116, 142), // Deep Mist
-			gfx.RGB(138, 112, 54), // Olive Brass
+			gfx.RGB(43, 76, 111),
+			gfx.RGB(46, 125, 96),
+			gfx.RGB(184, 122, 36),
+			gfx.RGB(109, 90, 142),
+			gfx.RGB(63, 111, 122),
+			gfx.RGB(181, 69, 78),
+			gfx.RGB(75, 107, 138),
+			gfx.RGB(138, 120, 82),
 		}
 	}
 	idx := n.Cluster

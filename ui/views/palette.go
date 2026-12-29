@@ -3,6 +3,7 @@ package views
 import (
 	"strings"
 
+	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
 
@@ -55,7 +56,7 @@ func RenderPalette(tok Tokens, st *PaletteState, onPick func(PaletteItem), onClo
 	}
 
 	title := "命令面板 (" + ShortcutHint(ActionCommandPalette) + ")"
-	v.Modal(&st.Open, title, v.ModalSpec{Width: 460}, func() {
+	v.Modal(&st.Open, title, v.ModalSpec{Width: 540}, func() {
 		col := v.Column().FillWidth().Gap(10).Children(func() {
 			v.TextField(&st.Query, "", "搜索视图、书目、Wiki 条目、产出或操作...")
 			v.Column().Gap(3).Children(func() {
@@ -69,19 +70,19 @@ func RenderPalette(tok Tokens, st *PaletteState, onPick func(PaletteItem), onClo
 				}
 				for i := 0; i < maxShow; i++ {
 					item := filtered[i]
-					bg, bd := tok.Card, tok.BorderSub
+					bg, bd := tok.CardAlt, tok.BorderSub
 					if i == st.Selected {
-						bg, bd = tok.Active, tok.Border
+						bg, bd = tok.AccentSoft, tok.Accent.WithAlpha(0.3)
 					}
 					v.KeyInt(i)
 					hitLabel := item.ID
 					if item.Kind == "search" {
 						hitLabel = item.Title
 					}
-					row := v.Row().Background(bg).Border(1, bd).Radius(7).PadX(10).PadY(7).Gap(8).Items(v.Center).Hit(v.ID(), hitLabel).Children(func() {
-						Pill(paletteKindLabel(item.Kind), tok.CardAlt, tok.TextMuted)
-						v.Text(TruncateLabel(item.Title, 32)).FontSize(13).Bold().Color(tok.Text).Grow(1)
-						v.Text(TruncateLabel(item.Subtitle, 20)).FontSize(11).Color(tok.TextFaint)
+					row := Interactive(tok, v.Row().Background(bg).Border(1, bd).Radius(10).PadX(12).PadY(9).Gap(8).Items(v.Center).Hit(v.ID(), hitLabel)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.45))).Children(func() {
+						Pill(paletteKindLabel(item.Kind), tok.Paper, tok.TextMuted)
+						v.Text(TruncateLabel(item.Title, 34)).FontSize(13.5).Weight(gfx.WeightMedium).Color(tok.Text).Grow(1)
+						v.Text(TruncateLabel(item.Subtitle, 22)).FontSize(11).Color(tok.TextFaint).Shrink(1)
 					})
 					if row.Clicked() && onPick != nil {
 						onPick(item)

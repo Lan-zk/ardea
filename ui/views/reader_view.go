@@ -137,6 +137,10 @@ type ReaderViewState struct {
 	NotesMD         MarkdownBlockState
 
 	previewLayout pdfPreviewLayout
+
+	// optical focus glow fade state (seconds on canvas clock)
+	focusGlowTarget string
+	focusGlowStart  float64
 }
 
 type pdfPreviewLayout struct {
@@ -293,7 +297,7 @@ func RenderReader(tok Tokens, st *ReaderViewState, act ReaderActions) {
 
 		v.Row().Grow(1).FillHeight().Children(func() {
 			if !st.TOCCollapsed {
-				v.Column().Width(224).Shrink(0).Background(tok.Bg).Pad(12).Gap(8).FillHeight().Children(func() {
+				v.Column().Width(230).Shrink(0).Background(tok.Paper).PadX(14).PadY(14).Gap(8).FillHeight().Children(func() {
 					v.Row().Items(v.Center).Children(func() {
 						v.Text("目录").FontSize(13).Bold().Color(tok.Text).Grow(1)
 						if v.Button("收起").Small().Ghost().Clicked() {
@@ -337,7 +341,7 @@ func RenderReader(tok Tokens, st *ReaderViewState, act ReaderActions) {
 									item := bm
 									v.Key("bm:" + orDefault(item.ID, fmt.Sprintf("%d", bi)))
 									label := orDefault(item.Label, orDefault(item.SectionTitle, item.SectionID))
-									row := v.Row().Background(tok.Bg).Radius(6).PadSides(5, 4, 5, 8).Gap(4).Items(v.Center).Hit(v.ID(), label).Children(func() {
+									row := Interactive(tok, v.Row().Background(tok.Bg).Radius(8).PadSides(6, 4, 6, 10).Gap(4).Items(v.Center).Hit(v.ID(), label)).Children(func() {
 										v.Column().Gap(1).Grow(1).Shrink(1).Children(func() {
 											v.Text(TruncateLabel(label, 18)).FontSize(12).Color(tok.Text).Ellipsis()
 											if strings.TrimSpace(item.BookTitle) != "" {
@@ -373,10 +377,14 @@ func RenderReader(tok Tokens, st *ReaderViewState, act ReaderActions) {
 									bg, fg = tok.Active, tok.Text
 								}
 								v.Key("ch:" + item.SectionID)
-								row := v.Row().Background(bg).Radius(6).PadX(8).PadY(6).Hit(v.ID(), title).Children(func() {
+								row := Interactive(tok, v.Row().Background(bg).Radius(8).PadX(10).PadY(7).Hit(v.ID(), title)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.45)))
+								if !selected {
+									row = row.Hover(v.Look{}.Background(tok.Hover))
+								}
+								row.Children(func() {
 									t := v.Text(TruncateLabel(title, 22)).FontSize(12).Color(fg)
 									if selected {
-										t.Bold()
+										t.Weight(gfx.WeightSemibold)
 									}
 								})
 								if row.Clicked() && act.OnSelectChapter != nil {
@@ -390,7 +398,7 @@ func RenderReader(tok Tokens, st *ReaderViewState, act ReaderActions) {
 					})
 				})
 
-				v.Row().Width(1).FillHeight().Background(tok.Border)
+				v.Row().Width(1).FillHeight().Background(tok.BorderSub)
 			}
 
 			if st.CompareOpen {
@@ -484,7 +492,7 @@ func renderReaderPrimary(tok Tokens, st *ReaderViewState, act ReaderActions, com
 	if compact {
 		padX = 18
 	}
-	v.Column().Background(tok.Bg).PadX(padX).PadY(22).Gap(12).Grow(1).FillHeight().Children(func() {
+	v.Column().PadX(padX).PadY(20).Gap(12).Grow(1).FillHeight().Children(func() {
 		v.Flow().Gap(8).Items(v.Center).Children(func() {
 			if st.TOCCollapsed {
 				if v.Button("目录").Small().Outline().Shrink(0).Clicked() {
@@ -492,8 +500,8 @@ func renderReaderPrimary(tok Tokens, st *ReaderViewState, act ReaderActions, com
 				}
 			}
 			v.Column().Gap(2).Grow(1).Shrink(1).Children(func() {
-				v.Text(TruncateLabel(orDefault(st.BookTitle, "原典精读器"), 36)).FontSize(19).Bold().Color(tok.Text).Ellipsis()
-				v.Text(TruncateLabel(orDefault(st.SectionTitle, st.SectionID), 48)).FontSize(12).Color(tok.TextMuted).Ellipsis()
+				v.Text(TruncateLabel(orDefault(st.BookTitle, "原典精读器"), 36)).FontSize(21).Weight(gfx.WeightSemibold).Color(tok.Text).Ellipsis()
+				v.Text(TruncateLabel(orDefault(st.SectionTitle, st.SectionID), 48)).FontSize(12.5).Color(tok.TextMuted).Ellipsis()
 			})
 			if !st.BookOrganized && st.BookID != "" && act.OnOrganizeBook != nil {
 				if v.Button("AI 整理本书").Icon(IconSparkles).Small().Secondary().Shrink(0).Clicked() {
@@ -701,86 +709,151 @@ func renderReaderPrimary(tok Tokens, st *ReaderViewState, act ReaderActions, com
 			}
 			st.ScrollToPassage = false
 		}
-		v.List(&st.ListState, len(st.Passages), func(r v.ListRow) {
-			text := st.Passages[r.Index]
-			highlighted := (targetIdx >= 0 && r.Index == targetIdx) ||
-				(targetIdx < 0 && st.Highlight != "" && strings.Contains(text, st.Highlight)) ||
-				(fnTargetIdx >= 0 && r.Index == fnTargetIdx)
-			selected := r.Index == st.SelectedPassage && len(st.PassageBlocks) == len(st.Passages)
-			if highlighted {
-				r.Element.Background(tok.WarnBg).Border(1, tok.WarnFg).Radius(8).PadX(18).PadY(13).MarginBottom(10).MaxWidth(720)
-			} else if selected {
-				r.Element.Background(tok.CardAlt).Border(1, tok.Border).Radius(8).PadX(18).PadY(13).MarginBottom(10).MaxWidth(720)
-			} else if findSet[r.Index] {
-				r.Element.Background(tok.AccentSoft).Border(1, tok.Accent).Radius(8).PadX(18).PadY(13).MarginBottom(10).MaxWidth(720)
-			} else {
-				r.Element.Background(tok.Bg).PadX(4).PadY(8).MarginBottom(6).MaxWidth(720)
+		paperPadX := float32(38)
+		paperSize := tok.FontSize + 3.5
+		paperLine := paperSize * 1.92
+		if compact {
+			paperPadX = 22
+			paperSize = tok.FontSize + 2
+			paperLine = paperSize * 1.8
+		}
+		// Optical focus glow: starts on the first frame a new target paragraph appears, fades over 2.2s.
+		if targetIdx >= 0 {
+			if st.focusGlowTarget != st.TargetBlockID {
+				st.focusGlowTarget = st.TargetBlockID
+				st.focusGlowStart = -1
 			}
-			idx := r.Index
-			selectOpts := MarkdownBlockOpts{
-				Size:       tok.FontSize + 1.5,
-				LineHeight: (tok.FontSize + 1.5) * 1.75,
-				OnSelectText: func(sel string) {
-					st.SelectedPassage = idx
-					if act.OnSelectPassage != nil {
-						act.OnSelectPassage(idx, sel)
+		} else {
+			st.focusGlowTarget = ""
+		}
+		v.Row().Grow(1).FillWidth().Children(func() {
+			if !compact {
+				v.Spacer()
+			}
+			paper := v.Column().Grow(1).Shrink(1).FillHeight()
+			if !compact {
+				paper = paper.MaxWidth(796)
+			}
+			paper = paper.Background(tok.Paper).Border(1, tok.BorderSub).Radius(tok.RadiusCard).Shadow(gfx.ShadowSM)
+			paper = paper.Draw(func(d *v.DrawContext) {
+				if d == nil || d.Rect.Width <= 4 {
+					return
+				}
+				d.Canvas.Rounded(gfx.Rect{X: d.Rect.X + 16, Y: d.Rect.Y + 1, Width: d.Rect.Width - 32, Height: 1}, 0.5, tok.BorderSpec.WithAlpha(0.7))
+			})
+			paper.PadSides(paperPadX, paperPadX, paperPadX, paperPadX).PadY(26).Children(func() {
+				v.List(&st.ListState, len(st.Passages), func(r v.ListRow) {
+					text := st.Passages[r.Index]
+					highlighted := (targetIdx >= 0 && r.Index == targetIdx) ||
+						(targetIdx < 0 && st.Highlight != "" && strings.Contains(text, st.Highlight)) ||
+						(fnTargetIdx >= 0 && r.Index == fnTargetIdx)
+					selected := r.Index == st.SelectedPassage && len(st.PassageBlocks) == len(st.Passages)
+					row := r.Element.Background(tok.Paper).Radius(10).PadX(12).PadY(10).MarginBottom(8)
+					switch {
+					case highlighted:
+						row = row.Background(tok.HighlightWarm)
+					case selected:
+						row = row.Background(tok.HighlightFocus)
+					case findSet[r.Index]:
+						row = row.Background(tok.AccentSoft)
 					}
-				},
-			}
-			if r.Index >= len(st.PassageBlocks) {
-				RenderMarkdownBlock(tok, &st.PassageMDs[r.Index], fmt.Sprintf("原典段落 %d", r.Index+1), text, selectOpts)
-				return
-			}
-			meta := st.PassageBlocks[r.Index]
-			var fnRefs []model.FootnoteRef
-			for _, blk := range meta.Blocks {
-				fnRefs = append(fnRefs, blk.FootnoteRefs...)
-			}
-			v.Column().Gap(4).FillWidth().Children(func() {
-				RenderMarkdownBlock(tok, &st.PassageMDs[r.Index], fmt.Sprintf("原典段落 %d", r.Index+1), text, selectOpts)
-				v.Row().Gap(6).Items(v.Center).Children(func() {
-					if meta.PageLabel != "" {
-						v.Text("页标 " + meta.PageLabel).FontSize(10.5).Color(tok.TextFaint)
+					row = row.Transition().
+						Hover(v.Look{}.Background(blendColor(tok.Paper, tok.Hover, 0.65))).
+						Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.4)))
+					idx := r.Index
+					if highlighted && targetIdx >= 0 && r.Index == targetIdx {
+						row = row.DrawOver(func(dc *v.DrawContext) {
+							if dc == nil || dc.Rect.Width <= 0 {
+								return
+							}
+							now := dc.Canvas.Now().Seconds()
+							if st.focusGlowStart < 0 || st.focusGlowStart > now {
+								st.focusGlowStart = now
+							}
+							elapsed := float32(now - st.focusGlowStart)
+							const dur = 2.2
+							if elapsed >= dur {
+								return
+							}
+							fade := 1 - elapsed/dur
+							fade = fade * fade * (3 - 2*fade)
+							ring := tok.Accent.WithAlpha(0.42 * fade)
+							dc.Canvas.RoundedBorder(gfx.Rect{X: dc.Rect.X + 1, Y: dc.Rect.Y + 1, Width: dc.Rect.Width - 2, Height: dc.Rect.Height - 2}, 9, 1.5, ring, gfx.RGBA(0, 0, 0, 0))
+							dc.Canvas.FillGradient(gfx.Rect{X: dc.Rect.X + 2, Y: dc.Rect.Y + 2, Width: dc.Rect.Width - 4, Height: 22}, 9, 135, []gfx.GradientStop{
+								gfx.Stop(0, tok.Accent.WithAlpha(0.16*fade)),
+								gfx.Stop(1, tok.Accent.WithAlpha(0)),
+							})
+							dc.Canvas.RequestFrame()
+						})
 					}
-					for fi, ref := range fnRefs {
-						fnRef := ref
-						label := orDefault(strings.TrimSpace(fnRef.Label), "注")
-						v.Key("fnref:" + fmt.Sprintf("%d:%d", idx, fi))
-						if v.Button("[" + label + "]").XSmall().Ghost().Tooltip("查看脚注").Clicked() {
-							st.HighlightFootnoteID = fnRef.FootnoteID
-							st.FootnotesCollapsed = false
-							for fni, fn := range st.Footnotes {
-								if fn.BlockID == fnRef.FootnoteID {
-									st.FootnoteScroll = true
-									st.FootnoteScrollIndex = fni
-									break
+					selectOpts := MarkdownBlockOpts{
+						Size:       paperSize,
+						LineHeight: paperLine,
+						OnSelectText: func(sel string) {
+							st.SelectedPassage = idx
+							if act.OnSelectPassage != nil {
+								act.OnSelectPassage(idx, sel)
+							}
+						},
+					}
+					if r.Index >= len(st.PassageBlocks) {
+						RenderMarkdownBlock(tok, &st.PassageMDs[r.Index], fmt.Sprintf("原典段落 %d", r.Index+1), text, selectOpts)
+						return
+					}
+					meta := st.PassageBlocks[r.Index]
+					var fnRefs []model.FootnoteRef
+					for _, blk := range meta.Blocks {
+						fnRefs = append(fnRefs, blk.FootnoteRefs...)
+					}
+					v.Column().Gap(6).FillWidth().Children(func() {
+						RenderMarkdownBlock(tok, &st.PassageMDs[r.Index], fmt.Sprintf("原典段落 %d", r.Index+1), text, selectOpts)
+						v.Flow().Gap(6).Items(v.Center).Children(func() {
+							if meta.PageLabel != "" {
+								v.Text("页标 " + meta.PageLabel).FontSize(10.5).Color(tok.TextFaint)
+							}
+							for fi, ref := range fnRefs {
+								fnRef := ref
+								label := orDefault(strings.TrimSpace(fnRef.Label), "注")
+								v.Key("fnref:" + fmt.Sprintf("%d:%d", idx, fi))
+								if v.Button("[" + label + "]").XSmall().Ghost().Tooltip("查看脚注").Clicked() {
+									st.HighlightFootnoteID = fnRef.FootnoteID
+									st.FootnotesCollapsed = false
+									for fni, fn := range st.Footnotes {
+										if fn.BlockID == fnRef.FootnoteID {
+											st.FootnoteScroll = true
+											st.FootnoteScrollIndex = fni
+											break
+										}
+									}
 								}
 							}
-						}
-					}
-					if st.SelectedPassage == r.Index {
-						v.Text(fmt.Sprintf("已选为批注段落 · 第 %d 段", r.Index+1)).FontSize(10.5).Bold().Color(tok.AccentText)
-					}
-					v.Spacer()
-					if v.Button("摘录此段").XSmall().Ghost().Clicked() {
-						st.SelectedPassage = idx
-						if act.OnQuotePassage != nil {
-							act.OnQuotePassage(idx)
-						}
-					}
-				})
-				if st.SelectedPassage == r.Index {
-					v.Row().Gap(6).Items(v.Center).Children(func() {
-						if v.Button("钉入证据板").XSmall().Outline().Clicked() && act.OnPinPassage != nil {
-							act.OnPinPassage(idx)
-						}
-						if v.Button("基于选中段落继续提问").XSmall().Secondary().Clicked() && act.OnAskPassage != nil {
-							act.OnAskPassage(idx)
+							if st.SelectedPassage == r.Index {
+								v.Text(fmt.Sprintf("已选为批注段落 · 第 %d 段", r.Index+1)).FontSize(10.5).Weight(gfx.WeightSemibold).Color(tok.AccentText)
+							}
+							if v.Button("摘录此段").XSmall().Ghost().Clicked() {
+								st.SelectedPassage = idx
+								if act.OnQuotePassage != nil {
+									act.OnQuotePassage(idx)
+								}
+							}
+						})
+						if st.SelectedPassage == r.Index {
+							v.Flow().Gap(6).Items(v.Center).Children(func() {
+								if v.Button("钉入证据板").XSmall().Outline().Clicked() && act.OnPinPassage != nil {
+									act.OnPinPassage(idx)
+								}
+								if v.Button("基于选中段落继续提问").XSmall().Primary().Clicked() && act.OnAskPassage != nil {
+									act.OnAskPassage(idx)
+								}
+							})
 						}
 					})
-				}
+				}).Grow(1)
 			})
-		}).Grow(1)
+			if !compact {
+				v.Spacer()
+			}
+		})
 		if len(st.Footnotes) > 0 {
 			renderReaderFootnotes(tok, st)
 		}
@@ -794,7 +867,7 @@ func renderReaderComparePane(tok Tokens, st *ReaderViewState, act ReaderActions)
 	if st.CompareMode == "" {
 		st.CompareMode = "book"
 	}
-	v.Column().FillHeight().Background(tok.CardAlt).PadX(14).PadY(14).Gap(8).Children(func() {
+	v.Column().FillHeight().Background(tok.Paper).PadX(18).PadY(16).Gap(10).Children(func() {
 		v.Row().Gap(6).Items(v.Center).Children(func() {
 			v.Text("对照分栏").FontSize(13).Bold().Color(tok.Text).Grow(1)
 			if v.Button("关闭对照").XSmall().Ghost().Clicked() && act.OnToggleCompare != nil {
@@ -969,7 +1042,7 @@ func ReaderFindMatches(passages []string, query string) []int {
 
 func renderReaderFootnotes(tok Tokens, st *ReaderViewState) {
 	v.Key("reader-footnotes")
-	v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).PadX(12).PadY(8).Gap(6).Children(func() {
+	v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(12).PadX(14).PadY(10).Gap(6).Shadow(gfx.ShadowXS).Children(func() {
 		v.Row().Gap(6).Items(v.Center).Children(func() {
 			v.Text(fmt.Sprintf("本章脚注 (%d)", len(st.Footnotes))).FontSize(11).Bold().Color(tok.TextMuted).Grow(1)
 			toggle := "收起"
@@ -1034,7 +1107,7 @@ func renderPagePreview(tok Tokens, st *ReaderViewState, act ReaderActions) {
 	}
 
 	v.Key("reader-page-preview")
-	v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(10).Gap(6).Children(func() {
+	v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(12).Pad(12).Gap(6).Shadow(gfx.ShadowXS).Children(func() {
 		v.Row().Gap(6).Items(v.Center).Children(func() {
 			title := "原页对照"
 			if pv.PageIndex > 0 {

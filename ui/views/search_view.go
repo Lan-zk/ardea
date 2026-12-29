@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
 
@@ -128,12 +129,12 @@ func RenderSearch(tok Tokens, st *SearchViewState, act SearchActions) {
 		scopeText = "当前筛选：" + orDefault(st.ScopeLabel, "当前范围")
 	}
 
-	v.Scroll().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
+	v.Scroll().Grow(1).FillHeight().Children(func() {
 		v.Column().FillWidth().Items(v.Center).Children(func() {
 			v.Column().MaxWidth(920).FillWidth().PadX(28).PadY(22).Gap(12).Children(func() {
 				v.Row().Gap(8).Items(v.Center).Children(func() {
 					v.Icon(IconSearch).Size(18, 18).Color(tok.AccentText)
-					v.Text("全文发现").FontSize(20).Bold().Color(tok.Text)
+					v.Text("全文发现").FontSize(22).Weight(gfx.WeightSemibold).Color(tok.Text)
 					Pill(scopeText, tok.CardAlt, tok.TextMuted)
 					if st.ScopeActive {
 						if v.Button("清除范围").XSmall().Ghost().Clicked() && act.OnClearScope != nil {
@@ -148,7 +149,13 @@ func RenderSearch(tok Tokens, st *SearchViewState, act SearchActions) {
 					}
 				})
 
-				v.Row().Background(tok.Card).Border(1, tok.Border).Radius(9).PadX(12).PadY(8).Gap(8).Items(v.Center).Children(func() {
+				searchBar := v.Row().Background(tok.Paper).Border(1, tok.BorderSub).Radius(14).PadX(14).PadY(10).Gap(8).Items(v.Center).Shadow(gfx.ShadowXS)
+				searchBar.Draw(func(d *v.DrawContext) {
+					if d != nil && d.Rect.Width > 28 {
+						d.Canvas.Rounded(gfx.Rect{X: d.Rect.X + 14, Y: d.Rect.Y + 1, Width: d.Rect.Width - 28, Height: 1}, 0.5, tok.BorderSpec.WithAlpha(0.75))
+					}
+				})
+				searchBar.Children(func() {
 					v.Icon(IconSearch).Size(14, 14).Color(tok.TextFaint)
 					field := v.TextField(&st.Query, "全文搜索", "检索原典段落、Wiki、书目、问答与批注...").Grow(1)
 					entered := field.Submitted()
@@ -157,14 +164,14 @@ func RenderSearch(tok Tokens, st *SearchViewState, act SearchActions) {
 					if (entered || (!st.SearchExpand && edited && queryNow != st.LastQuery)) && act.OnSearch != nil {
 						act.OnSearch(queryNow)
 					}
-					expandBg, expandFg, expandBd := tok.Bg, tok.TextMuted, tok.BorderSub
+					expandBg, expandFg, expandBd := tok.CardAlt, tok.TextMuted, tok.BorderSub
 					if st.SearchExpand {
 						expandBg, expandFg, expandBd = tok.AccentSoft, tok.AccentText, tok.Accent
 					}
-					expandChip := v.Row().Background(expandBg).Border(1, expandBd).Radius(6).PadX(9).PadY(4).Items(v.Center).Hit(v.ID(), "AI 扩词").Children(func() {
+					expandChip := Interactive(tok, v.Row().Background(expandBg).Border(1, expandBd).Radius(9).PadX(9).PadY(4).Items(v.Center).Hit(v.ID(), "AI 扩词")).Children(func() {
 						t := v.Text("AI 扩词").FontSize(11.5).Color(expandFg)
 						if st.SearchExpand {
-							t.Bold()
+							t.Weight(gfx.WeightSemibold)
 						}
 					})
 					if expandChip.Clicked() {
@@ -182,15 +189,15 @@ func RenderSearch(tok Tokens, st *SearchViewState, act SearchActions) {
 					for _, f := range searchFilters {
 						flt := f
 						active := st.Filter == flt.Key
-						bg, fg, bd := tok.Bg, tok.TextMuted, tok.BorderSub
+						bg, fg, bd := tok.CardAlt, tok.TextMuted, tok.BorderSub
 						if active {
 							bg, fg, bd = tok.AccentSoft, tok.AccentText, tok.Accent
 						}
 						v.Key("search-filter:" + flt.Key)
-						chip := v.Row().Background(bg).Border(1, bd).Radius(6).PadX(9).PadY(4).Items(v.Center).Hit(v.ID(), flt.Label).Children(func() {
+						chip := Interactive(tok, v.Row().Background(bg).Border(1, bd).Radius(999).PadX(10).PadY(4).Items(v.Center).Hit(v.ID(), flt.Label)).Children(func() {
 							t := v.Text(flt.Label).FontSize(11.5).Color(fg)
 							if active {
-								t.Bold()
+								t.Weight(gfx.WeightSemibold)
 							}
 						})
 						if chip.Clicked() {
@@ -203,13 +210,13 @@ func RenderSearch(tok Tokens, st *SearchViewState, act SearchActions) {
 					v.Wrap(st.Message).FontSize(11.5).Color(tok.WarnFg)
 				}
 				if strings.TrimSpace(st.Query) == "" {
-					v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(9).Pad(16).Children(func() {
+					v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(14).Pad(18).Children(func() {
 						v.Wrap("输入关键词后按 Enter，即可分组检索原典段落、Wiki、书目、问答产出与批注；也可在命令面板任意非匹配查询上按 Enter 直接进入本页。").FontSize(12).Color(tok.TextMuted)
 					})
 					return
 				}
 				if len(filtered) == 0 {
-					v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(9).Pad(16).Children(func() {
+					v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(14).Pad(18).Children(func() {
 						msg := "当前筛选下没有匹配结果，可切换上方筛选标签查看其他分组。"
 						if len(st.Hits) == 0 {
 							msg = "没有找到匹配内容，请尝试其他关键词或清除专注范围。"
@@ -234,7 +241,7 @@ func RenderSearch(tok Tokens, st *SearchViewState, act SearchActions) {
 					case "thread", "output":
 						kBg, kFg = tok.SynthBg, tok.SynthFg
 					}
-					card := v.Column().Background(tok.Card).Border(1, tok.BorderSub).Radius(9).PadX(14).PadY(10).Gap(5).Hit(v.ID(), hitLabel).Children(func() {
+					card := v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(14).PadX(16).PadY(12).Gap(5).Shadow(gfx.ShadowXS).Hit(v.ID(), hitLabel).Transition().Hover(v.Look{}.Background(tok.Elevated)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.4))).Children(func() {
 						v.Row().Gap(8).Items(v.Center).Children(func() {
 							Pill(searchHitKindLabel(hit.Kind), kBg, kFg)
 							v.Text(TruncateLabel(hitLabel, 44)).FontSize(13).Bold().Color(tok.Text).Grow(1).Ellipsis()

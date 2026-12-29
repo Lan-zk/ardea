@@ -486,12 +486,12 @@ func renderBookMindmapSubView(tok Tokens, st *BookMindmapViewState, act BookMind
 		// Main split: XMind interactive canvas + collapsible right detail inspector.
 		v.Row().Grow(1).Height(0).FillWidth().Children(func() {
 			v.Column().Grow(1).FillHeight().Children(func() {
-				canvasBg := tok.Bg
-				if !tok.Dark {
-					canvasBg = gfx.RGB(250, 248, 243)
-				}
+				canvasBg := tok.Paper
 				canvasBox := v.Control("单书思维导图画布", &st.handlers).
 					Background(canvasBg).
+					Border(1, tok.BorderSub).
+					Radius(16).
+					Shadow(gfx.ShadowSM).
 					Clip().
 					Grow(1).
 					FillWidth().
@@ -537,7 +537,7 @@ func renderBookMindmapSubView(tok Tokens, st *BookMindmapViewState, act BookMind
 				v.Column().Width(332).Shrink(0).FillHeight().Background(tok.Surface).Children(func() {
 					v.Row().PadX(14).PadY(10).Gap(8).Items(v.Center).Children(func() {
 						v.Text("节点详情与全部依据").FontSize(13).Bold().Color(tok.Text).Grow(1)
-						if v.Button("收起详情面板").Icon(IconClose).IconOnly().XSmall().Ghost().Clicked() {
+						if IconButton(tok, IconClose, "收起详情面板").Clicked() {
 							st.InspectorCollapsed = true
 						}
 					})

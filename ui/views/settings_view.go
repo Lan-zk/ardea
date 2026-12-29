@@ -530,7 +530,7 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 
 	v.Row().Grow(1).FillHeight().Children(func() {
 		// Left category rail (204px, hairline right border).
-		v.Column().Width(204).Shrink(0).Background(tok.Bg).Pad(12).Gap(2).FillHeight().Children(func() {
+		v.Column().Width(220).Shrink(0).Background(tok.Paper).PadX(14).PadY(14).Gap(2).FillHeight().Children(func() {
 			drawnAdvHeader := false
 			for _, cat := range settingsCategories {
 				if cat.ProOnly && !drawnAdvHeader {
@@ -542,16 +542,20 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 				}
 				item := cat
 				active := st.Category == item.Key
-				bg, fg := tok.Bg, tok.TextMuted
+				bg, fg := gfx.RGBA(0, 0, 0, 0), tok.TextMuted
 				if active {
-					bg, fg = tok.Active, tok.Text
+					bg, fg = tok.AccentSoft, tok.AccentText
 				}
 				v.Key("scat:" + item.Key)
-				row := v.Row().Background(bg).Radius(7).PadX(10).PadY(8).Gap(8).Items(v.Center).Hit(v.ID(), item.Label).Children(func() {
+				row := Interactive(tok, v.Row().Background(bg).Radius(9).PadX(10).PadY(8).Gap(8).Items(v.Center).Hit(v.ID(), item.Label)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.45)))
+				if !active {
+					row = row.Hover(v.Look{}.Background(tok.Hover))
+				}
+				row.Children(func() {
 					v.Icon(item.Icon).Size(14, 14).Color(fg)
 					t := v.Text(item.Label).FontSize(12.5).Color(fg)
 					if active {
-						t.Bold()
+						t.Weight(gfx.WeightSemibold)
 					}
 				})
 				if row.Clicked() {
@@ -560,16 +564,16 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 			}
 		})
 
-		v.Row().Width(1).FillHeight().Background(tok.Border)
+		v.Row().Width(1).FillHeight().Background(tok.BorderSub)
 
 		// Right form surface (pinned header + scrollable body keeps Save visible and separates clipped scroll lines from top tabs).
-		v.Column().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
+		v.Column().Grow(1).FillHeight().Children(func() {
 			v.Column().FillWidth().PadSides(18, 32, 0, 32).Children(func() {
 				v.Column().MaxWidth(760).FillWidth().Gap(8).PadBottom(12).Children(func() {
 					v.Row().Items(v.Center).Children(func() {
-						v.Text(settingsCategoryTitle(st.Category)).FontSize(18).Bold().Color(tok.Text).Grow(1)
+						v.Text(settingsCategoryTitle(st.Category)).FontSize(21).Weight(gfx.WeightSemibold).Color(tok.Text).Grow(1)
 						if st.Category == "general" || st.Category == "models" || st.Category == "build" {
-							if v.Button("保存配置").Icon(IconCheck).Small().Clicked() && act.OnSaveConfig != nil {
+							if v.Button("保存配置").Icon(IconCheck).Small().Primary().Clicked() && act.OnSaveConfig != nil {
 								act.OnSaveConfig()
 							}
 						}
@@ -580,7 +584,7 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 					v.Row().Height(1).FillWidth().Background(tok.BorderSub)
 				})
 			})
-			v.Scroll().Grow(1).FillWidth().Background(tok.Bg).Children(func() {
+			v.Scroll().Grow(1).FillWidth().Children(func() {
 				v.Column().PadX(32).PadY(16).Gap(12).MaxWidth(760).Children(func() {
 
 					switch st.Category {
@@ -588,11 +592,13 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 						v.Text("从本机配置快捷导入").FontSize(12).Color(tok.TextMuted)
 						if len(st.MagpieSources) > 0 {
 							settingRow(tok, "已发现的模型配置", "点击一键填入下方端点与密钥", func() {
-								v.Flow().Gap(6).Children(func() {
+								v.Column().Gap(6).Items(v.End).Children(func() {
 									for i, src := range st.MagpieSources {
 										idx := i
 										v.KeyInt(i)
-										if v.Button(TruncateLabel(src.Name, 26)).Small().Outline().Clicked() && act.OnApplyMagpie != nil {
+										btn := v.Button(TruncateLabel(src.Name, 26)).Small().Outline().Shrink(0)
+										btn = Interactive(tok, btn)
+										if btn.Clicked() && act.OnApplyMagpie != nil {
 											act.OnApplyMagpie(idx)
 										}
 									}
@@ -684,7 +690,7 @@ func RenderSettings(tok Tokens, st *SettingsViewState, act SettingsActions) {
 							verText = fmt.Sprintf("%s (%s)", verText, st.AppVersion)
 						}
 						// About Ardea + in-app update card.
-						v.Row().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(16).Gap(14).Items(v.Center).Children(func() {
+						v.Row().Background(tok.Paper).Border(1, tok.BorderSub).Radius(16).Pad(18).Shadow(gfx.ShadowSM).Gap(14).Items(v.Center).Children(func() {
 							v.Image(BrandBitmap()).Size(40, 40).Radius(9)
 							v.Column().Gap(3).Grow(1).Children(func() {
 								v.Row().Gap(8).Items(v.Center).Children(func() {

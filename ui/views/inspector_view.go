@@ -103,8 +103,8 @@ type InspectorActions struct {
 // RenderInspector renders the seamless Right Companion Inspector.
 func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act InspectorActions) {
 	v.Row().Grow(1).FillHeight().Children(func() {
-		v.Row().Width(1).FillHeight().Background(tok.Border)
-		v.Column().Grow(1).Background(tok.Bg).FillHeight().Children(func() {
+		v.Row().Width(1).FillHeight().Background(tok.BorderSub)
+		v.Column().Grow(1).FillHeight().Children(func() {
 			// Top segmented tab bar + close button.
 			v.Row().PadX(12).PadY(8).Gap(6).Items(v.Center).Children(func() {
 				v.Row().Background(tok.CardAlt).Radius(7).Pad(2).Gap(2).Grow(1).Children(func() {
@@ -143,7 +143,7 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 						}
 					}
 				})
-				if v.Button("").Icon(IconClose).IconOnly().XSmall().Ghost().Clicked() && act.OnClose != nil {
+				if IconButton(tok, IconClose, "关闭检视器").Clicked() && act.OnClose != nil {
 					act.OnClose()
 				}
 			})
@@ -159,7 +159,7 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 
 				case "backlinks":
 					if len(st.Backlinks) == 0 {
-						v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(12).Children(func() {
+						v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(12).Pad(12).Children(func() {
 							v.Wrap("当前章节暂未被 Wiki 条目引用。").FontSize(12).Color(tok.TextMuted)
 						})
 						return
@@ -170,7 +170,7 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 								item := bl
 								tBg, tFg := WikiTypeBadgeColors(tok, item.PageType)
 								v.KeyInt(i)
-								v.Column().Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(12).PadY(10).Gap(6).Children(func() {
+								v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(12).PadX(12).PadY(10).Gap(6).Children(func() {
 									v.Row().Gap(6).Items(v.Center).Children(func() {
 										Pill(WikiTypeLabel(item.PageType), tBg, tFg)
 										v.Text(TruncateLabel(item.Title, 18)).FontSize(12.5).Bold().Color(tok.Text)
@@ -218,7 +218,7 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 							for i, a := range annsList {
 								ann := a
 								v.Key("ann:" + orDefault(ann.ID, fmt.Sprintf("%d", i)))
-								v.Column().Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(10).PadY(8).Gap(4).Children(func() {
+								v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(12).PadX(10).PadY(8).Gap(4).Children(func() {
 									v.Flow().Gap(4).Items(v.Center).Children(func() {
 										if st.ShowAllAnnotations {
 											bName := ann.BookID
@@ -333,7 +333,7 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 
 				default: // "source"
 					if strings.TrimSpace(st.AnchorID) == "" {
-						v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(14).Children(func() {
+						v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(12).Pad(14).Children(func() {
 							v.Wrap("点击 Wiki、问答或产出中的任意 [^n] 引文角标，在此即时核对原典逐字依据。").FontSize(12).Color(tok.TextMuted)
 						})
 						return
@@ -359,7 +359,7 @@ func RenderInspector(tok Tokens, st *InspectorState, isReader bool, act Inspecto
 								v.Spacer()
 								v.Text(TruncateLabel(st.AnchorID, 14)).FontSize(10.5).Color(tok.TextFaint)
 							})
-							v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(14).Gap(6).Children(func() {
+							v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(12).Pad(14).Gap(6).Children(func() {
 								v.Text(TruncateLabel(orDefault(st.BookTitle, "原典书目"), 24) + " · " + TruncateLabel(st.SectionTitle, 14)).FontSize(11.5).Bold().Color(tok.TextMuted)
 								v.Wrap("“" + orDefault(st.Excerpt, "暂无原文摘录") + "”").FontSize(13).Color(tok.Text)
 							})
@@ -465,7 +465,7 @@ func renderInspectorClaims(tok Tokens, st *InspectorState, act InspectorActions)
 		if st.ClaimsForSection {
 			msg = "当前章节暂无已抽取的观点。在书库对本书运行「AI 整理（整理成库或后台深研）」后，可在此核对提出者、立场与原文依据。"
 		}
-		v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(12).Children(func() {
+		v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(12).Pad(12).Children(func() {
 			v.Wrap(msg).FontSize(12).Color(tok.TextMuted)
 		})
 		return
@@ -508,7 +508,7 @@ func renderInspectorClaims(tok Tokens, st *InspectorState, act InspectorActions)
 func renderClaimCard(tok Tokens, idx int, item ClaimItem, act InspectorActions) {
 	v.Key("claim:" + orDefault(item.ClaimID, fmt.Sprintf("%d", idx)))
 	sLabel, sBg, sFg := stanceBadge(tok, item.AuthorStance)
-	v.Column().Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(12).PadY(10).Gap(6).Children(func() {
+	v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(12).PadX(12).PadY(10).Gap(6).Children(func() {
 		v.Flow().Gap(4).Items(v.Center).Children(func() {
 			Pill("提出者："+TruncateLabel(orDefault(item.Proposer, "未知"), 14), tok.AccentSoft, tok.AccentText)
 			if strings.TrimSpace(item.Contributor) != "" {
@@ -563,7 +563,7 @@ func renderInspectorPinboard(tok Tokens, st *InspectorState, act InspectorAction
 		}
 	})
 	if total == 0 {
-		v.Column().Background(tok.CardAlt).Border(1, tok.Border).Radius(8).Pad(12).Children(func() {
+		v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(12).Pad(12).Children(func() {
 			v.Wrap("把跨书挑出的关键段落钉到这里，排序补注后可直接限定提问或一键生成综述、大纲与 PPT。").FontSize(12).Color(tok.TextMuted)
 		})
 		return
@@ -579,7 +579,7 @@ func renderInspectorPinboard(tok Tokens, st *InspectorState, act InspectorAction
 					status = st.PinboardStatus[item.ID]
 				}
 				sLabel, sBg, sFg, _ := qrefStatusBadge(tok, status)
-				v.Column().Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(10).PadY(8).Gap(5).Children(func() {
+				v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(12).PadX(10).PadY(8).Gap(5).Children(func() {
 					v.Row().Gap(6).Items(v.Center).Children(func() {
 						v.Text(TruncateLabel(orDefault(item.BookTitle, item.Ref.BookID), 18)).FontSize(11.5).Bold().Color(tok.Text).Grow(1).Ellipsis()
 						Pill(sLabel, sBg, sFg)

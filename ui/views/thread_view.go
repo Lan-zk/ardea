@@ -257,14 +257,14 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 		}
 
 		// Centered conversation stream + floating rounded composer.
-		v.Column().Background(tok.Bg).Grow(1).FillHeight().Children(func() {
+		v.Column().Grow(1).FillHeight().Children(func() {
 			// Compact Thread header bar with status pills and management actions.
 			var totalUSD float64
 			for _, m := range st.Messages {
 				totalUSD += m.SpentUSD
 			}
-			v.Row().FillWidth().PadX(20).PadY(8).Gap(8).Items(v.Center).Children(func() {
-				v.Text(TruncateLabel(orDefault(st.Title, "新对话"), 34)).FontSize(13.5).Bold().Color(tok.Text).Grow(1).Shrink(1).Ellipsis()
+			v.Row().FillWidth().PadX(24).PadY(12).Gap(8).Items(v.Center).Children(func() {
+				v.Text(TruncateLabel(orDefault(st.Title, "新对话"), 34)).FontSize(15).Weight(gfx.WeightSemibold).Color(tok.Text).Grow(1).Shrink(1).Ellipsis()
 				if st.Pinned {
 					Pill("置顶", tok.AccentSoft, tok.AccentText)
 				}
@@ -278,7 +278,7 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 					act.OnExportThread()
 				}
 				v.Key("thread-header-more")
-				hdrMenuBtn := v.Button("").Icon(IconMore).IconOnly().XSmall().Ghost().Tooltip("对话操作")
+				hdrMenuBtn := IconButton(tok, IconMore, "对话操作")
 				if hdrMenuBtn.Clicked() {
 					st.headerMenuOpen = !st.headerMenuOpen
 				}
@@ -343,7 +343,8 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 				v.Column().FillWidth().Items(v.Center).Children(func() {
 					streamBox = v.Column().MaxWidth(760).FillWidth().PadX(28).PadY(26).Gap(20).Children(func() {
 						if len(st.Messages) == 0 {
-							v.Column().Background(tok.Surface).Border(1, tok.Border).Radius(14).Pad(26).Gap(12).Children(func() {
+							heroCard := PaperSurface(tok, v.Column().MaxWidth(600).FillWidth().Pad(28).Gap(14), tok.RadiusCard)
+							heroCard.Children(func() {
 								v.Row().Gap(10).Items(v.Center).Children(func() {
 									v.Image(BrandBitmap()).Size(34, 34).Radius(8)
 									v.Column().Gap(2).Grow(1).Children(func() {
@@ -360,7 +361,7 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 									for si, sp := range threadStarterPrompts {
 										promptText := sp
 										v.Key("starter:" + strconv.Itoa(si))
-										chip := v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).PadX(10).PadY(6).Hit(v.ID(), promptText).Children(func() {
+										chip := Interactive(tok, v.Row().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(10).PadX(10).PadY(6).Hit(v.ID(), promptText)).Hover(v.Look{}.Background(tok.Hover)).Children(func() {
 											v.Text(promptText).FontSize(12).Color(tok.Text)
 										})
 										if chip.Clicked() {
@@ -709,15 +710,15 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 						for _, om := range threadOutputModes {
 							mode := om
 							active := st.OutputMode == mode.Key
-							bg, bd, fg := tok.Card, tok.Border, tok.TextMuted
+							bg, bd, fg := tok.CardAlt, tok.BorderSub, tok.TextMuted
 							if active {
 								bg, bd, fg = tok.AccentSoft, tok.Accent, tok.AccentText
 							}
 							v.Key("om:" + mode.Key)
-							chip := v.Row().Background(bg).Border(1, bd).Radius(7).PadX(10).PadY(5).Hit(v.ID(), mode.Label).Children(func() {
+							chip := Interactive(tok, v.Row().Background(bg).Border(1, bd).Radius(9).PadX(10).PadY(5).Hit(v.ID(), mode.Label)).Children(func() {
 								t := v.Text(mode.Label).FontSize(11.5).Color(fg)
 								if active {
-									t.Bold()
+									t.Weight(gfx.WeightSemibold)
 								}
 							})
 							if chip.Clicked() {
@@ -727,7 +728,14 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 					})
 
 					v.Key("thread-composer-box")
-					v.Column().Background(tok.Card).Border(1, tok.Border).Radius(16).PadX(14).PadY(10).Gap(8).Children(func() {
+					composer := v.Column().Background(tok.Elevated).Border(1, tok.Border).Radius(18).PadX(16).PadY(12).Gap(8).Shadow(gfx.ShadowMD)
+					composer = composer.Draw(func(d *v.DrawContext) {
+						if d == nil || d.Rect.Width <= 4 {
+							return
+						}
+						d.Canvas.Rounded(gfx.Rect{X: d.Rect.X + 14, Y: d.Rect.Y + 1, Width: d.Rect.Width - 28, Height: 1}, 0.5, tok.BorderSpec.WithAlpha(0.8))
+					})
+					composer.Children(func() {
 						v.Key("thread-composer-input")
 						v.TextArea(&st.Input, "对话输入框", fmt.Sprintf("向当前书库提问，或生成结构化产出（%s）...", outputModeLabel(st.OutputMode))).Height(58).FillWidth()
 						scopeLbl := threadScopeButtonLabel(st, bookLabelFn)
@@ -753,7 +761,7 @@ func RenderThread(tok Tokens, st *ThreadViewState, act ThreadActions) {
 									act.OnStop()
 								}
 							}
-							sendClick := v.Button("发送").Icon(IconSend).Small().Tooltip("发送 (⌘↵ / Ctrl+Enter)").Disabled(st.Busy).Clicked()
+							sendClick := v.Button("发送").Icon(IconSend).Small().Primary().Tooltip("发送 (⌘↵ / Ctrl+Enter)").Disabled(st.Busy).Clicked()
 							sendKey := v.Shortcut(v.Primary, "enter")
 							if (sendClick || sendKey) && act.OnSend != nil && strings.TrimSpace(st.Input) != "" && !st.Busy {
 								act.OnSend(st.Input, st.OutputMode, st.SelectedModel, st.SelectedBookID)
@@ -795,7 +803,7 @@ func syntopicalBadgeColors(tok Tokens, status string) (bg, fg gfx.Color) {
 }
 
 func renderThreadSyntopicalMatrix(tok Tokens, mx *ThreadSyntopicalMatrix, act ThreadActions) {
-	v.Column().Background(tok.Surface).Border(1, tok.Border).Radius(10).Pad(14).Gap(10).FillWidth().Children(func() {
+	v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(14).Pad(16).Gap(10).FillWidth().Shadow(gfx.ShadowXS).Children(func() {
 		v.Flow().Gap(8).Items(v.Center).Children(func() {
 			Pill("跨书主题对比", tok.AccentSoft, tok.AccentText)
 			Pill(fmt.Sprintf("%d 本书", mx.ScopeBookCount), tok.CardAlt, tok.TextMuted)

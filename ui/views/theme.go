@@ -8,11 +8,13 @@ import (
 	v "github.com/vivaui/viva/ui"
 )
 
-// Tokens holds Ardea's Codex/Orca-inspired semantic palette and spacing tokens
-// matching docs/design/ardea-workbench-b.html.
+// Tokens holds Ardea's Apple Books × Vibrancy semantic palette, spacing,
+// material and motion tokens for the Ardea Study workbench.
 type Tokens struct {
 	Dark       bool
 	Bg         gfx.Color
+	Paper      gfx.Color
+	Elevated   gfx.Color
 	Rail       gfx.Color
 	Surface    gfx.Color
 	Card       gfx.Color
@@ -20,6 +22,7 @@ type Tokens struct {
 	Active     gfx.Color
 	Border     gfx.Color
 	BorderSub  gfx.Color
+	BorderSpec gfx.Color
 	Hover      gfx.Color
 	Text       gfx.Color
 	TextMuted  gfx.Color
@@ -28,6 +31,22 @@ type Tokens struct {
 	AccentFg   gfx.Color
 	AccentSoft gfx.Color
 	AccentText gfx.Color
+
+	// Frosted glass materials for navigation and overlays only. Reading and
+	// writing surfaces stay on Paper (opaque, warm, zero glare).
+	GlassSidebar gfx.Color
+	GlassBar     gfx.Color
+	GlassDrawer  gfx.Color
+	GlassCard    gfx.Color
+	GlassPill    gfx.Color
+
+	// Ambient atmosphere and optical focus washes.
+	AmbientC1      gfx.Color
+	AmbientC2      gfx.Color
+	AmbientOpacity float32
+	HighlightWarm  gfx.Color
+	HighlightFocus gfx.Color
+	Scrim          gfx.Color
 
 	DirectBg gfx.Color
 	DirectFg gfx.Color
@@ -54,122 +73,162 @@ type Tokens struct {
 	Gap         float32
 	Pad         float32
 	Radius      float32
+	RadiusCard  float32
+	RadiusStage float32
 	FontSize    float32
 	ReadingFace gfx.FontFace
 	MonoFace    gfx.MonoFace
 }
 
-// LightTokens returns the Heron Parchment light tokens for the Heron Study design system.
+// LightTokens returns the warm porcelain light tokens.
 func LightTokens(density string, fontSize float32) Tokens {
 	if fontSize <= 0 {
-		fontSize = 13.5
+		fontSize = 13
 	}
 	gap, pad := float32(8), float32(12)
 	if density == "compact" {
 		gap, pad = 6, 8
 	}
+	soft := func(r, g, b uint8, a float32) gfx.Color { return gfx.RGBA(r, g, b, a) }
 	return Tokens{
 		Dark:       false,
-		Bg:         gfx.RGB(252, 251, 248),
-		Rail:       gfx.RGB(244, 241, 234),
-		Surface:    gfx.RGB(255, 255, 255),
-		Card:       gfx.RGB(255, 255, 255),
-		CardAlt:    gfx.RGB(241, 237, 228),
-		Active:     gfx.RGB(228, 223, 212),
-		Border:     gfx.RGB(227, 222, 211),
-		BorderSub:  gfx.RGB(236, 232, 223),
-		Hover:      gfx.RGB(235, 230, 219),
-		Text:       gfx.RGB(27, 35, 39),
-		TextMuted:  gfx.RGB(90, 101, 107),
-		TextFaint:  gfx.RGB(134, 144, 150),
-		Accent:     gfx.RGB(51, 88, 104),
+		Bg:         gfx.RGB(242, 241, 236),
+		Paper:      gfx.RGB(252, 251, 248),
+		Elevated:   gfx.RGB(255, 255, 255),
+		Rail:       gfx.RGBA(248, 247, 243, 0.72),
+		Surface:    gfx.RGB(252, 251, 248),
+		Card:       gfx.RGBA(255, 255, 255, 0.68),
+		CardAlt:    soft(28, 29, 32, 0.045),
+		Active:     soft(28, 29, 32, 0.08),
+		Border:     soft(28, 29, 32, 0.08),
+		BorderSub:  soft(28, 29, 32, 0.05),
+		BorderSpec: soft(255, 255, 255, 0.88),
+		Hover:      soft(28, 29, 32, 0.05),
+		Text:       gfx.RGB(28, 29, 32),
+		TextMuted:  gfx.RGB(104, 107, 114),
+		TextFaint:  gfx.RGB(148, 151, 158),
+		Accent:     gfx.RGB(43, 76, 111),
 		AccentFg:   gfx.RGB(255, 255, 255),
-		AccentSoft: gfx.RGB(230, 239, 241),
-		AccentText: gfx.RGB(39, 72, 87),
+		AccentSoft: soft(43, 76, 111, 0.10),
+		AccentText: gfx.RGB(43, 76, 111),
 
-		DirectBg: gfx.RGB(237, 245, 242),
-		DirectFg: gfx.RGB(47, 110, 97),
-		SynthBg:  gfx.RGB(238, 243, 248),
-		SynthFg:  gfx.RGB(55, 91, 120),
-		GapBg:    gfx.RGB(251, 243, 228),
-		GapFg:    gfx.RGB(158, 99, 25),
-		WarnBg:   gfx.RGB(251, 243, 228),
-		WarnFg:   gfx.RGB(158, 99, 25),
-		DangerBg: gfx.RGB(252, 238, 238),
-		DangerFg: gfx.RGB(185, 59, 59),
+		GlassSidebar: gfx.RGBA(248, 247, 243, 0.72),
+		GlassBar:     gfx.RGBA(248, 247, 243, 0.76),
+		GlassDrawer:  gfx.RGBA(250, 249, 245, 0.82),
+		GlassCard:    gfx.RGBA(255, 255, 255, 0.68),
+		GlassPill:    gfx.RGBA(255, 255, 255, 0.56),
 
-		Green:      gfx.RGB(47, 110, 97),
-		GreenSoft:  gfx.RGB(237, 245, 242),
-		Amber:      gfx.RGB(158, 99, 25),
-		AmberSoft:  gfx.RGB(251, 243, 228),
-		Blue:       gfx.RGB(55, 91, 120),
-		BlueSoft:   gfx.RGB(238, 243, 248),
-		Red:        gfx.RGB(185, 59, 59),
-		RedSoft:    gfx.RGB(252, 238, 238),
-		Purple:     gfx.RGB(109, 74, 158),
-		PurpleSoft: gfx.RGB(243, 239, 250),
+		AmbientC1:      gfx.RGB(43, 76, 111),
+		AmbientC2:      gfx.RGB(122, 150, 176),
+		AmbientOpacity: 0.18,
+		HighlightWarm:  gfx.RGBA(214, 173, 108, 0.24),
+		HighlightFocus: gfx.RGBA(43, 76, 111, 0.14),
+		Scrim:          gfx.RGBA(18, 20, 24, 0.32),
 
-		Gap:      gap,
-		Pad:      pad,
-		Radius:   8,
-		FontSize: fontSize,
+		DirectBg: soft(46, 125, 96, 0.11),
+		DirectFg: gfx.RGB(46, 125, 96),
+		SynthBg:  soft(43, 76, 111, 0.10),
+		SynthFg:  gfx.RGB(43, 76, 111),
+		GapBg:    soft(184, 122, 36, 0.12),
+		GapFg:    gfx.RGB(184, 122, 36),
+		WarnBg:   soft(184, 122, 36, 0.12),
+		WarnFg:   gfx.RGB(184, 122, 36),
+		DangerBg: soft(181, 69, 78, 0.12),
+		DangerFg: gfx.RGB(181, 69, 78),
+
+		Green:      gfx.RGB(46, 125, 96),
+		GreenSoft:  soft(46, 125, 96, 0.11),
+		Amber:      gfx.RGB(184, 122, 36),
+		AmberSoft:  soft(184, 122, 36, 0.12),
+		Blue:       gfx.RGB(43, 76, 111),
+		BlueSoft:   soft(43, 76, 111, 0.10),
+		Red:        gfx.RGB(181, 69, 78),
+		RedSoft:    soft(181, 69, 78, 0.12),
+		Purple:     gfx.RGB(109, 90, 142),
+		PurpleSoft: soft(109, 90, 142, 0.12),
+
+		Gap:         gap,
+		Pad:         pad,
+		Radius:      8,
+		RadiusCard:  16,
+		RadiusStage: 22,
+		FontSize:    fontSize,
 	}
 }
 
-// DarkTokens returns the Heron Slate Ink dark tokens for the Heron Study design system.
+// DarkTokens returns the deep charcoal dark tokens.
 func DarkTokens(density string, fontSize float32) Tokens {
 	if fontSize <= 0 {
-		fontSize = 13.5
+		fontSize = 13
 	}
 	gap, pad := float32(8), float32(12)
 	if density == "compact" {
 		gap, pad = 6, 8
 	}
+	soft := func(r, g, b uint8, a float32) gfx.Color { return gfx.RGBA(r, g, b, a) }
 	return Tokens{
 		Dark:       true,
-		Bg:         gfx.RGB(20, 24, 27),
-		Rail:       gfx.RGB(26, 31, 35),
-		Surface:    gfx.RGB(30, 36, 41),
-		Card:       gfx.RGB(26, 32, 37),
-		CardAlt:    gfx.RGB(35, 42, 48),
-		Active:     gfx.RGB(46, 56, 64),
-		Border:     gfx.RGB(45, 53, 60),
-		BorderSub:  gfx.RGB(35, 42, 48),
-		Hover:      gfx.RGB(40, 48, 55),
-		Text:       gfx.RGB(236, 234, 228),
-		TextMuted:  gfx.RGB(155, 165, 172),
-		TextFaint:  gfx.RGB(104, 115, 122),
-		Accent:     gfx.RGB(107, 169, 159),
-		AccentFg:   gfx.RGB(15, 26, 26),
-		AccentSoft: gfx.RGB(29, 49, 49),
-		AccentText: gfx.RGB(132, 196, 186),
+		Bg:         gfx.RGB(17, 18, 21),
+		Paper:      gfx.RGB(24, 26, 31),
+		Elevated:   gfx.RGB(30, 32, 39),
+		Rail:       gfx.RGBA(24, 26, 32, 0.74),
+		Surface:    gfx.RGB(24, 26, 31),
+		Card:       gfx.RGBA(34, 37, 45, 0.68),
+		CardAlt:    soft(255, 255, 255, 0.06),
+		Active:     soft(255, 255, 255, 0.10),
+		Border:     soft(255, 255, 255, 0.08),
+		BorderSub:  soft(255, 255, 255, 0.05),
+		BorderSpec: soft(255, 255, 255, 0.11),
+		Hover:      soft(255, 255, 255, 0.06),
+		Text:       gfx.RGB(234, 232, 226),
+		TextMuted:  gfx.RGB(155, 157, 165),
+		TextFaint:  gfx.RGB(108, 111, 120),
+		Accent:     gfx.RGB(134, 168, 204),
+		AccentFg:   gfx.RGB(17, 20, 24),
+		AccentSoft: soft(134, 168, 204, 0.15),
+		AccentText: gfx.RGB(134, 168, 204),
 
-		DirectBg: gfx.RGB(24, 44, 39),
-		DirectFg: gfx.RGB(110, 194, 172),
-		SynthBg:  gfx.RGB(27, 39, 52),
-		SynthFg:  gfx.RGB(124, 176, 214),
-		GapBg:    gfx.RGB(51, 40, 26),
-		GapFg:    gfx.RGB(223, 162, 85),
-		WarnBg:   gfx.RGB(51, 40, 26),
-		WarnFg:   gfx.RGB(223, 162, 85),
-		DangerBg: gfx.RGB(52, 30, 32),
-		DangerFg: gfx.RGB(229, 115, 115),
+		GlassSidebar: gfx.RGBA(24, 26, 32, 0.74),
+		GlassBar:     gfx.RGBA(24, 26, 32, 0.78),
+		GlassDrawer:  gfx.RGBA(26, 28, 34, 0.84),
+		GlassCard:    gfx.RGBA(34, 37, 45, 0.68),
+		GlassPill:    gfx.RGBA(42, 45, 54, 0.56),
 
-		Green:      gfx.RGB(110, 194, 172),
-		GreenSoft:  gfx.RGB(24, 44, 39),
-		Amber:      gfx.RGB(223, 162, 85),
-		AmberSoft:  gfx.RGB(51, 40, 26),
-		Blue:       gfx.RGB(124, 176, 214),
-		BlueSoft:   gfx.RGB(27, 39, 52),
-		Red:        gfx.RGB(229, 115, 115),
-		RedSoft:    gfx.RGB(52, 30, 32),
-		Purple:     gfx.RGB(185, 149, 236),
-		PurpleSoft: gfx.RGB(41, 33, 58),
+		AmbientC1:      gfx.RGB(43, 76, 111),
+		AmbientC2:      gfx.RGB(122, 150, 176),
+		AmbientOpacity: 0.22,
+		HighlightWarm:  gfx.RGBA(204, 166, 102, 0.20),
+		HighlightFocus: gfx.RGBA(134, 168, 204, 0.18),
+		Scrim:          gfx.RGBA(8, 9, 12, 0.55),
 
-		Gap:      gap,
-		Pad:      pad,
-		Radius:   8,
-		FontSize: fontSize,
+		DirectBg: soft(84, 168, 135, 0.15),
+		DirectFg: gfx.RGB(84, 168, 135),
+		SynthBg:  soft(134, 168, 204, 0.15),
+		SynthFg:  gfx.RGB(134, 168, 204),
+		GapBg:    soft(212, 156, 73, 0.15),
+		GapFg:    gfx.RGB(212, 156, 73),
+		WarnBg:   soft(212, 156, 73, 0.15),
+		WarnFg:   gfx.RGB(212, 156, 73),
+		DangerBg: soft(212, 108, 117, 0.15),
+		DangerFg: gfx.RGB(212, 108, 117),
+
+		Green:      gfx.RGB(84, 168, 135),
+		GreenSoft:  soft(84, 168, 135, 0.15),
+		Amber:      gfx.RGB(212, 156, 73),
+		AmberSoft:  soft(212, 156, 73, 0.15),
+		Blue:       gfx.RGB(134, 168, 204),
+		BlueSoft:   soft(134, 168, 204, 0.15),
+		Red:        gfx.RGB(212, 108, 117),
+		RedSoft:    soft(212, 108, 117, 0.15),
+		Purple:     gfx.RGB(184, 163, 217),
+		PurpleSoft: soft(184, 163, 217, 0.15),
+
+		Gap:         gap,
+		Pad:         pad,
+		Radius:      8,
+		RadiusCard:  16,
+		RadiusStage: 22,
+		FontSize:    fontSize,
 	}
 }
 
@@ -183,16 +242,16 @@ func BuildTheme(tok Tokens, density string) gfx.Theme {
 	}
 	th.Background = tok.Bg
 	th.Foreground = tok.Text
-	th.Card = tok.Card
+	th.Card = tok.Elevated
 	th.CardForeground = tok.Text
-	th.CardElevated = tok.Surface
-	th.Popover = tok.Card
+	th.CardElevated = tok.Elevated
+	th.Popover = tok.Elevated
 	th.PopoverForeground = tok.Text
-	th.Muted = tok.Rail
+	th.Muted = tok.CardAlt
 	th.MutedForeground = tok.TextMuted
 	th.Border = tok.Border
 	th.Hover = tok.Hover
-	th.Input = tok.Surface
+	th.Input = tok.Paper
 	th.Primary = tok.Accent
 	th.PrimaryForeground = tok.AccentFg
 	th.Secondary = tok.CardAlt
@@ -205,11 +264,69 @@ func BuildTheme(tok Tokens, density string) gfx.Theme {
 	th.Selection = tok.AccentSoft
 	th.SelectionForeground = tok.Text
 	th.Ring = tok.Accent
-	ctrlH := float32(30)
+	ctrlH := float32(32)
 	if density == "compact" {
-		ctrlH = 26
+		ctrlH = 28
 	}
 	return th.WithFontSize(tok.FontSize).WithControlHeight(ctrlH).WithRadius(tok.Radius)
+}
+
+// Interactive adds Viva's standard hover, pressed and focus looks with a faded
+// transition. Call it after size and shape, before Children.
+// IconButton renders an icon-only action with a real accessible label. Viva's
+// Button(label).IconOnly() still paints the label text, so the recipe instead
+// builds a hit-identified row and lets the icon carry the shared interaction.
+func IconButton(tok Tokens, icon gfx.Icon, label string) v.Box {
+	btn := v.Row().Size(24, 24).Shrink(0).Center().Radius(8).Hit(v.ID(), label).Tooltip(label)
+	btn = Interactive(tok, btn)
+	return btn.Children(func() {
+		v.Icon(icon).Size(14, 14).Color(tok.TextMuted).StateFrom(btn).Hover(v.Look{}.Color(tok.Text))
+	})
+}
+
+func Interactive(tok Tokens, box v.Box) v.Box {
+	ring := tok.Accent.WithAlpha(0.45)
+	return box.Transition().
+		Hover(v.Look{}.Background(tok.Hover)).
+		Pressed(v.Look{}.Background(tok.Active)).
+		Focus(v.Look{}.Ring(2, ring))
+}
+
+// GlassSurface returns the optical frosted-glass surface look: translucent
+// fill, 1px outer hairline, inner top highlight and a soft elevation shadow.
+func GlassSurface(tok Tokens, box v.Box, bg gfx.Color, radius float32) v.Box {
+	box = box.Background(bg).Border(1, tok.Border).Radius(radius).Shadow(gfx.ShadowMD)
+	return box.Draw(func(d *v.DrawContext) {
+		if d.Rect.Width <= 0 || d.Rect.Height <= 0 {
+			return
+		}
+		line := d.Rect
+		line.X += radius * 0.6
+		line.Y += 0.5
+		line.Width -= radius * 1.2
+		line.Height = 1
+		d.Canvas.Rounded(line, 0.5, tok.BorderSpec.WithAlpha(0.9))
+	})
+}
+
+// PaperSurface returns the opaque reading/writing surface: warm paper fill,
+// whisper border, soft shadow and a 1px specular top edge.
+func PaperSurface(tok Tokens, box v.Box, radius float32) v.Box {
+	if radius <= 0 {
+		radius = tok.RadiusCard
+	}
+	box = box.Background(tok.Paper).Border(1, tok.Border).Radius(radius).Shadow(gfx.ShadowSM)
+	return box.Draw(func(d *v.DrawContext) {
+		if d.Rect.Width <= 0 || d.Rect.Height <= 0 {
+			return
+		}
+		line := d.Rect
+		line.X += radius * 0.5
+		line.Y += 0.5
+		line.Width -= radius
+		line.Height = 1
+		d.Canvas.Rounded(line, 0.5, tok.BorderSpec.WithAlpha(0.75))
+	})
 }
 
 // TruncateLabel shortens s so its approximate display width (CJK=2, ASCII=1) fits within maxUnits.
@@ -237,14 +354,14 @@ func TruncateLabel(s string, maxUnits int) string {
 
 // Pill renders a compact status/type badge without overflowing its bounds.
 func Pill(text string, bg, fg gfx.Color) v.Box {
-	return v.Row().Background(bg).Radius(999).PadX(8).PadY(3).Items(v.Center).Children(func() {
-		v.Text(text).FontSize(11).Color(fg).Bold()
+	return v.Row().Background(bg).Radius(999).PadX(9).PadY(3).Items(v.Center).Children(func() {
+		v.Text(text).FontSize(11).Weight(gfx.WeightMedium).Color(fg)
 	})
 }
 
 // Keycap renders a subtle monospace keyboard shortcut badge.
 func Keycap(tok Tokens, text string) v.Box {
-	return v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(5).PadX(6).PadY(2).Items(v.Center).Children(func() {
+	return v.Row().Background(tok.CardAlt).Border(1, tok.Border).Radius(6).PadX(6).PadY(2).Items(v.Center).Children(func() {
 		v.Text(text).FontSize(10.5).Mono().Color(tok.TextMuted)
 	})
 }
@@ -257,7 +374,7 @@ func CiteChip(tok Tokens, key, anchorID string, active bool) bool {
 // CiteChipLabeled renders a provenance citation badge with a human-readable label
 // while keeping anchorID as the hit label for stable lookups and tooltip provenance.
 func CiteChipLabeled(tok Tokens, key, anchorID, label string, active bool, tooltip string) bool {
-	cBg, cFg, cBd := tok.AccentSoft, tok.AccentText, tok.Border
+	cBg, cFg, cBd := gfx.RGBA(0, 0, 0, 0), tok.AccentText, gfx.RGBA(0, 0, 0, 0)
 	if active {
 		cBg, cFg, cBd = tok.WarnBg, tok.WarnFg, tok.WarnFg
 	}
@@ -265,12 +382,16 @@ func CiteChipLabeled(tok Tokens, key, anchorID, label string, active bool, toolt
 		label = "[^" + TruncateLabel(anchorID, 12) + "]"
 	}
 	v.Key(key)
-	chip := v.Row().Background(cBg).Border(1, cBd).Radius(5).PadX(7).PadY(2).Items(v.Center).Hit(v.ID(), anchorID)
+	chip := v.Row().Background(cBg).Border(1, cBd).Radius(6).PadX(6).PadY(1).Items(v.Center).Hit(v.ID(), anchorID)
 	if strings.TrimSpace(tooltip) != "" {
 		chip = chip.Tooltip(tooltip)
 	}
+	chip = chip.Transition().
+		Hover(v.Look{}.Background(tok.AccentSoft)).
+		Pressed(v.Look{}.Background(tok.Active)).
+		Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.45)))
 	chip.Children(func() {
-		v.Text(label).FontSize(11).Bold().Color(cFg)
+		v.Text(label).FontSize(11).Weight(gfx.WeightMedium).Color(cFg)
 	})
 	return chip.Clicked()
 }
@@ -282,14 +403,16 @@ func StatusDot(color gfx.Color) v.Box {
 
 // EmptyState renders a calm, centered empty-state panel with optional action controls.
 func EmptyState(tok Tokens, icon gfx.Icon, title, desc string, actions func()) {
-	v.Column().Background(tok.Surface).Border(1, tok.Border).Radius(12).Pad(28).Gap(10).Grow(1).Children(func() {
-		v.Row().Gap(8).Items(v.Center).Children(func() {
-			v.Icon(icon).Size(18, 18).Color(tok.Accent)
-			v.Text(title).FontSize(15).Bold().Color(tok.Text)
+	box := PaperSurface(tok, v.Column().Pad(32).Gap(12).Grow(1).Justify(v.Center).Items(v.Center), tok.RadiusCard)
+	box.Border(1, tok.BorderSub).Dashed()
+	box.Children(func() {
+		v.Row().Size(48, 48).Radius(24).Background(tok.AccentSoft).Items(v.Center).Justify(v.Center).Children(func() {
+			v.Icon(icon).Size(20, 20).Color(tok.Accent)
 		})
-		v.Wrap(desc).FontSize(13).Color(tok.TextMuted).MaxWidth(540)
+		v.Text(title).FontSize(16).Weight(gfx.WeightSemibold).Color(tok.Text).TextCenter()
+		v.Wrap(desc).FontSize(13).Color(tok.TextMuted).MaxWidth(540).TextCenter()
 		if actions != nil {
-			v.Row().Gap(8).PadTop(4).Children(actions)
+			v.Row().Gap(8).PadTop(6).Items(v.Center).Children(actions)
 		}
 	})
 }
@@ -319,50 +442,59 @@ func BookCoverStyleFor(bookID string) BookCoverStyle {
 // BookCoverStyleByIndex returns a distinct editorial cover palette for shelf index idx (or hashes bookID if idx < 0).
 func BookCoverStyleByIndex(bookID string, idx int) BookCoverStyle {
 	styles := []BookCoverStyle{
-		{ // Deep Teal + Brass Gold
-			Bg:          gfx.RGB(34, 64, 74),
-			TitleColor:  gfx.RGB(246, 244, 238),
-			AuthorColor: gfx.RGB(185, 204, 208),
-			LineColor:   gfx.RGB(197, 162, 103),
-			PillBg:      gfx.RGB(20, 38, 44),
-			PillFg:      gfx.RGB(197, 162, 103),
+		{ // 控制论 · Deep Navy + Steel Blue
+			Bg:          gfx.RGB(37, 64, 92),
+			TitleColor:  gfx.RGB(243, 241, 235),
+			AuthorColor: gfx.RGB(185, 200, 216),
+			LineColor:   gfx.RGB(107, 140, 174),
+			PillBg:      gfx.RGB(27, 48, 71),
+			PillFg:      gfx.RGB(168, 194, 220),
 			ArtworkKind: 0,
 		},
-		{ // Deep Plum + Dusty Rose
-			Bg:          gfx.RGB(59, 40, 53),
-			TitleColor:  gfx.RGB(248, 243, 246),
-			AuthorColor: gfx.RGB(205, 184, 196),
-			LineColor:   gfx.RGB(200, 155, 150),
-			PillBg:      gfx.RGB(38, 24, 34),
-			PillFg:      gfx.RGB(218, 178, 172),
+		{ // 模式语言 · Terracotta + Linen
+			Bg:          gfx.RGB(158, 82, 63),
+			TitleColor:  gfx.RGB(251, 245, 241),
+			AuthorColor: gfx.RGB(227, 195, 181),
+			LineColor:   gfx.RGB(200, 149, 126),
+			PillBg:      gfx.RGB(122, 63, 50),
+			PillFg:      gfx.RGB(240, 200, 184),
 			ArtworkKind: 1,
 		},
-		{ // Deep Forest + Sage Gold
-			Bg:          gfx.RGB(38, 59, 47),
-			TitleColor:  gfx.RGB(244, 247, 242),
-			AuthorColor: gfx.RGB(186, 203, 190),
-			LineColor:   gfx.RGB(182, 185, 143),
-			PillBg:      gfx.RGB(24, 38, 30),
-			PillFg:      gfx.RGB(182, 185, 143),
+		{ // 科学革命的结构 · Deep Forest + Sage
+			Bg:          gfx.RGB(49, 84, 71),
+			TitleColor:  gfx.RGB(241, 246, 242),
+			AuthorColor: gfx.RGB(183, 208, 198),
+			LineColor:   gfx.RGB(124, 161, 146),
+			PillBg:      gfx.RGB(36, 63, 53),
+			PillFg:      gfx.RGB(176, 208, 194),
 			ArtworkKind: 2,
 		},
-		{ // Deep Slate + Warm Ochre
-			Bg:          gfx.RGB(36, 43, 53),
-			TitleColor:  gfx.RGB(243, 245, 248),
-			AuthorColor: gfx.RGB(182, 190, 204),
-			LineColor:   gfx.RGB(196, 155, 99),
-			PillBg:      gfx.RGB(22, 27, 34),
-			PillFg:      gfx.RGB(196, 155, 99),
+		{ // 扫描件 · Warm Umber + Parchment
+			Bg:          gfx.RGB(92, 82, 70),
+			TitleColor:  gfx.RGB(243, 238, 228),
+			AuthorColor: gfx.RGB(203, 190, 168),
+			LineColor:   gfx.RGB(168, 148, 118),
+			PillBg:      gfx.RGB(70, 62, 53),
+			PillFg:      gfx.RGB(205, 187, 160),
 			ArtworkKind: 3,
 		},
-		{ // Warm Paper Cream + Slate Ink
-			Bg:          gfx.RGB(233, 228, 216),
-			TitleColor:  gfx.RGB(36, 42, 46),
-			AuthorColor: gfx.RGB(108, 112, 114),
-			LineColor:   gfx.RGB(46, 58, 64),
-			PillBg:      gfx.RGB(214, 208, 195),
-			PillFg:      gfx.RGB(46, 58, 64),
+		{ // 建筑的复杂性 · Slate + Mist
+			Bg:          gfx.RGB(110, 116, 124),
+			TitleColor:  gfx.RGB(245, 246, 248),
+			AuthorColor: gfx.RGB(182, 188, 196),
+			LineColor:   gfx.RGB(162, 169, 178),
+			PillBg:      gfx.RGB(85, 91, 99),
+			PillFg:      gfx.RGB(208, 213, 219),
 			ArtworkKind: 4,
+		},
+		{ // 系统之美 · Sand + Stone
+			Bg:          gfx.RGB(156, 146, 126),
+			TitleColor:  gfx.RGB(247, 244, 237),
+			AuthorColor: gfx.RGB(211, 203, 187),
+			LineColor:   gfx.RGB(197, 188, 174),
+			PillBg:      gfx.RGB(124, 116, 100),
+			PillFg:      gfx.RGB(225, 217, 202),
+			ArtworkKind: 0,
 		},
 	}
 	if idx >= 0 {

@@ -67,32 +67,32 @@ func mmBranchColor(tok Tokens, idx int) (stroke, soft gfx.Color) {
 	if tok.Dark {
 		switch idx % 6 {
 		case 0:
-			return gfx.RGB(107, 169, 159), gfx.RGBA(107, 169, 159, 0.16)
+			return gfx.RGB(134, 168, 204), gfx.RGBA(134, 168, 204, 0.16)
 		case 1:
-			return gfx.RGB(223, 162, 85), gfx.RGBA(223, 162, 85, 0.16)
+			return gfx.RGB(84, 168, 135), gfx.RGBA(84, 168, 135, 0.16)
 		case 2:
-			return gfx.RGB(185, 149, 236), gfx.RGBA(185, 149, 236, 0.16)
+			return gfx.RGB(212, 156, 73), gfx.RGBA(212, 156, 73, 0.16)
 		case 3:
-			return gfx.RGB(110, 194, 172), gfx.RGBA(110, 194, 172, 0.16)
+			return gfx.RGB(184, 163, 217), gfx.RGBA(184, 163, 217, 0.16)
 		case 4:
-			return gfx.RGB(124, 176, 214), gfx.RGBA(124, 176, 214, 0.16)
+			return gfx.RGB(127, 168, 181), gfx.RGBA(127, 168, 181, 0.16)
 		default:
-			return gfx.RGB(224, 128, 120), gfx.RGBA(224, 128, 120, 0.16)
+			return gfx.RGB(212, 108, 117), gfx.RGBA(212, 108, 117, 0.16)
 		}
 	}
 	switch idx % 6 {
 	case 0:
-		return gfx.RGB(47, 109, 125), gfx.RGBA(47, 109, 125, 0.10)
+		return gfx.RGB(43, 76, 111), gfx.RGBA(43, 76, 111, 0.10)
 	case 1:
-		return gfx.RGB(176, 115, 42), gfx.RGBA(176, 115, 42, 0.10)
+		return gfx.RGB(46, 125, 96), gfx.RGBA(46, 125, 96, 0.10)
 	case 2:
-		return gfx.RGB(114, 83, 158), gfx.RGBA(114, 83, 158, 0.10)
+		return gfx.RGB(184, 122, 36), gfx.RGBA(184, 122, 36, 0.10)
 	case 3:
-		return gfx.RGB(54, 120, 103), gfx.RGBA(54, 120, 103, 0.10)
+		return gfx.RGB(109, 90, 142), gfx.RGBA(109, 90, 142, 0.10)
 	case 4:
-		return gfx.RGB(55, 91, 120), gfx.RGBA(55, 91, 120, 0.10)
+		return gfx.RGB(63, 111, 122), gfx.RGBA(63, 111, 122, 0.10)
 	default:
-		return gfx.RGB(176, 82, 74), gfx.RGBA(176, 82, 74, 0.10)
+		return gfx.RGB(181, 69, 78), gfx.RGBA(181, 69, 78, 0.10)
 	}
 }
 
@@ -1517,11 +1517,11 @@ func drawBookMindmapCanvas(dc *v.DrawContext, tok Tokens, st *BookMindmapViewSta
 
 		if ln.isRoot {
 			rootR := mmClamp(14*st.Zoom, 6, 18)
-			from := gfx.RGB(45, 85, 102).WithAlpha(alpha)
-			to := gfx.RGB(61, 109, 126).WithAlpha(alpha)
+			from := gfx.RGB(56, 94, 134).WithAlpha(alpha)
+			to := gfx.RGB(43, 76, 111).WithAlpha(alpha)
 			if tok.Dark {
-				from = gfx.RGB(39, 83, 86).WithAlpha(alpha)
-				to = gfx.RGB(53, 110, 106).WithAlpha(alpha)
+				from = gfx.RGB(150, 184, 220).WithAlpha(alpha)
+				to = gfx.RGB(108, 143, 184).WithAlpha(alpha)
 			}
 			var rp gfx.PathBuilder
 			mmAppendRoundedRect(&rp, nr.Width, nr.Height, rootR)

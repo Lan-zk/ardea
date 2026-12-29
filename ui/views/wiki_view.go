@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/vivaui/viva/gfx"
 	v "github.com/vivaui/viva/ui"
 )
 
@@ -165,10 +166,10 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 
 	v.Row().Grow(1).FillHeight().Children(func() {
 		// Left inner directory (256px, hairline right border).
-		v.Column().Width(256).Shrink(0).Background(tok.Bg).Pad(12).Gap(8).FillHeight().Children(func() {
+		v.Column().Width(236).Shrink(0).Background(tok.Paper).PadX(14).PadY(14).Gap(8).FillHeight().Children(func() {
 			v.Row().Gap(6).Items(v.Center).Children(func() {
 				v.TextField(&st.FilterQuery, "", "筛选 Wiki...").Grow(1)
-				if v.Button("").Icon(IconPlus).IconOnly().Small().Outline().Tooltip("新建 Wiki 页面").Clicked() {
+				if IconButton(tok, IconPlus, "新建 Wiki 页面").Clicked() {
 					st.NewPageOpen = true
 					st.NewPageTitle = ""
 					if strings.TrimSpace(st.NewPageType) == "" {
@@ -181,17 +182,21 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 				for _, tf := range typeFilters {
 					item := tf
 					active := st.TypeFilter == item.Key
-					bg := tok.Bg
+					bg := tok.CardAlt
 					fg := tok.TextMuted
 					if active {
-						bg = tok.Active
-						fg = tok.Text
+						bg = tok.AccentSoft
+						fg = tok.AccentText
 					}
 					v.Key("wt:" + item.Key)
-					chip := v.Row().Background(bg).Radius(5).PadX(7).PadY(3).Hit(v.ID(), item.Label).Children(func() {
+					chip := Interactive(tok, v.Row().Background(bg).Radius(999).PadX(9).PadY(4).Hit(v.ID(), item.Label)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.45)))
+					if active {
+						chip = chip.Border(1, tok.Accent.WithAlpha(0.25))
+					}
+					chip.Children(func() {
 						t := v.Text(item.Label).FontSize(11).Color(fg)
 						if active {
-							t.Bold()
+							t.Weight(gfx.WeightSemibold)
 						}
 					})
 					if chip.Clicked() {
@@ -213,19 +218,23 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 					for i, it := range filtered {
 						item := it
 						selected := item.Slug == st.Slug
-						bg := tok.Bg
+						bg := gfx.RGBA(0, 0, 0, 0)
 						fg := tok.TextMuted
 						if selected {
-							bg = tok.Active
+							bg = tok.AccentSoft
 							fg = tok.Text
 						}
 						v.KeyInt(i)
 						_, dotFg := WikiTypeBadgeColors(tok, item.PageType)
-						row := v.Row().Background(bg).Radius(6).PadX(8).PadY(7).Gap(7).FillWidth().Items(v.Center).Hit(v.ID(), item.Slug).Children(func() {
+						row := Interactive(tok, v.Row().Background(bg).Radius(9).PadX(9).PadY(8).Gap(7).FillWidth().Items(v.Center).Hit(v.ID(), item.Slug)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.45)))
+						if !selected {
+							row = row.Hover(v.Look{}.Background(tok.Hover))
+						}
+						row.Children(func() {
 							StatusDot(dotFg)
 							lbl := v.Text(TruncateLabel(orDefault(item.Title, item.Slug), 14)).FontSize(12.5).Color(fg).Grow(1)
 							if selected {
-								lbl.Bold()
+								lbl.Weight(gfx.WeightSemibold)
 							}
 							v.Text(WikiTypeLabel(item.PageType)).FontSize(10.5).Color(tok.TextFaint)
 						})
@@ -237,13 +246,13 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 			})
 		})
 
-		v.Row().Width(1).FillHeight().Background(tok.Border)
+		v.Row().Width(1).FillHeight().Background(tok.BorderSub)
 
 		if st.Mode == "read" {
 			renderWikiReading(tok, st, act, openWiki)
 		} else {
 			// Right Waitforit/Obsidian reading & editing stage.
-			v.Scroll().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
+			v.Scroll().Grow(1).FillHeight().Children(func() {
 				paneMaxW := float32(760)
 				if st.Mode == "split" {
 					paneMaxW = 1160
@@ -398,7 +407,7 @@ func RenderWiki(tok Tokens, st *WikiViewState, act WikiActions) {
 
 func renderWikiReading(tok Tokens, st *WikiViewState, act WikiActions, openWiki func(string)) {
 	if strings.TrimSpace(st.Slug) == "" {
-		v.Scroll().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
+		v.Scroll().Grow(1).FillHeight().Children(func() {
 			v.Column().FillWidth().Items(v.Center).Children(func() {
 				v.Column().PadX(36).PadY(26).Gap(16).MaxWidth(760).FillWidth().Children(func() {
 					EmptyState(tok, IconWiki, "选择左侧任意 Wiki 条目开始阅读",
@@ -413,10 +422,13 @@ func renderWikiReading(tok Tokens, st *WikiViewState, act WikiActions, openWiki 
 	headings := extractWikiHeadings(renderedSource)
 	paneMaxW := float32(760)
 
-	v.Column().Grow(1).FillHeight().Background(tok.Bg).Items(v.Center).Children(func() {
-		v.Column().PadX(36).PadY(18).Gap(12).MaxWidth(paneMaxW).FillWidth().Grow(1).FillHeight().Children(func() {
+	paneMaxW += 60
+	v.Column().Grow(1).FillHeight().PadX(28).PadY(20).Items(v.Center).Children(func() {
+		paper := v.Column().PadX(42).PadY(32).Gap(14).MaxWidth(paneMaxW).FillWidth().Grow(1).FillHeight()
+		paper = PaperSurface(tok, paper, tok.RadiusCard)
+		paper.Children(func() {
 			tBg, tFg := WikiTypeBadgeColors(tok, st.PageType)
-			v.Wrap(orDefault(st.Title, st.Slug)).FontSize(26).Bold().Color(tok.Text)
+			v.Wrap(orDefault(st.Title, st.Slug)).FontSize(28).Weight(gfx.WeightSemibold).Color(tok.Text)
 			v.Flow().Gap(6).Children(func() {
 				Pill(WikiTypeLabel(st.PageType), tBg, tFg)
 				if st.Locked {
@@ -437,7 +449,7 @@ func renderWikiReading(tok Tokens, st *WikiViewState, act WikiActions, openWiki 
 				renderWikiPageMenuButton(st, act, "wiki-read-more")
 			})
 			if len(headings) > 0 {
-				v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).PadX(10).PadY(7).Gap(5).Children(func() {
+				v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(12).PadX(12).PadY(9).Gap(6).Children(func() {
 					v.Row().Gap(6).Items(v.Center).Children(func() {
 						v.Text("目录").FontSize(11).Bold().Color(tok.TextMuted).Grow(1)
 						v.Text(fmt.Sprintf("%d 个小节", len(headings))).FontSize(10.5).Color(tok.TextFaint)

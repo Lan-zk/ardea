@@ -107,21 +107,21 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 
 	v.Row().Grow(1).FillHeight().Children(func() {
 		// Left list (236px, hairline right border).
-		v.Column().Width(236).Shrink(0).Background(tok.Bg).Pad(12).Gap(8).FillHeight().Children(func() {
+		v.Column().Width(236).Shrink(0).Background(tok.Paper).PadX(14).PadY(14).Gap(8).FillHeight().Children(func() {
 			v.TextField(&st.FilterQuery, "筛选产出", "筛选产出标题...").FillWidth()
 			v.Flow().Gap(4).Children(func() {
 				for _, kf := range outputKindFilters {
 					item := kf
 					active := st.FilterKind == item.Key
-					bg, fg := tok.Bg, tok.TextMuted
+					bg, fg := tok.CardAlt, tok.TextMuted
 					if active {
-						bg, fg = tok.Active, tok.Text
+						bg, fg = tok.AccentSoft, tok.AccentText
 					}
 					v.Key("of:" + item.Key)
-					chip := v.Row().Background(bg).Radius(5).PadX(8).PadY(4).Hit(v.ID(), item.Label).Children(func() {
+					chip := Interactive(tok, v.Row().Background(bg).Radius(999).PadX(9).PadY(4).Hit(v.ID(), item.Label)).Children(func() {
 						t := v.Text(item.Label).FontSize(11).Color(fg)
 						if active {
-							t.Bold()
+							t.Weight(gfx.WeightSemibold)
 						}
 					})
 					if chip.Clicked() {
@@ -157,17 +157,21 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 						}
 						count++
 						isSel := doc.ID == st.SelectedID
-						bg, fg := tok.Bg, tok.TextMuted
+						bg, fg := gfx.RGBA(0, 0, 0, 0), tok.TextMuted
 						if isSel {
-							bg, fg = tok.Active, tok.Text
+							bg, fg = tok.AccentSoft, tok.Text
 						}
 						kBg, kFg := outputKindBadgeColors(tok, doc.Kind)
 						v.KeyInt(i)
-						row := v.Row().Background(bg).Radius(6).PadX(8).PadY(8).Gap(6).Items(v.Center).Hit(v.ID(), doc.ID).Children(func() {
+						row := Interactive(tok, v.Row().Background(bg).Radius(9).PadX(9).PadY(8).Gap(6).Items(v.Center).Hit(v.ID(), doc.ID)).Focus(v.Look{}.Ring(2, tok.Accent.WithAlpha(0.45)))
+						if !isSel {
+							row = row.Hover(v.Look{}.Background(tok.Hover))
+						}
+						row.Children(func() {
 							Pill(outputKindShort(doc.Kind), kBg, kFg)
 							lbl := v.Text(TruncateLabel(doc.Title, 18)).FontSize(12.5).Color(fg).Grow(1)
 							if isSel {
-								lbl.Bold()
+								lbl.Weight(gfx.WeightSemibold)
 							}
 						})
 						if row.Clicked() {
@@ -187,223 +191,226 @@ func RenderOutputs(tok Tokens, st *OutputsViewState, act OutputsActions) {
 			})
 		})
 
-		v.Row().Width(1).FillHeight().Background(tok.Border)
+		v.Row().Width(1).FillHeight().Background(tok.BorderSub)
 
 		// Right presentation / markdown stage.
-		v.Scroll().Grow(1).FillHeight().Background(tok.Bg).Children(func() {
-			v.Column().PadX(32).PadY(24).Gap(16).MaxWidth(780).Children(func() {
-				if selected == nil {
-					EmptyState(tok, IconOutputs, "选择左侧产出查看或导出",
-						"支持长文报告、可翻页 PPT 幻灯片（可导出 .pptx 或幻灯片原稿）与多书对比大纲，均保留原典引文溯源。", func() {
-							if act.OnNewThread != nil {
-								if v.Button("新建问答").Icon(IconPlus).Clicked() {
-									act.OnNewThread()
-								}
-							}
-						})
-					return
-				}
-
-				docCopy := *selected
-				kBg, kFg := outputKindBadgeColors(tok, docCopy.Kind)
-
-				v.Column().Gap(8).Children(func() {
-					v.Row().Gap(8).Items(v.Center).Children(func() {
-						Pill(outputKindShort(docCopy.Kind), kBg, kFg)
-						v.Text(TruncateLabel(docCopy.Title, 32)).FontSize(18).Bold().Color(tok.Text).Grow(1).Shrink(1).Ellipsis()
-					})
-					v.Flow().Gap(6).Items(v.Center).Children(func() {
-						if docCopy.Kind == "md" {
-							editLabel := "编辑"
-							if st.EditingMD {
-								editLabel = "预览"
-							}
-							if v.Button(editLabel).Small().Outline().Clicked() {
-								st.EditingMD = !st.EditingMD
-								if st.EditingMD {
-									st.EditBody = docCopy.Markdown
-								}
-							}
-						} else {
-							editLabel := "编辑"
-							if st.EditingStruct {
-								editLabel = "预览"
-							}
-							if v.Button(editLabel).Small().Outline().Clicked() {
-								st.EditingStruct = !st.EditingStruct
-								if st.EditingStruct {
-									loadOutputStructEditor(st, docCopy)
-								}
-							}
-						}
-						if v.Button("重命名").Icon(IconEdit).Small().Outline().Clicked() {
-							st.RenameTitle = docCopy.Title
-							st.RenameOpen = true
-						}
-						if v.Button("核验引文").Small().Outline().Clicked() && act.OnVerifyDoc != nil {
-							act.OnVerifyDoc(docCopy)
-						}
-						if docCopy.Kind == "ppt" {
-							if v.Button("导出 .pptx").Icon(IconDownload).Small().Clicked() && act.OnExportPPTX != nil {
-								act.OnExportPPTX(docCopy)
-							}
-							if v.Button("导出幻灯片原稿 (.md)").Small().Outline().Clicked() && act.OnExportMarp != nil {
-								act.OnExportMarp(docCopy)
-							}
-						} else if v.Button("导出文件").Icon(IconDownload).Small().Clicked() && act.OnExportDoc != nil {
-							act.OnExportDoc(docCopy)
-						}
-						if v.Button("删除").Small().DangerOutline().Clicked() {
-							st.DeleteID = docCopy.ID
-							st.DeleteTitle = docCopy.Title
-						}
-					})
-				})
-
-				if fb := st.ExportFeedback; fb != nil && fb.OutputID == docCopy.ID {
-					renderOutputExportFeedback(tok, fb, act.OnRevealPath)
-				}
-
-				if ver := st.Verify; ver != nil && ver.Checked && ver.OutputID == docCopy.ID {
-					renderOutputVerification(tok, ver)
-				}
-
-				switch docCopy.Kind {
-				case "ppt":
-					if st.EditingStruct {
-						renderPPTEditor(tok, st, docCopy, act)
-						return
-					}
-					if len(docCopy.Slides) == 0 {
-						v.Text("此幻灯片暂无页面。").FontSize(13).Color(tok.TextMuted)
-						return
-					}
-					if st.SlideIndex < 0 {
-						st.SlideIndex = 0
-					}
-					if st.SlideIndex >= len(docCopy.Slides) {
-						st.SlideIndex = len(docCopy.Slides) - 1
-					}
-					sl := docCopy.Slides[st.SlideIndex]
-					v.Column().Background(tok.Card).Border(1, tok.Border).Radius(12).Pad(28).Gap(14).MinHeight(300).Children(func() {
-						v.Row().Height(3).FillWidth().Background(tok.Accent).Radius(2)
-						v.Row().Items(v.Center).Children(func() {
-							v.Text(fmt.Sprintf("SLIDE %d / %d", st.SlideIndex+1, len(docCopy.Slides))).FontSize(11).Mono().Color(tok.TextFaint).Grow(1)
-							v.Row().Gap(4).Items(v.Center).Children(func() {
-								for di := range docCopy.Slides {
-									dcCol := tok.Border
-									if di == st.SlideIndex {
-										dcCol = tok.Accent
+		v.Scroll().Grow(1).FillHeight().Children(func() {
+			v.Column().FillWidth().Items(v.Center).PadY(24).PadX(28).Children(func() {
+				paper := PaperSurface(tok, v.Column().MaxWidth(840).FillWidth().PadX(40).PadY(32).Gap(16), tok.RadiusCard)
+				paper.Children(func() {
+					if selected == nil {
+						EmptyState(tok, IconOutputs, "选择左侧产出查看或导出",
+							"支持长文报告、可翻页 PPT 幻灯片（可导出 .pptx 或幻灯片原稿）与多书对比大纲，均保留原典引文溯源。", func() {
+								if act.OnNewThread != nil {
+									if v.Button("新建问答").Icon(IconPlus).Clicked() {
+										act.OnNewThread()
 									}
-									StatusDot(dcCol)
 								}
 							})
+						return
+					}
+
+					docCopy := *selected
+					kBg, kFg := outputKindBadgeColors(tok, docCopy.Kind)
+
+					v.Column().Gap(8).Children(func() {
+						v.Row().Gap(8).Items(v.Center).Children(func() {
+							Pill(outputKindShort(docCopy.Kind), kBg, kFg)
+							v.Text(TruncateLabel(docCopy.Title, 32)).FontSize(21).Weight(gfx.WeightSemibold).Color(tok.Text).Grow(1).Shrink(1).Ellipsis()
 						})
-						v.Wrap(sl.Title).FontSize(22).Bold().Color(tok.Text)
-						v.Row().Height(1).FillWidth().Background(tok.BorderSub)
-						v.Column().Gap(10).Grow(1).Children(func() {
-							for _, b := range sl.Bullets {
-								v.Row().Gap(8).Items(v.Start).Children(func() {
-									v.Text("•").FontSize(14).Bold().Color(tok.Accent)
-									v.Wrap(b).FontSize(14).Color(tok.Text).Grow(1)
+						v.Flow().Gap(6).Items(v.Center).Children(func() {
+							if docCopy.Kind == "md" {
+								editLabel := "编辑"
+								if st.EditingMD {
+									editLabel = "预览"
+								}
+								if v.Button(editLabel).Small().Outline().Clicked() {
+									st.EditingMD = !st.EditingMD
+									if st.EditingMD {
+										st.EditBody = docCopy.Markdown
+									}
+								}
+							} else {
+								editLabel := "编辑"
+								if st.EditingStruct {
+									editLabel = "预览"
+								}
+								if v.Button(editLabel).Small().Outline().Clicked() {
+									st.EditingStruct = !st.EditingStruct
+									if st.EditingStruct {
+										loadOutputStructEditor(st, docCopy)
+									}
+								}
+							}
+							if v.Button("重命名").Icon(IconEdit).Small().Outline().Clicked() {
+								st.RenameTitle = docCopy.Title
+								st.RenameOpen = true
+							}
+							if v.Button("核验引文").Small().Outline().Clicked() && act.OnVerifyDoc != nil {
+								act.OnVerifyDoc(docCopy)
+							}
+							if docCopy.Kind == "ppt" {
+								if v.Button("导出 .pptx").Icon(IconDownload).Small().Clicked() && act.OnExportPPTX != nil {
+									act.OnExportPPTX(docCopy)
+								}
+								if v.Button("导出幻灯片原稿 (.md)").Small().Outline().Clicked() && act.OnExportMarp != nil {
+									act.OnExportMarp(docCopy)
+								}
+							} else if v.Button("导出文件").Icon(IconDownload).Small().Clicked() && act.OnExportDoc != nil {
+								act.OnExportDoc(docCopy)
+							}
+							if v.Button("删除").Small().DangerOutline().Clicked() {
+								st.DeleteID = docCopy.ID
+								st.DeleteTitle = docCopy.Title
+							}
+						})
+					})
+
+					if fb := st.ExportFeedback; fb != nil && fb.OutputID == docCopy.ID {
+						renderOutputExportFeedback(tok, fb, act.OnRevealPath)
+					}
+
+					if ver := st.Verify; ver != nil && ver.Checked && ver.OutputID == docCopy.ID {
+						renderOutputVerification(tok, ver)
+					}
+
+					switch docCopy.Kind {
+					case "ppt":
+						if st.EditingStruct {
+							renderPPTEditor(tok, st, docCopy, act)
+							return
+						}
+						if len(docCopy.Slides) == 0 {
+							v.Text("此幻灯片暂无页面。").FontSize(13).Color(tok.TextMuted)
+							return
+						}
+						if st.SlideIndex < 0 {
+							st.SlideIndex = 0
+						}
+						if st.SlideIndex >= len(docCopy.Slides) {
+							st.SlideIndex = len(docCopy.Slides) - 1
+						}
+						sl := docCopy.Slides[st.SlideIndex]
+						v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(16).Pad(32).Gap(14).MinHeight(300).Shadow(gfx.ShadowSM).Children(func() {
+							v.Row().Height(3).FillWidth().Background(tok.Accent).Radius(2)
+							v.Row().Items(v.Center).Children(func() {
+								v.Text(fmt.Sprintf("SLIDE %d / %d", st.SlideIndex+1, len(docCopy.Slides))).FontSize(11).Mono().Color(tok.TextFaint).Grow(1)
+								v.Row().Gap(4).Items(v.Center).Children(func() {
+									for di := range docCopy.Slides {
+										dcCol := tok.Border
+										if di == st.SlideIndex {
+											dcCol = tok.Accent
+										}
+										StatusDot(dcCol)
+									}
+								})
+							})
+							v.Wrap(sl.Title).FontSize(22).Bold().Color(tok.Text)
+							v.Row().Height(1).FillWidth().Background(tok.BorderSub)
+							v.Column().Gap(10).Grow(1).Children(func() {
+								for _, b := range sl.Bullets {
+									v.Row().Gap(8).Items(v.Start).Children(func() {
+										v.Text("•").FontSize(14).Bold().Color(tok.Accent)
+										v.Wrap(b).FontSize(14).Color(tok.Text).Grow(1)
+									})
+								}
+							})
+							if len(sl.Cites) > 0 {
+								v.Flow().Gap(6).Children(func() {
+									for ci, cid := range sl.Cites {
+										anchorID := cid
+										lbl := outputCiteLabel(st.AnchorLabels, anchorID, ci)
+										if CiteChipLabeled(tok, "scite:"+anchorID+strconv.Itoa(ci), anchorID, lbl, st.ActiveCite == anchorID, anchorID) {
+											st.ActiveCite = anchorID
+											if act.OnSelectCite != nil {
+												act.OnSelectCite(anchorID)
+											}
+										}
+									}
 								})
 							}
 						})
-						if len(sl.Cites) > 0 {
-							v.Flow().Gap(6).Children(func() {
-								for ci, cid := range sl.Cites {
-									anchorID := cid
-									lbl := outputCiteLabel(st.AnchorLabels, anchorID, ci)
-									if CiteChipLabeled(tok, "scite:"+anchorID+strconv.Itoa(ci), anchorID, lbl, st.ActiveCite == anchorID, anchorID) {
-										st.ActiveCite = anchorID
-										if act.OnSelectCite != nil {
-											act.OnSelectCite(anchorID)
-										}
-									}
-								}
-							})
-						}
-					})
 
-					v.Row().Items(v.Center).Children(func() {
-						if v.Button("← 上一页").Small().Outline().Clicked() && st.SlideIndex > 0 {
-							st.SlideIndex--
-						}
-						v.Spacer()
-						v.Text(fmt.Sprintf("%d / %d", st.SlideIndex+1, len(docCopy.Slides))).FontSize(12).Mono().Color(tok.TextMuted)
-						v.Spacer()
-						if v.Button("下一页 →").Small().Outline().Clicked() && st.SlideIndex < len(docCopy.Slides)-1 {
-							st.SlideIndex++
-						}
-					})
-
-					v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(8).PadX(14).PadY(10).Gap(4).Children(func() {
-						v.Text("演讲备注").FontSize(11).Bold().Color(tok.TextMuted)
-						v.Wrap(orDefault(sl.Notes, "（无备注）")).FontSize(12).Color(tok.TextMuted)
-					})
-
-				case "outline":
-					if st.EditingStruct {
-						renderOutlineEditor(tok, st, docCopy, act)
-						return
-					}
-					if len(docCopy.Rows) == 0 {
-						v.Wrap(docCopy.Summary).FontSize(13).Color(tok.Text)
-						return
-					}
-					for ri, r := range docCopy.Rows {
-						row := r
-						v.KeyInt(ri)
-						v.Column().Background(tok.Card).Border(1, tok.Border).Radius(8).PadX(14).PadY(10).Gap(6).Children(func() {
-							v.Row().Items(v.Center).Children(func() {
-								Pill(TruncateLabel(row.Section, 18), tok.SynthBg, tok.SynthFg)
-								v.Spacer()
-								v.Text(TruncateLabel(row.Source, 24)).FontSize(11).Color(tok.TextFaint)
-							})
-							v.Wrap(row.Claim).FontSize(13.5).Bold().Color(tok.Text)
-							v.Wrap(row.Support).FontSize(12.5).Color(tok.TextMuted)
-						})
-					}
-
-				default: // "md"
-					if st.EditingMD {
-						v.TextArea(&st.EditBody, "Markdown 产出", "编辑 Markdown...").Mono().MonoFace(tok.MonoFace).Height(380).FillWidth()
-						v.Row().Children(func() {
+						v.Row().Items(v.Center).Children(func() {
+							if v.Button("← 上一页").Small().Outline().Clicked() && st.SlideIndex > 0 {
+								st.SlideIndex--
+							}
 							v.Spacer()
-							if v.Button("保存 Markdown").Icon(IconCheck).Clicked() {
-								st.EditingMD = false
-								if act.OnSaveMD != nil {
-									act.OnSaveMD(docCopy.ID, st.EditBody)
-								}
+							v.Text(fmt.Sprintf("%d / %d", st.SlideIndex+1, len(docCopy.Slides))).FontSize(12).Mono().Color(tok.TextMuted)
+							v.Spacer()
+							if v.Button("下一页 →").Small().Outline().Clicked() && st.SlideIndex < len(docCopy.Slides)-1 {
+								st.SlideIndex++
 							}
 						})
-						return
-					}
-					v.Column().Background(tok.Card).Border(1, tok.Border).Radius(10).Pad(24).Gap(12).Children(func() {
-						RenderMarkdownBlock(tok, &st.DocMD, "产出文档", orDefault(docCopy.Markdown, docCopy.Summary), MarkdownBlockOpts{
-							OnClickCite: func(anchorID string) {
-								st.ActiveCite = anchorID
-								if act.OnSelectCite != nil {
-									act.OnSelectCite(anchorID)
-								}
-							},
+
+						v.Column().Background(tok.CardAlt).Border(1, tok.BorderSub).Radius(12).PadX(14).PadY(10).Gap(4).Children(func() {
+							v.Text("演讲备注").FontSize(11).Bold().Color(tok.TextMuted)
+							v.Wrap(orDefault(sl.Notes, "（无备注）")).FontSize(12).Color(tok.TextMuted)
 						})
-						if len(docCopy.Cites) > 0 {
-							v.Flow().Gap(6).Children(func() {
-								for ci, cid := range docCopy.Cites {
-									anchorID := cid
-									lbl := outputCiteLabel(st.AnchorLabels, anchorID, ci)
-									if CiteChipLabeled(tok, "mcite:"+anchorID+strconv.Itoa(ci), anchorID, lbl, st.ActiveCite == anchorID, anchorID) {
-										st.ActiveCite = anchorID
-										if act.OnSelectCite != nil {
-											act.OnSelectCite(anchorID)
-										}
+
+					case "outline":
+						if st.EditingStruct {
+							renderOutlineEditor(tok, st, docCopy, act)
+							return
+						}
+						if len(docCopy.Rows) == 0 {
+							v.Wrap(docCopy.Summary).FontSize(13).Color(tok.Text)
+							return
+						}
+						for ri, r := range docCopy.Rows {
+							row := r
+							v.KeyInt(ri)
+							v.Column().Background(tok.Paper).Border(1, tok.BorderSub).Radius(12).PadX(14).PadY(12).Gap(6).Children(func() {
+								v.Row().Items(v.Center).Children(func() {
+									Pill(TruncateLabel(row.Section, 18), tok.SynthBg, tok.SynthFg)
+									v.Spacer()
+									v.Text(TruncateLabel(row.Source, 24)).FontSize(11).Color(tok.TextFaint)
+								})
+								v.Wrap(row.Claim).FontSize(13.5).Bold().Color(tok.Text)
+								v.Wrap(row.Support).FontSize(12.5).Color(tok.TextMuted)
+							})
+						}
+
+					default: // "md"
+						if st.EditingMD {
+							v.TextArea(&st.EditBody, "Markdown 产出", "编辑 Markdown...").Mono().MonoFace(tok.MonoFace).Height(380).FillWidth()
+							v.Row().Children(func() {
+								v.Spacer()
+								if v.Button("保存 Markdown").Icon(IconCheck).Clicked() {
+									st.EditingMD = false
+									if act.OnSaveMD != nil {
+										act.OnSaveMD(docCopy.ID, st.EditBody)
 									}
 								}
 							})
+							return
 						}
-					})
-				}
+						v.Column().Background(tok.Paper).Radius(8).Gap(12).Children(func() {
+							RenderMarkdownBlock(tok, &st.DocMD, "产出文档", orDefault(docCopy.Markdown, docCopy.Summary), MarkdownBlockOpts{
+								OnClickCite: func(anchorID string) {
+									st.ActiveCite = anchorID
+									if act.OnSelectCite != nil {
+										act.OnSelectCite(anchorID)
+									}
+								},
+							})
+							if len(docCopy.Cites) > 0 {
+								v.Flow().Gap(6).Children(func() {
+									for ci, cid := range docCopy.Cites {
+										anchorID := cid
+										lbl := outputCiteLabel(st.AnchorLabels, anchorID, ci)
+										if CiteChipLabeled(tok, "mcite:"+anchorID+strconv.Itoa(ci), anchorID, lbl, st.ActiveCite == anchorID, anchorID) {
+											st.ActiveCite = anchorID
+											if act.OnSelectCite != nil {
+												act.OnSelectCite(anchorID)
+											}
+										}
+									}
+								})
+							}
+						})
+					}
+				})
 			})
 		})
 	})
