@@ -375,6 +375,11 @@ func SaveThread(libRoot string, th *Thread) error {
 	if err := validateName("thread id", th.ID); err != nil {
 		return err
 	}
+	unlock, err := lockWorkspaceKind(libRoot, "threads")
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	p := threadPath(libRoot, th.ID)
 	diskVer, exists, err := existingVersion(p)
 	if err != nil {
@@ -404,6 +409,11 @@ func DeleteThread(libRoot, id string) error {
 	if err := validateName("thread id", id); err != nil {
 		return err
 	}
+	unlock, err := lockWorkspaceKind(libRoot, "threads")
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := os.Remove(threadPath(libRoot, id)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("workspace: delete thread %s: %w", id, err)
 	}
@@ -443,6 +453,11 @@ func SaveOutput(libRoot string, doc *OutputDoc) error {
 	if err := validateName("output id", doc.ID); err != nil {
 		return err
 	}
+	unlock, err := lockWorkspaceKind(libRoot, "outputs")
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	p := outputPath(libRoot, doc.ID)
 	diskVer, exists, err := existingVersion(p)
 	if err != nil {
@@ -472,6 +487,11 @@ func DeleteOutput(libRoot, id string) error {
 	if err := validateName("output id", id); err != nil {
 		return err
 	}
+	unlock, err := lockWorkspaceKind(libRoot, "outputs")
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := os.Remove(outputPath(libRoot, id)); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("workspace: delete output %s: %w", id, err)
 	}
@@ -480,6 +500,10 @@ func DeleteOutput(libRoot, id string) error {
 
 func lockAnnotations(libRoot string) (func(), error) {
 	return library.AcquireLockPath(context.Background(), filepath.Join(workspaceDir(libRoot), ".annotations.lock"))
+}
+
+func lockWorkspaceKind(libRoot, kind string) (func(), error) {
+	return library.AcquireLockPath(context.Background(), filepath.Join(workspaceDir(libRoot), "."+kind+".lock"))
 }
 
 func loadBookAnnotations(libRoot, bookID string) ([]Annotation, error) {

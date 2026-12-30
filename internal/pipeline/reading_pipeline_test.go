@@ -1000,7 +1000,7 @@ func TestReadingOtherLensesCoverExpositoryPracticalHistory(t *testing.T) {
 			paras2: "Then follow the steps in order and verify each result before moving on to the next one.",
 			unit2: map[string]any{
 				"kind": "evidence", "scope": "steps", "statement": "然后按顺序执行步骤",
-				"quote": "Then follow the steps in order.", "block_id": "p2-b1",
+				"quote": "Then follow the steps in order", "block_id": "p2-b1",
 			},
 			wantCols: []string{"prerequisite", "steps"},
 		},
@@ -1072,17 +1072,12 @@ func TestReadingOtherLensesCoverExpositoryPracticalHistory(t *testing.T) {
 			if mm.Lens != string(tc.lens) {
 				t.Fatalf("mindmap lens = %q want %q", mm.Lens, tc.lens)
 			}
-			parts, err := LoadPagePartitions(lib, bookID, revID)
-			if err != nil {
+			var rows readingRowsIndex
+			if err := readJSONFile(filepath.Join(readingDir(lib, bookID, revID), "reading-rows.json"), &rows); err != nil {
 				t.Fatal(err)
 			}
-			if len(parts.Entries) == 0 {
-				t.Fatalf("expected partition entries")
-			}
-			for _, entry := range parts.Entries {
-				if entry.SubpageNum < 1 || entry.Slug != fmt.Sprintf("_d%d", entry.SubpageNum) || entry.PartitionID == "" {
-					t.Fatalf("bad partition entry %+v", entry)
-				}
+			if len(rows.Rows) == 0 {
+				t.Fatalf("expected reading row index entries")
 			}
 			units, err := eng.Meta.ListUnitsByBook(context.Background(), bookID)
 			if err != nil {
@@ -2160,7 +2155,7 @@ func TestReadingRefreshViewWikiSlugs(t *testing.T) {
 		{PartitionID: "part-1", SubpageNum: 1, Slug: hubSlug + "_d1", Title: "row-1", SectionIDs: []string{"s1"}},
 		{PartitionID: "part-2", SubpageNum: 2, Slug: hubSlug + "_d2", Title: "row-2", SectionIDs: []string{"s2"}},
 	}}
-	if err := writeJSONAtomic(filepath.Join(readingDir(lib, bookID, revID), "partitions.json"), manifest); err != nil {
+	if err := writeJSONAtomic(filepath.Join(lib.Root, "build", "partitions", hubSlug+".json"), manifest); err != nil {
 		t.Fatal(err)
 	}
 	if err := RefreshReadingViewWikiSlugs(lib, bookID, revID, hubSlug, map[string]string{"s2": "_d2"}); err != nil {

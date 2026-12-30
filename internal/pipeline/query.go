@@ -936,7 +936,8 @@ func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs 
 	if len(cards) > 0 {
 		var cb strings.Builder
 		cb.WriteString("\n## 节卡片（Section Cards）\n")
-		for _, c := range cards {
+		omittedCards := 0
+		for ci, c := range cards {
 			var entry strings.Builder
 			fmt.Fprintf(&entry, "\n### %s | book=%s | %s\n摘要：%s\n",
 				c.CardID, c.BookID, strings.Join(c.HeadingPath, " / "), c.Summary)
@@ -963,9 +964,13 @@ func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs 
 					cl.Proposition, cl.Proposer, cl.AuthorStance, cl.AnchorID, quoteExact)
 			}
 			if cb.Len() > 0 && len([]rune(cb.String()+entry.String())) > 4500 {
+				omittedCards = len(cards) - ci
 				break
 			}
 			cb.WriteString(entry.String())
+		}
+		if omittedCards > 0 {
+			fmt.Fprintf(&cb, "\n（注：另有 %d 个相关节卡片因上下文预算未展开，未展开内容不代表无原文论据。）\n", omittedCards)
 		}
 		b.WriteString(cb.String())
 	}
@@ -976,7 +981,8 @@ func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs 
 		var wb strings.Builder
 		wb.WriteString("\n## 原典归因窗口（Attribution Windows）\n")
 		includedWindows := 0
-		for _, w := range windows {
+		omittedWindows := 0
+		for wi, w := range windows {
 			navSecID := navOnly[w.Target.BlockID]
 			isNavOnly := navSecID != ""
 			var entry strings.Builder
@@ -1043,6 +1049,7 @@ func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs 
 				fmt.Fprintf(&entry, "脚注（独立作者未确认，关联节 %s）：%s\n", FormatSectionAttribution(fnSec), blk.RawText)
 			}
 			if includedWindows > 0 && len([]rune(wb.String()+entry.String())) > 6000 {
+				omittedWindows = len(windows) - wi
 				break
 			}
 			wb.WriteString(entry.String())
@@ -1053,6 +1060,9 @@ func (e *Engine) queryPromptContextScopedWithQRefs(ctx context.Context, bookIDs 
 					qrefTitles[pendingQRef.QRefID] = w.Book.Title
 				}
 			}
+		}
+		if omittedWindows > 0 {
+			fmt.Fprintf(&wb, "\n（注：另有 %d 个归因窗口因上下文预算未展开，未展开内容不代表库中无相关原文；可用 read_section 等工具继续查看。）\n", omittedWindows)
 		}
 		b.WriteString(wb.String())
 	}

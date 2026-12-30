@@ -265,6 +265,9 @@ func Open(libraryDir string, opts ...Option) (*Service, error) {
 		customProvider:  customProvider,
 	}
 	ctx := context.Background()
+	if meta != nil {
+		_ = wiki.ReplayPendingWikiSync(ctx, lib, meta)
+	}
 	if pluginErr == nil && cfgOpts.injected == nil {
 		if mgr := svc.PluginManager(); mgr != nil {
 			if _, err := os.Stat(mgr.ConfigPath); err == nil {
@@ -323,7 +326,9 @@ func (s *Service) ReloadLibraryConfig() error {
 	}
 	s.Cache = cache
 	s.Budget = llm.NewBudgetTracker(s.Lib.Config.Build.DefaultBudget)
-	s.Provider = buildProvider(s.Lib, s.Cache, s.Budget)
+	if !s.customProvider {
+		s.Provider = buildProvider(s.Lib, s.Cache, s.Budget)
+	}
 	return nil
 }
 
@@ -1414,6 +1419,9 @@ func (s *Service) ResolveNeedsReviewAnchor(ctx context.Context, anchorID string,
 			}
 		}
 	}
+	if err := wiki.RefreshReadingViewAnchorStatuses(s.Lib, s.Meta, book.BookID, book.ActiveRevID); err != nil {
+		return nil, err
+	}
 	return &updated, nil
 }
 
@@ -1881,12 +1889,17 @@ func (s *Service) reloadAnchors(ctx context.Context, doc *model.CanonicalDocumen
 		validBlocks[f.BlockID] = true
 	}
 	filtered := anchors[:0]
+	truthDirty := false
 	for _, a := range anchors {
+		before := a
 		if a.Status == "" {
 			a.Status = model.AnchorActive
 		}
 		if !model.ValidAnchorStatus(a.Status) {
 			return 0, fmt.Errorf("invalid anchor status %q for %s", a.Status, a.AnchorID)
+		}
+		if a.Status != before.Status || a.MigrationNote != before.MigrationNote {
+			truthDirty = true
 		}
 		if a.Status == model.AnchorOrphaned || a.Status == model.AnchorNeedsReview {
 			filtered = append(filtered, a)
@@ -1895,25 +1908,36 @@ func (s *Service) reloadAnchors(ctx context.Context, doc *model.CanonicalDocumen
 		if a.RevisionID != "" && a.RevisionID != doc.Revision.RevisionID {
 			a.Status = model.AnchorOrphaned
 			a.MigrationNote = "reindex revision mismatch"
+			truthDirty = true
 			filtered = append(filtered, a)
 			continue
 		}
 		if a.BlockID == "" || !validBlocks[a.BlockID] {
 			a.Status = model.AnchorOrphaned
 			a.MigrationNote = "reindex missing block"
+			truthDirty = true
 			filtered = append(filtered, a)
 			continue
 		}
 		if a.Status == model.AnchorActive && !anchor.VerifyQuoteInBlock(doc, a) {
 			a.Status = model.AnchorOrphaned
 			a.MigrationNote = "reindex quote verification failed"
+			truthDirty = true
 		}
 		filtered = append(filtered, a)
+	}
+	if truthDirty {
+		if err := persistBookAnchors(s.Lib, doc.Book.BookID, filtered); err != nil {
+			return 0, fmt.Errorf("persist anchors for %s: %w", doc.Book.BookID, err)
+		}
 	}
 	if len(filtered) > 0 {
 		if err := s.Meta.SaveAnchors(ctx, filtered); err != nil {
 			return 0, fmt.Errorf("restore anchors for %s: %w", doc.Book.BookID, err)
 		}
+	}
+	if err := wiki.RefreshReadingViewAnchorStatuses(s.Lib, s.Meta, doc.Book.BookID, doc.Revision.RevisionID); err != nil {
+		return 0, err
 	}
 	return len(filtered), nil
 }
@@ -2417,7 +2441,51 @@ func syncBleveDisambiguation(lib *library.Library, lex storage.LexicalIndex) {
 	}
 }
 
+var sectionConceptsCache struct {
+	mu  sync.Mutex
+	key string
+	val map[string][]string
+}
+
+func sectionConceptsCacheKey(lib *library.Library) string {
+	var b strings.Builder
+	if info, err := os.Stat(filepath.Join(lib.Root, "build", "map.json")); err == nil {
+		fmt.Fprintf(&b, "m:%d:%d;", info.ModTime().UnixNano(), info.Size())
+	}
+	cardsDir := filepath.Join(lib.Root, "build", "cards")
+	if entries, err := os.ReadDir(cardsDir); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".jsonl" {
+				continue
+			}
+			if info, err := entry.Info(); err == nil {
+				fmt.Fprintf(&b, "%s:%d:%d;", entry.Name(), info.ModTime().UnixNano(), info.Size())
+			}
+		}
+	}
+	return b.String()
+}
+
 func loadSectionConcepts(lib *library.Library) map[string][]string {
+	key := sectionConceptsCacheKey(lib)
+	sectionConceptsCache.mu.Lock()
+	if sectionConceptsCache.key == key && sectionConceptsCache.val != nil {
+		out := sectionConceptsCache.val
+		sectionConceptsCache.mu.Unlock()
+		return out
+	}
+	sectionConceptsCache.mu.Unlock()
+	out := loadSectionConceptsUncached(lib)
+	if out != nil {
+		sectionConceptsCache.mu.Lock()
+		sectionConceptsCache.key = key
+		sectionConceptsCache.val = out
+		sectionConceptsCache.mu.Unlock()
+	}
+	return out
+}
+
+func loadSectionConceptsUncached(lib *library.Library) map[string][]string {
 	mapData, err := os.ReadFile(filepath.Join(lib.Root, "build", "map.json"))
 	if err != nil || len(bytes.TrimSpace(mapData)) == 0 {
 		return nil

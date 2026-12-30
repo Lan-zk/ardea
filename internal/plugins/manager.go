@@ -375,6 +375,16 @@ type ExecSession struct {
 	ConfigRev                  int
 	ConfigTrustDigest          string
 	close                      func() error
+	markStarted                func(pid int) error
+}
+
+// MarkStarted records the launched child PID in the run record, clearing the
+// pre-launch pending state.
+func (s *ExecSession) MarkStarted(pid int) error {
+	if s == nil || s.markStarted == nil {
+		return nil
+	}
+	return s.markStarted(pid)
 }
 
 func (s *ExecSession) Close() error { return s.close() }
@@ -457,6 +467,7 @@ func (m *Manager) BeginExecution(ctx context.Context, id string, authorize ...fu
 		return nil, err
 	}
 	session.Command = cmd
+	session.markStarted = func(pid int) error { return markRunStarted(run, e.Instance, pid) }
 	session.close = sync.OnceValue(func() error {
 		defer unlock()
 		return os.Remove(run)

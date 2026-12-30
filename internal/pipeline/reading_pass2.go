@@ -727,7 +727,9 @@ func normalizeDrafts(doc *model.CanonicalDocument, sec model.Section, lens strin
 					blockID = ma.BlockID
 				}
 			} else {
-				res.Downgraded = append(res.Downgraded, fmt.Sprintf("%s: quote not found verbatim: %q", sec.SectionID, clipRunes(quote, 80)))
+				res.Rejected = append(res.Rejected, fmt.Sprintf("%s: %s quote not found verbatim: %q", sec.SectionID, kind, clipRunes(quote, 80)))
+				res.DraftIDs = append(res.DraftIDs, "")
+				continue
 			}
 		}
 		if blockID == "" {
@@ -976,6 +978,16 @@ func (e *Engine) runPass2AAll(ctx context.Context, b *build, doc *model.Canonica
 					cancel(fmt.Errorf("pass2a write %s: %w", st.Sec.SectionID, err))
 					return
 				}
+				e.appendLLMAudit(LLMAuditRecord{
+					Phase:        "reading_pass2a",
+					PromptHash:   readingPromptHash(e.Lib.Prompts, "reading_pass2a.md", pass2AFormat, pass2ASchema),
+					InputDigest:  fp,
+					Model:        readingModelHash(e.Lib),
+					OutputDigest: shard.OutputHash,
+					Accepted:     len(shard.Units),
+					Rejected:     shard.Rejected,
+					Downgraded:   shard.Downgraded,
+				})
 				results[idx] = pass2AResult{shard: shard, anchors: anchors, fingerprint: fp, reused: false}
 				emitPass2ADone(st.Sec.SectionID)
 			}

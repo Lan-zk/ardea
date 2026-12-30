@@ -130,9 +130,10 @@ func TestRunRecords(t *testing.T) {
 		}
 	}
 	check([]byte("{"), true)
+	// A pending record whose host PID is gone is stale (host exited before launch).
 	r.PID = 1<<31 - 1
 	data, _ := json.Marshal(r)
-	check(data, true)
+	check(data, false)
 	r.Pending = false
 	data, _ = json.Marshal(r)
 	check(data, false)
@@ -144,5 +145,45 @@ func TestRunRecords(t *testing.T) {
 		r.BootID = "previous-boot"
 		data, _ = json.Marshal(r)
 		check(data, false)
+	}
+}
+
+func TestMarkRunStarted(t *testing.T) {
+	dir := t.TempDir()
+	path, err := writeRun(dir, "inst_start", "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := markRunStarted(path, "inst_start", 424242); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r RunRecord
+	if err := json.Unmarshal(raw, &r); err != nil || r.PID != 424242 || r.Pending {
+		t.Fatalf("mark started record %s: %v", raw, err)
+	}
+	if err := markRunStarted(path, "other_instance", 424242); err == nil {
+		t.Fatal("mark started accepted mismatched instance")
+	}
+	// A pending record older than the launch window no longer pins the instance.
+	pendingPath, err := writeRun(dir, "inst_old", "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ = os.ReadFile(pendingPath)
+	var old RunRecord
+	if err := json.Unmarshal(raw, &old); err != nil {
+		t.Fatal(err)
+	}
+	old.StartedAt = time.Now().UTC().Add(-pendingRunTTL - time.Second)
+	raw, _ = json.Marshal(old)
+	if err := os.WriteFile(pendingPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if live, err := hasLiveRuns(dir, "inst_old"); live || err != nil {
+		t.Fatal(live, err)
 	}
 }

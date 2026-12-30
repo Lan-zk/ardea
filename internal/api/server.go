@@ -4,6 +4,7 @@ package api
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -40,6 +41,7 @@ type Server struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	socket string
+	token  string // bearer token enforced when non-empty (required for remote listen)
 	latest atomic.Pointer[stream]
 }
 
@@ -75,14 +77,24 @@ func (s *Server) ListenAndServe(ctx context.Context, addr, unixSock string) erro
 		}
 	} else if addr == "" {
 		addr = "127.0.0.1:7331"
-	} else if os.Getenv("ARDEA_ALLOW_REMOTE") != "1" {
+	} else {
 		host, _, splitErr := net.SplitHostPort(addr)
 		if splitErr != nil {
 			host = addr
 		}
 		ip := net.ParseIP(strings.Trim(host, "[]"))
-		if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		remote := host != "localhost" && (ip == nil || !ip.IsLoopback())
+		if remote && os.Getenv("ARDEA_ALLOW_REMOTE") != "1" {
 			return fmt.Errorf("refusing non-loopback listen address %q without ARDEA_ALLOW_REMOTE=1", addr)
+		}
+		if remote {
+			token := strings.TrimSpace(os.Getenv("ARDEA_API_TOKEN"))
+			if token == "" {
+				return fmt.Errorf("refusing remote listen on %q without ARDEA_API_TOKEN set", addr)
+			}
+			s.token = token
+		} else if token := strings.TrimSpace(os.Getenv("ARDEA_API_TOKEN")); token != "" {
+			s.token = token
 		}
 	}
 	ln, err := net.Listen(network, addr)
@@ -287,6 +299,25 @@ func publicPlugin(p service.PluginStatus) map[string]any {
 
 // Handler shares build state across HTTP connections to this library.
 func (s *Server) Handler() http.Handler {
+	mux := s.buildMux()
+	token := strings.TrimSpace(s.token)
+	if token == "" {
+		return mux
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := strings.TrimSpace(r.Header.Get("Authorization"))
+		const prefix = "Bearer "
+		if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) ||
+			subtle.ConstantTimeCompare([]byte(auth[len(prefix):]), []byte(token)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="ardea"`)
+			fail(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) buildMux() http.Handler {
 	type pagePNG []byte
 	const doctorRoute = "POST /api/v1/plugins/{id}/doctor"
 	const buildRoute = "POST /api/v1/build"
@@ -305,6 +336,7 @@ func (s *Server) Handler() http.Handler {
 			readOnlyPost := pattern == "POST /api/v1/search"
 			if !importing && !readOnlyPost && (r.Method == "POST" || r.Method == "PUT" || r.Method == "DELETE") {
 				if !s.writer.TryLock() {
+					w.Header().Set("Retry-After", "1")
 					fail(w, 409, "library is busy")
 					return
 				}
@@ -823,6 +855,7 @@ func (s *Server) editWiki(r *http.Request) (any, error) {
 		return nil, err
 	}
 	if err := pipeline.SyncWikiPage(r.Context(), s.svc.Meta, page); err != nil {
+		_ = wiki.MarkPendingWikiSync(lib, page.RelPath)
 		return nil, err
 	}
 	return page, nil

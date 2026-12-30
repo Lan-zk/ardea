@@ -1206,52 +1206,15 @@ func activeManifestPartitionIDs(m *model.PagePartitionManifest) []string {
 	return ids
 }
 
+// Page partition manifests are owned exclusively by the wiki build (S4).
+// Source hubs and concept/topic/entity/work hubs all persist under
+// build/partitions/<hubSlug>.json; deep reading never writes this manifest.
 func partitionManifestPath(lib *library.Library, pageType, hubSlug string, cards []model.SectionCard) string {
-	rev := ""
-	bookID := hubSlug
-	for _, c := range cards {
-		if rev == "" && strings.TrimSpace(c.RevisionID) != "" {
-			rev = strings.TrimSpace(c.RevisionID)
-		}
-		if bookID == hubSlug && strings.TrimSpace(c.BookID) != "" {
-			bookID = strings.TrimSpace(c.BookID)
-		}
-	}
-	if pageType == "source" {
-		if rev == "" {
-			rev = "latest"
-		}
-		return filepath.Join(lib.Root, "build", "reading", bookID, rev, "partitions.json")
-	}
 	return filepath.Join(lib.Root, "build", "partitions", hubSlug+".json")
 }
 
 func (b *build) manifestPathFor(ctx context.Context, pageType, hubSlug string, cards []model.SectionCard) string {
-	if pageType != "source" {
-		return partitionManifestPath(b.Lib, pageType, hubSlug, cards)
-	}
-	rev := ""
-	bookID := hubSlug
-	for _, c := range cards {
-		if rev == "" && strings.TrimSpace(c.RevisionID) != "" {
-			rev = strings.TrimSpace(c.RevisionID)
-		}
-		if strings.TrimSpace(c.BookID) != "" {
-			bookID = strings.TrimSpace(c.BookID)
-			break
-		}
-	}
-	if b.Meta != nil && (rev == "" || bookID == hubSlug) {
-		if bk, err := safeMeta(func() (*model.Book, error) { return b.Meta.GetBook(ctx, bookID) }); err == nil && bk != nil {
-			if rev == "" && strings.TrimSpace(bk.ActiveRevID) != "" {
-				rev = strings.TrimSpace(bk.ActiveRevID)
-			}
-		}
-	}
-	if rev == "" {
-		rev = "latest"
-	}
-	return filepath.Join(b.Lib.Root, "build", "reading", bookID, rev, "partitions.json")
+	return partitionManifestPath(b.Lib, pageType, hubSlug, cards)
 }
 
 func loadPartitionManifest(path string) (*model.PagePartitionManifest, bool, error) {
@@ -2467,8 +2430,10 @@ func (e *Engine) findInvalidAnchors(ctx context.Context, md string, allowed map[
 }
 
 func (e *Engine) sanitizeAnchors(ctx context.Context, md string) (string, error) {
+	allowed := map[string]bool{}
+	checked := map[string]bool{}
 	var dbErr error
-	out := reAnyAnchorTag.ReplaceAllStringFunc(md, func(tok string) string {
+	reAnyAnchorTag.ReplaceAllStringFunc(md, func(tok string) string {
 		if dbErr != nil {
 			return tok
 		}
@@ -2477,16 +2442,26 @@ func (e *Engine) sanitizeAnchors(ctx context.Context, md string) (string, error)
 		if id == "" {
 			id = m[2]
 		}
+		if checked[id] {
+			return tok
+		}
+		checked[id] = true
 		if _, err := e.activeAnchor(ctx, id); err != nil {
 			if !isMissingOrInactiveAnchorErr(err) {
 				dbErr = err
-				return tok
 			}
-			return ""
+			return tok
 		}
+		allowed[id] = true
 		return tok
 	})
-	return out, dbErr
+	if dbErr != nil {
+		return md, dbErr
+	}
+	// Apply the same visible-marker semantics as quarantineInvalidAnchors: a
+	// line that loses every citation tag must carry 【待核实：原引用无效】 rather
+	// than silently becoming an unsupported assertion.
+	return quarantineInvalidAnchors(md, allowed), nil
 }
 
 var reEscapedWikiLink = regexp.MustCompile(`\\\[+\[([^\n\]]+?)\\?\]\\?\]`)

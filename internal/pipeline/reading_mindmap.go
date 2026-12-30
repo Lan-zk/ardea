@@ -1,18 +1,20 @@
 package pipeline
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/Lan-zk/ardea/internal/library"
 	"github.com/Lan-zk/ardea/internal/model"
+	"github.com/Lan-zk/ardea/internal/storage"
+	"github.com/Lan-zk/ardea/internal/wiki"
 )
 
 type readingCellKey struct {
@@ -533,7 +535,29 @@ func unitAnchorIDs(ru readingUnit) []string {
 	return sortedMapKeys(set)
 }
 
-func unitStatusForDisplay(doc *model.CanonicalDocument, units []readingUnit) (model.FiveDimStatus, model.ScopeDisplayContext) {
+// promoteAnchorStatus returns the more severe of two anchor states so a cell
+// with several evidence bindings surfaces orphaned > needs_review > active.
+func promoteAnchorStatus(cur, next model.AnchorStatus) model.AnchorStatus {
+	rank := func(s model.AnchorStatus) int {
+		switch s {
+		case model.AnchorOrphaned:
+			return 2
+		case model.AnchorNeedsReview:
+			return 1
+		default:
+			return 0
+		}
+	}
+	if rank(next) > rank(cur) {
+		return next
+	}
+	return cur
+}
+
+// unitStatusForDisplay builds the five-dimension status for a group of units.
+// anchorStatuses maps anchor ID → persisted anchor status; a nil map falls back
+// to the legacy assumption that any referenced anchor is active.
+func unitStatusForDisplay(doc *model.CanonicalDocument, units []readingUnit, anchorStatuses map[string]model.AnchorStatus) (model.FiveDimStatus, model.ScopeDisplayContext) {
 	status := model.FiveDimStatus{}
 	status.Coverage = model.CoverageAndChannelStatus{
 		Parsed: true, LexicalIndexed: true, Interpreted: true,
@@ -553,13 +577,24 @@ func unitStatusForDisplay(doc *model.CanonicalDocument, units []readingUnit) (mo
 	for _, ru := range units {
 		hasAnchor := false
 		for _, b := range ru.Unit.Evidence {
-			if b.AnchorID != "" {
-				hasAnchor = true
-				break
+			if b.AnchorID == "" {
+				continue
+			}
+			hasAnchor = true
+			if anchorStatuses == nil {
+				continue
+			}
+			st, ok := anchorStatuses[b.AnchorID]
+			if !ok {
+				st = model.AnchorOrphaned
+			}
+			if st != model.AnchorActive {
+				status.Anchor = promoteAnchorStatus(status.Anchor, st)
+				status.Coverage.Citable = false
 			}
 		}
 		if !hasAnchor {
-			status.Anchor = model.AnchorNeedsReview
+			status.Anchor = promoteAnchorStatus(status.Anchor, model.AnchorNeedsReview)
 			status.Coverage.Citable = false
 			status.Support.Status = "missing"
 		}
@@ -771,6 +806,10 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 		colVisible[c] = true
 	}
 
+	anchorStatuses, statusErr := e.readingAnchorStatusMap(bookID)
+	if statusErr != nil {
+		return "", "", "", statusErr
+	}
 	// Matrix.
 	matrix := model.BookMatrix{
 		BookID: bookID, RevisionID: revID, Title: doc.Book.Title, Lens: string(primaryLens),
@@ -784,7 +823,7 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 			if len(us) == 0 {
 				continue
 			}
-			status, scopeCtx := unitStatusForDisplay(doc, us)
+			status, scopeCtx := unitStatusForDisplay(doc, us, anchorStatuses)
 			display := synthesizeDisplay(status, scopeCtx)
 			cellDisplays[key] = display
 			matrix.Cells = append(matrix.Cells, model.MatrixCell{
@@ -819,7 +858,7 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 			if len(us) == 0 {
 				continue
 			}
-			status, scopeCtx := unitStatusForDisplay(doc, us)
+			status, scopeCtx := unitStatusForDisplay(doc, us, anchorStatuses)
 			display := synthesizeDisplay(status, scopeCtx)
 			children = append(children, mindmapCell{
 				RowKey: r, ColKey: c, Units: us, Section: us[0].Unit.SectionID,
@@ -1023,75 +1062,50 @@ func (e *Engine) projectReadingViews(doc *model.CanonicalDocument, units []readi
 		return "", "", "", err
 	}
 
-	// Stable partition manifest with persistent IDs and monotonic, never
-	// reused SubpageNum / _dN slugs.
-	partitions, err := e.buildPartitions(doc, allRows, cells, lensOf, unitCell)
-	if err != nil {
+	// Reading-owned presentation index: row → source sections used by the
+	// reader views. Page partitions (and their _dN slugs) belong to S4 under
+	// build/partitions/<hubSlug>.json and must not be written here.
+	rowsIndex := buildReadingRowsIndex(doc, allRows, cells)
+	rowsHash := readingHashJSON(rowsIndex)
+	if err := writeJSONAtomic(filepath.Join(dir, "reading-rows.json"), rowsIndex); err != nil {
 		return "", "", "", err
 	}
-	partitionsHash := readingHashJSON(partitions)
-	if err := writeJSONAtomic(filepath.Join(dir, "partitions.json"), partitions); err != nil {
-		return "", "", "", err
-	}
-	return mindmapHash, matrixHash, partitionsHash, nil
+	return mindmapHash, matrixHash, rowsHash, nil
 }
 
-func (e *Engine) buildPartitions(doc *model.CanonicalDocument, rows []string, cells map[readingCellKey][]readingUnit, lensOf func(readingUnit) model.ReadingLens, unitCell map[string]readingCellKey) (*model.PagePartitionManifest, error) {
-	bookID := doc.Book.BookID
-	revID := readingRevision(doc)
-	dir := readingDir(e.Lib, bookID, revID)
-	var prior model.PagePartitionManifest
-	if err := readJSONFile(filepath.Join(dir, "partitions.json"), &prior); err != nil {
-		// If no manifest exists for this revision, look for the most recent
-		// previous revision manifest for the same book.
-		bookRoot := filepath.Join(e.Lib.Root, "build", "reading", bookID)
-		if entries, derr := osReadDirBookRoot(bookRoot); derr == nil {
-			for i := len(entries) - 1; i >= 0; i-- {
-				if entries[i] == revID {
-					continue
-				}
-				var candidate model.PagePartitionManifest
-				if err := readJSONFile(filepath.Join(bookRoot, entries[i], "partitions.json"), &candidate); err == nil && len(candidate.Entries) > 0 {
-					prior = candidate
-					break
-				}
-			}
-		}
+// readingRowsIndex records which source sections feed each visible matrix row.
+// It is a display projection only and carries no page partition IDs or slugs.
+type readingRowsIndex struct {
+	BookID     string             `json:"book_id"`
+	RevisionID string             `json:"revision_id"`
+	Rows       []readingRowRecord `json:"rows"`
+}
+
+type readingRowRecord struct {
+	Key      string   `json:"key"`
+	Sections []string `json:"sections,omitempty"`
+}
+
+func buildReadingRowsIndex(doc *model.CanonicalDocument, rows []string, cells map[readingCellKey][]readingUnit) readingRowsIndex {
+	index := readingRowsIndex{
+		BookID:     doc.Book.BookID,
+		RevisionID: readingRevision(doc),
+		Rows:       make([]readingRowRecord, 0, len(rows)),
 	}
-	type partitionDraft struct {
-		Title    string
-		Sections []string
-		Anchors  []string
-		Order    int
-	}
-	var drafts []partitionDraft
 	sectionOrder := map[string]int{}
 	for i, sec := range doc.Sections {
 		sectionOrder[sec.SectionID] = i
 	}
-	for i, r := range rows {
-		byCol := map[string][]readingUnit{}
-		for k, us := range cells {
-			if k.Row == r {
-				byCol[k.Col] = us
-			}
-		}
-		if len(byCol) == 0 {
-			continue
-		}
-		var cols []string
-		for c := range byCol {
-			cols = append(cols, c)
-		}
-		sort.Strings(cols)
-		var all []readingUnit
-		for _, c := range cols {
-			all = append(all, byCol[c]...)
-		}
+	for _, r := range rows {
 		secSet := map[string]bool{}
-		for _, ru := range all {
-			if ru.Unit.SectionID != "" {
-				secSet[ru.Unit.SectionID] = true
+		for k, us := range cells {
+			if k.Row != r {
+				continue
+			}
+			for _, ru := range us {
+				if ru.Unit.SectionID != "" {
+					secSet[ru.Unit.SectionID] = true
+				}
 			}
 		}
 		secs := sortedMapKeys(secSet)
@@ -1102,145 +1116,9 @@ func (e *Engine) buildPartitions(doc *model.CanonicalDocument, rows []string, ce
 			}
 			return secs[a] < secs[b]
 		})
-		drafts = append(drafts, partitionDraft{Title: r, Sections: secs, Anchors: unionAnchorIDs(all), Order: i})
+		index.Rows = append(index.Rows, readingRowRecord{Key: r, Sections: secs})
 	}
-	// Deterministic overlap-based matching, mutual unique best only.
-	priorEntries := append([]model.PagePartitionEntry{}, prior.Entries...)
-	sort.SliceStable(priorEntries, func(i, j int) bool {
-		if priorEntries[i].SubpageNum != priorEntries[j].SubpageNum {
-			return priorEntries[i].SubpageNum < priorEntries[j].SubpageNum
-		}
-		return priorEntries[i].PartitionID < priorEntries[j].PartitionID
-	})
-	overlap := func(d partitionDraft, p model.PagePartitionEntry) int {
-		secs := map[string]bool{}
-		for _, s := range p.SectionIDs {
-			secs[s] = true
-		}
-		anchors := map[string]bool{}
-		for _, a := range p.AnchorIDs {
-			anchors[a] = true
-		}
-		score := 0
-		for _, s := range d.Sections {
-			if secs[s] {
-				score += 2
-			}
-		}
-		for _, a := range d.Anchors {
-			if anchors[a] {
-				score++
-			}
-		}
-		return score
-	}
-	scores := make([][]int, len(drafts))
-	for i := range drafts {
-		scores[i] = make([]int, len(priorEntries))
-		for j := range priorEntries {
-			scores[i][j] = overlap(drafts[i], priorEntries[j])
-		}
-	}
-	// For each prior, find best new draft score.
-	priorBest := make([]int, len(priorEntries))
-	priorBestCount := make([]int, len(priorEntries))
-	for j := range priorEntries {
-		best := 0
-		for i := range drafts {
-			if s := scores[i][j]; s > best {
-				best = s
-			}
-		}
-		priorBest[j] = best
-		count := 0
-		for i := range drafts {
-			if scores[i][j] == best && best > 0 {
-				count++
-			}
-		}
-		priorBestCount[j] = count
-	}
-	maxSub := 0
-	priorByID := map[string]int{}
-	for j, p := range priorEntries {
-		if p.SubpageNum > maxSub {
-			maxSub = p.SubpageNum
-		}
-		priorByID[p.PartitionID] = j
-	}
-	usedPrior := make([]bool, len(priorEntries))
-	entries := make([]model.PagePartitionEntry, 0, len(drafts)+len(priorEntries))
-	for i, d := range drafts {
-		bestPrior := -1
-		bestScore := 0
-		bestCount := 0
-		for j := range priorEntries {
-			if usedPrior[j] || priorEntries[j].Retired {
-				continue
-			}
-			if scores[i][j] > bestScore {
-				bestScore = scores[i][j]
-				bestPrior = j
-				bestCount = 1
-			} else if scores[i][j] == bestScore && bestScore > 0 {
-				bestCount++
-			}
-		}
-		mutualUnique := bestPrior >= 0 && bestScore > 0 && bestCount == 1 && priorBest[bestPrior] == bestScore && priorBestCount[bestPrior] == 1
-		title := d.Title
-		if mutualUnique {
-			p := priorEntries[bestPrior]
-			usedPrior[bestPrior] = true
-			entries = append(entries, model.PagePartitionEntry{
-				PartitionID: p.PartitionID, SubpageNum: p.SubpageNum, Slug: p.Slug,
-				Title: title, SectionIDs: d.Sections, AnchorIDs: d.Anchors, Retired: false,
-			})
-			continue
-		}
-		if bestScore > 0 && !mutualUnique {
-			title = title + "（分区匹配不唯一，待人工复核）"
-		}
-		maxSub++
-		subpageNum := maxSub
-		slug := "_d" + strconv.Itoa(subpageNum)
-		entries = append(entries, model.PagePartitionEntry{
-			PartitionID: model.MintPersistentID("part", bookID, d.Title),
-			SubpageNum:  subpageNum, Slug: slug, Title: title,
-			SectionIDs: d.Sections, AnchorIDs: d.Anchors, Retired: false,
-		})
-	}
-	// Preserve unmatched prior partitions as retired entries; never reuse
-	// their IDs or subpage numbers.
-	for j, p := range priorEntries {
-		if usedPrior[j] {
-			continue
-		}
-		if p.Retired {
-			// Keep already-retired entries untouched.
-			entries = append(entries, p)
-			continue
-		}
-		p.Retired = true
-		entries = append(entries, p)
-	}
-	manifest := &model.PagePartitionManifest{BookID: bookID, RevisionID: revID, Entries: entries}
-	_ = priorByID
-	_ = lensOf
-	_ = unitCell
-	return manifest, nil
-}
-
-func osReadDirBookRoot(root string) ([]string, error) {
-	entries, err := osReadDir(root)
-	if err != nil {
-		return nil, err
-	}
-	var names []string
-	for _, name := range entries {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names, nil
+	return index
 }
 
 // LoadBookMindmap reads the persisted single-book mindmap.
@@ -1267,16 +1145,19 @@ func LoadBookMatrix(lib *library.Library, bookID, revID string) (*model.BookMatr
 	return &m, nil
 }
 
-// LoadPagePartitions reads the persisted page partition manifest.
+// LoadPagePartitions reads the S4-owned page partition manifest for a source
+// hub (hub slug == bookID). revID is retained for API compatibility; page
+// partitions belong to the hub, not to a reading revision.
 func LoadPagePartitions(lib *library.Library, bookID, revID string) (*model.PagePartitionManifest, error) {
 	if lib == nil {
 		return nil, errors.New("load partitions: nil library")
 	}
-	var m model.PagePartitionManifest
-	if err := readJSONFile(filepath.Join(readingDir(lib, bookID, revID), "partitions.json"), &m); err != nil {
+	_ = revID
+	m, _, err := loadPartitionManifest(partitionManifestPath(lib, "source", bookID, nil))
+	if err != nil {
 		return nil, err
 	}
-	return &m, nil
+	return m, nil
 }
 
 func normalizeWikiSlug(hubSlug, raw string) string {
@@ -1342,7 +1223,7 @@ func RefreshReadingViewWikiSlugs(lib *library.Library, bookID, revID, hubSlug st
 	}
 	sectionSlugs := map[string]string{}
 	entrySections := map[string][]string{}
-	manifest, manifestErr := LoadPagePartitions(lib, bookID, revID)
+	manifest, _, manifestErr := loadPartitionManifest(partitionManifestPath(lib, "source", hubSlug, nil))
 	if manifestErr == nil && manifest != nil {
 		for _, e := range manifest.Entries {
 			if e.Retired || e.Slug == "" {
@@ -1450,3 +1331,28 @@ func osReadDir(path string) ([]string, error) {
 	}
 	return out, nil
 }
+
+// readingAnchorStatusMap loads current persisted anchor states for a book.
+// A nil map (no metadata store) keeps the legacy evidence-based heuristic.
+func (e *Engine) readingAnchorStatusMap(bookID string) (map[string]model.AnchorStatus, error) {
+	if e.Meta == nil {
+		return nil, nil
+	}
+	anchors, err := e.Meta.ListAnchorsByBook(context.Background(), bookID)
+	if err != nil {
+		return nil, fmt.Errorf("reading views: load anchors for %s: %w", bookID, err)
+	}
+	out := make(map[string]model.AnchorStatus, len(anchors))
+	for _, a := range anchors {
+		out[a.AnchorID] = a.Status
+	}
+	return out, nil
+}
+
+// RefreshReadingViewAnchorStatuses delegates to the shared wiki helper so the
+// service (which cannot import pipeline due to test import cycles) and pipeline
+// share one implementation.
+func RefreshReadingViewAnchorStatuses(lib *library.Library, meta storage.MetaStore, bookID, revID string) error {
+	return wiki.RefreshReadingViewAnchorStatuses(lib, meta, bookID, revID)
+}
+

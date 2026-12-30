@@ -17,6 +17,7 @@ type outlineNode struct {
 
 // Only ParentID defines the outline. Cross-branch edges can be cyclic.
 func outline(m model.BookMindmap) ([]outlineNode, error) {
+	const maxOutlineDepth = 64
 	children := make(map[string][]model.MindmapNode)
 	ids := make(map[string]bool)
 	for _, n := range m.Nodes {
@@ -26,16 +27,41 @@ func outline(m model.BookMindmap) ([]outlineNode, error) {
 		ids[n.ID] = true
 		children[n.ParentID] = append(children[n.ParentID], n)
 	}
+	// Iterative pre-order walk. Cross-branch edges may be cyclic, but ParentID
+	// may not; a visited set and depth bound turn a parent cycle or runaway
+	// depth into an explicit error instead of unbounded recursion.
+	type outlineFrame struct {
+		node  *model.MindmapNode
+		id    string
+		depth int
+	}
+	visited := make(map[string]bool, len(m.Nodes))
 	var out []outlineNode
-	var visit func(string, int)
-	visit = func(id string, depth int) {
-		for _, n := range children[id] {
-			out = append(out, outlineNode{n, depth})
-			visit(n.ID, depth+1)
+	stack := []outlineFrame{{id: ""}}
+	for len(stack) > 0 {
+		f := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if f.node != nil {
+			if visited[f.id] {
+				return nil, fmt.Errorf("mindmap parent cycle at node %q", f.id)
+			}
+			if f.depth > maxOutlineDepth {
+				return nil, fmt.Errorf("mindmap outline exceeds maximum depth %d at node %q", maxOutlineDepth, f.id)
+			}
+			visited[f.id] = true
+			out = append(out, outlineNode{*f.node, f.depth})
+		}
+		kids := children[f.id]
+		childDepth := f.depth
+		if f.node != nil {
+			childDepth = f.depth + 1
+		}
+		for i := len(kids) - 1; i >= 0; i-- {
+			n := kids[i]
+			stack = append(stack, outlineFrame{node: &n, id: n.ID, depth: childDepth})
 		}
 	}
-	visit("", 0)
-	if len(out) != len(m.Nodes) {
+	if len(visited) != len(m.Nodes) {
 		return nil, fmt.Errorf("mindmap has a missing parent or parent cycle")
 	}
 	return out, nil

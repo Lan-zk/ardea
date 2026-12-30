@@ -176,33 +176,22 @@ func (l *Library) Reload() error {
 	if err != nil {
 		return err
 	}
-	l.Config = cfg
-
 	wikiCfg, err := LoadSchemaWiki(filepath.Join(l.Root, "schema", "wiki.toml"))
 	if err != nil {
 		return err
 	}
-	l.WikiRules = wikiCfg
-
 	pageTypes, err := LoadPageTypes(filepath.Join(l.Root, "schema", "page-types"))
 	if err != nil {
 		return err
 	}
-	l.PageTypes = pageTypes
-
 	prompts, err := LoadPrompts(filepath.Join(l.Root, "schema", "prompts"))
 	if err != nil {
 		return err
 	}
-	l.Prompts = prompts
-
 	aliases, merges, pins, err := LoadCuration(filepath.Join(l.Root, "curation"))
 	if err != nil {
 		return err
 	}
-	l.Aliases = aliases
-	l.Merges = merges
-	l.Pins = pins
 	books, err := LoadCurationBooks(filepath.Join(l.Root, "curation"))
 	if err != nil {
 		return err
@@ -211,8 +200,17 @@ func (l *Library) Reload() error {
 	if err != nil {
 		return err
 	}
+	l.mu.Lock()
+	l.Config = cfg
+	l.WikiRules = wikiCfg
+	l.PageTypes = pageTypes
+	l.Prompts = prompts
+	l.Aliases = aliases
+	l.Merges = merges
+	l.Pins = pins
 	l.Books = books
 	l.Taxonomy = taxonomy
+	l.mu.Unlock()
 	return nil
 }
 

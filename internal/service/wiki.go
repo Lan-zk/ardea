@@ -158,6 +158,7 @@ func (s *Service) writeWikiPage(ctx context.Context, rel, rendered string) (*mod
 		return nil, err
 	}
 	if err := wiki.SyncWikiPage(ctx, s.Meta, page); err != nil {
+		_ = wiki.MarkPendingWikiSync(s.Lib, rel)
 		return nil, err
 	}
 	return page, nil
@@ -198,6 +199,7 @@ func (s *Service) AddCurationMerge(ctx context.Context, canonical, alias string)
 		return err
 	}
 	s.Lib.Merges = merges
+	s.syncBleveCuration()
 	return nil
 }
 
@@ -367,6 +369,25 @@ func (s *Service) DeleteWikiPage(ctx context.Context, slug string) error {
 	return nil
 }
 
+
+// syncBleveCuration pushes curation changes (aliases dictionary, disambiguate
+// rules, section concepts) into an already-open lexical index without waiting
+// for a restart/reindex.
+func (s *Service) syncBleveCuration() {
+	if s == nil || s.Lexical == nil || s.Lib == nil {
+		return
+	}
+	var terms []string
+	for canonical, aliases := range s.Lib.Aliases.Aliases {
+		terms = append(terms, canonical)
+		terms = append(terms, aliases...)
+	}
+	if len(terms) > 0 {
+		s.Lexical.AddTerms(terms)
+	}
+	syncBleveDisambiguation(s.Lib, s.Lexical)
+}
+
 // AddCurationAlias records canonical -> alias in curation/aliases.yaml.
 func (s *Service) AddCurationAlias(ctx context.Context, canonical, alias string) error {
 	canonical, alias = strings.TrimSpace(canonical), strings.TrimSpace(alias)
@@ -402,6 +423,7 @@ func (s *Service) AddCurationAlias(ctx context.Context, canonical, alias string)
 		return err
 	}
 	s.Lib.Aliases = aliases
+	s.syncBleveCuration()
 	return nil
 }
 
@@ -441,6 +463,7 @@ func (s *Service) AddCurationDoNotMerge(ctx context.Context, termA, termB string
 		return err
 	}
 	s.Lib.Merges = merges
+	s.syncBleveCuration()
 	return nil
 }
 
@@ -540,5 +563,6 @@ func (s *Service) RemoveCurationRule(ctx context.Context, kind, title string) er
 		return err
 	}
 	s.Lib.Merges = merges
+	s.syncBleveCuration()
 	return nil
 }

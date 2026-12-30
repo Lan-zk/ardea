@@ -173,6 +173,7 @@ func (s *Service) authorizedPlugin(ctx context.Context, id string, sel parserSel
 		run.RuntimeSettingsJSON = session.RuntimeSettingsJSON
 		run.SecretValues = session.SecretValues
 		run.HasSecrets = session.HasSecrets
+		run.MarkStarted = session.MarkStarted
 		return func() { _ = session.Close() }, nil
 	}
 	return p, nil

@@ -16,6 +16,7 @@ import (
 	"github.com/Lan-zk/ardea/internal/model"
 	"github.com/Lan-zk/ardea/internal/storage/bleve"
 	"github.com/Lan-zk/ardea/internal/storage/sqlite"
+	"github.com/Lan-zk/ardea/internal/wiki"
 	"github.com/Lan-zk/ardea/internal/workspace"
 )
 
@@ -364,6 +365,9 @@ func (s *Service) syncImport(ctx context.Context, doc *model.CanonicalDocument, 
 		if err = s.Meta.SaveAnchors(ctx, records); err != nil {
 			return err
 		}
+	}
+	if err = wiki.RefreshReadingViewAnchorStatuses(s.Lib, s.Meta, id, doc.Revision.RevisionID); err != nil {
+		return err
 	}
 	if err = s.Lexical.DeleteBook(ctx, id); err != nil {
 		return err

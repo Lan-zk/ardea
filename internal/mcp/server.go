@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/Lan-zk/ardea/internal/model"
@@ -394,6 +395,9 @@ func (s *Server) callTool(ctx context.Context, name string, raw json.RawMessage)
 			return "missing question", true
 		}
 		slug := strings.TrimSpace(a.Slug)
+		if (a.Save || slug != "") && os.Getenv("ARDEA_MCP_ALLOW_WRITES") != "1" {
+			return "write access is disabled; set ARDEA_MCP_ALLOW_WRITES=1 to allow saving query answers to the Wiki", true
+		}
 		scope := model.NormalizeScope(model.Scope{
 			TagsAll:     a.TagsAll,
 			TagsAny:     a.TagsAny,

@@ -117,6 +117,8 @@ type SyntopicalReport struct {
 	Matrix       map[string]map[string]SyntopicalCell `json:"matrix"`
 	NeutralTerms []NeutralTermMap                     `json:"neutral_terms"`
 	ScopeBooks   []string                             `json:"scope_books,omitempty"`
+	TotalWorks   int                                  `json:"total_works,omitempty"`
+	OmittedWorks int                                  `json:"omitted_works,omitempty"`
 }
 
 const (
@@ -858,8 +860,22 @@ func (e *Engine) SyntopicalMatrix(ctx context.Context, opts SyntopicalOptions) (
 			works = append(works, bk.work)
 		}
 	}
+	totalWorks := len(works)
 	if opts.MaxWorks > 0 && len(works) > opts.MaxWorks {
 		works = works[:opts.MaxWorks]
+		// MaxWorks caps the books that participate in position extraction so
+		// visible cells and cell status are computed from the same set of works.
+		visibleWorks := make(map[string]bool, len(works))
+		for _, w := range works {
+			visibleWorks[w] = true
+		}
+		visibleBooks := make([]syntopicalBook, 0, len(books))
+		for _, bk := range books {
+			if visibleWorks[bk.work] {
+				visibleBooks = append(visibleBooks, bk)
+			}
+		}
+		books = visibleBooks
 	}
 	scopeNoteText := ""
 	if !opts.Scope.IsEmpty() {
@@ -874,6 +890,8 @@ func (e *Engine) SyntopicalMatrix(ctx context.Context, opts SyntopicalOptions) (
 	report := &SyntopicalReport{
 		Question:     strings.TrimSpace(opts.Question),
 		ScopeBooks:   scopeBooks,
+		TotalWorks:   totalWorks,
+		OmittedWorks: totalWorks - len(works),
 		Issues:       make([]SyntopicalIssue, 0, len(issues)),
 		Matrix:       map[string]map[string]SyntopicalCell{},
 		NeutralTerms: make([]NeutralTermMap, 0, len(issues)),

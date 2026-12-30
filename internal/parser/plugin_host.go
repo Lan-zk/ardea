@@ -28,6 +28,7 @@ type FileBatchPlugin struct {
 	HasSecrets          bool                                                    `json:"-"`
 	BeginExec           func(context.Context, *FileBatchPlugin) (func(), error) `json:"-"`
 	BeforeExec          func(ctx context.Context) (release func(), err error)   `json:"-"`
+	MarkStarted         func(pid int) error                                    `json:"-"`
 }
 
 func NewFileBatchPlugin(id string, entry library.MachineParserEntry) *FileBatchPlugin {
@@ -114,7 +115,7 @@ func readLogs(r io.Reader, progress func(int, string)) string {
 	return strings.TrimSpace(logs.String())
 }
 
-func runPlugin(ctx context.Context, cmd *exec.Cmd, progress func(int, string)) (string, error) {
+func runPlugin(ctx context.Context, cmd *exec.Cmd, progress func(int, string), markStarted func(pid int) error) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -129,6 +130,15 @@ func runPlugin(ctx context.Context, cmd *exec.Cmd, progress func(int, string)) (
 	w.Close()
 	if err != nil {
 		return "", err
+	}
+	if markStarted != nil && cmd.Process != nil {
+		if err := markStarted(cmd.Process.Pid); err != nil {
+			tree.kill()
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			<-done
+			return "", fmt.Errorf("record plugin start: %w", err)
+		}
 	}
 	logs := make(chan string, 1)
 	go func() { logs <- readLogs(r, progress) }()
@@ -238,7 +248,7 @@ func (p *FileBatchPlugin) Parse(parent context.Context, o ParseOptions) (*model.
 	if sensitive && progress != nil {
 		progress = func(percent int, _ string) { o.ProgressFn(percent, "Parsing document") }
 	}
-	logs, err := runPlugin(ctx, cmd, progress)
+	logs, err := runPlugin(ctx, cmd, progress, p.MarkStarted)
 	if sensitive {
 		logs = ""
 	}

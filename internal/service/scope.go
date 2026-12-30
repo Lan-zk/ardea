@@ -384,6 +384,7 @@ func (s *Service) SaveShelves(ctx context.Context, shelves []model.ShelfDefiniti
 		return err
 	}
 	s.Lib.SetTaxonomy(loaded)
+	s.syncBleveCuration()
 	return nil
 }
 
@@ -407,6 +408,7 @@ func (s *Service) SaveConceptRelations(ctx context.Context, relations []model.Co
 		return err
 	}
 	s.Lib.SetTaxonomy(loaded)
+	s.syncBleveCuration()
 	return nil
 }
 
